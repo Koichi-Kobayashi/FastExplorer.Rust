@@ -1,0 +1,8 @@
+# アプリをビルドすると作られる実行ファイル（FastExplorer.exe）や中間ファイル
+/target/
+
+# このPCで行った性能測定の結果（CSVなど）
+/measurements/
+
+# RustRover（Rustの開発に使うエディター）が保存するプロジェクト設定
+/.idea/

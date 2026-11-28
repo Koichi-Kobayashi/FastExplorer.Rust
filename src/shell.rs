@@ -1,0 +1,362 @@
+//! Windowsとの連携処理。既知のフォルダー、既定アプリ、ファイル操作、クリップボードを扱う。
+
+use crate::entries::wide;
+use std::{
+    ffi::OsString,
+    fs, io,
+    os::windows::ffi::OsStringExt,
+    path::{Component, Path, PathBuf},
+};
+use windows::{
+    Win32::{
+        Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
+        Storage::FileSystem::GetLogicalDrives,
+        System::{Com::*, DataExchange::*, Memory::*, Ole::CF_HDROP},
+        UI::{Shell::*, WindowsAndMessaging::*},
+    },
+    core::{GUID, PCWSTR, Result, w},
+};
+
+pub struct Place {
+    pub label: String,
+    pub path: PathBuf,
+}
+
+pub fn places() -> Vec<Place> {
+    // ドキュメントやダウンロードの実際の保存先は、ユーザーごとにWindowsへ問い合わせる。
+    let known = [
+        ("ホーム", FOLDERID_Profile),
+        ("デスクトップ", FOLDERID_Desktop),
+        ("ドキュメント", FOLDERID_Documents),
+        ("ダウンロード", FOLDERID_Downloads),
+        ("ピクチャ", FOLDERID_Pictures),
+    ];
+    known
+        .into_iter()
+        .filter_map(|(label, id)| {
+            known_path(&id).ok().map(|path| Place {
+                label: label.into(),
+                path,
+            })
+        })
+        .collect()
+}
+
+pub fn drives() -> Vec<Place> {
+    // 割り当て済みのドライブ文字だけを取得する。この時点では各ドライブの中身を読まない。
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| {
+            let label = format!("{}:", char::from(b'A' + i));
+            let path = PathBuf::from(format!("{label}\\"));
+            Place { label, path }
+        })
+        .collect()
+}
+
+fn known_path(id: &GUID) -> Result<PathBuf> {
+    // Windowsが確保した文字列をRust側にコピーし、元のメモリは対応するAPIで解放する。
+    unsafe {
+        let value = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None)?;
+        let path = PathBuf::from(OsString::from_wide(value.as_wide()));
+        CoTaskMemFree(Some(value.0.cast()));
+        Ok(path)
+    }
+}
+
+/// 画面から依頼されるファイル操作。結果はステータス欄に表示できる形で返す。
+pub enum Operation {
+    Open(PathBuf),
+    Clipboard(Vec<PathBuf>, bool),
+    Paste(PathBuf),
+    CopyTo(Vec<PathBuf>, PathBuf, bool),
+    Rename(PathBuf, String),
+    NewFolder(PathBuf, String),
+    Recycle(Vec<PathBuf>),
+}
+
+impl Operation {
+    pub fn run(self) -> std::result::Result<(), String> {
+        match self {
+            Self::Open(path) => open(&path),
+            Self::Clipboard(paths, cut) => clipboard_write(&paths, cut).map_err(|e| e.to_string()),
+            Self::Paste(destination) => {
+                let (paths, cut, sequence) = clipboard_read().map_err(|e| e.to_string())?;
+                if paths.is_empty() {
+                    return Err("クリップボードにファイルがありません".into());
+                }
+                Self::CopyTo(paths, destination, cut).run()?;
+                if cut && let Ok(_clipboard) = Clipboard::open(None) {
+                    // 移動後は切り取りの記録を消す。移動中に別のコピーが行われた場合はその内容を残す。
+                    unsafe {
+                        if GetClipboardSequenceNumber() == sequence {
+                            let _ = EmptyClipboard();
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Self::CopyTo(paths, destination, cut) => {
+                with_file_operation(FOFX_ADDUNDORECORD, |operation| unsafe {
+                    let target = item(&destination)?;
+                    for path in &paths {
+                        let source = item(path)?;
+                        if cut {
+                            operation.MoveItem(&source, &target, PCWSTR::null(), None)?;
+                        } else {
+                            operation.CopyItem(&source, &target, PCWSTR::null(), None)?;
+                        }
+                    }
+                    Ok(())
+                })
+            }
+            Self::Rename(path, name) => {
+                validate_name(&name).map_err(|e| e.to_string())?;
+                with_file_operation(FOFX_ADDUNDORECORD, |operation| unsafe {
+                    operation.RenameItem(&item(&path)?, PCWSTR(wide(name.as_ref()).as_ptr()), None)
+                })
+            }
+            Self::NewFolder(parent, name) => {
+                validate_name(&name).map_err(|e| e.to_string())?;
+                fs::create_dir(parent.join(name)).map_err(|e| e.to_string())
+            }
+            Self::Recycle(paths) => with_file_operation(
+                FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_WANTNUKEWARNING,
+                |operation| unsafe {
+                    for path in &paths {
+                        operation.DeleteItem(&item(path)?, None)?;
+                    }
+                    Ok(())
+                },
+            ),
+        }
+    }
+}
+
+fn validate_name(name: &str) -> io::Result<()> {
+    let mut parts = Path::new(name).components();
+    if matches!(parts.next(), Some(Component::Normal(_)))
+        && parts.next().is_none()
+        && !name.ends_with(['.', ' '])
+        && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        && !name.chars().any(char::is_control)
+    {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "名前に使用できない文字があります",
+        ))
+    }
+}
+
+pub(crate) struct ComApartment;
+impl ComApartment {
+    pub(crate) fn initialize() -> Result<Self> {
+        // COMはWindowsの機能を呼び出す仕組み。利用するスレッドごとに初期化し、Dropで終了する。
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+        Ok(Self)
+    }
+}
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() }
+    }
+}
+
+fn item(path: &Path) -> Result<IShellItem> {
+    // APIに渡すパスは末尾に0を付け、呼び出しが終わるまでメモリ上に残す。
+    unsafe { SHCreateItemFromParsingName(PCWSTR(wide(path.as_os_str()).as_ptr()), None) }
+}
+
+fn open(path: &Path) -> std::result::Result<(), String> {
+    let _apartment = ComApartment::initialize().map_err(|e| e.to_string())?;
+    // パスはこの呼び出し中にだけ参照される。ファイルを関連付けられたアプリで開く。
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide(path.as_os_str()).as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "ファイルを開けませんでした ({})",
+            result.0 as isize
+        ))
+    }
+}
+
+fn with_file_operation(
+    flags: FILEOPERATION_FLAGS,
+    queue: impl FnOnce(&IFileOperation) -> Result<()>,
+) -> std::result::Result<(), String> {
+    let _apartment = ComApartment::initialize().map_err(|e| e.to_string())?;
+    // ファイル操作のオブジェクトは、このスレッドのCOM環境で作成・使用・解放する。
+    let outcome = unsafe {
+        (|| {
+            let operation: IFileOperation =
+                CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            operation.SetOperationFlags(flags)?;
+            queue(&operation)?;
+            operation.PerformOperations()?;
+            operation.GetAnyOperationsAborted()
+        })()
+    };
+    match outcome {
+        Ok(aborted) if aborted.as_bool() => {
+            Err("ファイル操作が中断されました。一覧を更新しました".into())
+        }
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+struct Clipboard;
+impl Clipboard {
+    fn open(owner: Option<HWND>) -> Result<Self> {
+        // 開いたクリップボードは、同じスレッドでDropが実行されたときに閉じる。
+        unsafe { OpenClipboard(owner)? };
+        Ok(Self)
+    }
+}
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+struct ClipboardOwner(HWND);
+impl Drop for ClipboardOwner {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+struct Block(Option<HGLOBAL>);
+impl Block {
+    fn new(bytes: &[u8]) -> Result<Self> {
+        // クリップボードへの登録に成功すると、確保したメモリをWindowsが管理する。
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+            let block = Self(Some(handle));
+            let dest = GlobalLock(handle).cast::<u8>();
+            if dest.is_null() {
+                return Err(windows::core::Error::from_win32());
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest, bytes.len());
+            let _ = GlobalUnlock(handle);
+            Ok(block)
+        }
+    }
+
+    fn publish(mut self, format: u32) -> Result<()> {
+        if let Some(handle) = self.0 {
+            unsafe {
+                SetClipboardData(format, Some(HANDLE(handle.0)))?;
+            }
+            self.0 = None;
+        }
+        Ok(())
+    }
+}
+impl Drop for Block {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0 {
+            let _ = unsafe { GlobalFree(Some(handle)) };
+        }
+    }
+}
+
+fn preferred_effect() -> Result<u32> {
+    let id = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) };
+    if id == 0 {
+        Err(windows::core::Error::from_win32())
+    } else {
+        Ok(id)
+    }
+}
+
+fn clipboard_write(paths: &[PathBuf], cut: bool) -> Result<()> {
+    // エクスプローラーと受け渡しできるDROPFILES形式。ヘッダーに続けてUTF-16のパスを並べ、
+    // 各パスの末尾を0で区切り、一覧全体の末尾にはさらに0を置く。
+    let mut bytes: Vec<_> = [20u32, 0, 0, 0, 1]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    for path in paths {
+        bytes.extend(
+            wide(path.as_os_str())
+                .into_iter()
+                .flat_map(u16::to_le_bytes),
+        );
+    }
+    bytes.extend([0, 0]);
+    let drop_block = Block::new(&bytes)?;
+    let effect = Block::new(&(if cut { 2u32 } else { 1 }).to_le_bytes())?;
+    let effect_format = preferred_effect()?;
+    // データ登録時のクリップボードの所有者として、このスレッドに一時ウィンドウを作る。
+    let owner = ClipboardOwner(unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            PCWSTR::null(),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )?
+    });
+    let _clipboard = Clipboard::open(Some(owner.0))?;
+    unsafe {
+        EmptyClipboard()?;
+    }
+    drop_block.publish(u32::from(CF_HDROP.0))?;
+    effect.publish(effect_format)
+}
+
+fn clipboard_read() -> Result<(Vec<PathBuf>, bool, u32)> {
+    let effect_format = preferred_effect()?;
+    let _clipboard = Clipboard::open(None)?;
+    // クリップボードのデータはWindowsが管理している。開いている間に必要な値をコピーする。
+    unsafe {
+        let cut = GetClipboardData(effect_format).ok().is_some_and(|handle| {
+            let handle = HGLOBAL(handle.0);
+            if GlobalSize(handle) < 4 {
+                return false;
+            }
+            let value = GlobalLock(handle).cast::<u32>();
+            if value.is_null() {
+                return false;
+            }
+            let cut = value.read_unaligned() & 3 == 2;
+            let _ = GlobalUnlock(handle);
+            cut
+        });
+        let files = HDROP(GetClipboardData(u32::from(CF_HDROP.0))?.0);
+        let mut paths = Vec::new();
+        for index in 0..DragQueryFileW(files, u32::MAX, None) {
+            let length = DragQueryFileW(files, index, None) as usize;
+            if length == 0 {
+                continue;
+            }
+            let mut buffer = vec![0; length + 1];
+            let actual = DragQueryFileW(files, index, Some(&mut buffer)) as usize;
+            if actual == length {
+                paths.push(PathBuf::from(OsString::from_wide(&buffer[..actual])));
+            }
+        }
+        Ok((paths, cut, GetClipboardSequenceNumber()))
+    }
+}

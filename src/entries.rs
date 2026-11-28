@@ -1,0 +1,313 @@
+//! フォルダー内のファイル情報を集め、並び順と画面表示用の文字列を作る。
+
+use std::{
+    cmp::Ordering,
+    ffi::{OsStr, OsString},
+    fs, io,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
+    },
+    path::{Path, PathBuf},
+};
+use windows::{
+    Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, SYSTEMTIME},
+        Storage::FileSystem::*,
+        System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx},
+        UI::Shell::StrCmpLogicalW,
+    },
+    core::PCWSTR,
+};
+
+/// 一覧の1行分。ファイル名はWindowsの名前を保持できる `OsString` で持つ。
+#[derive(Debug)]
+pub struct Entry {
+    pub name: OsString,
+    pub directory: bool,
+    pub size: u64,
+    pub modified: u64,
+    wide_name: Vec<u16>,
+    extension: String,
+}
+
+impl Entry {
+    pub fn extension(&self) -> &str {
+        &self.extension
+    }
+
+    fn new(name: OsString, attributes: u32, size: u64, modified: u64) -> Self {
+        let directory = attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+        let extension = if directory {
+            String::new()
+        } else {
+            Path::new(&name)
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_uppercase()
+        };
+        let wide_name = wide(&name);
+        Self {
+            name,
+            directory,
+            size,
+            modified,
+            wide_name,
+            extension,
+        }
+    }
+
+    pub fn kind(&self) -> &str {
+        if self.directory {
+            "フォルダー"
+        } else if self.extension.is_empty() {
+            "ファイル"
+        } else {
+            &self.extension
+        }
+    }
+}
+
+/// Windows APIに渡すため、UTF-16の末尾に文字列の終わりを表す0を付ける。
+pub fn wide(value: &OsStr) -> Vec<u16> {
+    value.encode_wide().chain([0]).collect()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Method {
+    Std,
+    Find,
+    Basic,
+    Large,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Column {
+    #[default]
+    Name,
+    Modified,
+    Kind,
+    Size,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Sort {
+    pub column: Column,
+    pub descending: bool,
+}
+
+/// ファイル情報をコピーせず、画面に出す順番を配列内の位置で返す。
+pub fn sort_indices(entries: &[Entry], sort: Sort) -> Vec<usize> {
+    let mut order: Vec<_> = (0..entries.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let a = &entries[a];
+        let b = &entries[b];
+        b.directory.cmp(&a.directory).then_with(|| {
+            let order = match sort.column {
+                Column::Name => Ordering::Equal,
+                Column::Modified => a.modified.cmp(&b.modified),
+                Column::Kind => a.extension.cmp(&b.extension),
+                Column::Size => a.size.cmp(&b.size),
+            }
+            .then_with(|| {
+                // Windowsの自然順ソートで「file2」を「file10」より先に並べる。
+                // APIに渡す名前は末尾に0があり、比較中はメモリ上に残っている。
+                unsafe {
+                    StrCmpLogicalW(PCWSTR(a.wide_name.as_ptr()), PCWSTR(b.wide_name.as_ptr()))
+                }
+                .cmp(&0)
+                .then_with(|| a.wide_name.cmp(&b.wide_name))
+            });
+            if sort.descending {
+                order.reverse()
+            } else {
+                order
+            }
+        })
+    });
+    order
+}
+
+/// 指定フォルダーの直下だけを読み込む。列挙中は行ごとに中止要求を確認する。
+pub fn enumerate(
+    path: &Path,
+    method: Method,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<Vec<Entry>> {
+    check_cancelled(&cancelled)?;
+    if method == Method::Std {
+        return fs::read_dir(path)?
+            .map(|result| {
+                check_cancelled(&cancelled)?;
+                let item = result?;
+                let metadata = item.metadata()?;
+                Ok(Entry::new(
+                    item.file_name(),
+                    metadata.file_attributes(),
+                    metadata.file_size(),
+                    metadata.last_write_time(),
+                ))
+            })
+            .collect();
+    }
+
+    let absolute = std::path::absolute(path)?;
+    let search = wide(extended(&absolute).join("*").as_os_str());
+    let mut data = WIN32_FIND_DATAW::default();
+    // 検索文字列と結果の受け取り先は、Windows APIを呼び出している間メモリ上に残る。
+    let result = unsafe {
+        if method == Method::Find {
+            FindFirstFileW(PCWSTR(search.as_ptr()), &mut data)
+        } else {
+            let flags = if method == Method::Large {
+                FIND_FIRST_EX_LARGE_FETCH
+            } else {
+                FIND_FIRST_EX_FLAGS(0)
+            };
+            FindFirstFileExW(
+                PCWSTR(search.as_ptr()),
+                FindExInfoBasic,
+                std::ptr::from_mut(&mut data).cast(),
+                FindExSearchNameMatch,
+                None,
+                flags,
+            )
+        }
+    };
+    let handle = match result {
+        Ok(handle) => FindHandle(handle),
+        Err(error) => {
+            let error = win32_error(error);
+            if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.0 as i32) {
+                let metadata = fs::metadata(&absolute)?;
+                if metadata.is_dir() {
+                    return Ok(Vec::new());
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "フォルダーではありません",
+                ));
+            }
+            return Err(error);
+        }
+    };
+
+    let mut entries = Vec::new();
+    loop {
+        check_cancelled(&cancelled)?;
+        let len = data
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.cFileName.len());
+        let name = &data.cFileName[..len];
+        if name != [46] && name != [46, 46] {
+            entries.push(Entry::new(
+                OsString::from_wide(name),
+                data.dwFileAttributes,
+                join_words(data.nFileSizeHigh, data.nFileSizeLow),
+                join_words(
+                    data.ftLastWriteTime.dwHighDateTime,
+                    data.ftLastWriteTime.dwLowDateTime,
+                ),
+            ));
+        }
+        // 検索はまだ開いており、結果の受け取り先はこの呼び出しだけが書き換える。
+        if let Err(error) = unsafe { FindNextFileW(handle.0, &mut data) } {
+            let error = win32_error(error);
+            if error.raw_os_error() == Some(ERROR_NO_MORE_FILES.0 as i32) {
+                return Ok(entries);
+            }
+            return Err(error);
+        }
+    }
+}
+
+struct FindHandle(HANDLE);
+
+impl Drop for FindHandle {
+    fn drop(&mut self) {
+        // 検索に成功して得たハンドルを、途中でエラーになった場合も自動で閉じる。
+        let _ = unsafe { FindClose(self.0) };
+    }
+}
+
+fn join_words(high: u32, low: u32) -> u64 {
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+fn check_cancelled(cancelled: impl FnOnce() -> bool) -> io::Result<()> {
+    if cancelled() {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "キャンセルされました",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn win32_error(error: windows::core::Error) -> io::Error {
+    let code = error.code().0 as u32;
+    if code >> 16 == 0x8007 {
+        io::Error::from_raw_os_error((code & 0xffff) as i32)
+    } else {
+        io::Error::other(error)
+    }
+}
+
+// ローカルドライブとネットワーク共有それぞれに、Windowsの長いパス用の接頭辞を付ける。
+fn extended(path: &Path) -> PathBuf {
+    match path.components().next() {
+        Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+            std::path::Prefix::Disk(_) => {
+                let mut result = OsString::from(r"\\?\");
+                result.push(path);
+                PathBuf::from(result)
+            }
+            std::path::Prefix::UNC(_, _) => {
+                let mut result = OsString::from(r"\\?\UNC\");
+                let remote: Vec<_> = path.as_os_str().encode_wide().skip(2).collect();
+                result.push(OsString::from_wide(&remote));
+                PathBuf::from(result)
+            }
+            _ => path.to_owned(),
+        },
+        _ => path.to_owned(),
+    }
+}
+
+pub fn display_time(modified: u64) -> String {
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    let time = FILETIME {
+        dwLowDateTime: modified as u32,
+        dwHighDateTime: (modified >> 32) as u32,
+    };
+    // Windowsのファイル時刻を、ユーザーのタイムゾーンで表示できる時刻にする。
+    // APIに渡す入力と出力の領域は、初期化済みのローカル変数で確保している。
+    if unsafe {
+        FileTimeToSystemTime(&time, &mut utc)
+            .and_then(|()| SystemTimeToTzSpecificLocalTimeEx(None, &utc, &mut local))
+    }
+    .is_err()
+    {
+        return String::new();
+    }
+    format!(
+        "{:04}/{:02}/{:02} {:02}:{:02}",
+        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
+    )
+}
+
+pub fn display_size(entry: &Entry) -> String {
+    if entry.directory {
+        return String::new();
+    }
+    if entry.size < 1024 {
+        format!("{} B", entry.size)
+    } else {
+        format!("{} KB", entry.size.div_ceil(1024))
+    }
+}

@@ -1,0 +1,930 @@
+//! タブ、選択、履歴など、画面に表示する状態を管理する。
+//!
+//! 操作や読み込み結果は `Message` として届く。`update` で状態を更新し、
+//! `view.rs` がその状態から画面を組み立てる。
+
+use crate::{keyboard::Key, view};
+use fast_explorer::{
+    entries::{self, Column, Entry, Method, Sort},
+    icons::{self, IconBatch, IconKey},
+    navigation::{Direction, Generation, History},
+    shell::{self, Operation, Place},
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+use windows_reactor::{
+    Component, ComponentContext, ComponentTask, ElementRef, EncodedImage, LocalSender, TextBox,
+    View, ViewContext, VirtualSource,
+};
+
+// 実測で1万件の列挙時間の中央値が最も短く、10万件でも遅い回の時間を抑えられた方式。
+const ENUMERATION: Method = Method::Large;
+
+thread_local! {
+    static EDITING: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn handles_key(key: Key) -> bool {
+    // 編集中は確定・取消だけをアプリ側で処理し、Ctrl+Aなどのキーは入力欄に渡す。
+    if EDITING.get() {
+        return matches!(key, Key::Escape | Key::Enter);
+    }
+    !matches!(key, Key::Escape | Key::Enter)
+}
+
+#[derive(Clone, Copy)]
+pub enum Action {
+    Open,
+    Copy,
+    Cut,
+    Paste,
+    Rename,
+    NewFolder,
+    Recycle,
+}
+
+#[derive(Clone)]
+enum Destination {
+    Visit(PathBuf),
+    Step(Direction),
+    Refresh,
+}
+
+/// 画面の操作や、バックグラウンド処理から返ってきた結果。
+#[derive(Clone)]
+pub enum Message {
+    Start,
+    Places(Arc<(Vec<Place>, Vec<Place>)>),
+    Navigate(PathBuf),
+    History(Direction),
+    Up,
+    Refresh,
+    AddTab,
+    ActivateNewTab(u64),
+    CloseTab(u64),
+    Switch(Option<usize>),
+    Loaded(u64, u64, Arc<io::Result<Loaded>>),
+    Sorted(u64, u64, Arc<Vec<usize>>),
+    Sort(Column),
+    Row(u64, u64, usize, bool, bool, Instant),
+    TreeExpand(PathBuf, bool),
+    TreeLoaded(PathBuf, Arc<io::Result<Vec<OsString>>>),
+    Pane(bool),
+    Keyboard(Key),
+    EditAddress,
+    EditText(String),
+    Submit,
+    Cancel,
+    Action(Action),
+    RowAction(u64, u64, usize, Action),
+    OperationDone(u64, bool, Arc<Result<(), String>>),
+    DropFiles(Vec<PathBuf>),
+    LoadIcons,
+    Icons(Arc<IconBatch>),
+}
+
+pub struct Loaded {
+    entries: Arc<Vec<Entry>>,
+    order: Arc<Vec<usize>>,
+    enumerate: Duration,
+    sort: Duration,
+}
+
+/// ウィンドウ全体の状態。各タブの中身と、タブ間で共通の設定を持つ。
+pub struct Explorer {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    next_tab: u64,
+    pub pending_tab: Option<u64>,
+    pub places: Arc<(Vec<Place>, Vec<Place>)>,
+    pub tree: std::collections::HashMap<PathBuf, TreeState>,
+    pub pane: bool,
+    pub edit: Option<Edit>,
+    edit_id: u64,
+    pub input: ElementRef<TextBox>,
+    pub busy: bool,
+    pub note: String,
+    initial: Option<PathBuf>,
+    pub probe: Rc<Probe>,
+    pub icons: Rc<RefCell<IconCache>>,
+}
+
+/// 拡張子やフォルダー種別ごとに、取得したアイコンを再利用する。
+#[derive(Default)]
+pub struct IconCache {
+    entries: HashMap<IconKey, Option<EncodedImage>>,
+    pending: Vec<IconKey>,
+    loading: bool,
+}
+
+impl IconCache {
+    pub fn image(&mut self, entry: &Entry, sender: &LocalSender<Message>) -> Option<EncodedImage> {
+        let key = IconKey::for_entry(entry);
+        if let Some(image) = self.entries.get(&key) {
+            return image.clone();
+        }
+        if self.entries.len() < 128 {
+            // 取得予定のキーも先に登録し、同じ種類の行が続いても要求を重複させない。
+            self.entries.insert(key.clone(), None);
+            self.pending.push(key);
+            if !self.loading && self.pending.len() == 1 {
+                let _ = sender.send(Message::LoadIcons);
+            }
+        }
+        None
+    }
+}
+
+/// 性能測定用の記録。出力先を指定した起動で有効になる。
+pub struct Probe {
+    pub path: Option<PathBuf>,
+    pub start: Instant,
+    pub rows: Cell<u64>,
+}
+
+impl Probe {
+    pub fn write(&self, line: &str) {
+        if let Some(path) = &self.path {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+    }
+}
+
+pub struct TreeState {
+    pub expanded: bool,
+    pub children: Option<Arc<io::Result<Vec<OsString>>>>,
+}
+
+pub enum EditKind {
+    Address,
+    Rename(PathBuf),
+    Folder(PathBuf),
+    Recycle(SelectedPaths),
+}
+
+pub struct Edit {
+    pub id: u64,
+    pub kind: EditKind,
+    pub text: String,
+}
+
+/// タブごとに現在のフォルダー、ファイル一覧、並び順、選択状態を保持する。
+pub struct Tab {
+    pub id: u64,
+    pub history: History,
+    pub entries: Arc<Vec<Entry>>,
+    // ファイルの情報はそのままに、表示順だけを entries 内の位置の並びで表す。
+    pub order: Arc<Vec<usize>>,
+    pub sort: Sort,
+    pub dataset: u64,
+    pub order_revision: u64,
+    pub source: RefCell<Option<VirtualSource>>,
+    pub selection: Arc<Selection>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub pending_path: Option<PathBuf>,
+    pub timing: Option<(Duration, Duration)>,
+    request: Generation,
+    sort_request: Generation,
+    pending: Option<Destination>,
+    load_task: Option<ComponentTask>,
+    sort_task: Option<ComponentTask>,
+    anchor: Option<usize>,
+    last_click: Option<(usize, Instant)>,
+}
+
+/// 通常は選択した行番号だけを保存する。全選択中は除外した行番号だけを保存する。
+#[derive(Clone, Default)]
+pub struct Selection {
+    all: bool,
+    exceptions: HashSet<usize>,
+}
+
+impl Selection {
+    pub fn contains(&self, index: usize) -> bool {
+        self.all ^ self.exceptions.contains(&index)
+    }
+    pub fn count(&self, length: usize) -> usize {
+        if self.all {
+            length.saturating_sub(self.exceptions.len())
+        } else {
+            self.exceptions.len()
+        }
+    }
+    fn toggle(&mut self, index: usize) {
+        if !self.exceptions.remove(&index) {
+            self.exceptions.insert(index);
+        }
+    }
+}
+
+/// ファイル操作を始めた時点の選択。フルパスの組み立てはバックグラウンド処理で行う。
+pub struct SelectedPaths {
+    parent: PathBuf,
+    entries: Arc<Vec<Entry>>,
+    selection: Arc<Selection>,
+}
+
+impl SelectedPaths {
+    fn collect(self) -> Vec<PathBuf> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.selection.contains(*index))
+            .map(|(_, row)| self.parent.join(&row.name))
+            .collect()
+    }
+}
+
+impl Tab {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            history: History::default(),
+            entries: Arc::default(),
+            order: Arc::default(),
+            sort: Sort::default(),
+            request: Generation::default(),
+            sort_request: Generation::default(),
+            pending: None,
+            pending_path: None,
+            load_task: None,
+            sort_task: None,
+            source: RefCell::new(None),
+            selection: Arc::default(),
+            anchor: None,
+            last_click: None,
+            dataset: 0,
+            order_revision: 0,
+            loading: false,
+            error: None,
+            timing: None,
+        }
+    }
+
+    // フォルダーを読む処理とソートを別スレッドに任せ、読み込み中も画面を操作できるようにする。
+    fn load(&mut self, target: Destination, context: &ComponentContext<Explorer>) {
+        let path = match &target {
+            Destination::Visit(path) => Some(path.as_path()),
+            Destination::Step(Direction::Back) => self.history.back(),
+            Destination::Step(Direction::Forward) => self.history.forward(),
+            Destination::Refresh => self.history.current(),
+        };
+        let Some(path) = path.map(Path::to_path_buf) else {
+            return;
+        };
+        self.pending_path = Some(path.clone());
+        self.pending = Some(target);
+        self.loading = true;
+        self.error = None;
+        self.cancel_tasks();
+        self.sort_request.advance();
+        let ticket = self.request.advance();
+        let id = self.id;
+        let sort = self.sort;
+        self.load_task = Some(context.spawn_background_with_rejection(
+            move |token| {
+                let start = Instant::now();
+                let result = entries::enumerate(&path, ENUMERATION, || token.is_cancelled()).map(
+                    |entries| {
+                        let enumerate = start.elapsed();
+                        let start = Instant::now();
+                        let order = if token.is_cancelled() {
+                            Vec::new()
+                        } else {
+                            entries::sort_indices(&entries, sort)
+                        };
+                        Loaded {
+                            entries: Arc::new(entries),
+                            order: Arc::new(order),
+                            enumerate,
+                            sort: start.elapsed(),
+                        }
+                    },
+                );
+                Message::Loaded(id, ticket, Arc::new(result))
+            },
+            Message::Loaded(
+                id,
+                ticket,
+                Arc::new(Err(io::Error::other("読み込み結果を受信できませんでした"))),
+            ),
+        ));
+    }
+
+    fn cancel_tasks(&mut self) {
+        if let Some(task) = self.load_task.take() {
+            task.cancel();
+        }
+        if let Some(task) = self.sort_task.take() {
+            task.cancel();
+        }
+    }
+
+    fn receive(&mut self, ticket: u64, value: &io::Result<Loaded>) {
+        // 短時間に別のフォルダーへ移動すると、古い読み込みが後から届くことがある。
+        if !self.request.accepts(ticket) {
+            return;
+        }
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        self.load_task = None;
+        self.loading = false;
+        self.pending_path = None;
+        match value {
+            Ok(data) => {
+                // 読み込みが成功してから履歴と一覧を切り替える。失敗時は元の一覧にエラーを添える。
+                let moved = match pending {
+                    Destination::Visit(path) => {
+                        let changed = self.history.current() != Some(&path);
+                        self.history.visit(path);
+                        changed
+                    }
+                    Destination::Step(direction) => {
+                        self.history.step(direction);
+                        true
+                    }
+                    Destination::Refresh => false,
+                };
+                if moved {
+                    self.dataset = self.dataset.wrapping_add(1);
+                }
+                self.entries = Arc::clone(&data.entries);
+                self.order = Arc::clone(&data.order);
+                self.timing = Some((data.enumerate, data.sort));
+                self.selection = Arc::default();
+                self.anchor = None;
+                self.last_click = None;
+                self.invalidate_order();
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn invalidate_order(&mut self) {
+        self.order_revision = self.order_revision.wrapping_add(1);
+        self.source.get_mut().take();
+    }
+
+    fn request_sort(&mut self, column: Column, context: &ComponentContext<Explorer>) {
+        if self.loading {
+            return;
+        }
+        if let Some(task) = self.sort_task.take() {
+            task.cancel();
+        }
+        self.sort = Sort {
+            column,
+            descending: self.sort.column == column && !self.sort.descending,
+        };
+        let sort = self.sort;
+        let id = self.id;
+        let ticket = self.sort_request.advance();
+        let entries = Arc::clone(&self.entries);
+        self.sort_task = Some(context.spawn_background_with_rejection(
+            move |_| Message::Sorted(id, ticket, Arc::new(entries::sort_indices(&entries, sort))),
+            Message::Sorted(id, ticket, Arc::default()),
+        ));
+    }
+
+    fn select(&mut self, index: usize, control: bool, shift: bool) {
+        if !control {
+            self.selection = Arc::default();
+        }
+        let selected = Arc::make_mut(&mut self.selection);
+        if shift
+            && let Some(anchor) = self.anchor
+            && let Some(a) = self.order.iter().position(|&i| i == anchor)
+            && let Some(b) = self.order.iter().position(|&i| i == index)
+        {
+            for &i in &self.order[a.min(b)..=a.max(b)] {
+                if !selected.contains(i) {
+                    selected.toggle(i);
+                }
+            }
+        } else {
+            selected.toggle(index);
+            self.anchor = Some(index);
+        }
+        self.source.get_mut().take();
+    }
+
+    fn path(&self, index: usize) -> Option<PathBuf> {
+        Some(self.history.current()?.join(&self.entries.get(index)?.name))
+    }
+
+    fn selected_paths(&self, parent: PathBuf) -> SelectedPaths {
+        SelectedPaths {
+            parent,
+            entries: Arc::clone(&self.entries),
+            selection: Arc::clone(&self.selection),
+        }
+    }
+}
+
+impl Component for Explorer {
+    type Input = Option<PathBuf>;
+    type Message = Message;
+
+    fn create(initial: &Self::Input, _: &ComponentContext<Self>) -> Self {
+        Self {
+            tabs: vec![Tab::new(0)],
+            active: 0,
+            next_tab: 1,
+            pending_tab: None,
+            places: Arc::default(),
+            tree: Default::default(),
+            pane: true,
+            edit: None,
+            edit_id: 0,
+            input: ElementRef::new(),
+            busy: false,
+            note: String::new(),
+            initial: initial.clone(),
+            probe: Rc::new(Probe {
+                path: std::env::var_os("FAST_EXPLORER_METRICS").map(PathBuf::from),
+                start: Instant::now(),
+                rows: Cell::new(0),
+            }),
+            icons: Rc::default(),
+        }
+    }
+
+    fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
+        match message {
+            Message::Start => {
+                if let Some(path) = self.initial.take() {
+                    self.current().load(Destination::Visit(path), context);
+                }
+                _ = context.spawn_background(|_| {
+                    Message::Places(Arc::new((shell::places(), shell::drives())))
+                });
+            }
+            Message::Places(places) => {
+                self.places = places;
+                if self.tabs[0].history.current().is_none()
+                    && !self.tabs[0].loading
+                    && self.tabs[0].error.is_none()
+                    && let Some(path) = self.home()
+                {
+                    self.tabs[0].load(Destination::Visit(path), context);
+                }
+            }
+            Message::Navigate(path) => self.navigate(path, context),
+            Message::History(direction) => {
+                self.current().load(Destination::Step(direction), context)
+            }
+            Message::Up => {
+                if let Some(path) = self
+                    .current()
+                    .history
+                    .current()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+                {
+                    self.navigate(path, context);
+                }
+            }
+            Message::Refresh => self.current().load(Destination::Refresh, context),
+            Message::AddTab => {
+                let path = self
+                    .current()
+                    .history
+                    .current()
+                    .map(Path::to_path_buf)
+                    .or_else(|| self.home());
+                let mut tab = Tab::new(self.next_tab);
+                self.next_tab = self.next_tab.wrapping_add(1);
+                if let Some(path) = path {
+                    tab.load(Destination::Visit(path), context);
+                }
+                self.pending_tab = Some(tab.id);
+                self.tabs.push(tab);
+            }
+            Message::ActivateNewTab(id) => {
+                if self.pending_tab == Some(id) {
+                    self.pending_tab = None;
+                    if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+                        self.switch(index);
+                    }
+                }
+            }
+            Message::CloseTab(id) => {
+                if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
+                    if self.tabs.len() == 1 {
+                        return;
+                    }
+                    let mut tab = self.tabs.remove(index);
+                    tab.cancel_tasks();
+                    self.switch(if index < self.active {
+                        self.active - 1
+                    } else {
+                        self.active.min(self.tabs.len() - 1)
+                    });
+                }
+            }
+            Message::Switch(Some(index)) if index < self.tabs.len() && self.active != index => {
+                self.switch(index)
+            }
+            Message::Switch(_) => {}
+            Message::Loaded(id, ticket, result) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    tab.receive(ticket, &result);
+                }
+            }
+            Message::Sorted(id, ticket, order) => {
+                if let Some(tab) = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == id && t.sort_request.accepts(ticket))
+                {
+                    tab.sort_task = None;
+                    if order.len() == tab.entries.len() {
+                        tab.order = order;
+                        tab.invalidate_order();
+                    } else {
+                        tab.error = Some("並べ替え結果を受信できませんでした".into());
+                    }
+                }
+            }
+            Message::Sort(column) => self.current().request_sort(column, context),
+            Message::Row(id, revision, index, control, shift, when) => {
+                let tab = self.current();
+                if tab.id != id || tab.order_revision != revision || index >= tab.entries.len() {
+                    return;
+                }
+                let delay = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
+                let open = !control
+                    && !shift
+                    && tab.last_click.is_some_and(|(previous, time)| {
+                        previous == index && when.saturating_duration_since(time) <= delay
+                    });
+                tab.last_click = if open || control || shift {
+                    None
+                } else {
+                    Some((index, when))
+                };
+                if open {
+                    self.open_row(index, context);
+                } else {
+                    self.current().select(index, control, shift);
+                }
+            }
+            Message::TreeExpand(path, expanded) => {
+                // 初めて展開したフォルダーの直下だけを読み、次回は取得済みの子項目を使う。
+                if let Some(state) = self.tree.get_mut(&path) {
+                    state.expanded = expanded;
+                } else if expanded {
+                    self.tree.insert(
+                        path.clone(),
+                        TreeState {
+                            expanded,
+                            children: None,
+                        },
+                    );
+                    _ = context.spawn_background_with_rejection(
+                        {
+                            let path = path.clone();
+                            move |token| {
+                                let result =
+                                    entries::enumerate(&path, ENUMERATION, || token.is_cancelled())
+                                        .map(|rows| {
+                                            let rows: Vec<_> =
+                                                rows.into_iter().filter(|r| r.directory).collect();
+                                            let mut names: Vec<_> = rows
+                                                .iter()
+                                                .map(|row| Some(row.name.clone()))
+                                                .collect();
+                                            entries::sort_indices(&rows, Sort::default())
+                                                .into_iter()
+                                                .filter_map(|i| names[i].take())
+                                                .collect()
+                                        });
+                                Message::TreeLoaded(path, Arc::new(result))
+                            }
+                        },
+                        Message::TreeLoaded(
+                            path,
+                            Arc::new(Err(io::Error::other("読み込み結果を受信できませんでした"))),
+                        ),
+                    );
+                }
+            }
+            Message::TreeLoaded(path, result) => {
+                if let Some(state) = self.tree.get_mut(&path) {
+                    state.children = Some(result);
+                }
+            }
+            Message::Pane(open) => self.pane = open,
+            Message::Keyboard(key) => self.keyboard(key, context),
+            Message::EditAddress => {
+                let tab = &self.tabs[self.active];
+                let path = tab
+                    .pending_path
+                    .as_deref()
+                    .or_else(|| tab.history.current());
+                let text = path
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.begin_edit(EditKind::Address, text);
+            }
+            Message::EditText(text) => {
+                if let Some(edit) = &mut self.edit {
+                    edit.text = text;
+                }
+            }
+            Message::Submit => self.submit(context),
+            Message::Cancel => self.cancel_edit(),
+            Message::Action(action) => self.action(action, context),
+            Message::RowAction(id, revision, index, action) => {
+                let tab = self.current();
+                if tab.id != id || tab.order_revision != revision {
+                    return;
+                }
+                if matches!(action, Action::Open) {
+                    self.open_row(index, context);
+                } else {
+                    if !tab.selection.contains(index) || matches!(action, Action::Rename) {
+                        tab.select(index, false, false);
+                    }
+                    self.action(action, context);
+                }
+            }
+            Message::OperationDone(id, refresh, result) => {
+                self.busy = false;
+                self.note = match result.as_ref() {
+                    Ok(()) => "操作が完了しました".into(),
+                    Err(error) => error.clone(),
+                };
+                if refresh
+                    && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+                    && !tab.loading
+                {
+                    tab.load(Destination::Refresh, context);
+                }
+            }
+            Message::DropFiles(paths) => {
+                if !paths.is_empty()
+                    && !self.current().loading
+                    && let Some(path) = self.current().history.current().map(Path::to_path_buf)
+                {
+                    self.run(Operation::CopyTo(paths, path, false), true, context);
+                }
+            }
+            Message::LoadIcons => self.load_icons(context),
+            Message::Icons(batch) => {
+                let mut cache = self.icons.borrow_mut();
+                cache.loading = false;
+                let mut changed = false;
+                for (key, data) in batch.iter() {
+                    if let Some(data) = data {
+                        cache
+                            .entries
+                            .insert(key.clone(), Some(EncodedImage::new(Arc::clone(data))));
+                        changed = true;
+                    }
+                }
+                drop(cache);
+                if changed {
+                    for tab in &mut self.tabs {
+                        tab.source.get_mut().take();
+                    }
+                }
+                self.load_icons(context);
+            }
+        }
+    }
+
+    fn view(&self, _: &Self::Input, context: &mut ViewContext<Self>) -> View {
+        view::explorer(self, context)
+    }
+}
+
+impl Explorer {
+    fn load_icons(&self, context: &ComponentContext<Self>) {
+        let mut cache = self.icons.borrow_mut();
+        if cache.loading || cache.pending.is_empty() {
+            return;
+        }
+        let keys = std::mem::take(&mut cache.pending);
+        cache.loading = true;
+        _ = context.spawn_background_with_rejection(
+            move |token| Message::Icons(Arc::new(icons::load_batch(keys, || token.is_cancelled()))),
+            Message::Icons(Arc::default()),
+        );
+    }
+    fn current(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
+    fn home(&self) -> Option<PathBuf> {
+        self.places.0.first().map(|place| place.path.clone())
+    }
+
+    fn navigate(&mut self, path: PathBuf, context: &ComponentContext<Self>) {
+        self.cancel_edit();
+        self.note.clear();
+        self.current().load(Destination::Visit(path), context);
+    }
+
+    fn switch(&mut self, index: usize) {
+        self.cancel_edit();
+        self.active = index;
+        self.note.clear();
+    }
+
+    fn keyboard(&mut self, key: Key, context: &ComponentContext<Self>) {
+        let message = match key {
+            Key::NewTab => Message::AddTab,
+            Key::CloseTab => Message::CloseTab(self.current().id),
+            Key::NextTab => Message::Switch(Some((self.active + 1) % self.tabs.len())),
+            Key::PreviousTab => {
+                Message::Switch(Some((self.active + self.tabs.len() - 1) % self.tabs.len()))
+            }
+            Key::Address => Message::EditAddress,
+            Key::Refresh => Message::Refresh,
+            Key::Rename => Message::Action(Action::Rename),
+            Key::Escape => Message::Cancel,
+            Key::Enter => Message::Submit,
+            Key::Copy => Message::Action(Action::Copy),
+            Key::Cut => Message::Action(Action::Cut),
+            Key::Paste => Message::Action(Action::Paste),
+            Key::Back => Message::History(Direction::Back),
+            Key::Forward => Message::History(Direction::Forward),
+            Key::Up => Message::Up,
+            Key::Recycle => Message::Action(Action::Recycle),
+            Key::SelectAll => {
+                let tab = self.current();
+                tab.selection = Arc::new(Selection {
+                    all: true,
+                    exceptions: HashSet::new(),
+                });
+                tab.source.get_mut().take();
+                return;
+            }
+        };
+        self.update(message, context);
+    }
+
+    fn begin_edit(&mut self, kind: EditKind, text: String) {
+        self.edit_id = self.edit_id.wrapping_add(1);
+        self.edit = Some(Edit {
+            id: self.edit_id,
+            kind,
+            text,
+        });
+        EDITING.set(true);
+    }
+
+    fn cancel_edit(&mut self) {
+        self.edit = None;
+        EDITING.set(false);
+    }
+
+    fn submit(&mut self, context: &ComponentContext<Self>) {
+        let Some(edit) = self.edit.take() else { return };
+        EDITING.set(false);
+        match edit.kind {
+            EditKind::Address => {
+                let path = PathBuf::from(edit.text.trim().trim_matches('"'));
+                if path.as_os_str().is_empty() {
+                    return;
+                }
+                let path = if path.is_relative() {
+                    self.current()
+                        .history
+                        .current()
+                        .map_or_else(|| path.clone(), |parent| parent.join(&path))
+                } else {
+                    path
+                };
+                match std::path::absolute(path) {
+                    Ok(path) => self.navigate(path, context),
+                    Err(error) => self.note = error.to_string(),
+                }
+            }
+            EditKind::Rename(path) => self.run(Operation::Rename(path, edit.text), true, context),
+            EditKind::Folder(path) => {
+                self.run(Operation::NewFolder(path, edit.text), true, context)
+            }
+            EditKind::Recycle(paths) => self.run_background(
+                move || Operation::Recycle(paths.collect()).run(),
+                true,
+                context,
+            ),
+        }
+    }
+
+    fn action(&mut self, action: Action, context: &ComponentContext<Self>) {
+        if self.busy || self.edit.is_some() {
+            return;
+        }
+        let tab = self.current();
+        if tab.loading {
+            return;
+        }
+        let Some(parent) = tab.history.current().map(Path::to_path_buf) else {
+            return;
+        };
+        match action {
+            Action::Paste => self.run(Operation::Paste(parent), true, context),
+            Action::NewFolder => {
+                self.begin_edit(EditKind::Folder(parent), "新しいフォルダー".into())
+            }
+            Action::Open => {
+                if let Some(i) = (0..tab.entries.len()).find(|&i| tab.selection.contains(i)) {
+                    self.open_row(i, context);
+                }
+            }
+            Action::Rename if tab.selection.count(tab.entries.len()) == 1 => {
+                if let Some(path) = (0..tab.entries.len())
+                    .find(|&i| tab.selection.contains(i))
+                    .and_then(|i| tab.path(i))
+                {
+                    let name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    self.begin_edit(EditKind::Rename(path), name);
+                }
+            }
+            Action::Rename => {}
+            Action::Copy | Action::Cut | Action::Recycle => {
+                if tab.selection.count(tab.entries.len()) == 0 {
+                    return;
+                }
+                let paths = tab.selected_paths(parent);
+                if matches!(action, Action::Recycle) {
+                    self.begin_edit(EditKind::Recycle(paths), String::new());
+                } else {
+                    self.run_background(
+                        move || {
+                            Operation::Clipboard(paths.collect(), matches!(action, Action::Cut))
+                                .run()
+                        },
+                        false,
+                        context,
+                    );
+                }
+            }
+        }
+    }
+
+    fn open_row(&mut self, index: usize, context: &ComponentContext<Self>) {
+        let tab = self.current();
+        if tab.loading {
+            return;
+        }
+        if let Some(path) = tab.path(index) {
+            if tab.entries[index].directory {
+                self.navigate(path, context);
+            } else {
+                self.run(Operation::Open(path), false, context);
+            }
+        }
+    }
+
+    fn run(&mut self, operation: Operation, refresh: bool, context: &ComponentContext<Self>) {
+        self.run_background(move || operation.run(), refresh, context);
+    }
+
+    fn run_background(
+        &mut self,
+        operation: impl FnOnce() -> Result<(), String> + Send + 'static,
+        refresh: bool,
+        context: &ComponentContext<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.note = "処理中…".into();
+        let id = self.current().id;
+        _ = context.spawn_background_with_rejection(
+            move |_| Message::OperationDone(id, refresh, Arc::new(operation())),
+            Message::OperationDone(
+                id,
+                refresh,
+                Arc::new(Err("ファイル操作の結果を受信できませんでした".into())),
+            ),
+        );
+    }
+}
