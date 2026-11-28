@@ -81,6 +81,7 @@ pub enum Message {
     Pane(bool),
     Keyboard(Key),
     EditAddress,
+    AddressAncestor(u64, PathBuf),
     EditText(String),
     Submit,
     Cancel,
@@ -644,6 +645,12 @@ impl Component for Explorer {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 self.begin_edit(EditKind::Address, text);
+            }
+            Message::AddressAncestor(id, path) => {
+                let tab = self.current();
+                if tab.id == id && (tab.loading || tab.history.current() != Some(&path)) {
+                    self.navigate(path, context);
+                }
             }
             Message::EditText(text) => {
                 if let Some(edit) = &mut self.edit {

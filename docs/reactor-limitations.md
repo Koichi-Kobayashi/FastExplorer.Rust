@@ -11,7 +11,7 @@ Cargoで公開されている `windows-reactor 0.100.0` を固定しました。
 | NavigationView、SplitView | コンテンツとナビゲーションペインの自由度からSplitViewを使用 |
 | TreeView | 0.100.0では項目呼び出しを取得可能。展開時の取得には展開イベントのあるExpanderで階層を作成 |
 | ListView、ItemsRepeater、VirtualSource | 公開版のListViewではVirtualSourceを設定できないため、ItemsRepeaterを有限高さのScrollViewer内に配置。選択はアプリ側で管理 |
-| BreadcrumbBar | 公開APIあり。試作のアドレス欄はフルパスの表示と直接入力を提供 |
+| BreadcrumbBar | ネイティブのパンくずで親階層へ移動。公開APIのクリック通知が表示文字列を返すため、同名の階層は表示ラベルで区別し、実際の移動には元のPathBufを使用 |
 | KeyAccelerator | Ctrl+Rは公開APIを利用。キーの種類と修飾が限定されるため、Ctrl+TなどはこのアプリのUIスレッドだけを対象とするWin32フックを使用 |
 | コンテキストメニュー | 型付きのWinUIメニューを使用。Explorerが登録する追加のShell拡張メニューは対象外 |
 | ドラッグ＆ドロップ | ReactorのBorderが受け取るStorageItemsをShellコピーへ渡す。試作はExplorer等からのドロップ受け入れを実装 |

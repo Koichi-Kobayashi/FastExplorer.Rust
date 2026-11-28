@@ -1,6 +1,47 @@
 //! タブの移動履歴と、古い読み込み結果を見分ける番号を管理する。
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
+
+/// パンくずの表示名と、その項目を押したときに開くフォルダー。
+pub struct Breadcrumb {
+    pub label: String,
+    pub path: PathBuf,
+}
+
+pub fn breadcrumbs(path: &Path) -> Vec<Breadcrumb> {
+    let mut items: Vec<_> = path
+        .ancestors()
+        .take_while(|parent| parent.has_root())
+        .map(|parent| Breadcrumb {
+            label: parent
+                .file_name()
+                .unwrap_or(parent.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+            path: parent.to_owned(),
+        })
+        .collect();
+    items.reverse();
+
+    // Reactor 0.100は選択位置の代わりに表示文字列を返す。
+    // 同名の階層だけを区別し、実際のパスは元のPathBufから取得する。
+    let mut used: HashSet<_> = items.iter().map(|item| item.label.clone()).collect();
+    let mut seen = HashSet::new();
+    for (index, item) in items.iter_mut().enumerate() {
+        if seen.insert(item.label.clone()) {
+            continue;
+        }
+        let mut suffix = format!("（階層{}）", index + 1);
+        while !used.insert(format!("{}{suffix}", item.label)) {
+            suffix.push('·');
+        }
+        item.label.push_str(&suffix);
+    }
+    items
+}
 
 #[derive(Default)]
 pub struct History {

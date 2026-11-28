@@ -7,7 +7,7 @@ use crate::{
 };
 use fast_explorer::{
     entries::{Column, Entry, display_size, display_time},
-    navigation::Direction,
+    navigation::{Direction, breadcrumbs},
 };
 use std::{fmt::Write, os::windows::ffi::OsStrExt, path::Path, rc::Rc, sync::Arc, time::Instant};
 use windows_reactor::*;
@@ -168,19 +168,7 @@ fn tab_content(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> Vi
         .pending_path
         .as_deref()
         .or_else(|| tab.history.current());
-    let address = Button::new()
-        .grid_column(4)
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .horizontal_content_alignment(HorizontalAlignment::Left)
-        .on_click(context.message(Message::EditAddress))
-        .content(
-            TextBlock::new()
-                .text(
-                    loc.map(|path| path.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "フォルダーのパスを入力".into()),
-                )
-                .text_trimming(TextTrimming::CharacterEllipsis),
-        );
+    let (address, address_action) = address_controls(app, tab, loc, context);
     let address_bar = Grid::new()
         .margin(Thickness::new(12.0, 8.0, 12.0, 4.0))
         .column_spacing(4.0)
@@ -190,6 +178,7 @@ fn tab_content(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> Vi
             GridLength::Auto,
             GridLength::Auto,
             GridLength::Star(1.0),
+            GridLength::Auto,
         ])
         .children((
             nav_button(
@@ -225,6 +214,7 @@ fn tab_content(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> Vi
                 context,
             ),
             address,
+            address_action,
         ));
     let selected = tab.selection.count(tab.entries.len());
     let command_bar = CommandBar::new().slots([SlotView::collection(
@@ -307,7 +297,7 @@ fn tab_content(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> Vi
         );
     let editor = edit.map_or_else(View::empty, |edit| {
         let (label, submit) = match &edit.kind {
-            EditKind::Address => ("フォルダーのパス", "移動"),
+            EditKind::Address => return View::empty(),
             EditKind::Folder(_) => ("フォルダー名", "作成"),
             EditKind::Rename(_) => ("新しい名前", "変更"),
             EditKind::Recycle(_) => ("選択項目をごみ箱に移動しますか？", "移動"),
@@ -383,6 +373,78 @@ fn tab_content(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> Vi
             list,
             status_line,
         ))
+}
+
+fn address_controls(
+    app: &Explorer,
+    tab: &Tab,
+    path: Option<&Path>,
+    context: &ViewContext<Explorer>,
+) -> (View, View) {
+    if let Some(edit) = app
+        .edit
+        .as_ref()
+        .filter(|edit| app.tabs[app.active].id == tab.id && matches!(edit.kind, EditKind::Address))
+    {
+        return (
+            TextBox::new()
+                .grid_column(4)
+                .automation_id("address-input")
+                .automation_name("フォルダーのパス")
+                .placeholder_text("フォルダーのパス")
+                .element_ref(&app.input)
+                .text(edit.text.clone())
+                .on_text_changed(context.callback(Message::EditText))
+                .into(),
+            StackPanel::new()
+                .grid_column(5)
+                .orientation(Orientation::Horizontal)
+                .spacing(4.0)
+                .children((
+                    Button::new()
+                        .style(ButtonStyle::Accent)
+                        .on_click(context.message(Message::Submit))
+                        .content("移動"),
+                    Button::new()
+                        .on_click(context.message(Message::Cancel))
+                        .content("キャンセル"),
+                )),
+        );
+    }
+
+    let items = path.map(breadcrumbs).unwrap_or_default();
+    let id = tab.id;
+    let address = if items.is_empty() {
+        Button::new()
+            .grid_column(4)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .horizontal_content_alignment(HorizontalAlignment::Left)
+            .on_click(context.message(Message::EditAddress))
+            .content("フォルダーのパスを入力")
+    } else {
+        let bar = BreadcrumbBar::new()
+            .grid_column(4)
+            .automation_id("address-breadcrumbs")
+            .items_source(items.iter().map(|item| item.label.clone()));
+        let sender = context.sender();
+        bar.on_item_clicked(move |label: String| {
+            if let Some(item) = items.iter().find(|item| item.label == label) {
+                let _ = sender.send(Message::AddressAncestor(id, item.path.clone()));
+            }
+        })
+        .into()
+    };
+    (
+        address,
+        nav_button(
+            "パスを編集",
+            Symbol::Edit,
+            5,
+            true,
+            Message::EditAddress,
+            context,
+        ),
+    )
 }
 
 fn nav_button(
