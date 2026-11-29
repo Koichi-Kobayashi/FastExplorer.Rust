@@ -1,36 +1,55 @@
-//! ショートカットキーを検出し、画面の状態を管理する `app.rs` に操作を伝える。
+//! ショートカットキーとマウスの戻るボタンを検出し、`app.rs` に操作を伝える。
 
 use crate::app::Message;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use windows::Win32::{
-    Foundation::{LPARAM, LRESULT, WPARAM},
-    System::Threading::GetCurrentThreadId,
+    Foundation::{LPARAM, LRESULT, POINT, WPARAM},
+    System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 use windows_reactor::LocalSender;
 
 thread_local! {
     static SENDER: RefCell<Option<LocalSender<Message>>> = const { RefCell::new(None) };
+    static BACK_PRESSED: Cell<bool> = const { Cell::new(false) };
 }
 
-pub struct Hook(HHOOK);
+pub struct Hook {
+    keyboard: HHOOK,
+    mouse: windows::core::Result<HHOOK>,
+}
 
 impl Hook {
     pub fn install(sender: LocalSender<Message>) -> windows::core::Result<Self> {
-        // キー入力を監視する範囲は、このアプリの画面を担当するスレッド。
-        let hook = unsafe {
-            SetWindowsHookExW(WH_GETMESSAGE, Some(keyboard), None, GetCurrentThreadId())?
+        // 入力を監視する範囲は、このアプリの画面を担当するスレッド。
+        let keyboard = unsafe {
+            SetWindowsHookExW(
+                WH_GETMESSAGE,
+                Some(keyboard_input),
+                None,
+                GetCurrentThreadId(),
+            )?
         };
         SENDER.set(Some(sender));
-        Ok(Self(hook))
+        // WinUIの補助ボタン入力は、画面スレッドのメッセージキューより手前で受け取る。
+        let mouse = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_input), None, 0) };
+        Ok(Self { keyboard, mouse })
+    }
+
+    pub fn mouse_error(&self) -> Option<&windows::core::Error> {
+        self.mouse.as_ref().err()
     }
 }
 
 impl Drop for Hook {
     fn drop(&mut self) {
-        // 画面の終了時に、登録したスレッドでキー入力の監視を解除する。
-        let _ = unsafe { UnhookWindowsHookEx(self.0) };
+        // 画面の終了時に、登録したスレッドで入力の監視を解除する。
+        if let Ok(mouse) = self.mouse {
+            let _ = unsafe { UnhookWindowsHookEx(mouse) };
+        }
+        let _ = unsafe { UnhookWindowsHookEx(self.keyboard) };
         SENDER.set(None);
+        BACK_PRESSED.set(false);
     }
 }
 
@@ -65,7 +84,47 @@ pub fn modifiers() -> (bool, bool) {
     }
 }
 
-unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn mouse_input(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let message = wparam.0 as u32;
+    if code == HC_ACTION as i32 && matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP) && lparam.0 != 0
+    {
+        // Windowsが渡したマウスの位置と、どの補助ボタンが押されたかを読む。
+        let event = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        if (event.mouseData >> 16) as u16 == XBUTTON1 {
+            if message == WM_XBUTTONUP {
+                if BACK_PRESSED.replace(false) {
+                    return LRESULT(1);
+                }
+            } else if mouse_over_active_window(event.pt) {
+                let handled = SENDER.with_borrow(|sender| {
+                    sender.as_ref().is_some_and(|sender| {
+                        !crate::app::handles_key(Key::Up) || sender.send(Message::Up)
+                    })
+                });
+                BACK_PRESSED.set(handled);
+                if handled {
+                    return LRESULT(1);
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn mouse_over_active_window(point: POINT) -> bool {
+    // 別のアプリが前面にあるときや、そのウィンドウにポインターがあるときは入力を渡す。
+    unsafe {
+        let active = GetForegroundWindow();
+        if active.0.is_null() || GetAncestor(WindowFromPoint(point), GA_ROOT) != active {
+            return false;
+        }
+        let mut process = 0;
+        GetWindowThreadProcessId(active, Some(&mut process));
+        process == GetCurrentProcessId()
+    }
+}
+
+unsafe extern "system" fn keyboard_input(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && wparam.0 == PM_REMOVE.0 as usize && lparam.0 != 0 {
         // Windowsがこの呼び出しに渡した、書き換え可能な入力メッセージを参照する。
         let msg = unsafe { &mut *(lparam.0 as *mut MSG) };

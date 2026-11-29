@@ -17,9 +17,11 @@ use windows_reactor::*;
 
 const ROW_HEIGHT: f64 = 32.0;
 pub const INITIAL_WINDOW_WIDTH: f64 = 1160.0;
+pub const INITIAL_WINDOW_HEIGHT: f64 = 760.0;
 const PANE_WIDTH: f64 = 224.0;
 const ROW_INSET: f64 = 12.0;
 const SCROLLBAR_SPACE: f64 = 16.0;
+const CLICK_SLOP: f64 = 4.0;
 const COLUMNS: [GridLength; 5] = [
     GridLength::Pixel(28.0),
     GridLength::Star(1.0),
@@ -42,13 +44,18 @@ const COMMANDS: [(Action, &str, Symbol); 6] = [
     (Action::Recycle, "ごみ箱へ", Symbol::Delete),
 ];
 
+// 高DPIでも同じ感覚で操作できるよう、画面の拡大率に依存しない座標で比較する。
+pub(crate) fn same_click_area(first: (f64, f64), second: (f64, f64)) -> bool {
+    (first.0 - second.0).abs() <= CLICK_SLOP && (first.1 - second.1).abs() <= CLICK_SLOP
+}
+
 /// タイトルバー、タブ、ナビゲーションペインを組み合わせてメイン画面を作る。
 pub fn explorer(app: &Explorer, context: &mut ViewContext<Explorer>) -> View {
     context.window_title("Fast Explorer");
     context.on_window_size(context.callback(Message::WindowSize));
     context.window_visuals(
         WindowVisuals::new()
-            .client_size(INITIAL_WINDOW_WIDTH, 760.0)
+            .client_size(INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT)
             .constraints(WindowConstraints {
                 min_width: Some(770.0),
                 min_height: Some(440.0),
@@ -61,8 +68,13 @@ pub fn explorer(app: &Explorer, context: &mut ViewContext<Explorer>) -> View {
     let probe = Rc::clone(&app.probe);
     context.use_effect("start", (), move || {
         let hook = keyboard::Hook::install(sender.clone());
-        if let Err(error) = &hook {
-            probe.write(&format!("keyboard_error,{error}"));
+        match &hook {
+            Ok(hook) => {
+                if let Some(error) = hook.mouse_error() {
+                    probe.write(&format!("mouse_error,{error}"));
+                }
+            }
+            Err(error) => probe.write(&format!("keyboard_error,{error}")),
         }
         let _ = sender.send(Message::Start);
         Some(Box::new(move || drop(hook)))
@@ -372,7 +384,7 @@ fn tab_content(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> Vi
                 _ => Message::DropFiles(Vec::new()),
             }
         }))
-        .content(rows);
+        .content(Grid::new().children((rows, blank_list_area(app, tab, context))));
     Grid::new()
         .rows([
             GridLength::Auto,
@@ -396,6 +408,49 @@ fn tab_content(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> Vi
             list,
             status_line,
         ))
+}
+
+fn blank_list_area(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> View {
+    let rows_height = tab.entries.len() as f64 * ROW_HEIGHT;
+    if rows_height >= app.window_height {
+        return View::empty();
+    }
+
+    let tab_id = tab.id;
+    let dataset = tab.dataset;
+    let press = Rc::new(Cell::new(None));
+    let release = Rc::clone(&press);
+    let sender = context.sender();
+    // ScrollViewerが入力を処理するため、最後の行より下にクリックを受ける面を置く。
+    // スクロールバーの領域は空けておく。
+    Border::new()
+        .margin(Thickness::new(0.0, rows_height, SCROLLBAR_SPACE, 0.0))
+        .background(Color::transparent())
+        .on_pointer_pressed(move |pointer: PointerEventInfo| {
+            let (control, shift) = keyboard::modifiers();
+            press.set(
+                (pointer.is_left_button_pressed
+                    && !pointer.is_right_button_pressed
+                    && !pointer.is_middle_button_pressed
+                    && !control
+                    && !shift)
+                    .then_some((pointer.window_x, pointer.window_y)),
+            );
+        })
+        .on_pointer_released(move |pointer: PointerEventInfo| {
+            let position = (pointer.window_x, pointer.window_y);
+            if release.take().is_some_and(|press| {
+                !pointer.is_left_button_pressed && same_click_area(press, position)
+            }) {
+                let _ = sender.send(Message::BlankListClick(
+                    tab_id,
+                    dataset,
+                    position,
+                    Instant::now(),
+                ));
+            }
+        })
+        .content(View::empty())
 }
 
 fn address_controls(

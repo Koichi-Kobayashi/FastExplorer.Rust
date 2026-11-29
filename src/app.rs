@@ -76,6 +76,7 @@ pub enum Message {
     Sorted(u64, u64, Arc<Vec<usize>>),
     Sort(Column),
     Row(u64, u64, usize, bool, bool, Instant),
+    BlankListClick(u64, u64, (f64, f64), Instant),
     TreeExpand(PathBuf, bool),
     TreeLoaded(PathBuf, Arc<io::Result<Vec<OsString>>>),
     Pane(bool),
@@ -111,6 +112,7 @@ pub struct Explorer {
     pub tree: std::collections::HashMap<PathBuf, TreeState>,
     pub pane: bool,
     pub window_width: f64,
+    pub window_height: f64,
     pub edit: Option<Edit>,
     edit_id: u64,
     pub input: ElementRef<TextBox>,
@@ -210,6 +212,7 @@ pub struct Tab {
     sort_task: Option<ComponentTask>,
     anchor: Option<usize>,
     last_click: Option<(usize, Instant)>,
+    last_blank_click: Option<((f64, f64), Instant)>,
 }
 
 /// 通常は選択した行番号だけを保存する。全選択中は除外した行番号だけを保存する。
@@ -273,6 +276,7 @@ impl Tab {
             selection: Arc::default(),
             anchor: None,
             last_click: None,
+            last_blank_click: None,
             dataset: 0,
             order_revision: 0,
             loading: false,
@@ -293,6 +297,7 @@ impl Tab {
             return;
         };
         self.pending_path = Some(path.clone());
+        self.last_blank_click = None;
         self.pending = Some(target);
         self.loading = true;
         self.error = None;
@@ -456,6 +461,7 @@ impl Component for Explorer {
             tree: Default::default(),
             pane: true,
             window_width: view::INITIAL_WINDOW_WIDTH,
+            window_height: view::INITIAL_WINDOW_HEIGHT,
             edit: None,
             edit_id: 0,
             input: ElementRef::new(),
@@ -574,6 +580,7 @@ impl Component for Explorer {
                 if tab.id != id || tab.order_revision != revision || index >= tab.entries.len() {
                     return;
                 }
+                tab.last_blank_click = None;
                 let delay = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
                 let open = !control
                     && !shift
@@ -589,6 +596,26 @@ impl Component for Explorer {
                     self.open_row(index, context);
                 } else {
                     self.current().select(index, control, shift);
+                }
+            }
+            Message::BlankListClick(id, dataset, position, when) => {
+                if self.edit.is_some() {
+                    return;
+                }
+                let tab = self.current();
+                if tab.id != id || tab.dataset != dataset || tab.loading {
+                    return;
+                }
+                tab.last_click = None;
+                let delay = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
+                let double_click = tab.last_blank_click.take().is_some_and(|(previous, time)| {
+                    when.saturating_duration_since(time) <= delay
+                        && view::same_click_area(previous, position)
+                });
+                if double_click {
+                    self.update(Message::Up, context);
+                } else {
+                    tab.last_blank_click = Some((position, when));
                 }
             }
             Message::TreeExpand(path, expanded) => {
@@ -643,6 +670,9 @@ impl Component for Explorer {
                 }
             }
             Message::WindowSize(size) => {
+                if size.height > 0.0 {
+                    self.window_height = size.height;
+                }
                 if size.width > 0.0 && self.window_width != size.width {
                     self.window_width = size.width;
                     self.invalidate_row_views();
@@ -788,6 +818,7 @@ impl Explorer {
 
     fn switch(&mut self, index: usize) {
         self.cancel_edit();
+        self.current().last_blank_click = None;
         self.active = index;
         self.note.clear();
     }
