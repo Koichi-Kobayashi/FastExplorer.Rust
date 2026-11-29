@@ -9,10 +9,12 @@ use std::{
         fs::MetadataExt,
     },
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 use windows::{
     Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, SYSTEMTIME},
+        Globalization::{GetLocaleInfoEx, LOCALE_SGROUPING, LOCALE_STHOUSAND},
         Storage::FileSystem::*,
         System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx},
         UI::Shell::StrCmpLogicalW,
@@ -303,11 +305,98 @@ pub fn display_time(modified: u64) -> String {
 
 pub fn display_size(entry: &Entry) -> String {
     if entry.directory {
-        return String::new();
+        return "<DIR>".to_owned();
     }
-    if entry.size < 1024 {
-        format!("{} B", entry.size)
+
+    // WPF版と同じく、空ファイルは0 KB、1024バイトに満たない端数は切り上げる。
+    let mut digits = entry.size.div_ceil(1024).to_string();
+    if digits.len() > 1 {
+        static GROUPING: OnceLock<NumberGrouping> = OnceLock::new();
+        GROUPING
+            .get_or_init(NumberGrouping::from_user_locale)
+            .apply(&mut digits);
+    }
+    digits.push_str(" KB");
+    digits
+}
+
+struct NumberGrouping {
+    separator: String,
+    sizes: Vec<usize>,
+}
+
+impl NumberGrouping {
+    fn from_user_locale() -> Self {
+        Self {
+            separator: user_locale_value(LOCALE_STHOUSAND),
+            sizes: user_locale_value(LOCALE_SGROUPING)
+                .split(';')
+                .map(str::parse)
+                .collect::<Result<_, _>>()
+                .unwrap_or_default(),
+        }
+    }
+
+    fn apply(&self, digits: &mut String) {
+        if self.separator.is_empty() {
+            return;
+        }
+        // Windowsの「3;2;0」は、右から3桁、以降は2桁ずつ繰り返す指定。
+        let (sizes, repeat) = match self.sizes.as_slice() {
+            [sizes @ .., 0] => (sizes, sizes.last().copied().unwrap_or(0)),
+            sizes => (sizes, 0),
+        };
+        let mut boundary = digits.len();
+        for size in sizes.iter().copied().chain(std::iter::repeat(repeat)) {
+            if size == 0 || size >= boundary {
+                break;
+            }
+            boundary -= size;
+            digits.insert_str(boundary, &self.separator);
+        }
+    }
+}
+
+fn user_locale_value(kind: u32) -> String {
+    let mut value = [0; 10];
+    // NULLは現在のユーザーの地域設定を指定する。取得した文字列には末尾のNULが含まれる。
+    let length = unsafe { GetLocaleInfoEx(PCWSTR::null(), kind, Some(&mut value)) };
+    if length > 1 {
+        String::from_utf16_lossy(&value[..length as usize - 1])
     } else {
-        format!("{} KB", entry.size.div_ceil(1024))
+        String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_column_rounds_to_kilobytes_and_marks_directories() {
+        for (bytes, expected) in [(0, "0 KB"), (1, "1 KB"), (1024, "1 KB"), (1025, "2 KB")] {
+            let file = Entry::new("file".into(), 0, bytes, 0);
+            assert_eq!(display_size(&file), expected);
+        }
+        let directory = Entry::new("folder".into(), FILE_ATTRIBUTE_DIRECTORY.0, 0, 0);
+        assert_eq!(display_size(&directory), "<DIR>");
+    }
+
+    #[test]
+    fn digit_groups_follow_locale_pattern() {
+        for (sizes, separator, expected) in [
+            (vec![3, 0], ",", "12,345,678"),
+            (vec![3, 2, 0], ",", "1,23,45,678"),
+            (vec![3], " ", "12345 678"),
+            (vec![0], ",", "12345678"),
+        ] {
+            let mut digits = "12345678".to_owned();
+            NumberGrouping {
+                separator: separator.into(),
+                sizes,
+            }
+            .apply(&mut digits);
+            assert_eq!(digits, expected);
+        }
     }
 }
