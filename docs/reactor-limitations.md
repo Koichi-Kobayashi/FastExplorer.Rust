@@ -13,7 +13,7 @@ Cargoで公開されている `windows-reactor 0.100.0` を固定しました。
 | ListView、ItemsRepeater、VirtualSource | 公開版のListViewではVirtualSourceを設定できないため、ItemsRepeaterを有限高さのScrollViewer内に配置。選択はアプリ側で管理 |
 | BreadcrumbBar | ネイティブのパンくずで親階層へ移動。公開APIのクリック通知が表示文字列を返すため、同名の階層は表示ラベルで区別し、実際の移動には元のPathBufを使用 |
 | KeyAccelerator | Ctrl+Rは公開APIを利用。キーの種類と修飾が限定されるため、Ctrl+TなどはこのアプリのUIスレッドだけを対象とするWin32フックを使用 |
-| コンテキストメニュー | 型付きのWinUIメニューを使用。Explorerが登録する追加のShell拡張メニューは対象外 |
+| コンテキストメニュー | この版のReactorのメニューは通常クリックで開くため、ファイル行の右クリックにはWin32のポップアップメニューを使用。Explorerが登録する追加のShell拡張メニューは対象外 |
 | ドラッグ＆ドロップ | ReactorのBorderが受け取るStorageItemsをShellコピーへ渡す。試作はExplorer等からのドロップ受け入れを実装 |
 | ライト／ダーク、Mica | `WindowVisuals` のMicaとシステムテーマ、WinUIのテーマリソースを利用 |
 | 配布 | フレームワーク依存。0.100.0同梱のメタデータではx64 Runtime 2.4.0が最低。自己完結配布は同バージョンの `windows-reactor-setup::as_self_contained` で選択可能 |

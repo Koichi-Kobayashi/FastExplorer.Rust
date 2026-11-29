@@ -3,7 +3,7 @@
 //! 操作や読み込み結果は `Message` として届く。`update` で状態を更新し、
 //! `view.rs` がその状態から画面を組み立てる。
 
-use crate::{keyboard::Key, view};
+use crate::{context_menu, keyboard::Key, view};
 use fast_explorer::{
     entries::{self, Column, Entry, Method, Sort},
     icons::{self, IconBatch, IconKey},
@@ -20,10 +20,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+use windows::Win32::{Foundation::POINT, UI::Input::KeyboardAndMouse::GetDoubleClickTime};
 use windows_reactor::{
     Component, ComponentContext, ComponentTask, ElementRef, EncodedImage, LocalSender, TextBox,
-    View, ViewContext, VirtualSource,
+    View, ViewContext, VirtualSource, WindowSize,
 };
 
 // 実測で1万件の列挙時間の中央値が最も短く、10万件でも遅い回の時間を抑えられた方式。
@@ -79,6 +79,7 @@ pub enum Message {
     TreeExpand(PathBuf, bool),
     TreeLoaded(PathBuf, Arc<io::Result<Vec<OsString>>>),
     Pane(bool),
+    WindowSize(WindowSize),
     Keyboard(Key),
     EditAddress,
     AddressAncestor(u64, PathBuf),
@@ -86,7 +87,7 @@ pub enum Message {
     Submit,
     Cancel,
     Action(Action),
-    RowAction(u64, u64, usize, Action),
+    RowMenu(u64, u64, usize, POINT),
     OperationDone(u64, bool, Arc<Result<(), String>>),
     DropFiles(Vec<PathBuf>),
     LoadIcons,
@@ -109,6 +110,7 @@ pub struct Explorer {
     pub places: Arc<(Vec<Place>, Vec<Place>)>,
     pub tree: std::collections::HashMap<PathBuf, TreeState>,
     pub pane: bool,
+    pub window_width: f64,
     pub edit: Option<Edit>,
     edit_id: u64,
     pub input: ElementRef<TextBox>,
@@ -453,6 +455,7 @@ impl Component for Explorer {
             places: Arc::default(),
             tree: Default::default(),
             pane: true,
+            window_width: view::INITIAL_WINDOW_WIDTH,
             edit: None,
             edit_id: 0,
             input: ElementRef::new(),
@@ -633,7 +636,18 @@ impl Component for Explorer {
                     state.children = Some(result);
                 }
             }
-            Message::Pane(open) => self.pane = open,
+            Message::Pane(open) => {
+                if self.pane != open {
+                    self.pane = open;
+                    self.invalidate_row_views();
+                }
+            }
+            Message::WindowSize(size) => {
+                if size.width > 0.0 && self.window_width != size.width {
+                    self.window_width = size.width;
+                    self.invalidate_row_views();
+                }
+            }
             Message::Keyboard(key) => self.keyboard(key, context),
             Message::EditAddress => {
                 let tab = &self.tabs[self.active];
@@ -660,11 +674,27 @@ impl Component for Explorer {
             Message::Submit => self.submit(context),
             Message::Cancel => self.cancel_edit(),
             Message::Action(action) => self.action(action, context),
-            Message::RowAction(id, revision, index, action) => {
+            Message::RowMenu(id, revision, index, point) => {
                 let tab = self.current();
-                if tab.id != id || tab.order_revision != revision {
+                if tab.id != id
+                    || tab.order_revision != revision
+                    || tab.loading
+                    || index >= tab.entries.len()
+                {
                     return;
                 }
+                tab.last_click = None;
+                if !tab.selection.contains(index) {
+                    tab.select(index, false, false);
+                }
+                let action = match context_menu::choose(point) {
+                    Ok(Some(action)) => action,
+                    Ok(None) => return,
+                    Err(error) => {
+                        self.note = error.to_string();
+                        return;
+                    }
+                };
                 if matches!(action, Action::Open) {
                     self.open_row(index, context);
                 } else {
@@ -725,6 +755,11 @@ impl Component for Explorer {
 }
 
 impl Explorer {
+    fn invalidate_row_views(&mut self) {
+        for tab in &mut self.tabs {
+            tab.source.get_mut().take();
+        }
+    }
     fn load_icons(&self, context: &ComponentContext<Self>) {
         let mut cache = self.icons.borrow_mut();
         if cache.loading || cache.pending.is_empty() {

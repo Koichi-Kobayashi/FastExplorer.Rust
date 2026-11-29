@@ -3,16 +3,23 @@
 
 use crate::{
     app::{Action, EditKind, Explorer, Message, Tab},
-    keyboard,
+    context_menu, keyboard,
 };
 use fast_explorer::{
     entries::{Column, Entry, display_size, display_time},
     navigation::{Direction, breadcrumbs},
 };
-use std::{fmt::Write, os::windows::ffi::OsStrExt, path::Path, rc::Rc, sync::Arc, time::Instant};
+use std::{
+    cell::Cell, fmt::Write, os::windows::ffi::OsStrExt, path::Path, rc::Rc, sync::Arc,
+    time::Instant,
+};
 use windows_reactor::*;
 
 const ROW_HEIGHT: f64 = 32.0;
+pub const INITIAL_WINDOW_WIDTH: f64 = 1160.0;
+const PANE_WIDTH: f64 = 224.0;
+const ROW_INSET: f64 = 12.0;
+const SCROLLBAR_SPACE: f64 = 16.0;
 const COLUMNS: [GridLength; 5] = [
     GridLength::Pixel(28.0),
     GridLength::Star(1.0),
@@ -38,9 +45,10 @@ const COMMANDS: [(Action, &str, Symbol); 6] = [
 /// タイトルバー、タブ、ナビゲーションペインを組み合わせてメイン画面を作る。
 pub fn explorer(app: &Explorer, context: &mut ViewContext<Explorer>) -> View {
     context.window_title("Fast Explorer");
+    context.on_window_size(context.callback(Message::WindowSize));
     context.window_visuals(
         WindowVisuals::new()
-            .client_size(1160.0, 760.0)
+            .client_size(INITIAL_WINDOW_WIDTH, 760.0)
             .constraints(WindowConstraints {
                 min_width: Some(770.0),
                 min_height: Some(440.0),
@@ -98,6 +106,7 @@ pub fn explorer(app: &Explorer, context: &mut ViewContext<Explorer>) -> View {
     }
 
     let tabs = TabView::new()
+        .vertical_alignment(VerticalAlignment::Stretch)
         .selected_index(app.active)
         .is_add_tab_button_visible(true)
         .on_add_tab_button_click(context.message(Message::AddTab))
@@ -137,7 +146,7 @@ pub fn explorer(app: &Explorer, context: &mut ViewContext<Explorer>) -> View {
             }),
         )]);
     let split = SplitView::new()
-        .open_pane_length(224.0)
+        .open_pane_length(PANE_WIDTH)
         .compact_pane_length(0.0)
         .display_mode(SplitViewDisplayMode::Inline)
         .is_pane_open(app.pane)
@@ -244,9 +253,14 @@ fn tab_content(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> Vi
                 )
             }),
     )]);
+    let row_width = app.window_width - if app.pane { PANE_WIDTH } else { 0.0 } - SCROLLBAR_SPACE;
+    let content_width = (row_width - 2.0 * ROW_INSET).max(0.0);
+    let header_padding = ResourceOverrides::new().set("ButtonPadding", Thickness::uniform(0.0));
     let header = Grid::new()
+        .width(content_width)
+        .horizontal_alignment(HorizontalAlignment::Left)
         .columns(COLUMNS)
-        .margin(Thickness::new(10.0, 0.0, 26.0, 0.0))
+        .margin(Thickness::xy(ROW_INSET, 0.0))
         .keyed_children(HEADERS.into_iter().enumerate().map(|(i, (column, name))| {
             let label = if tab.sort.column == column {
                 format!("{name} {}", if tab.sort.descending { "↓" } else { "↑" })
@@ -258,15 +272,24 @@ fn tab_content(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> Vi
                 Button::new()
                     .grid_column((i + 1) as i32)
                     .style(ButtonStyle::Subtle)
+                    .resource_overrides(header_padding.clone())
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .horizontal_content_alignment(HorizontalAlignment::Left)
+                    .horizontal_content_alignment(if column == Column::Size {
+                        HorizontalAlignment::Right
+                    } else {
+                        HorizontalAlignment::Left
+                    })
                     .is_enabled(!tab.loading)
                     .on_click(context.message(Message::Sort(column)))
-                    .content(label),
+                    .content(
+                        TextBlock::new()
+                            .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
+                            .text(label),
+                    ),
             )
         }));
 
-    let row_source = source(app, tab, context);
+    let row_source = source(app, tab, context, content_width);
     // ItemsRepeaterは、画面内とその周辺に必要な行だけを作る。
     let viewer = ScrollViewer::new()
         .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
@@ -466,7 +489,12 @@ fn nav_button(
 }
 
 // 行のデータと選択状態が変わるまでは、同じ一覧ソースを使い回す。
-fn source(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> VirtualSource {
+fn source(
+    app: &Explorer,
+    tab: &Tab,
+    context: &ViewContext<Explorer>,
+    content_width: f64,
+) -> VirtualSource {
     let mut cached = tab.source.borrow_mut();
     cached
         .get_or_insert_with(|| {
@@ -506,17 +534,17 @@ fn source(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> Virtual
                     let icon = icons.borrow_mut().image(entry, &sender);
                     let row_sender = sender.clone();
                     let menu_sender = sender.clone();
-                    Button::new()
+                    let right_pressed = Rc::new(Cell::new(false));
+                    let right_released = Rc::clone(&right_pressed);
+                    let button = Button::new()
+                        .width(content_width + 2.0 * ROW_INSET)
                         .height(ROW_HEIGHT)
                         .automation_id("file-row")
                         .automation_name(name.clone())
                         .horizontal_alignment(HorizontalAlignment::Stretch)
                         .horizontal_content_alignment(HorizontalAlignment::Stretch)
-                        .style(if selection.contains(index) {
-                            ButtonStyle::Default
-                        } else {
-                            ButtonStyle::Subtle
-                        })
+                        .vertical_content_alignment(VerticalAlignment::Center)
+                        .style(ButtonStyle::Subtle)
                         .on_click(move || {
                             let (control, shift) = keyboard::modifiers();
                             let _ = row_sender.send(Message::Row(
@@ -528,35 +556,39 @@ fn source(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> Virtual
                                 Instant::now(),
                             ));
                         })
-                        .content(file_row(entry, name, icon))
-                        .menu(Menu::new(
-                            [
-                                MenuItem::item("open", "開く"),
-                                MenuItem::item("copy", "コピー"),
-                                MenuItem::item("cut", "切り取り"),
-                                MenuItem::item("rename", "名前変更"),
-                                MenuItem::item("delete", "ごみ箱へ"),
-                            ],
-                            move |label: String| {
-                                let action = match label.as_str() {
-                                    "開く" => Action::Open,
-                                    "コピー" => Action::Copy,
-                                    "切り取り" => Action::Cut,
-                                    "名前変更" => Action::Rename,
-                                    "ごみ箱へ" => Action::Recycle,
-                                    _ => return,
-                                };
-                                let _ = menu_sender
-                                    .send(Message::RowAction(id, revision, index, action));
-                            },
-                        ))
+                        .content(file_row(entry, name, icon, content_width));
+                    Border::new()
+                        .horizontal_alignment(HorizontalAlignment::Left)
+                        .on_pointer_pressed(move |pointer: PointerEventInfo| {
+                            right_pressed.set(pointer.is_right_button_pressed);
+                        })
+                        .on_pointer_released(move |pointer: PointerEventInfo| {
+                            if right_released.replace(false)
+                                && !pointer.is_right_button_pressed
+                                && let Some(point) = context_menu::cursor_position()
+                            {
+                                let _ =
+                                    menu_sender.send(Message::RowMenu(id, revision, index, point));
+                            }
+                        })
+                        .content(
+                            Grid::new().children((
+                                // 選択中もボタンのテンプレートはそのまま使い、背面の色だけを変える。
+                                Border::new()
+                                    .background(Brush::Theme(ThemeBrush::Accent))
+                                    .corner_radius(4.0)
+                                    .opacity(if selection.contains(index) { 0.16 } else { 0.0 })
+                                    .content(View::empty()),
+                                button,
+                            )),
+                        )
                 },
             )
         })
         .clone()
 }
 
-fn file_row(entry: &Entry, name: String, image: Option<EncodedImage>) -> View {
+fn file_row(entry: &Entry, name: String, image: Option<EncodedImage>, content_width: f64) -> View {
     let icon: View = if let Some(image) = image {
         Image::new()
             .source_data(image)
@@ -574,18 +606,20 @@ fn file_row(entry: &Entry, name: String, image: Option<EncodedImage>) -> View {
             .horizontal_alignment(HorizontalAlignment::Left)
             .into()
     };
-    Grid::new().columns(COLUMNS).children((
+    // 仮想化レイアウトでは行が内容の幅だけで測定されるため、見出しと同じ幅を指定する。
+    Grid::new().width(content_width).columns(COLUMNS).children((
         icon,
         cell(name, 1),
         cell(display_time(entry.modified), 2),
         cell(entry.kind().to_owned(), 3),
-        cell(display_size(entry), 4),
+        cell(display_size(entry), 4).horizontal_alignment(HorizontalAlignment::Right),
     ))
 }
 
 fn cell(text: String, column: i32) -> TextBlock {
     TextBlock::new()
         .grid_column(column)
+        .vertical_alignment(VerticalAlignment::Center)
         .font_size(13.0)
         .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
         .text_trimming(TextTrimming::CharacterEllipsis)

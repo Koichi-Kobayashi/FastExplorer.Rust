@@ -4,6 +4,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod context_menu;
 mod keyboard;
 mod view;
 
