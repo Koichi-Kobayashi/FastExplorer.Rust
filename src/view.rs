@@ -256,7 +256,12 @@ fn tab_content(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> Vi
     let address_bar = Grid::new()
         .margin(Thickness::xy(8.0, 4.0))
         .column_spacing(4.0)
-        .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+        .columns([
+            GridLength::Auto,
+            GridLength::Star(1.0),
+            GridLength::Auto,
+            GridLength::Auto,
+        ])
         .children((
             nav_button(
                 "ホーム",
@@ -268,6 +273,14 @@ fn tab_content(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> Vi
             ),
             address,
             address_action,
+            nav_button(
+                "閉じたタブの履歴（直前のタブを復元するには Ctrl+Shift+T）",
+                Symbol::Clock,
+                3,
+                app.can_restore(),
+                Message::ClosedTabMenu,
+                context,
+            ),
         ));
     let selected = tab.selection.count(tab.order.visible.len());
     let commands =
@@ -393,6 +406,8 @@ fn tab_content(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> Vi
         "絞り込み中…".into()
     } else if active && !app.note.is_empty() {
         app.note.clone()
+    } else if active && app.restoring_tab() {
+        "閉じたタブを読み込み中…".into()
     } else {
         let mut status = if tab.filter.trim().is_empty() {
             format!("{} 項目", tab.entries.len())

@@ -1,18 +1,20 @@
-//! ファイル行の右クリックで開くWindowsのポップアップメニュー。
+//! 一覧の右クリックと閉じたタブの履歴で使うWindowsのポップアップメニュー。
 
 use crate::app::Action;
+use std::path::Path;
 use windows::{
     Win32::{
         Foundation::POINT,
         UI::{
             Input::KeyboardAndMouse::GetActiveWindow,
             WindowsAndMessaging::{
-                AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, MF_STRING,
-                TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+                AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, MF_SEPARATOR,
+                MF_STRING, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
+                TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx,
             },
         },
     },
-    core::w,
+    core::{HSTRING, Result},
 };
 
 pub fn cursor_position() -> Option<POINT> {
@@ -21,37 +23,122 @@ pub fn cursor_position() -> Option<POINT> {
     unsafe { GetCursorPos(&mut point) }.ok().map(|()| point)
 }
 
-pub fn choose(point: POINT) -> windows::core::Result<Option<Action>> {
-    // 自分のUIスレッドのウィンドウをポップアップの所有者にする。
-    let owner = unsafe { GetActiveWindow() };
-    if owner.is_invalid() {
-        return Ok(None);
-    }
-    let menu = PopupMenu(unsafe { CreatePopupMenu()? });
-    let commands = [
-        (Action::Open, w!("開く")),
-        (Action::Copy, w!("コピー")),
-        (Action::Cut, w!("切り取り")),
-        (Action::Rename, w!("名前変更")),
-        (Action::Recycle, w!("ごみ箱へ")),
-    ];
-    for (index, (_, label)) in commands.iter().enumerate() {
-        // メニューが開いている間、ラベルとメニューハンドルは有効。
-        unsafe { AppendMenuW(menu.0, MF_STRING, index + 1, *label)? };
-    }
-    let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
-    // RETURNCMDを指定すると、結果は選んだ項目の番号（キャンセル時は0）になる。
-    let selected = unsafe { TrackPopupMenuEx(menu.0, flags.0, point.x, point.y, owner, None) };
-    Ok(commands
-        .get((selected.0 as usize).wrapping_sub(1))
-        .map(|(action, _)| *action))
+pub enum RowCommand {
+    OpenInNewTab,
+    Action(Action),
 }
 
-struct PopupMenu(HMENU);
+pub fn choose(point: POINT, directory: bool) -> Result<Option<RowCommand>> {
+    let mut menu = PopupMenu::new()?;
+    menu.add("開く", RowCommand::Action(Action::Open))?;
+    if directory {
+        menu.add("新しいタブで開く", RowCommand::OpenInNewTab)?;
+    }
+    for (label, action) in [
+        ("コピー", Action::Copy),
+        ("切り取り", Action::Cut),
+        ("名前変更", Action::Rename),
+        ("ごみ箱へ", Action::Recycle),
+    ] {
+        menu.add(label, RowCommand::Action(action))?;
+    }
+    Ok(menu.show(point, TPM_LEFTALIGN))
+}
 
-impl Drop for PopupMenu {
+pub enum HistoryCommand {
+    Restore(u64),
+    Clear,
+}
+
+pub fn closed_tabs<'a>(
+    entries: impl Iterator<Item = (u64, &'a Path)>,
+) -> Result<Option<HistoryCommand>> {
+    let Some(point) = cursor_position() else {
+        return Ok(None);
+    };
+    let mut menu = PopupMenu::new()?;
+    for (index, (id, path)) in entries.enumerate() {
+        let mut label = history_label(path);
+        if index == 0 {
+            label.push_str("\tCtrl+Shift+T");
+        }
+        menu.add(&label, HistoryCommand::Restore(id))?;
+    }
+    unsafe { AppendMenuW(menu.handle, MF_SEPARATOR, 0, None)? };
+    menu.add("閉じたタブの履歴を消去", HistoryCommand::Clear)?;
+    // 時計ボタンは右端にあるので、ウィンドウの内側に向かって開く。
+    Ok(menu.show(point, TPM_RIGHTALIGN))
+}
+
+fn history_label(path: &Path) -> String {
+    // 長いパスは先頭と末尾を残す。日本語や絵文字の途中で切らないよう文字単位で数える。
+    let path = path.to_string_lossy();
+    let count = path.chars().count();
+    let label = if count > 80 {
+        let start: String = path.chars().take(24).collect();
+        let end: String = path.chars().skip(count - 55).collect();
+        format!("{start}…{end}")
+    } else {
+        path.into_owned()
+    };
+    // Win32のメニューでは & がアクセスキーを表すので、表示用にだけ二重にする。
+    label.replace('&', "&&")
+}
+
+// メニューの番号と、選択したときに実行する操作を対応付ける。
+struct PopupMenu<T> {
+    handle: HMENU,
+    commands: Vec<T>,
+}
+
+impl<T> PopupMenu<T> {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            handle: unsafe { CreatePopupMenu()? },
+            commands: Vec::new(),
+        })
+    }
+
+    fn add(&mut self, label: &str, command: T) -> Result<()> {
+        // AppendMenuWが文字列をコピーするまで、UTF-16のラベルを保持する。
+        let label = HSTRING::from(label);
+        unsafe { AppendMenuW(self.handle, MF_STRING, self.commands.len() + 1, &label)? };
+        self.commands.push(command);
+        Ok(())
+    }
+
+    fn show(mut self, point: POINT, alignment: TRACK_POPUP_MENU_FLAGS) -> Option<T> {
+        // 自分のUIスレッドのウィンドウをポップアップの所有者にする。
+        let owner = unsafe { GetActiveWindow() };
+        if owner.is_invalid() {
+            return None;
+        }
+        let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | alignment;
+        // RETURNCMDを指定すると、結果は選んだ項目の番号（キャンセル時は0）になる。
+        let selected =
+            unsafe { TrackPopupMenuEx(self.handle, flags.0, point.x, point.y, owner, None) };
+        let index = (selected.0 as usize).checked_sub(1)?;
+        (index < self.commands.len()).then(|| self.commands.swap_remove(index))
+    }
+}
+
+impl<T> Drop for PopupMenu<T> {
     fn drop(&mut self) {
         // 作成したメニューを、選択やキャンセルの結果にかかわらず解放する。
-        let _ = unsafe { DestroyMenu(self.0) };
+        let _ = unsafe { DestroyMenu(self.handle) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_label_keeps_folder_name_and_literal_ampersand() {
+        let path = Path::new("📂").join("階層".repeat(50)).join("資料&写真");
+        let label = history_label(&path);
+        assert!(label.starts_with("📂"));
+        assert!(label.contains('…'));
+        assert!(label.ends_with("資料&&写真"));
     }
 }
