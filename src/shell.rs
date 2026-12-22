@@ -11,7 +11,12 @@ use windows::{
     Win32::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
         Storage::FileSystem::GetLogicalDrives,
-        System::{Com::*, DataExchange::*, Memory::*, Ole::CF_HDROP},
+        System::{
+            Com::*,
+            DataExchange::*,
+            Memory::*,
+            Ole::{CF_HDROP, CF_UNICODETEXT},
+        },
         UI::{Shell::*, WindowsAndMessaging::*},
     },
     core::{GUID, PCWSTR, Result, w},
@@ -27,8 +32,8 @@ pub fn places() -> Vec<Place> {
     let known = [
         ("ホーム", FOLDERID_Profile),
         ("デスクトップ", FOLDERID_Desktop),
-        ("ドキュメント", FOLDERID_Documents),
         ("ダウンロード", FOLDERID_Downloads),
+        ("ドキュメント", FOLDERID_Documents),
         ("ピクチャ", FOLDERID_Pictures),
     ];
     known
@@ -68,6 +73,7 @@ fn known_path(id: &GUID) -> Result<PathBuf> {
 /// 画面から依頼されるファイル操作。結果はステータス欄に表示できる形で返す。
 pub enum Operation {
     Open(PathBuf),
+    CopyPath(PathBuf),
     Clipboard(Vec<PathBuf>, bool),
     Paste(PathBuf),
     CopyTo(Vec<PathBuf>, PathBuf, bool),
@@ -80,6 +86,7 @@ impl Operation {
     pub fn run(self) -> std::result::Result<(), String> {
         match self {
             Self::Open(path) => open(&path),
+            Self::CopyPath(path) => clipboard_path(&path).map_err(|e| e.to_string()),
             Self::Clipboard(paths, cut) => clipboard_write(&paths, cut).map_err(|e| e.to_string()),
             Self::Paste(destination) => {
                 let (paths, cut, sequence) = clipboard_read().map_err(|e| e.to_string())?;
@@ -301,6 +308,23 @@ fn clipboard_write(paths: &[PathBuf], cut: bool) -> Result<()> {
     let drop_block = Block::new(&bytes)?;
     let effect = Block::new(&(if cut { 2u32 } else { 1 }).to_le_bytes())?;
     let effect_format = preferred_effect()?;
+    publish_clipboard(|| {
+        drop_block.publish(u32::from(CF_HDROP.0))?;
+        effect.publish(effect_format)
+    })
+}
+
+fn clipboard_path(path: &Path) -> Result<()> {
+    // パスのコピーは、メモ帳などにも貼り付けられる終端付きのUTF-16テキストを渡す。
+    let bytes: Vec<_> = wide(path.as_os_str())
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let block = Block::new(&bytes)?;
+    publish_clipboard(|| block.publish(u32::from(CF_UNICODETEXT.0)))
+}
+
+fn publish_clipboard(publish: impl FnOnce() -> Result<()>) -> Result<()> {
     // データ登録時のクリップボードの所有者として、このスレッドに一時ウィンドウを作る。
     let owner = ClipboardOwner(unsafe {
         CreateWindowExW(
@@ -322,8 +346,7 @@ fn clipboard_write(paths: &[PathBuf], cut: bool) -> Result<()> {
     unsafe {
         EmptyClipboard()?;
     }
-    drop_block.publish(u32::from(CF_HDROP.0))?;
-    effect.publish(effect_format)
+    publish()
 }
 
 fn clipboard_read() -> Result<(Vec<PathBuf>, bool, u32)> {

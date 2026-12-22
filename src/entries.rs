@@ -14,7 +14,9 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, SYSTEMTIME},
-        Globalization::{GetLocaleInfoEx, LOCALE_SGROUPING, LOCALE_STHOUSAND},
+        Globalization::{
+            FIND_FROMSTART, FindStringOrdinal, GetLocaleInfoEx, LOCALE_SGROUPING, LOCALE_STHOUSAND,
+        },
         Storage::FileSystem::*,
         System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx},
         UI::Shell::StrCmpLogicalW,
@@ -69,6 +71,69 @@ impl Entry {
             &self.extension
         }
     }
+}
+
+/// 並べ替え済みの行番号から、名前が一致した行だけを抜き出す。
+/// 未入力なら同じ配列を共有し、ファイル情報の複製も再列挙もしない。
+pub fn filter_indices(
+    entries: &[Entry],
+    order: &std::sync::Arc<Vec<usize>>,
+    query: &str,
+    cancelled: impl Fn() -> bool,
+) -> std::sync::Arc<Vec<usize>> {
+    let pattern: Vec<u16> = query.trim().encode_utf16().collect();
+    if pattern.is_empty() {
+        return order.clone();
+    }
+    let wildcard = pattern.iter().any(|&unit| matches!(unit, 42 | 63));
+    let mut result = Vec::new();
+    for &index in order.iter() {
+        if cancelled() {
+            break;
+        }
+        let wide = &entries[index].wide_name;
+        let name = &wide[..wide.len() - 1];
+        let matches = if wildcard {
+            wildcard_match(name, &pattern)
+        } else {
+            // UTF-16の長さを明示し、Windowsの大文字・小文字を区別しない部分一致を使う。
+            unsafe { FindStringOrdinal(FIND_FROMSTART, name, &pattern, true) >= 0 }
+        };
+        if matches {
+            result.push(index);
+        }
+    }
+    result.into()
+}
+
+fn wildcard_match(name: &[u16], pattern: &[u16]) -> bool {
+    const STAR: u16 = b'*' as u16;
+    const QUESTION: u16 = b'?' as u16;
+    let (mut i, mut p) = (0, 0);
+    let mut retry = None;
+    while i < name.len() {
+        if pattern.get(p) == Some(&STAR) {
+            p += 1;
+            retry = Some((i, p));
+        } else if p < pattern.len()
+            && (pattern[p] == QUESTION
+                || name[i] == pattern[p]
+                || unsafe {
+                    FindStringOrdinal(FIND_FROMSTART, &name[i..=i], &pattern[p..=p], true) == 0
+                })
+        {
+            i += 1;
+            p += 1;
+        } else if let Some((start, after_star)) = retry {
+            // 直前の「*」にもう1文字含めて、続きが一致するか試す。
+            i = start + 1;
+            p = after_star;
+            retry = Some((i, p));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&unit| unit == STAR)
 }
 
 /// Windows APIに渡すため、UTF-16の末尾に文字列の終わりを表す0を付ける。
@@ -380,6 +445,21 @@ mod tests {
         }
         let directory = Entry::new("folder".into(), FILE_ATTRIBUTE_DIRECTORY.0, 0, 0);
         assert_eq!(display_size(&directory), "<DIR>");
+    }
+
+    #[test]
+    fn filtering_keeps_order_and_supports_windows_names() {
+        let entries = ["写真😀.JPG", "report10.txt", "Report2.TXT", "写真.jpg.bak"]
+            .map(|name| Entry::new(name.into(), 0, 0, 0));
+        let order = std::sync::Arc::new(vec![3, 0, 2, 1]);
+        let filter = |q| filter_indices(&entries, &order, q, || false);
+        assert_eq!(*filter("  report "), [2, 1]);
+        assert_eq!(*filter("写真😀"), [0]);
+        assert_eq!(*filter("*.jpg"), [0]);
+        assert_eq!(*filter("R*ort?.txt"), [2]);
+        assert!(filter("*.zip").is_empty());
+        assert!(std::sync::Arc::ptr_eq(&filter(" "), &order));
+        assert!(filter_indices(&entries, &order, "*", || true).is_empty());
     }
 
     #[test]

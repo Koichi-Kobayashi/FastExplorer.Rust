@@ -45,6 +45,7 @@ pub fn handles_key(key: Key) -> bool {
 pub enum Action {
     Open,
     Copy,
+    CopyPath,
     Cut,
     Paste,
     Rename,
@@ -65,6 +66,7 @@ pub enum Message {
     Start,
     Places(Arc<(Vec<Place>, Vec<Place>)>),
     Navigate(PathBuf),
+    Home,
     History(Direction),
     Up,
     Refresh,
@@ -73,7 +75,10 @@ pub enum Message {
     CloseTab(u64),
     Switch(Option<usize>),
     Loaded(u64, u64, Arc<io::Result<Loaded>>),
-    Sorted(u64, u64, Arc<Vec<usize>>),
+    Sorted(u64, u64, Option<Arc<ListOrder>>),
+    Filter,
+    ClearFilter,
+    Scheme(windows_reactor::ColorScheme),
     Sort(Column),
     Row(u64, u64, usize, bool, bool, Instant),
     BlankListClick(u64, u64, (f64, f64), Instant),
@@ -85,6 +90,7 @@ pub enum Message {
     EditAddress,
     AddressAncestor(u64, PathBuf),
     EditText(String),
+    FilterText(u64, String),
     Submit,
     Cancel,
     Action(Action),
@@ -95,9 +101,37 @@ pub enum Message {
     Icons(Arc<IconBatch>),
 }
 
+// 並べ替え結果と絞り込み結果を一緒に差し替え、異なる世代の混在を防ぐ。
+#[derive(Default)]
+pub struct ListOrder {
+    sorted: Arc<Vec<usize>>,
+    pub visible: Arc<Vec<usize>>,
+    sort: Sort,
+    filter: String,
+}
+
+impl ListOrder {
+    fn new(
+        entries: &[Entry],
+        sorted: Arc<Vec<usize>>,
+        sort: Sort,
+        filter: String,
+        cancelled: impl Fn() -> bool,
+    ) -> Self {
+        let visible = entries::filter_indices(entries, &sorted, &filter, cancelled);
+        Self {
+            sorted,
+            visible,
+            sort,
+            filter,
+        }
+    }
+}
+
 pub struct Loaded {
     entries: Arc<Vec<Entry>>,
-    order: Arc<Vec<usize>>,
+    order: Arc<ListOrder>,
+    reselect: Option<usize>,
     enumerate: Duration,
     sort: Duration,
 }
@@ -111,6 +145,7 @@ pub struct Explorer {
     pub places: Arc<(Vec<Place>, Vec<Place>)>,
     pub tree: std::collections::HashMap<PathBuf, TreeState>,
     pub pane: bool,
+    pub scheme: windows_reactor::ColorScheme,
     pub window_width: f64,
     pub window_height: f64,
     pub edit: Option<Edit>,
@@ -177,6 +212,7 @@ pub struct TreeState {
 }
 
 pub enum EditKind {
+    Filter,
     Address,
     Rename(PathBuf),
     Folder(PathBuf),
@@ -195,7 +231,9 @@ pub struct Tab {
     pub history: History,
     pub entries: Arc<Vec<Entry>>,
     // ファイルの情報はそのままに、表示順だけを entries 内の位置の並びで表す。
-    pub order: Arc<Vec<usize>>,
+    pub order: Arc<ListOrder>,
+    pub filter: String,
+    select_first: bool,
     pub sort: Sort,
     pub dataset: u64,
     pub order_revision: u64,
@@ -244,16 +282,17 @@ impl Selection {
 pub struct SelectedPaths {
     parent: PathBuf,
     entries: Arc<Vec<Entry>>,
+    order: Arc<Vec<usize>>,
     selection: Arc<Selection>,
 }
 
 impl SelectedPaths {
     fn collect(self) -> Vec<PathBuf> {
-        self.entries
+        // 全選択でも絞り込みで隠れた項目にはファイル操作を行わない。
+        self.order
             .iter()
-            .enumerate()
-            .filter(|(index, _)| self.selection.contains(*index))
-            .map(|(_, row)| self.parent.join(&row.name))
+            .filter(|&&index| self.selection.contains(index))
+            .map(|&index| self.parent.join(&self.entries[index].name))
             .collect()
     }
 }
@@ -265,6 +304,8 @@ impl Tab {
             history: History::default(),
             entries: Arc::default(),
             order: Arc::default(),
+            filter: String::new(),
+            select_first: false,
             sort: Sort::default(),
             request: Generation::default(),
             sort_request: Generation::default(),
@@ -296,6 +337,17 @@ impl Tab {
         let Some(path) = path.map(Path::to_path_buf) else {
             return;
         };
+        let previous = self.history.current();
+        let reselect = previous
+            .filter(|old| old.parent() == Some(&path))
+            .and_then(Path::file_name)
+            .map(OsString::from);
+        let filter = if previous == Some(&path) {
+            self.filter.clone()
+        } else {
+            String::new()
+        };
+        self.select_first = false;
         self.pending_path = Some(path.clone());
         self.last_blank_click = None;
         self.pending = Some(target);
@@ -318,11 +370,19 @@ impl Tab {
                         } else {
                             entries::sort_indices(&entries, sort)
                         };
+                        let sort_time = start.elapsed();
+                        let order = ListOrder::new(&entries, Arc::new(order), sort, filter, || {
+                            token.is_cancelled()
+                        });
+                        let reselect = reselect.and_then(|name| {
+                            entries.iter().position(|e| e.directory && e.name == name)
+                        });
                         Loaded {
                             entries: Arc::new(entries),
+                            reselect,
                             order: Arc::new(order),
                             enumerate,
-                            sort: start.elapsed(),
+                            sort: sort_time,
                         }
                     },
                 );
@@ -375,15 +435,48 @@ impl Tab {
                     self.dataset = self.dataset.wrapping_add(1);
                 }
                 self.entries = Arc::clone(&data.entries);
-                self.order = Arc::clone(&data.order);
+                self.set_order(&data.order);
                 self.timing = Some((data.enumerate, data.sort));
                 self.selection = Arc::default();
                 self.anchor = None;
                 self.last_click = None;
-                self.invalidate_order();
+                if let Some(index) = data.reselect {
+                    self.select(index, false, false);
+                }
             }
-            Err(error) => self.error = Some(error.to_string()),
+            Err(error) => {
+                self.filter.clone_from(&self.order.filter);
+                self.sort = self.order.sort;
+                self.error = Some(error.to_string());
+            }
         }
+    }
+
+    fn set_order(&mut self, order: &Arc<ListOrder>) {
+        if self.order.filter != order.filter {
+            self.selection = Arc::default();
+            self.anchor = None;
+            self.last_click = None;
+            self.last_blank_click = None;
+            self.dataset = self.dataset.wrapping_add(1);
+        }
+        self.filter.clone_from(&order.filter);
+        self.order = Arc::clone(order);
+        self.invalidate_order();
+        if self.select_first {
+            self.select_first = false;
+            self.select_top();
+        }
+    }
+
+    fn select_top(&mut self) {
+        if let Some(&first) = self.order.visible.first() {
+            self.select(first, false, false);
+        }
+    }
+
+    pub fn filtering(&self) -> bool {
+        self.filter != self.order.filter
     }
 
     fn invalidate_order(&mut self) {
@@ -391,24 +484,25 @@ impl Tab {
         self.source.get_mut().take();
     }
 
-    fn request_sort(&mut self, column: Column, context: &ComponentContext<Explorer>) {
-        if self.loading {
-            return;
-        }
+    fn request_order(&mut self, context: &ComponentContext<Explorer>) {
         if let Some(task) = self.sort_task.take() {
             task.cancel();
         }
-        self.sort = Sort {
-            column,
-            descending: self.sort.column == column && !self.sort.descending,
-        };
-        let sort = self.sort;
-        let id = self.id;
         let ticket = self.sort_request.advance();
+        let sort = self.sort;
+        let filter = self.filter.clone();
+        let id = self.id;
         let entries = Arc::clone(&self.entries);
+        // 文字入力だけならソート済みの配列を使い回す。
+        let cached = (self.order.sort == sort).then(|| Arc::clone(&self.order.sorted));
         self.sort_task = Some(context.spawn_background_with_rejection(
-            move |_| Message::Sorted(id, ticket, Arc::new(entries::sort_indices(&entries, sort))),
-            Message::Sorted(id, ticket, Arc::default()),
+            move |token| {
+                let sorted =
+                    cached.unwrap_or_else(|| Arc::new(entries::sort_indices(&entries, sort)));
+                let order = ListOrder::new(&entries, sorted, sort, filter, || token.is_cancelled());
+                Message::Sorted(id, ticket, Some(Arc::new(order)))
+            },
+            Message::Sorted(id, ticket, None),
         ));
     }
 
@@ -419,10 +513,10 @@ impl Tab {
         let selected = Arc::make_mut(&mut self.selection);
         if shift
             && let Some(anchor) = self.anchor
-            && let Some(a) = self.order.iter().position(|&i| i == anchor)
-            && let Some(b) = self.order.iter().position(|&i| i == index)
+            && let Some(a) = self.order.visible.iter().position(|&i| i == anchor)
+            && let Some(b) = self.order.visible.iter().position(|&i| i == index)
         {
-            for &i in &self.order[a.min(b)..=a.max(b)] {
+            for &i in &self.order.visible[a.min(b)..=a.max(b)] {
                 if !selected.contains(i) {
                     selected.toggle(i);
                 }
@@ -442,6 +536,7 @@ impl Tab {
         SelectedPaths {
             parent,
             entries: Arc::clone(&self.entries),
+            order: Arc::clone(&self.order.visible),
             selection: Arc::clone(&self.selection),
         }
     }
@@ -460,6 +555,7 @@ impl Component for Explorer {
             places: Arc::default(),
             tree: Default::default(),
             pane: true,
+            scheme: Default::default(),
             window_width: view::INITIAL_WINDOW_WIDTH,
             window_height: view::INITIAL_WINDOW_HEIGHT,
             edit: None,
@@ -498,7 +594,13 @@ impl Component for Explorer {
                 }
             }
             Message::Navigate(path) => self.navigate(path, context),
+            Message::Home => {
+                if let Some(path) = self.home() {
+                    self.navigate(path, context);
+                }
+            }
             Message::History(direction) => {
+                self.finish_filter_edit();
                 self.current().load(Destination::Step(direction), context)
             }
             Message::Up => {
@@ -512,7 +614,10 @@ impl Component for Explorer {
                     self.navigate(path, context);
                 }
             }
-            Message::Refresh => self.current().load(Destination::Refresh, context),
+            Message::Refresh => {
+                self.finish_filter_edit();
+                self.current().load(Destination::Refresh, context);
+            }
             Message::AddTab => {
                 let path = self
                     .current()
@@ -566,18 +671,55 @@ impl Component for Explorer {
                     .find(|t| t.id == id && t.sort_request.accepts(ticket))
                 {
                     tab.sort_task = None;
-                    if order.len() == tab.entries.len() {
-                        tab.order = order;
-                        tab.invalidate_order();
+                    if let Some(order) = order {
+                        tab.set_order(&order);
                     } else {
-                        tab.error = Some("並べ替え結果を受信できませんでした".into());
+                        tab.filter.clone_from(&tab.order.filter);
+                        tab.sort = tab.order.sort;
+                        tab.select_first = false;
+                        tab.error = Some("一覧の更新結果を受信できませんでした".into());
                     }
                 }
             }
-            Message::Sort(column) => self.current().request_sort(column, context),
-            Message::Row(id, revision, index, control, shift, when) => {
+            Message::Sort(column) => {
+                self.finish_filter_edit();
                 let tab = self.current();
-                if tab.id != id || tab.order_revision != revision || index >= tab.entries.len() {
+                if !tab.loading {
+                    tab.sort = Sort {
+                        column,
+                        descending: tab.sort.column == column && !tab.sort.descending,
+                    };
+                    tab.request_order(context);
+                }
+            }
+            Message::Scheme(scheme) => {
+                if self.scheme != scheme {
+                    self.scheme = scheme;
+                    self.invalidate_row_views();
+                }
+            }
+            Message::Filter => {
+                if self.edit.is_none() && !self.current().loading {
+                    self.begin_edit(EditKind::Filter, String::new());
+                    self.note.clear();
+                }
+            }
+            Message::ClearFilter => {
+                self.cancel_edit();
+                let tab = self.current();
+                if !tab.loading && !tab.filter.is_empty() {
+                    tab.filter.clear();
+                    tab.request_order(context);
+                }
+            }
+            Message::Row(id, revision, index, control, shift, when) => {
+                self.finish_filter_edit();
+                let tab = self.current();
+                if tab.id != id
+                    || tab.order_revision != revision
+                    || tab.filtering()
+                    || index >= tab.entries.len()
+                {
                     return;
                 }
                 tab.last_blank_click = None;
@@ -599,6 +741,7 @@ impl Component for Explorer {
                 }
             }
             Message::BlankListClick(id, dataset, position, when) => {
+                self.finish_filter_edit();
                 if self.edit.is_some() {
                     return;
                 }
@@ -701,13 +844,29 @@ impl Component for Explorer {
                     edit.text = text;
                 }
             }
+            Message::FilterText(id, text) => {
+                if self
+                    .edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.id == id && matches!(edit.kind, EditKind::Filter))
+                {
+                    let tab = self.current();
+                    if !tab.loading && tab.filter != text {
+                        tab.filter = text;
+                        tab.request_order(context);
+                    }
+                }
+            }
             Message::Submit => self.submit(context),
+            Message::Cancel if self.editing_filter() => self.update(Message::ClearFilter, context),
             Message::Cancel => self.cancel_edit(),
             Message::Action(action) => self.action(action, context),
             Message::RowMenu(id, revision, index, point) => {
+                self.finish_filter_edit();
                 let tab = self.current();
                 if tab.id != id
                     || tab.order_revision != revision
+                    || tab.filtering()
                     || tab.loading
                     || index >= tab.entries.len()
                 {
@@ -818,8 +977,8 @@ impl Explorer {
 
     fn switch(&mut self, index: usize) {
         self.cancel_edit();
-        self.current().last_blank_click = None;
         self.active = index;
+        self.current().last_blank_click = None;
         self.note.clear();
     }
 
@@ -832,6 +991,7 @@ impl Explorer {
                 Message::Switch(Some((self.active + self.tabs.len() - 1) % self.tabs.len()))
             }
             Key::Address => Message::EditAddress,
+            Key::Filter => Message::Filter,
             Key::Refresh => Message::Refresh,
             Key::Rename => Message::Action(Action::Rename),
             Key::Escape => Message::Cancel,
@@ -856,6 +1016,18 @@ impl Explorer {
         self.update(message, context);
     }
 
+    fn editing_filter(&self) -> bool {
+        self.edit
+            .as_ref()
+            .is_some_and(|edit| matches!(edit.kind, EditKind::Filter))
+    }
+
+    fn finish_filter_edit(&mut self) {
+        if self.editing_filter() {
+            self.cancel_edit();
+        }
+    }
+
     fn begin_edit(&mut self, kind: EditKind, text: String) {
         self.edit_id = self.edit_id.wrapping_add(1);
         self.edit = Some(Edit {
@@ -875,6 +1047,14 @@ impl Explorer {
         let Some(edit) = self.edit.take() else { return };
         EDITING.set(false);
         match edit.kind {
+            EditKind::Filter => {
+                let tab = self.current();
+                if tab.sort_task.is_some() {
+                    tab.select_first = true;
+                } else {
+                    tab.select_top();
+                }
+            }
             EditKind::Address => {
                 let path = PathBuf::from(edit.text.trim().trim_matches('"'));
                 if path.as_os_str().is_empty() {
@@ -906,28 +1086,40 @@ impl Explorer {
     }
 
     fn action(&mut self, action: Action, context: &ComponentContext<Self>) {
+        self.finish_filter_edit();
         if self.busy || self.edit.is_some() {
             return;
         }
         let tab = self.current();
-        if tab.loading {
+        if tab.loading || tab.filtering() {
             return;
         }
         let Some(parent) = tab.history.current().map(Path::to_path_buf) else {
             return;
         };
         match action {
+            Action::CopyPath => self.run(Operation::CopyPath(parent), false, context),
             Action::Paste => self.run(Operation::Paste(parent), true, context),
             Action::NewFolder => {
                 self.begin_edit(EditKind::Folder(parent), "新しいフォルダー".into())
             }
             Action::Open => {
-                if let Some(i) = (0..tab.entries.len()).find(|&i| tab.selection.contains(i)) {
+                if let Some(i) = tab
+                    .order
+                    .visible
+                    .iter()
+                    .copied()
+                    .find(|&i| tab.selection.contains(i))
+                {
                     self.open_row(i, context);
                 }
             }
-            Action::Rename if tab.selection.count(tab.entries.len()) == 1 => {
-                if let Some(path) = (0..tab.entries.len())
+            Action::Rename if tab.selection.count(tab.order.visible.len()) == 1 => {
+                if let Some(path) = tab
+                    .order
+                    .visible
+                    .iter()
+                    .copied()
                     .find(|&i| tab.selection.contains(i))
                     .and_then(|i| tab.path(i))
                 {
@@ -941,7 +1133,7 @@ impl Explorer {
             }
             Action::Rename => {}
             Action::Copy | Action::Cut | Action::Recycle => {
-                if tab.selection.count(tab.entries.len()) == 0 {
+                if tab.selection.count(tab.order.visible.len()) == 0 {
                     return;
                 }
                 let paths = tab.selected_paths(parent);
@@ -999,5 +1191,44 @@ impl Explorer {
                 Arc::new(Err("ファイル操作の結果を受信できませんでした".into())),
             ),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filtered_select_all_collects_only_visible_paths() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut tab = Tab::new(1);
+        tab.entries = Arc::new(entries::enumerate(&root, ENUMERATION, || false).unwrap());
+        let sorted = Arc::new(entries::sort_indices(&tab.entries, Sort::default()));
+        let filtered = ListOrder::new(
+            &tab.entries,
+            sorted.clone(),
+            Sort::default(),
+            "app.rs".into(),
+            || false,
+        );
+        tab.set_order(&Arc::new(filtered));
+        tab.selection = Arc::new(Selection {
+            all: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            tab.selected_paths(root.clone()).collect(),
+            [root.join("app.rs")]
+        );
+        let cleared = ListOrder::new(
+            &tab.entries,
+            sorted.clone(),
+            Sort::default(),
+            String::new(),
+            || false,
+        );
+        tab.set_order(&Arc::new(cleared));
+        assert!(Arc::ptr_eq(&tab.order.visible, &sorted));
+        assert_eq!(tab.selection.count(tab.order.visible.len()), 0);
     }
 }
