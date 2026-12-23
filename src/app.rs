@@ -12,12 +12,12 @@ use fast_explorer::{
     entries::{self, Column, Entry, Method, Sort},
     icons::{self, IconBatch, IconKey},
     navigation::{Direction, Generation, History},
-    shell::{self, Operation, Place},
+    shell::{self, NewItem, Operation, Place},
 };
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io,
     path::{Path, PathBuf},
     rc::Rc,
@@ -53,7 +53,7 @@ pub enum Action {
     Cut,
     Paste,
     Rename,
-    NewFolder,
+    Create(NewItem),
     Recycle,
 }
 
@@ -62,7 +62,16 @@ enum Destination {
     Visit(PathBuf),
     Step(Direction),
     Refresh,
+    Reveal(ItemChange),
 }
+
+#[derive(Clone)]
+pub enum ItemChange {
+    Created(OsString),
+    Renamed(OsString),
+}
+
+type OperationResult = Result<Option<ItemChange>, String>;
 
 /// 画面の操作や、バックグラウンド処理から返ってきた結果。
 #[derive(Clone)]
@@ -86,6 +95,7 @@ pub enum Message {
     Scheme(windows_reactor::ColorScheme),
     Sort(Column),
     Row(u64, u64, usize, bool, bool, Instant),
+    BlankMenu(u64, u64, POINT),
     BlankListClick(u64, u64, (f64, f64), Instant),
     TreeExpand(PathBuf, bool),
     TreeLoaded(PathBuf, Arc<io::Result<Vec<OsString>>>),
@@ -100,7 +110,7 @@ pub enum Message {
     Cancel,
     Action(Action),
     RowMenu(u64, u64, usize, POINT),
-    OperationDone(u64, bool, Arc<Result<(), String>>),
+    OperationDone(u64, Generation, bool, Arc<OperationResult>),
     DropFiles(Vec<PathBuf>),
     LoadIcons,
     Icons(Arc<IconBatch>),
@@ -130,6 +140,21 @@ impl ListOrder {
             sort,
             filter,
         }
+    }
+
+    // 選択する行の検索もワーカーで行う。作成・変更した名前が絞り込みで隠れる場合だけ解除する。
+    fn find_item(&mut self, entries: &[Entry], name: &OsStr, reveal: bool) -> Option<usize> {
+        let index = entries
+            .iter()
+            .position(|e| (reveal || e.directory) && e.name == name)?;
+        if !Arc::ptr_eq(&self.visible, &self.sorted) && !self.visible.contains(&index) {
+            if !reveal {
+                return None;
+            }
+            self.filter.clear();
+            self.visible = Arc::clone(&self.sorted);
+        }
+        Some(index)
     }
 }
 
@@ -221,7 +246,6 @@ pub enum EditKind {
     Filter,
     Address,
     Rename(PathBuf),
-    Folder(PathBuf),
     Recycle(SelectedPaths),
 }
 
@@ -427,16 +451,22 @@ impl Tab {
             Destination::Visit(path) => Some(path.as_path()),
             Destination::Step(Direction::Back) => self.history.back(),
             Destination::Step(Direction::Forward) => self.history.forward(),
-            Destination::Refresh => self.history.current(),
+            Destination::Refresh | Destination::Reveal(_) => self.history.current(),
         };
         let Some(path) = path.map(Path::to_path_buf) else {
             return;
         };
         let previous = self.history.current();
-        let reselect = previous
-            .filter(|old| old.parent() == Some(&path))
-            .and_then(Path::file_name)
-            .map(OsString::from);
+        let reveal = matches!(target, Destination::Reveal(_));
+        let reselect = match &target {
+            Destination::Reveal(ItemChange::Created(name) | ItemChange::Renamed(name)) => {
+                Some(name.clone())
+            }
+            _ => previous
+                .filter(|old| old.parent() == Some(&path))
+                .and_then(Path::file_name)
+                .map(OsString::from),
+        };
         let filter = if previous == Some(&path) {
             self.filter.clone()
         } else {
@@ -466,12 +496,12 @@ impl Tab {
                             entries::sort_indices(&entries, sort)
                         };
                         let sort_time = start.elapsed();
-                        let order = ListOrder::new(&entries, Arc::new(order), sort, filter, || {
-                            token.is_cancelled()
-                        });
-                        let reselect = reselect.and_then(|name| {
-                            entries.iter().position(|e| e.directory && e.name == name)
-                        });
+                        let mut order =
+                            ListOrder::new(&entries, Arc::new(order), sort, filter, || {
+                                token.is_cancelled()
+                            });
+                        let reselect =
+                            reselect.and_then(|name| order.find_item(&entries, &name, reveal));
                         Loaded {
                             entries: Arc::new(entries),
                             reselect,
@@ -491,6 +521,10 @@ impl Tab {
         ));
     }
 
+    fn accepts_operation(&self, id: u64, generation: Generation) -> bool {
+        self.id == id && self.request == generation && !self.loading
+    }
+
     fn cancel_tasks(&mut self) {
         if let Some(task) = self.load_task.take() {
             task.cancel();
@@ -500,14 +534,14 @@ impl Tab {
         }
     }
 
-    fn receive(&mut self, ticket: u64, value: &io::Result<Loaded>) {
+    // 新規作成した項目が見つかった場合だけ、名前編集の対象パスを返す。
+    fn receive(&mut self, ticket: u64, value: &io::Result<Loaded>) -> Option<PathBuf> {
         // 短時間に別のフォルダーへ移動すると、古い読み込みが後から届くことがある。
         if !self.request.accepts(ticket) {
-            return;
+            return None;
         }
-        let Some(pending) = self.pending.take() else {
-            return;
-        };
+        let pending = self.pending.take()?;
+        let created = matches!(pending, Destination::Reveal(ItemChange::Created(_)));
         self.load_task = None;
         self.loading = false;
         self.pending_path = None;
@@ -524,7 +558,7 @@ impl Tab {
                         self.history.step(direction);
                         true
                     }
-                    Destination::Refresh => false,
+                    Destination::Refresh | Destination::Reveal(_) => false,
                 };
                 if moved {
                     self.dataset = self.dataset.wrapping_add(1);
@@ -537,6 +571,9 @@ impl Tab {
                 self.last_click = None;
                 if let Some(index) = data.reselect {
                     self.select(index, false, false);
+                    if created {
+                        return self.path(index);
+                    }
                 }
             }
             Err(error) => {
@@ -545,6 +582,7 @@ impl Tab {
                 self.error = Some(error.to_string());
             }
         }
+        None
     }
 
     fn set_order(&mut self, order: &Arc<ListOrder>) {
@@ -696,7 +734,7 @@ impl Component for Explorer {
                 }
             }
             Message::History(direction) => {
-                self.finish_filter_edit();
+                self.cancel_edit();
                 self.current().load(Destination::Step(direction), context)
             }
             Message::Up => {
@@ -711,7 +749,7 @@ impl Component for Explorer {
                 }
             }
             Message::Refresh => {
-                self.finish_filter_edit();
+                self.cancel_edit();
                 self.current().load(Destination::Refresh, context);
             }
             Message::AddTab => {
@@ -764,7 +802,12 @@ impl Component for Explorer {
             Message::Switch(_) => {}
             Message::Loaded(id, ticket, result) => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-                    tab.receive(ticket, &result);
+                    if let Some(path) = tab.receive(ticket, &result)
+                        && self.tabs[self.active].id == id
+                        && self.edit.is_none()
+                    {
+                        self.start_rename(path);
+                    }
                 } else {
                     match self.closed.finish(id, ticket, &result) {
                         Ok(Some((index, tab))) => self.insert_tab(index, tab),
@@ -847,6 +890,25 @@ impl Component for Explorer {
                     self.open_row(index, context);
                 } else {
                     self.current().select(index, control, shift);
+                }
+            }
+            Message::BlankMenu(id, dataset, point) => {
+                self.finish_filter_edit();
+                let tab = &mut self.tabs[self.active];
+                if tab.id != id
+                    || tab.dataset != dataset
+                    || tab.loading
+                    || self.edit.is_some()
+                    || self.busy
+                {
+                    return;
+                }
+                tab.last_blank_click = None;
+                tab.last_click = None;
+                match context_menu::background(point) {
+                    Ok(Some(action)) => self.action(action, context),
+                    Ok(None) => {}
+                    Err(error) => self.note = error.to_string(),
                 }
             }
             Message::BlankListClick(id, dataset, position, when) => {
@@ -950,6 +1012,9 @@ impl Component for Explorer {
             }
             Message::EditText(text) => {
                 if let Some(edit) = &mut self.edit {
+                    if matches!(edit.kind, EditKind::Rename(_)) && edit.text != text {
+                        self.note.clear();
+                    }
                     edit.text = text;
                 }
             }
@@ -1002,17 +1067,28 @@ impl Component for Explorer {
                     Err(error) => self.note = error.to_string(),
                 }
             }
-            Message::OperationDone(id, refresh, result) => {
+            Message::OperationDone(id, generation, refresh, result) => {
                 self.busy = false;
-                self.note = match result.as_ref() {
-                    Ok(()) => "操作が完了しました".into(),
-                    Err(error) => error.clone(),
+                if let Err(error) = result.as_ref() {
+                    self.note = error.clone();
+                }
+                // 操作中に別の場所へ移動したら、移動先の一覧や選択には触れない。
+                let Some(index) = self
+                    .tabs
+                    .iter()
+                    .position(|t| t.accepts_operation(id, generation))
+                else {
+                    return;
                 };
-                if refresh
-                    && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
-                    && !tab.loading
-                {
-                    tab.load(Destination::Refresh, context);
+                if index == self.active && matches!(result.as_ref(), Ok(None)) {
+                    self.note = "操作が完了しました".into();
+                }
+                if refresh {
+                    let target = match result.as_ref() {
+                        Ok(Some(change)) => Destination::Reveal(change.clone()),
+                        _ => Destination::Refresh,
+                    };
+                    self.tabs[index].load(target, context);
                 }
             }
             Message::DropFiles(paths) => {
@@ -1129,6 +1205,8 @@ impl Explorer {
     fn keyboard(&mut self, key: Key, context: &ComponentContext<Self>) {
         let message = match key {
             Key::NewTab => Message::AddTab,
+            Key::NewFolder => Message::Action(Action::Create(NewItem::Folder)),
+            Key::NewTextFile => Message::Action(Action::Create(NewItem::TextFile)),
             Key::ReopenTab => {
                 if let Some(entry) = self.closed.recent.first() {
                     self.restore_tab(entry.id, context);
@@ -1178,6 +1256,16 @@ impl Explorer {
         }
     }
 
+    fn start_rename(&mut self, path: PathBuf) {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        self.note.clear();
+        self.begin_edit(EditKind::Rename(path), name);
+    }
+
     fn begin_edit(&mut self, kind: EditKind, text: String) {
         self.edit_id = self.edit_id.wrapping_add(1);
         self.edit = Some(Edit {
@@ -1189,11 +1277,30 @@ impl Explorer {
     }
 
     fn cancel_edit(&mut self) {
+        if self
+            .edit
+            .as_ref()
+            .is_some_and(|e| matches!(e.kind, EditKind::Rename(_)))
+        {
+            self.note.clear();
+        }
         self.edit = None;
         EDITING.set(false);
     }
 
     fn submit(&mut self, context: &ComponentContext<Self>) {
+        // 無効な名前なら入力欄を残し、同じ場所で修正できるようにする。
+        if let Some(Edit {
+            kind: EditKind::Rename(_),
+            text,
+            ..
+        }) = &self.edit
+            && let Err(error) = shell::validate_name(text)
+        {
+            self.note = error.to_string();
+            let _ = self.input.request_focus();
+            return;
+        }
         let Some(edit) = self.edit.take() else { return };
         EDITING.set(false);
         match edit.kind {
@@ -1223,12 +1330,23 @@ impl Explorer {
                     Err(error) => self.note = error.to_string(),
                 }
             }
-            EditKind::Rename(path) => self.run(Operation::Rename(path, edit.text), true, context),
-            EditKind::Folder(path) => {
-                self.run(Operation::NewFolder(path, edit.text), true, context)
+            EditKind::Rename(path) => {
+                self.note.clear();
+                if path.file_name() == Some(edit.text.as_ref()) {
+                    return;
+                }
+                self.run_background(
+                    move || {
+                        let name = OsString::from(&edit.text);
+                        Operation::Rename(path, edit.text).run()?;
+                        Ok(Some(ItemChange::Renamed(name)))
+                    },
+                    true,
+                    context,
+                );
             }
             EditKind::Recycle(paths) => self.run_background(
-                move || Operation::Recycle(paths.collect()).run(),
+                move || Operation::Recycle(paths.collect()).run().map(|()| None),
                 true,
                 context,
             ),
@@ -1250,9 +1368,15 @@ impl Explorer {
         match action {
             Action::CopyPath => self.run(Operation::CopyPath(parent), false, context),
             Action::Paste => self.run(Operation::Paste(parent), true, context),
-            Action::NewFolder => {
-                self.begin_edit(EditKind::Folder(parent), "新しいフォルダー".into())
-            }
+            Action::Create(kind) => self.run_background(
+                move || {
+                    kind.create(&parent)
+                        .map(|name| Some(ItemChange::Created(name)))
+                        .map_err(|e| e.to_string())
+                },
+                true,
+                context,
+            ),
             Action::Open => {
                 if let Some(i) = tab
                     .order
@@ -1273,12 +1397,7 @@ impl Explorer {
                     .find(|&i| tab.selection.contains(i))
                     .and_then(|i| tab.path(i))
                 {
-                    let name = path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    self.begin_edit(EditKind::Rename(path), name);
+                    self.start_rename(path);
                 }
             }
             Action::Rename => {}
@@ -1294,6 +1413,7 @@ impl Explorer {
                         move || {
                             Operation::Clipboard(paths.collect(), matches!(action, Action::Cut))
                                 .run()
+                                .map(|()| None)
                         },
                         false,
                         context,
@@ -1318,12 +1438,12 @@ impl Explorer {
     }
 
     fn run(&mut self, operation: Operation, refresh: bool, context: &ComponentContext<Self>) {
-        self.run_background(move || operation.run(), refresh, context);
+        self.run_background(move || operation.run().map(|()| None), refresh, context);
     }
 
     fn run_background(
         &mut self,
-        operation: impl FnOnce() -> Result<(), String> + Send + 'static,
+        operation: impl FnOnce() -> OperationResult + Send + 'static,
         refresh: bool,
         context: &ComponentContext<Self>,
     ) {
@@ -1331,12 +1451,14 @@ impl Explorer {
             return;
         }
         self.busy = true;
-        self.note = "処理中…".into();
+        self.note.clear();
         let id = self.current().id;
+        let generation = self.current().request;
         _ = context.spawn_background_with_rejection(
-            move |_| Message::OperationDone(id, refresh, Arc::new(operation())),
+            move |_| Message::OperationDone(id, generation, refresh, Arc::new(operation())),
             Message::OperationDone(
                 id,
+                generation,
                 refresh,
                 Arc::new(Err("ファイル操作の結果を受信できませんでした".into())),
             ),
@@ -1347,6 +1469,51 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_operation_does_not_select_in_another_folder_or_tab() {
+        let mut tab = Tab::new(7);
+        let original = tab.request;
+        assert!(tab.accepts_operation(7, original));
+        assert!(!tab.accepts_operation(8, original));
+        tab.request.advance();
+        assert!(!tab.accepts_operation(7, original));
+    }
+
+    #[test]
+    fn created_item_is_selected_and_only_hidden_items_clear_the_filter() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let entries = entries::enumerate(&root, ENUMERATION, || false).unwrap();
+        let sorted = Arc::new(entries::sort_indices(&entries, Sort::default()));
+        let mut order =
+            ListOrder::new(&entries, sorted, Sort::default(), "app.rs".into(), || false);
+        let app = order
+            .find_item(&entries, OsStr::new("app.rs"), true)
+            .unwrap();
+        assert_eq!(order.filter, "app.rs");
+        assert_eq!(order.visible.as_slice(), [app]);
+        let name = OsString::from("main.rs");
+        let index = order.find_item(&entries, &name, true).unwrap();
+        assert!(order.filter.is_empty());
+        assert!(Arc::ptr_eq(&order.visible, &order.sorted));
+        let data = Ok(Loaded {
+            entries: Arc::new(entries),
+            order: Arc::new(order),
+            reselect: Some(index),
+            enumerate: Duration::ZERO,
+            sort: Duration::ZERO,
+        });
+        let mut tab = Tab::new(1);
+        tab.history.visit(root.clone());
+        tab.pending = Some(Destination::Reveal(ItemChange::Created(name.clone())));
+        let ticket = tab.request.advance();
+        assert_eq!(tab.receive(ticket, &data), Some(root.join(&name)));
+        assert!(tab.selection.contains(index));
+        tab.pending = Some(Destination::Reveal(ItemChange::Renamed(name)));
+        let ticket = tab.request.advance();
+        assert_eq!(tab.receive(ticket, &data), None);
+        assert!(tab.selection.contains(index));
+    }
 
     fn sample_tab(id: u64) -> Tab {
         let mut tab = Tab::new(id);

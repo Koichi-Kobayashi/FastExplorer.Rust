@@ -1,6 +1,7 @@
 //! 一覧の右クリックと閉じたタブの履歴で使うWindowsのポップアップメニュー。
 
 use crate::app::Action;
+use fast_explorer::shell::NewItem;
 use std::path::Path;
 use windows::{
     Win32::{
@@ -48,6 +49,19 @@ pub fn choose(point: POINT, directory: bool) -> Result<Option<RowCommand>> {
 pub enum HistoryCommand {
     Restore(u64),
     Clear,
+}
+
+pub fn background(point: POINT) -> Result<Option<Action>> {
+    let mut menu = PopupMenu::new()?;
+    menu.add("新しいフォルダー\tCtrl+N", Action::Create(NewItem::Folder))?;
+    menu.add(
+        "新しいテキスト ドキュメント\tCtrl+Shift+N",
+        Action::Create(NewItem::TextFile),
+    )?;
+    unsafe { AppendMenuW(menu.handle, MF_SEPARATOR, 0, None)? };
+    menu.add("貼り付け\tCtrl+V", Action::Paste)?;
+    menu.add("現在のパスをコピー", Action::CopyPath)?;
+    Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
 pub fn closed_tabs<'a>(

@@ -70,6 +70,44 @@ fn known_path(id: &GUID) -> Result<PathBuf> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum NewItem {
+    Folder,
+    TextFile,
+}
+
+impl NewItem {
+    /// 作成に成功した名前を返す。一覧の再読み込み後に同じ項目を選択するために使う。
+    pub fn create(self, parent: &Path) -> io::Result<OsString> {
+        let (stem, extension) = match self {
+            Self::Folder => ("新しいフォルダー", ""),
+            Self::TextFile => ("新しいテキスト ドキュメント", ".txt"),
+        };
+        for number in 0..=u32::MAX {
+            let name = if number == 0 {
+                format!("{stem}{extension}")
+            } else {
+                format!("{stem} ({number}){extension}")
+            };
+            let path = parent.join(&name);
+            // 存在確認と作成の間に別のアプリが同名のファイルを作ることがある。
+            // create_new と create_dir は既存の項目を上書きせずに失敗する。
+            let result = match self {
+                Self::Folder => fs::create_dir(&path),
+                Self::TextFile => fs::File::create_new(&path).map(drop),
+            };
+            match result {
+                Ok(()) => return Ok(name.into()),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                // Windowsでは同名のフォルダーがあるとファイル作成がアクセス拒否になる場合がある。
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && path.is_dir() => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other("使用できる名前が見つかりませんでした"))
+    }
+}
+
 /// 画面から依頼されるファイル操作。結果はステータス欄に表示できる形で返す。
 pub enum Operation {
     Open(PathBuf),
@@ -141,9 +179,32 @@ impl Operation {
     }
 }
 
-fn validate_name(name: &str) -> io::Result<()> {
+pub fn validate_name(name: &str) -> io::Result<()> {
+    // 拡張子を付けてもWindowsの予約名は使えない。例として CON.txt や LPT1 がある。
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let port_number = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || matches!(
+        port_number,
+        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Windowsの予約名は使用できません",
+        ));
+    }
     let mut parts = Path::new(name).components();
-    if matches!(parts.next(), Some(Component::Normal(_)))
+    if !name.trim().is_empty()
+        && matches!(parts.next(), Some(Component::Normal(_)))
         && parts.next().is_none()
         && !name.ends_with(['.', ' '])
         && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])

@@ -8,6 +8,7 @@ use crate::{
 use fast_explorer::{
     entries::{Column, Entry, display_size, display_time},
     navigation::{Direction, breadcrumbs},
+    shell::NewItem,
 };
 use std::{
     cell::Cell, fmt::Write, os::windows::ffi::OsStrExt, path::Path, rc::Rc, sync::Arc,
@@ -86,9 +87,18 @@ const HEADERS: [(Column, &str); 4] = [
     (Column::Kind, "種類"),
     (Column::Modified, "更新日時"),
 ];
-const COMMANDS: [(Action, &str, Symbol); 7] = [
+const COMMANDS: [(Action, &str, Symbol); 8] = [
     (Action::CopyPath, "現在のパスをコピー", Symbol::Link),
-    (Action::NewFolder, "新規フォルダー", Symbol::Add),
+    (
+        Action::Create(NewItem::Folder),
+        "新しいフォルダー（Ctrl+N）",
+        Symbol::NewFolder,
+    ),
+    (
+        Action::Create(NewItem::TextFile),
+        "新しいテキスト ドキュメント（Ctrl+Shift+N）",
+        Symbol::Document,
+    ),
     (Action::Copy, "コピー", Symbol::Copy),
     (Action::Cut, "切り取り", Symbol::Cut),
     (Action::Paste, "貼り付け", Symbol::Paste),
@@ -291,11 +301,15 @@ fn tab_content(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> Vi
             .keyed_children(COMMANDS.into_iter().enumerate().map(
                 |(i, (action, label, symbol))| {
                     let enabled = !app.busy
+                        && app
+                            .edit
+                            .as_ref()
+                            .is_none_or(|edit| matches!(edit.kind, EditKind::Filter))
                         && !tab.loading
                         && !tab.filtering()
                         && tab.history.current().is_some()
                         && match action {
-                            Action::NewFolder | Action::Paste | Action::CopyPath => true,
+                            Action::Create(_) | Action::Paste | Action::CopyPath => true,
                             Action::Rename => selected == 1,
                             _ => selected > 0,
                         };
@@ -404,6 +418,8 @@ fn tab_content(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> Vi
         "読み込み中…".into()
     } else if tab.filtering() {
         "絞り込み中…".into()
+    } else if active && app.busy {
+        "処理中…".into()
     } else if active && !app.note.is_empty() {
         app.note.clone()
     } else if active && app.restoring_tab() {
@@ -438,7 +454,6 @@ fn tab_content(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> Vi
     let editor = edit.map_or_else(View::empty, |edit| {
         let (label, submit) = match &edit.kind {
             EditKind::Address | EditKind::Filter => return View::empty(),
-            EditKind::Folder(_) => ("フォルダー名", "作成"),
             EditKind::Rename(_) => ("新しい名前", "変更"),
             EditKind::Recycle(_) => ("選択項目をごみ箱に移動しますか？", "移動"),
         };
@@ -579,7 +594,7 @@ fn filter_control(
         .max_width(200.0)
         .horizontal_alignment(HorizontalAlignment::Left)
         .width(
-            (app.window_width - if app.pane { PANE_WIDTH } else { 0.0 } - 426.0)
+            (app.window_width - if app.pane { PANE_WIDTH } else { 0.0 } - 462.0)
                 .clamp(115.0, 200.0),
         )
         .margin(Thickness::new(6.0, 0.0, 0.0, 0.0))
@@ -614,19 +629,32 @@ fn blank_list_area(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -
         .on_pointer_pressed(move |pointer: PointerEventInfo| {
             let (control, shift) = keyboard::modifiers();
             press.set(
-                (pointer.is_left_button_pressed
-                    && !pointer.is_right_button_pressed
+                ((pointer.is_left_button_pressed ^ pointer.is_right_button_pressed)
                     && !pointer.is_middle_button_pressed
                     && !control
                     && !shift)
-                    .then_some((pointer.window_x, pointer.window_y)),
+                    .then_some((
+                        pointer.is_right_button_pressed,
+                        (pointer.window_x, pointer.window_y),
+                    )),
             );
         })
         .on_pointer_released(move |pointer: PointerEventInfo| {
             let position = (pointer.window_x, pointer.window_y);
-            if release.take().is_some_and(|press| {
-                !pointer.is_left_button_pressed && same_click_area(press, position)
-            }) {
+            let Some((right, start)) = release.take() else {
+                return;
+            };
+            if pointer.is_left_button_pressed
+                || pointer.is_right_button_pressed
+                || !same_click_area(start, position)
+            {
+                return;
+            }
+            if right {
+                if let Some(point) = context_menu::cursor_position() {
+                    let _ = sender.send(Message::BlankMenu(tab_id, dataset, point));
+                }
+            } else {
                 let _ = sender.send(Message::BlankListClick(
                     tab_id,
                     dataset,

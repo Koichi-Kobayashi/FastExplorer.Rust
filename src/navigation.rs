@@ -91,7 +91,7 @@ pub enum Direction {
 }
 
 /// 新しい処理を始めるたびに番号を進める。最新の番号と一致する結果だけを受け取る。
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub struct Generation(u64);
 
 impl Generation {

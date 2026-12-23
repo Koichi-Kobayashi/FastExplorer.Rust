@@ -56,6 +56,8 @@ impl Drop for Hook {
 #[derive(Clone, Copy)]
 pub enum Key {
     NewTab,
+    NewFolder,
+    NewTextFile,
     ReopenTab,
     CloseTab,
     NextTab,
@@ -136,6 +138,8 @@ unsafe extern "system" fn keyboard_input(code: i32, wparam: WPARAM, lparam: LPAR
             let key = VIRTUAL_KEY(msg.wParam.0 as u16);
             let command = match (control, alt, shift, key) {
                 (true, false, false, VK_T) => Some(Key::NewTab),
+                (true, false, false, VK_N) => Some(Key::NewFolder),
+                (true, false, true, VK_N) => Some(Key::NewTextFile),
                 (true, false, true, VK_T) => Some(Key::ReopenTab),
                 (true, false, false, VK_W) => Some(Key::CloseTab),
                 (true, false, false, VK_TAB) => Some(Key::NextTab),

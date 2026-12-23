@@ -1,6 +1,6 @@
 use fast_explorer::{
     entries::{Column, Method, Sort, enumerate, sort_indices},
-    shell::Operation,
+    shell::{NewItem, Operation, validate_name},
 };
 use std::{
     fs, io,
@@ -124,6 +124,67 @@ fn many_entries_and_cancellation() {
             calls.get() > 24
         });
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+}
+
+#[test]
+fn new_items_do_not_replace_files_or_directories() {
+    let folder = Folder::new();
+    let root = folder.path();
+    let file = root.join("新しいテキスト ドキュメント.txt");
+    fs::write(&file, b"original").unwrap();
+    fs::create_dir(root.join("新しいテキスト ドキュメント (1).txt")).unwrap();
+    let name = NewItem::TextFile.create(root).unwrap();
+    assert_eq!(name, "新しいテキスト ドキュメント (2).txt");
+    assert!(fs::read(root.join(name)).unwrap().is_empty());
+    assert_eq!(fs::read(file).unwrap(), b"original");
+    fs::write(root.join("新しいフォルダー"), b"keep").unwrap();
+    let first = NewItem::Folder.create(root).unwrap();
+    assert_eq!(first, "新しいフォルダー (1)");
+    assert!(root.join(first).is_dir());
+    assert_eq!(
+        NewItem::Folder.create(root).unwrap(),
+        "新しいフォルダー (2)"
+    );
+    assert_eq!(fs::read(root.join("新しいフォルダー")).unwrap(), b"keep");
+    assert!(NewItem::TextFile.create(&root.join("missing")).is_err());
+}
+
+#[test]
+fn concurrent_creates_get_distinct_names() {
+    let folder = Folder::new();
+    let mut names = std::thread::scope(|scope| {
+        let jobs: Vec<_> = (0..6)
+            .map(|_| scope.spawn(|| NewItem::TextFile.create(folder.path()).unwrap()))
+            .collect();
+        jobs.into_iter()
+            .map(|job| job.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 6);
+}
+
+#[test]
+fn rename_rejects_reserved_names_and_invalid_characters() {
+    for name in [
+        "",
+        " ",
+        "CON",
+        "nul.txt",
+        "AUX .rs",
+        "COM1",
+        "lpt².txt",
+        "a:b",
+        "x.",
+        "../a",
+        "a*",
+    ] {
+        assert!(validate_name(name).is_err(), "{name}");
+    }
+    for name in ["資料😀.txt", "COM10.txt", ".gitignore", "CON用"] {
+        assert!(validate_name(name).is_ok(), "{name}");
     }
 }
 
