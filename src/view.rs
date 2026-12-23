@@ -1,31 +1,69 @@
-//! アプリの状態からWinUIの画面を組み立てる。
-//! ボタン入力などはメッセージとして `app.rs` に送り、そこで状態を更新する。
-
+//! eguiの座標はDPI補正済み。見出しと各行は同じ列幅を使う。
 use crate::{
-    app::{Action, EditKind, Explorer, Message, Tab},
+    app::{Action, Edit, EditKind, Explorer, IconCache, Message, Tab},
     context_menu, keyboard,
 };
+use eframe::egui::{
+    self, Align2, Color32 as Color, FontFamily, FontId, Id, Rect, Response, ScrollArea, Sense,
+    TextEdit, Ui, UiBuilder, pos2, vec2,
+};
 use fast_explorer::{
-    entries::{Column, Entry, display_size, display_time},
+    entries::{Column, display_size, display_time},
     navigation::{Direction, breadcrumbs},
     shell::NewItem,
 };
 use std::{
-    cell::Cell, fmt::Write, os::windows::ffi::OsStrExt, path::Path, rc::Rc, sync::Arc,
+    path::{Path, PathBuf},
     time::Instant,
 };
-use windows_reactor::*;
 
-// WPF版の標準密度。仮想行と余白の当たり判定で同じ高さを使う。
-const ROW_HEIGHT: f64 = 24.0;
-pub const INITIAL_WINDOW_WIDTH: f64 = 1160.0;
-pub const INITIAL_WINDOW_HEIGHT: f64 = 760.0;
-const PANE_WIDTH: f64 = 200.0;
-const ROW_INSET: f64 = 6.0;
-const SCROLLBAR_SPACE: f64 = 16.0;
-const CLICK_SLOP: f64 = 4.0;
-// WPF版の App.xaml.cs にある UpdateFileDetailsPalette の既定色。
-// 背景、操作バー、列見出し、行の順に少しずつ明るくする。
+const ROW: f32 = 24.0;
+const PANE: f32 = 200.0;
+const TABS: f32 = 40.0;
+const ADDRESS: f32 = 42.0;
+const COMMANDS: f32 = 44.0;
+const HEADER: f32 = 29.0;
+const STATUS: f32 = 27.0;
+const ICON_FONT: &str = "Fluent";
+
+pub fn install_fonts(ctx: &egui::Context) {
+    // Windowsにあるフォントを利用し、配布物には含めない。
+    let dir = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into()))
+        .join("Fonts");
+    let mut fonts = egui::FontDefinitions::default();
+    for (name, files) in [
+        ("Emoji", &["seguiemj.ttf"][..]),
+        (
+            "Japanese",
+            &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"][..],
+        ),
+        ("UI", &["segoeui.ttf"][..]),
+        (ICON_FONT, &["SegoeIcons.ttf", "segmdl2.ttf"][..]),
+    ] {
+        let Some(bytes) = files.iter().find_map(|f| std::fs::read(dir.join(f)).ok()) else {
+            continue;
+        };
+        fonts
+            .font_data
+            .insert(name.into(), egui::FontData::from_owned(bytes).into());
+        let family = if name == ICON_FONT {
+            FontFamily::Name(ICON_FONT.into())
+        } else {
+            FontFamily::Proportional
+        };
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, name.into());
+    }
+    ctx.set_fonts(fonts);
+    ctx.all_styles_mut(|style| {
+        style.animation_time = 0.08;
+        style.override_font_id = Some(FontId::proportional(14.0));
+    });
+}
+
 #[derive(Clone, Copy)]
 struct Palette {
     window: Color,
@@ -34,1043 +72,1086 @@ struct Palette {
     list: Color,
     stroke: Color,
     selection: Color,
+    text: Color,
+    muted: Color,
+    accent: Color,
+    hover: Color,
 }
 
 impl Palette {
-    fn for_scheme(scheme: ColorScheme) -> Self {
-        match scheme {
-            ColorScheme::Light => Self {
-                window: Color::rgb(245, 245, 245),
-                bar: Color::rgb(252, 252, 252),
-                header: Color::rgb(253, 253, 253),
-                list: Color::rgb(254, 254, 254),
-                stroke: Color::rgb(224, 224, 224),
-                selection: Color::argb(16, 0, 0, 0),
-            },
-            ColorScheme::Dark => Self {
-                window: Color::rgb(30, 30, 30),
-                bar: Color::rgb(37, 37, 38),
-                header: Color::rgb(41, 41, 42),
-                list: Color::rgb(46, 46, 47),
-                stroke: Color::rgb(63, 63, 70),
-                selection: Color::argb(25, 255, 255, 255),
-            },
+    // WPF版のUpdateFileDetailsPaletteに合わせる。
+    fn new(dark: bool) -> Self {
+        if dark {
+            Self {
+                window: Color::from_gray(30),
+                bar: Color::from_rgb(37, 37, 38),
+                header: Color::from_rgb(41, 41, 42),
+                list: Color::from_rgb(46, 46, 47),
+                stroke: Color::from_rgb(63, 63, 70),
+                selection: Color::from_white_alpha(25),
+                text: Color::from_gray(244),
+                muted: Color::from_gray(190),
+                accent: Color::from_rgb(110, 193, 255),
+                hover: Color::from_white_alpha(16),
+            }
+        } else {
+            Self {
+                window: Color::from_gray(245),
+                bar: Color::from_gray(252),
+                header: Color::from_gray(253),
+                list: Color::from_gray(254),
+                stroke: Color::from_gray(224),
+                selection: Color::from_black_alpha(16),
+                text: Color::from_gray(29),
+                muted: Color::from_gray(90),
+                accent: Color::from_rgb(0, 100, 175),
+                hover: Color::from_black_alpha(10),
+            }
         }
     }
 }
 
-fn name_column_width(width: f64) -> f64 {
-    let details_width: f64 = columns(width)[2..]
-        .iter()
-        .map(|value| match value {
-            GridLength::Pixel(pixels) => *pixels,
-            _ => 0.0,
-        })
-        .sum();
-    (width - details_width + ROW_INSET).max(0.0)
+pub fn same_click_area(a: (f64, f64), b: (f64, f64)) -> bool {
+    (a.0 - b.0).abs() <= 4.0 && (a.1 - b.1).abs() <= 4.0
 }
 
-fn columns(width: f64) -> [GridLength; 5] {
-    let narrow = width < 710.0;
-    [
-        GridLength::Pixel(28.0),
-        GridLength::Star(1.0),
-        GridLength::Pixel(if narrow { 84.0 } else { 100.0 }),
-        GridLength::Pixel(if narrow { 66.0 } else { 90.0 }),
-        GridLength::Pixel(if narrow { 140.0 } else { 200.0 }),
-    ]
+fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::from_min_size(pos2(x, y), vec2(w.max(0.0), h.max(0.0)))
+}
+fn strip(r: Rect, y: f32, h: f32) -> Rect {
+    rect(r.left(), y, r.width(), h)
 }
 
-const HEADERS: [(Column, &str); 4] = [
-    (Column::Name, "名前"),
-    (Column::Size, "サイズ"),
-    (Column::Kind, "種類"),
-    (Column::Modified, "更新日時"),
-];
-const COMMANDS: [(Action, &str, Symbol); 8] = [
-    (Action::CopyPath, "現在のパスをコピー", Symbol::Link),
-    (
-        Action::Create(NewItem::Folder),
-        "新しいフォルダー（Ctrl+N）",
-        Symbol::NewFolder,
-    ),
-    (
-        Action::Create(NewItem::TextFile),
-        "新しいテキスト ドキュメント（Ctrl+Shift+N）",
-        Symbol::Document,
-    ),
-    (Action::Copy, "コピー", Symbol::Copy),
-    (Action::Cut, "切り取り", Symbol::Cut),
-    (Action::Paste, "貼り付け", Symbol::Paste),
-    (Action::Rename, "名前変更", Symbol::Edit),
-    (Action::Recycle, "ごみ箱へ", Symbol::Delete),
-];
-
-// 高DPIでも同じ感覚で操作できるよう、画面の拡大率に依存しない座標で比較する。
-pub(crate) fn same_click_area(first: (f64, f64), second: (f64, f64)) -> bool {
-    (first.0 - second.0).abs() <= CLICK_SLOP && (first.1 - second.1).abs() <= CLICK_SLOP
+fn label(ui: &Ui, r: Rect, value: &str, color: Color, size: f32) {
+    if r.is_positive() {
+        ui.painter_at(r).text(
+            r.left_center(),
+            Align2::LEFT_CENTER,
+            value,
+            FontId::proportional(size),
+            color,
+        );
+    }
 }
 
-/// タイトルバー、タブ、ナビゲーションペインを組み合わせてメイン画面を作る。
-pub fn explorer(app: &Explorer, context: &mut ViewContext<Explorer>) -> View {
-    context.on_color_scheme(context.callback(Message::Scheme));
-    let colors = Palette::for_scheme(app.scheme);
-    context.window_title("Fast Explorer");
-    context.on_window_size(context.callback(Message::WindowSize));
-    context.window_visuals(
-        WindowVisuals::new()
-            .client_size(INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT)
-            .constraints(WindowConstraints {
-                min_width: Some(770.0),
-                min_height: Some(440.0),
-                ..Default::default()
-            })
-            .backdrop(WindowBackdrop::Mica),
+fn glyph(ui: &Ui, r: Rect, icon: char, color: Color, size: f32) {
+    ui.painter_at(r).text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        icon,
+        FontId::new(size, FontFamily::Name(ICON_FONT.into())),
+        color,
     );
-
-    let sender = context.sender();
-    let probe = Rc::clone(&app.probe);
-    context.use_effect("start", (), move || {
-        let hook = keyboard::Hook::install(sender.clone());
-        match &hook {
-            Ok(hook) => {
-                if let Some(error) = hook.mouse_error() {
-                    probe.write(&format!("mouse_error,{error}"));
-                }
-            }
-            Err(error) => probe.write(&format!("keyboard_error,{error}")),
-        }
-        let _ = sender.send(Message::Start);
-        Some(Box::new(move || drop(hook)))
-    });
-
-    if let Some(id) = app.pending_tab {
-        let sender = context.sender();
-        context.use_effect("activate-new-tab", id, move || {
-            // 新しいタブは、WinUIの一覧に追加された後で選択する。
-            let _ = sender.send(Message::ActivateNewTab(id));
-            None
-        });
-    }
-
-    if let Some(edit) = &app.edit {
-        let input = app.input.clone();
-        context.use_effect("editor-focus", edit.id, move || {
-            let _ = input.request_focus();
-            None
-        });
-    }
-
-    let tab = &app.tabs[app.active];
-    if app.probe.path.is_some()
-        && let Some((enumerate, sort)) = tab.timing
-    {
-        let probe = Rc::clone(&app.probe);
-        let length = tab.entries.len();
-        let id = tab.id;
-        let revision = tab.order_revision;
-        context.use_effect("list-published", (id, revision), move || {
-            probe.write(&format!(
-                "list_published,{id},{revision},{length},{:.3},{:.3},{:.3},{}",
-                probe.start.elapsed().as_secs_f64() * 1000.0,
-                enumerate.as_secs_f64() * 1000.0,
-                sort.as_secs_f64() * 1000.0,
-                probe.rows.get()
-            ));
-            None
-        });
-    }
-
-    let tabs = TabView::new()
-        .vertical_alignment(VerticalAlignment::Stretch)
-        .selected_index(app.active)
-        .is_add_tab_button_visible(true)
-        .on_add_tab_button_click(context.message(Message::AddTab))
-        .on_close_requested({
-            let sender = context.sender();
-            move |tag: String| {
-                if let Ok(id) = tag.parse() {
-                    let _ = sender.send(Message::CloseTab(id));
-                }
-            }
-        })
-        .on_selection_changed(context.callback(Message::Switch))
-        .slots([SlotView::collection(
-            TabViewSlot::TabItems,
-            app.tabs.iter().map(|tab| {
-                let path = tab
-                    .pending_path
-                    .as_deref()
-                    .or_else(|| tab.history.current());
-                let title = path.map_or_else(
-                    || "ホーム".into(),
-                    |path| {
-                        path.file_name()
-                            .unwrap_or(path.as_os_str())
-                            .to_string_lossy()
-                            .into_owned()
-                    },
-                );
-                (
-                    tab.id,
-                    TabViewItem::new()
-                        .header(title)
-                        .tag(tab.id.to_string())
-                        .is_closable(app.tabs.len() > 1)
-                        .content(tab_content(app, tab, context)),
-                )
-            }),
-        )]);
-    let split = SplitView::new()
-        .open_pane_length(PANE_WIDTH)
-        .compact_pane_length(0.0)
-        .display_mode(SplitViewDisplayMode::Inline)
-        .is_pane_open(app.pane)
-        .slots([
-            SlotView::new(
-                SplitViewSlot::Pane,
-                Border::new()
-                    .background(colors.window)
-                    .border_brush(colors.stroke)
-                    .border_thickness(Thickness::new(0.0, 0.0, 1.0, 0.0))
-                    .content(sidebar(app, context)),
-            ),
-            SlotView::new(SplitViewSlot::Content, tabs),
-        ]);
-    Grid::new()
-        .background(colors.window)
-        .rows([GridLength::Auto, GridLength::Star(1.0)])
-        .key_accelerators(KeyAccelerators::new([KeyAccelerator::new(
-            AcceleratorKey::R,
-            AcceleratorModifiers::Control,
-            context.message(Message::Refresh),
-        )]))
-        .children((
-            TitleBar::new()
-                .title("Fast Explorer")
-                .is_pane_toggle_button_visible(true)
-                .on_pane_toggle_requested(context.message(Message::Pane(!app.pane))),
-            Grid::new().grid_row(1).children((split,)),
-        ))
 }
 
-fn tab_content(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> View {
-    let active = app.tabs[app.active].id == tab.id;
-    let edit = app.edit.as_ref().filter(|_| active);
-    let loc = tab
+fn hit(ui: &Ui, r: Rect, id: Id, name: &str) -> Response {
+    let response = ui.interact(r, id, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    response
+}
+
+fn tool(ui: &Ui, p: Palette, r: Rect, icon: char, name: &str, enabled: bool) -> bool {
+    let b = if enabled {
+        hit(ui, r, ui.scope_id().with(name), name)
+    } else {
+        ui.interact(r, ui.scope_id().with(name), Sense::hover())
+    };
+    if enabled && b.hovered() {
+        ui.painter().rect_filled(r, 5, p.hover);
+    }
+    glyph(
+        ui,
+        r,
+        icon,
+        if enabled {
+            p.text
+        } else {
+            p.muted.gamma_multiply(0.42)
+        },
+        16.0,
+    );
+    b.on_hover_text(name).clicked() && enabled
+}
+
+fn child(ui: &mut Ui, r: Rect, id: &str) -> Ui {
+    let mut sub = ui.new_child(UiBuilder::new().id_salt(id).max_rect(r));
+    sub.set_clip_rect(ui.clip_rect().intersect(r));
+    sub.spacing_mut().item_spacing = egui::Vec2::ZERO;
+    sub
+}
+
+#[derive(Default)]
+pub struct Screen {
+    focused_edit: Option<u64>,
+    published: Option<(u64, u64)>,
+    composing: bool,
+    shortcuts: Vec<keyboard::Key>,
+    page: isize,
+    pub visible_rows: std::ops::Range<usize>,
+}
+
+impl Screen {
+    pub fn shortcuts(&mut self, input: &mut egui::RawInput) {
+        // 一覧のEnterなどを、以前クリックしたボタンでも二重に処理しないようにする。
+        input.events.retain(|event| {
+            if let Some(key) = keyboard::command(event, self.page.max(1)) {
+                self.shortcuts.push(key);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui, app: &mut Explorer) -> Vec<Message> {
+        let mut out = Vec::new();
+        let p = Palette::new(ui.visuals().dark_mode);
+        let area = ui.max_rect();
+        ui.painter().rect_filled(area, 0, p.window);
+        let mut main = area;
+        if app.pane {
+            main.min.x += PANE;
+            sidebar(
+                ui,
+                app,
+                p,
+                rect(area.left(), area.top(), PANE, area.height()),
+                &mut out,
+            );
+        }
+        let tabs = strip(main, area.top(), TABS);
+        let address = strip(main, tabs.bottom(), ADDRESS);
+        let commands = strip(main, address.bottom(), COMMANDS);
+        let header = strip(main, commands.bottom(), HEADER);
+        let status = strip(main, area.bottom() - STATUS, STATUS);
+        let list = strip(main, header.bottom(), status.top() - header.bottom());
+        for (r, fill) in [
+            (address, p.bar),
+            (commands, p.bar),
+            (header, p.header),
+            (list, p.list),
+            (status, p.bar),
+        ] {
+            ui.painter().rect_filled(r, 0, fill);
+            ui.painter().hline(r.x_range(), r.top(), (1.0, p.stroke));
+        }
+        if app.pane {
+            ui.painter()
+                .vline(main.left(), main.y_range(), (1.0, p.stroke));
+        }
+
+        // 編集中のキーはTextEditに任せ、変換中のEnterやEscでファイル操作を実行しない。
+        let editing = app.edit.is_some();
+        self.page = ((list.height() / ROW).floor() as isize - 1).max(1);
+        out.extend(self.shortcuts.drain(..).map(Message::Keyboard));
+        let mut finish = None;
+        ui.ctx().input(|i| {
+            let mut ime = self.composing;
+            for event in &i.events {
+                if let egui::Event::Ime(e) = event {
+                    ime = true;
+                    self.composing =
+                        matches!(e, egui::ImeEvent::Preedit{text,..} if !text.is_empty());
+                }
+            }
+            if editing && !ime {
+                if i.key_pressed(egui::Key::Escape) {
+                    finish = Some(Message::Cancel);
+                } else if i.key_pressed(egui::Key::Enter) {
+                    finish = Some(Message::Submit);
+                }
+            }
+            if !editing && !app.busy && !i.raw.dropped_files.is_empty() {
+                out.push(Message::DropFiles(
+                    i.raw
+                        .dropped_files
+                        .iter()
+                        .map(|f| f.path().to_owned())
+                        .collect(),
+                ));
+            }
+        });
+        if !editing {
+            self.composing = false;
+        }
+        let focus = app
+            .edit
+            .as_ref()
+            .is_some_and(|e| self.focused_edit != Some(e.id));
+        self.focused_edit = app.edit.as_ref().map(|e| e.id);
+        tab_bar(ui, app, p, tabs, &mut out);
+        address_bar(ui, app, p, address, focus, &mut out);
+        command_bar(ui, app, p, commands, focus, &mut out);
+        let tab = &mut app.tabs[app.active];
+        let columns = Columns::new(list);
+        columns.header(ui, tab, p, header, &mut out);
+        let range = ListView {
+            colors: p,
+            columns: &columns,
+            rect: list,
+            focus,
+            edit: app.edit.as_ref(),
+        }
+        .draw(ui, tab, &mut app.icons, &mut out);
+        self.visible_rows = range.clone();
+        if app.probe.path.is_some() {
+            app.probe.rows += range.len() as u64;
+            let key = (tab.id, tab.order_revision);
+            if let Some((enumerate, sort)) = tab.timing
+                && self.published != Some(key)
+            {
+                self.published = Some(key);
+                app.probe.write(&format!(
+                    "list_published,{},{},{},{:.3},{:.3},{:.3},{},{},{}",
+                    tab.id,
+                    tab.order_revision,
+                    tab.entries.len(),
+                    app.probe.start.elapsed().as_secs_f64() * 1000.0,
+                    enumerate.as_secs_f64() * 1000.0,
+                    sort.as_secs_f64() * 1000.0,
+                    app.probe.rows,
+                    range.start,
+                    range.end
+                ));
+            }
+        }
+        status_bar(ui, app, p, status);
+        if let Some(message) = finish {
+            out.push(message);
+        }
+        out
+    }
+}
+
+// TextEditは文字数で範囲を受け取る。UTF-8のバイト数を渡すと日本語名でずれる。
+fn editor(ui: &mut Ui, r: Rect, edit: &Edit, focus: bool, select: usize, out: &mut Vec<Message>) {
+    let id = Id::unique("active-editor");
+    if focus {
+        ui.ctx().memory_mut(|m| m.request_focus(id));
+        let mut state = egui::text_edit::TextEditState::default();
+        use egui::text::{CCursor, CCursorRange};
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(0_usize),
+            CCursor::new(select),
+        )));
+        state.store(ui.ctx(), id);
+    }
+    let mut value = edit.text.clone();
+    let response = ui.place(
+        r,
+        TextEdit::singleline(&mut value)
+            .id(id)
+            .font(FontId::proportional(14.0))
+            .margin(egui::Margin::symmetric(4, 1))
+            .desired_width(r.width()),
+    );
+    if response.changed() {
+        if matches!(edit.kind, EditKind::Filter) {
+            out.push(Message::FilterText(edit.id, value));
+        } else {
+            out.push(Message::EditText(value));
+        }
+    }
+}
+
+fn tab_bar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {
+    if tool(
+        ui,
+        p,
+        rect(r.left() + 4.0, r.top() + 4.0, 32.0, 32.0),
+        '\u{e700}',
+        "ナビゲーションペイン",
+        true,
+    ) {
+        out.push(Message::Pane(!app.pane));
+    }
+    let left = r.left() + 40.0;
+    let width = ((r.width() - 80.0) / app.tabs.len() as f32).clamp(110.0, 226.0);
+    let mut sub = child(
+        ui,
+        rect(left, r.top(), r.width() - 80.0, r.height()),
+        "tabs",
+    );
+    ScrollArea::horizontal()
+        .id_salt("tab-strip")
+        .animated(false)
+        .show(&mut sub, |ui| {
+            ui.horizontal(|ui| {
+                for (idx, t) in app.tabs.iter().enumerate() {
+                    let (_, box_rect) = ui.allocate_space(vec2(width, TABS - 3.0));
+                    let box_rect = box_rect.shrink2(vec2(2.0, 2.0));
+                    let path = t.pending_path.as_deref().or_else(|| t.history.current());
+                    let title = path
+                        .map(|path| {
+                            path.file_name()
+                                .unwrap_or(path.as_os_str())
+                                .to_string_lossy()
+                        })
+                        .unwrap_or_else(|| "ホーム".into());
+                    let close = rect(
+                        box_rect.right() - 28.0,
+                        box_rect.center().y - 12.0,
+                        24.0,
+                        24.0,
+                    );
+                    let mut body = box_rect;
+                    if app.tabs.len() > 1 {
+                        body.max.x = close.left();
+                    }
+                    let resp = hit(ui, body, Id::unique(("tab", t.id)), &title);
+                    if idx == app.active {
+                        ui.painter().rect_filled(box_rect, 6, p.bar);
+                        ui.painter().rect_filled(
+                            rect(
+                                box_rect.left() + 12.0,
+                                box_rect.bottom() - 2.0,
+                                box_rect.width() - 24.0,
+                                2.0,
+                            ),
+                            1,
+                            p.accent,
+                        );
+                        if !ui.clip_rect().contains_rect(box_rect) {
+                            resp.scroll_to_me(Some(egui::Align::Center));
+                        }
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(box_rect, 6, p.hover);
+                    }
+                    label(ui, body.shrink2(vec2(9.0, 0.0)), &title, p.text, 13.5);
+                    if resp.clicked() {
+                        out.push(Message::Switch(Some(idx)));
+                    }
+                    if resp.middle_clicked() {
+                        out.push(Message::CloseTab(t.id));
+                    }
+                    if let Some(path) = path {
+                        resp.on_hover_text(path.to_string_lossy());
+                    }
+                    if app.tabs.len() > 1 {
+                        let b = hit(ui, close, Id::unique(("close", t.id)), "タブを閉じる");
+                        if b.hovered() {
+                            ui.painter().rect_filled(close, 4, p.hover);
+                        }
+                        glyph(ui, close, '\u{e711}', p.text, 11.0);
+                        if b.clicked() {
+                            out.push(Message::CloseTab(t.id));
+                        }
+                    }
+                }
+            });
+        });
+    if tool(
+        ui,
+        p,
+        rect(
+            (left + width * app.tabs.len() as f32 + 3.0).min(r.right() - 36.0),
+            r.top() + 4.0,
+            32.0,
+            32.0,
+        ),
+        '\u{e710}',
+        "新しいタブ（Ctrl+T）",
+        true,
+    ) {
+        out.push(Message::AddTab);
+    }
+}
+
+fn address_bar(
+    ui: &mut Ui,
+    app: &Explorer,
+    p: Palette,
+    r: Rect,
+    focus: bool,
+    out: &mut Vec<Message>,
+) {
+    let tab = &app.tabs[app.active];
+    let y = r.top() + 5.0;
+    if tool(
+        ui,
+        p,
+        rect(r.left() + 6.0, y, 32.0, 32.0),
+        '\u{e80f}',
+        "ホーム",
+        !app.places.0.is_empty(),
+    ) {
+        out.push(Message::Home);
+    }
+    if tool(
+        ui,
+        p,
+        rect(r.right() - 39.0, y, 32.0, 32.0),
+        '\u{e823}',
+        "閉じたタブの履歴（Ctrl+Shift+T）",
+        app.can_restore(),
+    ) {
+        out.push(Message::ClosedTabMenu);
+    }
+    let field = rect(r.left() + 44.0, y, r.width() - 130.0, 32.0);
+    if let Some(edit) = &app.edit
+        && matches!(edit.kind, EditKind::Address)
+    {
+        editor(ui, field, edit, focus, edit.text.chars().count(), out);
+        if tool(
+            ui,
+            p,
+            rect(r.right() - 79.0, y, 32.0, 32.0),
+            '\u{e72a}',
+            "移動",
+            true,
+        ) {
+            out.push(Message::Submit);
+        }
+        return;
+    }
+    if tool(
+        ui,
+        p,
+        rect(r.right() - 79.0, y, 32.0, 32.0),
+        '\u{e70f}',
+        "パスを編集（Ctrl+L）",
+        true,
+    ) {
+        out.push(Message::EditAddress);
+    }
+    let Some(path) = tab
         .pending_path
         .as_deref()
-        .or_else(|| tab.history.current());
-    let (address, address_action) = address_controls(app, tab, loc, context);
-    let colors = Palette::for_scheme(app.scheme);
-    let address_bar = Grid::new()
-        .margin(Thickness::xy(8.0, 4.0))
-        .column_spacing(4.0)
-        .columns([
-            GridLength::Auto,
-            GridLength::Star(1.0),
-            GridLength::Auto,
-            GridLength::Auto,
-        ])
-        .children((
-            nav_button(
-                "ホーム",
-                Symbol::Home,
-                0,
-                !app.places.0.is_empty(),
-                Message::Home,
-                context,
-            ),
-            address,
-            address_action,
-            nav_button(
-                "閉じたタブの履歴（直前のタブを復元するには Ctrl+Shift+T）",
-                Symbol::Clock,
-                3,
-                app.can_restore(),
-                Message::ClosedTabMenu,
-                context,
-            ),
-        ));
-    let selected = tab.selection.count(tab.order.visible.len());
-    let commands =
-        StackPanel::new()
-            .grid_column(4)
-            .orientation(Orientation::Horizontal)
-            .spacing(2.0)
-            .keyed_children(COMMANDS.into_iter().enumerate().map(
-                |(i, (action, label, symbol))| {
-                    let enabled = !app.busy
-                        && app
-                            .edit
-                            .as_ref()
-                            .is_none_or(|edit| matches!(edit.kind, EditKind::Filter))
-                        && !tab.loading
-                        && !tab.filtering()
-                        && tab.history.current().is_some()
-                        && match action {
-                            Action::Create(_) | Action::Paste | Action::CopyPath => true,
-                            Action::Rename => selected == 1,
-                            _ => selected > 0,
-                        };
-                    (
-                        i,
-                        nav_button(label, symbol, 0, enabled, Message::Action(action), context),
-                    )
-                },
-            ));
-    let command_bar = Grid::new()
-        .margin(Thickness::xy(8.0, 5.0))
-        .column_spacing(2.0)
-        .columns([
-            GridLength::Auto,
-            GridLength::Auto,
-            GridLength::Auto,
-            GridLength::Auto,
-            GridLength::Auto,
-            GridLength::Star(1.0),
-        ])
-        .children((
-            nav_button(
-                "戻る",
-                Symbol::Back,
-                0,
-                tab.history.back().is_some(),
-                Message::History(Direction::Back),
-                context,
-            ),
-            nav_button(
-                "上へ",
-                Symbol::Up,
-                1,
-                loc.and_then(Path::parent).is_some(),
-                Message::Up,
-                context,
-            ),
-            nav_button(
-                "進む",
-                Symbol::Forward,
-                2,
-                tab.history.forward().is_some(),
-                Message::History(Direction::Forward),
-                context,
-            ),
-            nav_button(
-                "更新",
-                Symbol::Refresh,
-                3,
-                tab.history.current().is_some(),
-                Message::Refresh,
-                context,
-            ),
-            commands,
-            filter_control(app, tab, context, colors),
-        ));
-    let row_width = app.window_width - if app.pane { PANE_WIDTH } else { 0.0 } - SCROLLBAR_SPACE;
-    let content_width = (row_width - 2.0 * ROW_INSET).max(0.0);
-    let header = Grid::new()
-        .width(content_width)
-        .horizontal_alignment(HorizontalAlignment::Left)
-        .columns(columns(content_width))
-        .margin(Thickness::xy(ROW_INSET, 0.0))
-        .keyed_children(HEADERS.into_iter().enumerate().map(|(i, (column, name))| {
-            let label = if tab.sort.column == column {
-                format!("{name}  {}", if tab.sort.descending { "▾" } else { "▴" })
-            } else {
-                name.to_owned()
-            };
-            (
-                i,
-                Grid::new()
-                    .grid_column(if i == 0 { 0 } else { (i + 1) as i32 })
-                    .grid_column_span(if i == 0 { 2 } else { 1 })
-                    .height(28.0)
-                    .children((
-                        TextBlock::new()
-                            .font_size(13.0)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .text(label.clone()),
-                        Button::new()
-                            .min_height(0.0)
-                            .style(ButtonStyle::Subtle)
-                            .horizontal_alignment(HorizontalAlignment::Stretch)
-                            .vertical_alignment(VerticalAlignment::Stretch)
-                            .automation_name(label)
-                            .is_enabled(!tab.loading)
-                            .on_click(context.message(Message::Sort(column)))
-                            .content(View::empty()),
-                    )),
-            )
-        }));
-
-    let row_source = source(app, tab, context, content_width);
-    // ItemsRepeaterは、画面内とその周辺に必要な行だけを作る。
-    let viewer = ScrollViewer::new()
-        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-        .automation_id("files-viewport")
-        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-        .content(ItemsRepeater::new().virtual_source(row_source));
-    // フォルダーが変わると一覧を作り直す。同じフォルダーの更新ではスクロール領域を再利用する。
-    let rows = View::keyed_fragment([(tab.dataset, viewer)]);
-    let status = if let Some(error) = &tab.error {
-        error.clone()
-    } else if tab.loading {
-        "読み込み中…".into()
-    } else if tab.filtering() {
-        "絞り込み中…".into()
-    } else if active && app.busy {
-        "処理中…".into()
-    } else if active && !app.note.is_empty() {
-        app.note.clone()
-    } else if active && app.restoring_tab() {
-        "閉じたタブを読み込み中…".into()
-    } else {
-        let mut status = if tab.filter.trim().is_empty() {
-            format!("{} 項目", tab.entries.len())
-        } else {
-            format!(
-                "{} 件 / {} 項目",
-                tab.order.visible.len(),
-                tab.entries.len()
-            )
-        };
-        if selected > 0 {
-            let _ = write!(status, "    {selected} 項目を選択");
+        .or_else(|| tab.history.current())
+    else {
+        if hit(ui, field, Id::unique("address"), "パスを入力").clicked() {
+            out.push(Message::EditAddress);
         }
-        status
+        label(ui, field, "フォルダーのパスを入力", p.muted, 14.0);
+        return;
     };
-    let status_line = Border::new()
-        .grid_row(5)
-        .background(colors.bar)
-        .border_brush(colors.stroke)
-        .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
-        .padding(Thickness::xy(12.0, 6.0))
-        .content(
-            TextBlock::new()
-                .text(status)
-                .font_size(12.0)
-                .text_trimming(TextTrimming::CharacterEllipsis),
-        );
-    let editor = edit.map_or_else(View::empty, |edit| {
-        let (label, submit) = match &edit.kind {
-            EditKind::Address | EditKind::Filter => return View::empty(),
-            EditKind::Rename(_) => ("新しい名前", "変更"),
-            EditKind::Recycle(_) => ("選択項目をごみ箱に移動しますか？", "移動"),
-        };
-        let field: View = if matches!(edit.kind, EditKind::Recycle(_)) {
-            TextBlock::new().text(label).grid_column(0).into()
-        } else {
-            TextBox::new()
-                .element_ref(&app.input)
-                .automation_name(label)
-                .placeholder_text(label)
-                .text(edit.text.clone())
-                .on_text_changed(context.callback(Message::EditText))
-                .into()
-        };
-        Grid::new()
-            .grid_row(2)
-            .margin(Thickness::xy(12.0, 4.0))
-            .column_spacing(6.0)
-            .columns([GridLength::Star(1.0), GridLength::Auto, GridLength::Auto])
-            .children((
-                field,
-                Button::new()
-                    .grid_column(1)
-                    .style(ButtonStyle::Accent)
-                    .on_click(context.message(Message::Submit))
-                    .content(submit),
-                Button::new()
-                    .grid_column(2)
-                    .on_click(context.message(Message::Cancel))
-                    .content("キャンセル"),
-            ))
-    });
-    let list = Border::new()
-        .grid_row(4)
-        .background(colors.list)
-        .drop_policy(
-            DragDropPolicy::new().storage_items(DragDropAction::new(DragDropOperation::Copy)),
-        )
-        .on_drop(context.callback(|data| {
-            match data {
-                DroppedData::StorageItems(items) => Message::DropFiles(
-                    items
-                        .into_iter()
-                        .filter(|i| !i.path.is_empty())
-                        .map(|i| i.path.into())
-                        .collect(),
-                ),
-                _ => Message::DropFiles(Vec::new()),
-            }
-        }))
-        .content(Grid::new().children((
-            // 一覧の差し替えと余白の追加・削除を同じ子要素の集合で処理しない。
-            Border::new().content(rows),
-            blank_list_area(app, tab, context),
-        )));
-    Grid::new()
-        .rows([
-            GridLength::Auto,
-            GridLength::Auto,
-            GridLength::Auto,
-            GridLength::Auto,
-            GridLength::Star(1.0),
-            GridLength::Auto,
-        ])
-        .children((
-            bar_surface(0, colors.bar, colors.stroke, address_bar),
-            bar_surface(1, colors.bar, colors.stroke, command_bar),
-            editor,
-            bar_surface(3, colors.header, colors.stroke, header),
-            list,
-            status_line,
-        ))
-}
-
-fn bar_surface(row: i32, background: Color, stroke: Color, content: View) -> View {
-    Border::new()
-        .grid_row(row)
-        .background(background)
-        .border_brush(stroke)
-        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-        .content(content)
-}
-
-fn filter_control(
-    app: &Explorer,
-    tab: &Tab,
-    context: &ViewContext<Explorer>,
-    colors: Palette,
-) -> View {
-    let editor = app
-        .edit
-        .as_ref()
-        .filter(|edit| tab.id == app.tabs[app.active].id && matches!(edit.kind, EditKind::Filter));
-    let field: View = if let Some(edit) = editor {
-        let id = edit.id;
-        TextBox::new()
-            .automation_id("filter-input")
-            .automation_name("この一覧を絞り込む")
-            .element_ref(&app.input)
-            .placeholder_text("この一覧を絞り込む")
-            .text(tab.filter.clone())
-            .on_text_changed(context.callback(move |text| Message::FilterText(id, text)))
-            .into()
-    } else {
-        Button::new()
-            .style(ButtonStyle::Subtle)
-            .automation_name("この一覧を絞り込む")
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .horizontal_content_alignment(HorizontalAlignment::Left)
-            .is_enabled(!tab.loading && app.edit.is_none())
-            .on_click(context.message(Message::Filter))
-            .content(
-                TextBlock::new()
-                    .font_size(13.0)
-                    .opacity(if tab.filter.is_empty() { 0.65 } else { 1.0 })
-                    .text_trimming(TextTrimming::CharacterEllipsis)
-                    .text(if tab.filter.is_empty() {
-                        "この一覧を絞り込む"
-                    } else {
-                        &tab.filter
-                    }),
-            )
-    };
-    let clear = if !tab.filter.is_empty() && editor.is_none() && app.edit.is_none() {
-        nav_button(
-            "絞り込みを解除",
-            Symbol::Cancel,
-            1,
-            !tab.loading,
-            Message::ClearFilter,
-            context,
-        )
-    } else {
-        View::empty()
-    };
-    Border::new()
-        .grid_column(5)
-        .max_width(200.0)
-        .horizontal_alignment(HorizontalAlignment::Left)
-        .width(
-            (app.window_width - if app.pane { PANE_WIDTH } else { 0.0 } - 462.0)
-                .clamp(115.0, 200.0),
-        )
-        .margin(Thickness::new(6.0, 0.0, 0.0, 0.0))
-        .corner_radius(4.0)
-        .background(colors.list)
-        .border_brush(colors.stroke)
-        .height(34.0)
-        .border_thickness(if editor.is_some() { 0.0 } else { 1.0 })
-        .content(
-            Grid::new()
-                .columns([GridLength::Star(1.0), GridLength::Auto])
-                .children((field, clear)),
-        )
-}
-
-fn blank_list_area(app: &Explorer, tab: &Tab, context: &ViewContext<Explorer>) -> View {
-    let rows_height = tab.order.visible.len() as f64 * ROW_HEIGHT;
-    if rows_height >= app.window_height {
-        return View::empty();
+    // 長い階層は末尾を優先する。表示名が同じ階層でも、元のPathBufで移動できる。
+    let mut items = Vec::new();
+    let mut used = 0.0;
+    for crumb in breadcrumbs(path).into_iter().rev() {
+        let width = (ui
+            .painter()
+            .layout_no_wrap(crumb.label.clone(), FontId::proportional(14.0), p.text)
+            .size()
+            .x
+            + 16.0)
+            .min(field.width() - 30.0);
+        if used + width + 22.0 > field.width() {
+            break;
+        }
+        used += width + 16.0;
+        items.push((crumb, width));
     }
+    let mut x = field.left();
+    if let Some((first, _)) = items.last()
+        && let Some(parent) = first.path.parent()
+    {
+        let b = rect(x, y, 22.0, 32.0);
+        if hit(ui, b, Id::unique("ancestor"), "上位フォルダー").clicked() {
+            out.push(Message::Navigate(parent.to_path_buf()));
+        }
+        label(ui, b, "…", p.muted, 14.0);
+        x += 22.0;
+    }
+    for (crumb, w) in items.into_iter().rev() {
+        let b = rect(x, y, w, 32.0);
+        let resp = hit(ui, b, Id::unique(("crumb", &crumb.path)), &crumb.label);
+        if resp.hovered() {
+            ui.painter().rect_filled(b, 4, p.hover);
+        }
+        label(ui, b.shrink2(vec2(7.0, 0.0)), &crumb.label, p.text, 14.0);
+        if resp.clicked() {
+            out.push(Message::AddressAncestor(tab.id, crumb.path));
+        }
+        x += w;
+        if x < field.left() + used - 15.9 {
+            glyph(ui, rect(x, y, 16.0, 32.0), '\u{e76c}', p.muted, 10.0);
+            x += 16.0;
+        }
+    }
+    if x < field.right()
+        && hit(
+            ui,
+            rect(x, y, field.right() - x, 32.0),
+            Id::unique("address"),
+            "パスを入力",
+        )
+        .clicked()
+    {
+        out.push(Message::EditAddress);
+    }
+}
 
-    let tab_id = tab.id;
-    let dataset = tab.dataset;
-    let press = Rc::new(Cell::new(None));
-    let release = Rc::clone(&press);
-    let sender = context.sender();
-    // ScrollViewerが入力を処理するため、最後の行より下にクリックを受ける面を置く。
-    // スクロールバーの領域は空けておく。
-    Border::new()
-        .margin(Thickness::new(0.0, rows_height, SCROLLBAR_SPACE, 0.0))
-        .background(Color::transparent())
-        .on_pointer_pressed(move |pointer: PointerEventInfo| {
-            let (control, shift) = keyboard::modifiers();
-            press.set(
-                ((pointer.is_left_button_pressed ^ pointer.is_right_button_pressed)
-                    && !pointer.is_middle_button_pressed
-                    && !control
-                    && !shift)
-                    .then_some((
-                        pointer.is_right_button_pressed,
-                        (pointer.window_x, pointer.window_y),
-                    )),
-            );
-        })
-        .on_pointer_released(move |pointer: PointerEventInfo| {
-            let position = (pointer.window_x, pointer.window_y);
-            let Some((right, start)) = release.take() else {
-                return;
-            };
-            if pointer.is_left_button_pressed
-                || pointer.is_right_button_pressed
-                || !same_click_area(start, position)
-            {
-                return;
+fn command_bar(
+    ui: &mut Ui,
+    app: &Explorer,
+    p: Palette,
+    r: Rect,
+    focus: bool,
+    out: &mut Vec<Message>,
+) {
+    let t = &app.tabs[app.active];
+    let count = t.selection.count(t.order.visible.len());
+    let y = r.top() + 6.0;
+    let mut x = r.left() + 6.0;
+    let ready = !t.loading
+        && !t.filtering()
+        && !app.busy
+        && t.history.current().is_some()
+        && app
+            .edit
+            .as_ref()
+            .is_none_or(|e| matches!(e.kind, EditKind::Filter));
+    let loc = t.history.current();
+    if let Some(edit) = &app.edit
+        && matches!(edit.kind, EditKind::Recycle(_))
+    {
+        label(
+            ui,
+            rect(x + 6.0, y, r.width() - 200.0, 32.0),
+            "選択項目をごみ箱に移動しますか？",
+            p.text,
+            14.0,
+        );
+        if ui
+            .place(
+                rect(r.right() - 190.0, y, 76.0, 32.0),
+                egui::Button::new("移動"),
+            )
+            .clicked()
+        {
+            out.push(Message::Submit);
+        }
+        if ui
+            .place(
+                rect(r.right() - 106.0, y, 96.0, 32.0),
+                egui::Button::new("キャンセル"),
+            )
+            .clicked()
+        {
+            out.push(Message::Cancel);
+        }
+        return;
+    }
+    for (icon, name, on, msg) in [
+        (
+            '\u{e72b}',
+            "戻る",
+            t.history.back().is_some(),
+            Message::History(Direction::Back),
+        ),
+        (
+            '\u{e74a}',
+            "上へ",
+            loc.and_then(Path::parent).is_some(),
+            Message::Up,
+        ),
+        (
+            '\u{e72a}',
+            "進む",
+            t.history.forward().is_some(),
+            Message::History(Direction::Forward),
+        ),
+        ('\u{e72c}', "更新（F5）", loc.is_some(), Message::Refresh),
+    ] {
+        if tool(ui, p, rect(x, y, 32.0, 32.0), icon, name, on) {
+            out.push(msg);
+        }
+        x += 35.0;
+    }
+    ui.painter()
+        .vline(x + 3.0, y + 5.0..=y + 27.0, (1.0, p.stroke));
+    x += 10.0;
+    for (icon, name, enabled, action) in [
+        ('\u{e71b}', "現在のパスをコピー", true, Action::CopyPath),
+        (
+            '\u{e8f4}',
+            "新しいフォルダー（Ctrl+N）",
+            true,
+            Action::Create(NewItem::Folder),
+        ),
+        (
+            '\u{e7c3}',
+            "新しいテキスト ドキュメント（Ctrl+Shift+N）",
+            true,
+            Action::Create(NewItem::TextFile),
+        ),
+        ('\u{e8c8}', "コピー（Ctrl+C）", count > 0, Action::Copy),
+        ('\u{e8c6}', "切り取り（Ctrl+X）", count > 0, Action::Cut),
+        ('\u{e77f}', "貼り付け（Ctrl+V）", true, Action::Paste),
+        ('\u{e8ac}', "名前変更（F2）", count == 1, Action::Rename),
+        ('\u{e74d}', "ごみ箱へ（Delete）", count > 0, Action::Recycle),
+    ] {
+        if tool(ui, p, rect(x, y, 32.0, 32.0), icon, name, ready && enabled) {
+            out.push(Message::Action(action));
+        }
+        x += 35.0;
+    }
+    let field = rect(x + 6.0, y, (r.right() - x - 16.0).min(220.0), 32.0);
+    if let Some(edit) = &app.edit
+        && matches!(edit.kind, EditKind::Filter)
+    {
+        editor(ui, field, edit, focus, edit.text.chars().count(), out);
+    } else {
+        ui.painter().rect_filled(field, 5, p.list);
+        ui.painter()
+            .rect_stroke(field, 5, (1.0, p.stroke), egui::StrokeKind::Inside);
+        let mut text = field.shrink2(vec2(8.0, 0.0));
+        if !t.filter.is_empty() {
+            text.max.x -= 25.0;
+            if tool(
+                ui,
+                p,
+                rect(field.right() - 29.0, y + 2.0, 27.0, 28.0),
+                '\u{e711}',
+                "絞り込みを解除",
+                app.edit.is_none(),
+            ) {
+                out.push(Message::ClearFilter);
             }
-            if right {
-                if let Some(point) = context_menu::cursor_position() {
-                    let _ = sender.send(Message::BlankMenu(tab_id, dataset, point));
+        }
+        let value = if t.filter.is_empty() {
+            "この一覧を絞り込む"
+        } else {
+            &t.filter
+        };
+        label(ui, text, value, p.muted, 13.0);
+        if hit(ui, text, Id::unique("filter"), value)
+            .on_hover_text("絞り込み（Ctrl+F）")
+            .clicked()
+        {
+            out.push(Message::Filter);
+        }
+    }
+}
+
+fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {
+    let mut sub = child(ui, r.shrink2(vec2(6.0, 8.0)), "places");
+    ScrollArea::vertical()
+        .id_salt("navigation")
+        .show(&mut sub, |ui| {
+            for (i, place) in app.places.0.iter().enumerate() {
+                let icon = match place.label.as_str() {
+                    "ホーム" => '\u{e80f}',
+                    "デスクトップ" => '\u{e7f4}',
+                    "ダウンロード" => '\u{e896}',
+                    "ドキュメント" => '\u{e8a5}',
+                    "ピクチャ" => '\u{e8b9}',
+                    _ => '\u{e8b7}',
+                };
+                let (_, line) = ui.allocate_space(vec2(ui.available_width(), 39.0));
+                let resp = hit(ui, line, Id::unique(("place", i)), &place.label);
+                if app.tabs[app.active].history.current() == Some(&place.path) {
+                    ui.painter().rect_filled(line, 5, p.selection);
+                    ui.painter().rect_filled(
+                        rect(line.left(), line.top() + 10.0, 3.0, 19.0),
+                        2,
+                        p.accent,
+                    );
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(line, 5, p.hover);
                 }
-            } else {
-                let _ = sender.send(Message::BlankListClick(
-                    tab_id,
-                    dataset,
-                    position,
+                glyph(
+                    ui,
+                    rect(line.left() + 4.0, line.top(), 34.0, line.height()),
+                    icon,
+                    p.text,
+                    18.0,
+                );
+                label(
+                    ui,
+                    rect(
+                        line.left() + 43.0,
+                        line.top(),
+                        line.width() - 45.0,
+                        line.height(),
+                    ),
+                    &place.label,
+                    p.text,
+                    14.0,
+                );
+                if resp.clicked() {
+                    out.push(Message::Navigate(place.path.clone()));
+                }
+            }
+            ui.add_space(10.0);
+            let (_, line) = ui.allocate_space(vec2(ui.available_width(), 31.0));
+            label(ui, line.shrink2(vec2(10.0, 0.0)), "ドライブ", p.muted, 13.0);
+            for place in &app.places.1 {
+                tree(ui, app, p, &place.path, 0, out);
+            }
+        });
+}
+
+fn tree(
+    ui: &mut Ui,
+    app: &Explorer,
+    p: Palette,
+    path: &Path,
+    depth: usize,
+    out: &mut Vec<Message>,
+) {
+    let node = app.tree.get(path);
+    let open = node.is_some_and(|n| n.expanded);
+    let (_, mut line) = ui.allocate_space(vec2(ui.available_width(), 30.0));
+    if ui.is_rect_visible(line) {
+        line.min.x += (depth as f32 * 14.0).min(92.0);
+        let arrow = rect(line.left(), line.top(), 22.0, line.height());
+        if hit(ui, arrow, Id::unique(("expand", path)), "展開・折りたたみ").clicked() {
+            out.push(Message::TreeExpand(path.to_owned(), !open));
+        }
+        glyph(
+            ui,
+            arrow,
+            if open { '\u{e70d}' } else { '\u{e76c}' },
+            p.muted,
+            10.0,
+        );
+        line.min.x += 22.0;
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        let resp = hit(ui, line, Id::unique(("tree", path)), &name);
+        if resp.hovered() || app.tabs[app.active].history.current() == Some(path) {
+            ui.painter().rect_filled(line, 4, p.hover);
+        }
+        glyph(
+            ui,
+            rect(line.left(), line.top(), 26.0, line.height()),
+            if depth == 0 { '\u{eda2}' } else { '\u{e8b7}' },
+            p.text,
+            15.0,
+        );
+        line.min.x += 30.0;
+        label(ui, line, &name, p.text, 13.0);
+        if resp.on_hover_text(path.to_string_lossy()).clicked() {
+            out.push(Message::Navigate(path.to_owned()));
+        }
+    }
+    if open {
+        match node.and_then(|n| n.children.as_deref()) {
+            Some(Ok(names)) => {
+                for name in names {
+                    tree(ui, app, p, &path.join(name), depth + 1, out);
+                }
+            }
+            state => {
+                let (_, line) = ui.allocate_space(vec2(ui.available_width(), 26.0));
+                label(
+                    ui,
+                    line.shrink2(vec2(16.0, 0.0)),
+                    if state.is_none() {
+                        "読み込み中…"
+                    } else {
+                        "読み込めません"
+                    },
+                    p.muted,
+                    12.0,
+                );
+            }
+        }
+    }
+}
+
+struct Columns([f32; 5]);
+
+impl Columns {
+    fn new(list: Rect) -> Self {
+        let end = list.right() - 15.0;
+        let narrow = list.width() < 710.0;
+        let date = end - if narrow { 137.0 } else { 180.0 };
+        let kind = date - if narrow { 62.0 } else { 90.0 };
+        let size = kind - if narrow { 82.0 } else { 100.0 };
+        Self([list.left() + 6.0, size, kind, date, end])
+    }
+    fn cell(&self, r: Rect, n: usize) -> Rect {
+        rect(
+            self.0[n],
+            r.top(),
+            self.0[n + 1] - self.0[n] - 7.0,
+            r.height(),
+        )
+    }
+    fn header(&self, ui: &Ui, tab: &Tab, p: Palette, r: Rect, out: &mut Vec<Message>) {
+        for (n, (column, title)) in [
+            (Column::Name, "名前"),
+            (Column::Size, "サイズ"),
+            (Column::Kind, "種類"),
+            (Column::Modified, "更新日時"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cell = self.cell(r, n);
+            let resp = hit(ui, cell, Id::unique(("head", n)), title);
+            if resp.hovered() {
+                ui.painter().rect_filled(cell, 3, p.hover);
+            }
+            label(ui, cell, title, p.text, 13.5);
+            if column == tab.sort.column {
+                glyph(
+                    ui,
+                    rect(
+                        cell.left() + title.chars().count() as f32 * 14.0 + 4.0,
+                        r.top(),
+                        15.0,
+                        r.height(),
+                    ),
+                    if tab.sort.descending {
+                        '\u{e70d}'
+                    } else {
+                        '\u{e70e}'
+                    },
+                    p.accent,
+                    10.0,
+                );
+            }
+            if resp.clicked() {
+                out.push(Message::Sort(column));
+            }
+        }
+    }
+}
+
+fn rename_length(name: &str, directory: bool) -> usize {
+    let stem = if directory {
+        name
+    } else {
+        Path::new(name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(name)
+    };
+    stem.chars().count()
+}
+
+// 名前を変更し始めたときとキーで移動したときだけ、見える範囲までスクロールする。
+fn reveal_offset(offset: f32, height: f32, position: usize) -> f32 {
+    let top = position as f32 * ROW;
+    offset.clamp((top + ROW - height).max(0.0).min(top), top)
+}
+
+struct ListView<'a> {
+    colors: Palette,
+    columns: &'a Columns,
+    rect: Rect,
+    focus: bool,
+    edit: Option<&'a Edit>,
+}
+
+impl ListView<'_> {
+    fn draw(
+        &self,
+        ui: &mut Ui,
+        tab: &mut Tab,
+        icons: &mut IconCache,
+        out: &mut Vec<Message>,
+    ) -> std::ops::Range<usize> {
+        let list = self.rect;
+        let mut sub = child(ui, list, "files");
+        let rows = &tab.order.visible;
+        if let Some(index) = tab.reveal.take()
+            && let Some(pos) = rows.iter().position(|&i| i == index)
+        {
+            tab.offset = reveal_offset(tab.offset, list.height(), pos);
+        }
+        // 24ポイントの固定行高で画面に必要な範囲だけがクロージャに渡される。
+        let scroll = ScrollArea::vertical()
+            .id_salt(("files", tab.id))
+            .auto_shrink([false, false])
+            .vertical_scroll_offset(tab.offset)
+            .animated(false)
+            .show_rows(&mut sub, ROW, rows.len(), |ui, range| {
+                for pos in range.clone() {
+                    let (_, line) = ui.allocate_space(vec2(list.width() - 15.0, ROW));
+                    self.row(ui, tab, icons, rows[pos], line, out);
+                }
+                range
+            });
+        tab.offset = scroll.state.clamped_offset().y;
+        let y = list.top() + rows.len() as f32 * ROW - tab.offset;
+        if y < list.bottom() {
+            let blank = rect(list.left(), y, list.width() - 15.0, list.bottom() - y);
+            let resp = ui.interact(blank, Id::unique(("blank", tab.id)), Sense::click());
+            if resp.secondary_clicked()
+                && let Some(point) = context_menu::cursor_position()
+            {
+                out.push(Message::BlankMenu(tab.id, tab.dataset, point));
+            } else if resp.clicked()
+                && let Some(pos) = resp.interact_pointer_pos()
+                && ui.ctx().input(|i| i.modifiers.is_none())
+            {
+                out.push(Message::BlankListClick(
+                    tab.id,
+                    tab.dataset,
+                    (pos.x.into(), pos.y.into()),
                     Instant::now(),
                 ));
             }
-        })
-        .content(View::empty())
-}
-
-fn address_controls(
-    app: &Explorer,
-    tab: &Tab,
-    path: Option<&Path>,
-    context: &ViewContext<Explorer>,
-) -> (View, View) {
-    if let Some(edit) = app
-        .edit
-        .as_ref()
-        .filter(|edit| app.tabs[app.active].id == tab.id && matches!(edit.kind, EditKind::Address))
-    {
-        return (
-            TextBox::new()
-                .grid_column(1)
-                .automation_id("address-input")
-                .automation_name("フォルダーのパス")
-                .placeholder_text("フォルダーのパス")
-                .element_ref(&app.input)
-                .text(edit.text.clone())
-                .on_text_changed(context.callback(Message::EditText))
-                .into(),
-            StackPanel::new()
-                .grid_column(2)
-                .orientation(Orientation::Horizontal)
-                .spacing(4.0)
-                .children((
-                    Button::new()
-                        .style(ButtonStyle::Accent)
-                        .on_click(context.message(Message::Submit))
-                        .content("移動"),
-                    Button::new()
-                        .on_click(context.message(Message::Cancel))
-                        .content("キャンセル"),
-                )),
-        );
+        }
+        scroll.inner
     }
 
-    let items = path.map(breadcrumbs).unwrap_or_default();
-    let id = tab.id;
-    let address = if items.is_empty() {
-        Button::new()
-            .grid_column(1)
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .horizontal_content_alignment(HorizontalAlignment::Left)
-            .on_click(context.message(Message::EditAddress))
-            .content("フォルダーのパスを入力")
-    } else {
-        let bar = BreadcrumbBar::new()
-            .grid_column(1)
-            .automation_id("address-breadcrumbs")
-            .items_source(items.iter().map(|item| item.label.clone()));
-        let sender = context.sender();
-        bar.on_item_clicked(move |label: String| {
-            if let Some(item) = items.iter().find(|item| item.label == label) {
-                let _ = sender.send(Message::AddressAncestor(id, item.path.clone()));
+    fn row(
+        &self,
+        ui: &mut Ui,
+        tab: &Tab,
+        icons: &mut IconCache,
+        index: usize,
+        line: Rect,
+        out: &mut Vec<Message>,
+    ) {
+        let p = self.colors;
+        let entry = &tab.entries[index];
+        let name = entry.name.to_string_lossy();
+        let selected = tab.selection.contains(index);
+        let mut first = self.columns.cell(line, 0);
+        let editing = self.edit.filter(
+            |e| matches!(&e.kind,EditKind::Rename(path) if path.file_name()==Some(&entry.name)),
+        );
+        if editing.is_none() {
+            let response = ui.interact(
+                line,
+                Id::unique(("row", tab.id, tab.dataset, &entry.name)),
+                Sense::click(),
+            );
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &name)
+            });
+            if response.hovered() {
+                ui.painter().rect_filled(line, 3, p.hover);
             }
-        })
-        .into()
-    };
-    (
-        address,
-        nav_button(
-            "パスを編集",
-            Symbol::Edit,
-            2,
-            true,
-            Message::EditAddress,
-            context,
-        ),
-    )
-}
-
-fn nav_button(
-    label: &str,
-    glyph: Symbol,
-    column: i32,
-    enabled: bool,
-    action: Message,
-    context: &ViewContext<Explorer>,
-) -> View {
-    // 標準ボタンの内部余白はテーマによって異なる。アイコンを同じグリッドの
-    // 背面に置くことで、狭いボタンでも画像全体を中央に表示できる。
-    Grid::new()
-        .grid_column(column)
-        .width(34.0)
-        .height(32.0)
-        .children((
-            SymbolIcon::new()
-                .symbol(glyph)
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .vertical_alignment(VerticalAlignment::Center)
-                .opacity(if enabled { 1.0 } else { 0.35 }),
-            Button::new()
-                .min_width(0.0)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .vertical_alignment(VerticalAlignment::Stretch)
-                .style(ButtonStyle::Subtle)
-                .is_enabled(enabled)
-                .automation_name(label)
-                .on_click(context.message(action))
-                .content(View::empty())
-                .tooltip(label),
-        ))
-}
-
-// 行のデータと選択状態が変わるまでは、同じ一覧ソースを使い回す。
-fn source(
-    app: &Explorer,
-    tab: &Tab,
-    context: &ViewContext<Explorer>,
-    content_width: f64,
-) -> VirtualSource {
-    let mut cached = tab.source.borrow_mut();
-    cached
-        .get_or_insert_with(|| {
-            let colors = Palette::for_scheme(app.scheme);
-            let entries = Arc::clone(&tab.entries);
-            let order = Arc::clone(&tab.order.visible);
-            let key_entries = Arc::clone(&entries);
-            let key_order = Arc::clone(&order);
-            let selection = Arc::clone(&tab.selection);
-            let sender = context.sender();
-            let probe = Rc::clone(&app.probe);
-            let icons = Rc::clone(&app.icons);
-            let id = tab.id;
-            let revision = tab.order_revision;
-            VirtualSource::new(
-                revision,
-                order.len(),
-                move |position| {
-                    let name = &key_entries[key_order[position]].name;
-                    if let Some(text) = name.to_str() {
-                        return text.to_owned();
-                    }
-                    // 行を見分けるキーにファイル名を使う。UTF-8で表せない名前も、
-                    // ファイル名に使えないNULを先頭に付け、別の名前との重複を防ぐ。
-                    let mut key = String::from("\0");
-                    for unit in name.encode_wide() {
-                        let _ = write!(key, "{unit:04x}");
-                    }
-                    key
-                },
-                move |position| {
-                    if probe.path.is_some() {
-                        probe.rows.set(probe.rows.get() + 1);
-                    }
-                    let index = order[position];
-                    let entry = &entries[index];
-                    let name = entry.name.to_string_lossy().into_owned();
-                    let icon = icons.borrow_mut().image(entry, &sender);
-                    let row_sender = sender.clone();
-                    let menu_sender = sender.clone();
-                    let right_pressed = Rc::new(Cell::new(false));
-                    let right_released = Rc::clone(&right_pressed);
-                    let button = Button::new()
-                        .width(content_width + 2.0 * ROW_INSET)
-                        .height(ROW_HEIGHT)
-                        .min_height(0.0)
-                        .automation_id("file-row")
-                        .automation_name(name.clone())
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .horizontal_content_alignment(HorizontalAlignment::Stretch)
-                        .vertical_content_alignment(VerticalAlignment::Center)
-                        .style(ButtonStyle::Subtle)
-                        .on_click(move || {
-                            let (control, shift) = keyboard::modifiers();
-                            let _ = row_sender.send(Message::Row(
-                                id,
-                                revision,
-                                index,
-                                control,
-                                shift,
-                                Instant::now(),
-                            ));
-                        })
-                        .content(View::empty());
-                    Border::new()
-                        .horizontal_alignment(HorizontalAlignment::Left)
-                        .on_pointer_pressed(move |pointer: PointerEventInfo| {
-                            right_pressed.set(pointer.is_right_button_pressed);
-                        })
-                        .on_pointer_released(move |pointer: PointerEventInfo| {
-                            if right_released.replace(false)
-                                && !pointer.is_right_button_pressed
-                                && let Some(point) = context_menu::cursor_position()
-                            {
-                                let _ =
-                                    menu_sender.send(Message::RowMenu(id, revision, index, point));
-                            }
-                        })
-                        .content(
-                            Grid::new().children((
-                                // 選択中もボタンのテンプレートはそのまま使い、背面の色だけを変える。
-                                Border::new()
-                                    .background(colors.selection)
-                                    .horizontal_alignment(HorizontalAlignment::Left)
-                                    .width(name_column_width(content_width))
-                                    .opacity(if selection.contains(index) { 1.0 } else { 0.0 })
-                                    .content(View::empty()),
-                                // 文字とアイコンには行高全体を使い、手前のボタンが行の入力を受ける。
-                                file_row(entry, name, icon, content_width),
-                                button,
-                            )),
-                        )
-                },
-            )
-        })
-        .clone()
-}
-
-fn file_row(entry: &Entry, name: String, image: Option<EncodedImage>, content_width: f64) -> View {
-    let icon: View = if let Some(image) = image {
-        Image::new()
-            .source_data(image)
-            .width(18.0)
-            .height(18.0)
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .into()
-    } else {
-        SymbolIcon::new()
-            .symbol(if entry.directory {
-                Symbol::Folder
-            } else {
-                Symbol::Document
-            })
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .into()
-    };
-    // 仮想化レイアウトでは行が内容の幅だけで測定されるため、見出しと同じ幅を指定する。
-    Grid::new()
-        .width(content_width)
-        .height(ROW_HEIGHT)
-        .margin(Thickness::xy(ROW_INSET, 0.0))
-        .columns(columns(content_width))
-        .children((
-            icon,
-            cell(name, 1),
-            cell(display_size(entry), 2).horizontal_alignment(HorizontalAlignment::Right),
-            cell(
-                if entry.directory {
-                    String::new()
-                } else {
-                    Path::new(&entry.name)
-                        .extension()
-                        .filter(|ext| !ext.is_empty())
-                        .map(|ext| format!(".{}", ext.to_string_lossy()))
-                        .unwrap_or_default()
-                },
-                3,
-            ),
-            cell(display_time(entry.modified), 4),
-        ))
-}
-
-fn cell(text: String, column: i32) -> TextBlock {
-    TextBlock::new()
-        .grid_column(column)
-        .vertical_alignment(VerticalAlignment::Center)
-        .font_size(13.0)
-        .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
-        .text_trimming(TextTrimming::CharacterEllipsis)
-        .text(text)
-}
-
-fn sidebar(app: &Explorer, context: &ViewContext<Explorer>) -> View {
-    let mut nodes: Vec<KeyedView> = app
-        .places
-        .0
-        .iter()
-        .enumerate()
-        .map(|(i, place)| {
-            let icon: View = match place.label.as_str() {
-                "ホーム" => SymbolIcon::new().symbol(Symbol::Home).into(),
-                "デスクトップ" => FontIcon::new().glyph("\u{e7f4}").into(), // TVMonitor
-                "ダウンロード" => SymbolIcon::new().symbol(Symbol::Download).into(),
-                "ドキュメント" => SymbolIcon::new().symbol(Symbol::Document).into(),
-                "ピクチャ" => SymbolIcon::new().symbol(Symbol::Pictures).into(),
-                _ => SymbolIcon::new().symbol(Symbol::Folder).into(),
-            };
-            (
-                i,
-                place_button(app, &place.label, &place.path, icon, context),
-            )
-                .into()
-        })
-        .collect();
-    nodes.push(
-        (
-            "pc",
-            TextBlock::new()
-                .text("ドライブ")
-                .font_weight(FontWeight::SEMI_BOLD)
-                .margin(Thickness::new(10.0, 16.0, 0.0, 4.0)),
-        )
-            .into(),
-    );
-    nodes.extend(app.places.1.iter().enumerate().map(|(i, drive)| {
-        (
-            i + 100,
-            folder_node(app, &drive.label, &drive.path, context),
-        )
-            .into()
-    }));
-    ScrollViewer::new()
-        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-        .content(
-            StackPanel::new()
-                .spacing(2.0)
-                .margin(Thickness::xy(6.0, 12.0))
-                .keyed_children(nodes),
-        )
-}
-
-fn folder_node(app: &Explorer, label: &str, path: &Path, context: &ViewContext<Explorer>) -> View {
-    let state = app.tree.get(path);
-    let expanded = state.is_some_and(|state| state.expanded);
-    let children = if expanded {
-        match state.and_then(|s| s.children.as_deref()) {
-            Some(Ok(children)) if children.is_empty() => "サブフォルダーなし".into(),
-            Some(Ok(children)) => StackPanel::new()
-                .margin(Thickness::new(8.0, 0.0, 0.0, 0.0))
-                .keyed_children(children.iter().enumerate().map(|(i, name)| {
-                    (
-                        i,
-                        folder_node(app, &name.to_string_lossy(), &path.join(name), context),
-                    )
-                })),
-            Some(Err(error)) => TextBlock::new()
-                .text(error.to_string())
-                .text_wrapping(TextWrapping::Wrap)
-                .into(),
-            None => "読み込み中…".into(),
+            if selected {
+                ui.painter().rect_filled(first, 2, p.selection);
+                ui.painter().rect_filled(
+                    rect(first.left() - 4.0, line.top() + 4.0, 2.5, ROW - 8.0),
+                    1,
+                    p.accent,
+                );
+            }
+            if response.secondary_clicked()
+                && let Some(point) = context_menu::cursor_position()
+            {
+                out.push(Message::RowMenu(tab.id, tab.order_revision, index, point));
+            } else if response.clicked() {
+                let m = ui.ctx().input(|i| i.modifiers);
+                out.push(Message::Row(
+                    tab.id,
+                    tab.order_revision,
+                    index,
+                    m.ctrl,
+                    m.shift,
+                    Instant::now(),
+                ));
+            }
+            if name.len() > 24 {
+                response.on_hover_text(name.as_ref());
+            }
         }
-    } else {
-        View::empty()
-    };
-    let icon = if path.parent().is_none() {
-        FontIcon::new().glyph("\u{eda2}").into() // HardDrive
-    } else {
-        SymbolIcon::new().symbol(Symbol::Folder).into()
-    };
-    let toggle = Button::new()
-        .style(ButtonStyle::Subtle)
-        .width(34.0)
-        .min_width(0.0)
-        .automation_name(format!(
-            "{label} を{}",
-            if expanded {
-                "折りたたむ"
-            } else {
-                "展開"
-            }
-        ))
-        .on_click(context.message(Message::TreeExpand(path.to_owned(), !expanded)))
-        .content(
-            TextBlock::new()
-                .text(if expanded { "⌄" } else { "›" })
-                .font_size(16.0),
+        let icon = rect(first.left() + 1.0, line.center().y - 8.0, 16.0, 16.0);
+        if let Some(id) = icons.image(entry) {
+            ui.painter()
+                .image(id, icon, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+        } else {
+            glyph(
+                ui,
+                icon,
+                if entry.directory {
+                    '\u{e8b7}'
+                } else {
+                    '\u{e7c3}'
+                },
+                p.muted,
+                14.0,
+            );
+        }
+        first.min.x += 26.0;
+        if let Some(edit) = editing {
+            editor(
+                ui,
+                first,
+                edit,
+                self.focus,
+                rename_length(&edit.text, entry.directory),
+                out,
+            );
+        } else {
+            label(ui, first, &name, p.text, 13.5);
+        }
+        let size = self.columns.cell(line, 1);
+        ui.painter_at(size).text(
+            size.right_center(),
+            Align2::RIGHT_CENTER,
+            display_size(entry),
+            FontId::proportional(13.0),
+            p.text,
         );
-    StackPanel::new().children((
-        Grid::new()
-            .columns([GridLength::Auto, GridLength::Star(1.0)])
-            .children((
-                toggle,
-                Border::new()
-                    .grid_column(1)
-                    .content(place_button(app, label, path, icon, context)),
-            )),
-        children,
-    ))
+        if !entry.directory
+            && let Some(ext) = Path::new(&entry.name).extension().filter(|s| !s.is_empty())
+        {
+            label(
+                ui,
+                self.columns.cell(line, 2),
+                &format!(".{}", ext.to_string_lossy()),
+                p.muted,
+                13.0,
+            );
+        }
+        label(
+            ui,
+            self.columns.cell(line, 3),
+            &display_time(entry.modified),
+            p.text,
+            13.0,
+        );
+    }
 }
 
-fn place_button(
-    app: &Explorer,
-    label: &str,
-    path: &Path,
-    icon: View,
-    context: &ViewContext<Explorer>,
-) -> View {
-    let selected = app.tabs[app.active].history.current() == Some(path);
-    let button = Button::new()
-        .style(ButtonStyle::Subtle)
-        .automation_name(label)
-        .height(38.0)
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .horizontal_content_alignment(HorizontalAlignment::Stretch)
-        .on_click(context.message(Message::Navigate(path.to_owned())))
-        .content(
-            Grid::new()
-                .columns([GridLength::Pixel(22.0), GridLength::Star(1.0)])
-                .column_spacing(9.0)
-                .children((
-                    icon,
-                    TextBlock::new()
-                        .grid_column(1)
-                        .text(label)
-                        .text_trimming(TextTrimming::CharacterEllipsis),
-                )),
-        );
-    Border::new()
-        .corner_radius(4.0)
-        .background(if selected {
-            Palette::for_scheme(app.scheme).selection
+fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect) {
+    let t = &app.tabs[app.active];
+    let status = if let Some(error) = &t.error {
+        error.clone()
+    } else if t.loading {
+        "読み込み中…".into()
+    } else if t.filtering() {
+        "絞り込み中…".into()
+    } else if app.busy {
+        "処理中…".into()
+    } else if !app.note.is_empty() {
+        app.note.clone()
+    } else if app.restoring_tab() {
+        "閉じたタブを読み込み中…".into()
+    } else {
+        let mut text = if t.filter.trim().is_empty() {
+            format!("{} 項目", t.entries.len())
         } else {
-            Color::transparent()
-        })
-        .content(button)
+            format!("{} 件 / {} 項目", t.order.visible.len(), t.entries.len())
+        };
+        let n = t.selection.count(t.order.visible.len());
+        if n > 0 {
+            text.push_str(&format!("      {n} 項目を選択"));
+        }
+        text
+    };
+    label(ui, r.shrink2(vec2(12.0, 0.0)), &status, p.muted, 12.5);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn selects_stem_in_characters() {
+        assert_eq!(rename_length("日本😀.txt", false), 3);
+        assert_eq!(rename_length("a.b.txt", false), 3);
+        assert_eq!(rename_length(".env", false), 4);
+        assert_eq!(rename_length("a.b", true), 3);
+    }
+    #[test]
+    fn minimal_scroll_to_selection() {
+        assert_eq!(reveal_offset(0.0, 240.0, 9), 0.0);
+        assert_eq!(reveal_offset(0.0, 240.0, 10), 24.0);
+        assert_eq!(reveal_offset(480.0, 240.0, 1), 24.0);
+        assert_eq!(reveal_offset(0.0, 240.0, 99_999), 2_399_760.0);
+    }
 }

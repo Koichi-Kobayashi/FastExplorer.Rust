@@ -1,21 +1,75 @@
-//! Fast Explorerの起動処理。画面と状態管理はWindows Reactorに引き渡す。
-
-// Windowsでアプリを起動したとき、背後にコンソールウィンドウを開かない。
+//! Windowsの通常のウィンドウをeframeで開き、eguiで中身を描画する。
 #![windows_subsystem = "windows"]
 
 mod app;
 mod context_menu;
 mod keyboard;
 mod view;
+mod worker;
+
+use app::{Explorer, Message};
+use eframe::egui;
+use worker::Workers;
+
+struct Desktop {
+    explorer: Explorer,
+    workers: Workers,
+    view: view::Screen,
+}
+
+impl eframe::App for Desktop {
+    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        if self.explorer.edit.is_some() {
+            keyboard::text_shortcuts(input);
+        } else {
+            self.view.shortcuts(input);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        // 画面の状態を変えるのはこのスレッドだけ。ワーカーからは結果が届く。
+        while let Some(message) = self.workers.next() {
+            self.explorer.update(message, &self.workers);
+        }
+        let messages = self.view.draw(ui, &mut self.explorer);
+        if !messages.is_empty() {
+            for message in messages {
+                self.explorer.update(message, &self.workers);
+            }
+            ui.ctx().request_repaint();
+        }
+        self.explorer.load_icons(&self.workers);
+    }
+}
 
 fn main() {
-    // 実行ファイルの後ろにフォルダーを指定できる。省略時の行き先は app.rs で決める。
-    // args_os() を使い、Windowsのパスを受け取る時点でUTF-8の文字列に変換しない。
     let initial = std::env::args_os()
         .nth(1)
         .map(|path| std::path::absolute(&path).unwrap_or_else(|_| path.into()));
-    // Explorerを最上位の部品として起動し、ウィンドウが閉じるまで画面のイベントを処理する。
-    if let Err(error) = windows_reactor::App::run_component::<app::Explorer>(initial) {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1160.0, 760.0])
+            .with_min_inner_size([770.0, 440.0])
+            .with_drag_and_drop(true),
+        clipboard_shortcuts: false,
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "Fast Explorer",
+        options,
+        Box::new(move |cc| {
+            let workers = Workers::new(cc.egui_ctx.clone());
+            let mut explorer = Explorer::create(initial);
+            explorer.update(Message::Start, &workers);
+            view::install_fonts(&cc.egui_ctx);
+            Ok(Box::new(Desktop {
+                explorer,
+                workers,
+                view: view::Screen::default(),
+            }))
+        }),
+    );
+    if let Err(error) = result {
         if let Some(path) = std::env::var_os("FAST_EXPLORER_ERROR_LOG") {
             let _ = std::fs::write(path, error.to_string());
         }

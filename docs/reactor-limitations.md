@@ -1,5 +1,7 @@
 # Windows Reactor 0.100.0の調査
 
+> Windows Reactorを使用していた旧版（`4826d90`）の調査記録です。現行版は[eguiとeframe](architecture.md)を使います。以下のWindows App Runtimeの要件は旧版にのみ適用されます。
+
 Cargoで公開されている `windows-reactor 0.100.0` を固定しました。配布クレートの `.cargo_vcs_info.json` が指すMicrosoftのコミットは `a57cc321bfdbac6bb98c488ba49f399da8fcb98a` です。開発ブランチの `window_frame` などは公開版と異なります。[公開API](https://docs.rs/windows-reactor/0.100.0/windows_reactor/)・[対応コミットのサンプル](https://github.com/microsoft/windows-rs/tree/a57cc321bfdbac6bb98c488ba49f399da8fcb98a/crates/samples/reactor)
 
 | 項目 | 0.100.0での選択 |

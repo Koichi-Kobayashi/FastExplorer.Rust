@@ -1,0 +1,88 @@
+//! 一覧の読み込みなど、時間のかかる処理を画面とは別のスレッドに渡す。
+use crate::app::Message;
+use eframe::egui;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+
+type Job = Box<dyn FnOnce() + Send>;
+
+#[derive(Clone, Default)]
+pub struct Task(Arc<AtomicBool>);
+
+impl Task {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+pub struct Workers {
+    queue: mpsc::SyncSender<Job>,
+    sender: mpsc::Sender<Message>,
+    results: mpsc::Receiver<Message>,
+    pub ctx: egui::Context,
+}
+
+impl Workers {
+    pub fn new(ctx: egui::Context) -> Self {
+        let (sender, results) = mpsc::channel();
+        // フォルダー移動やキー入力ごとに新しいスレッドを作らない。
+        let (queue, jobs) = mpsc::sync_channel::<Job>(64);
+        let jobs = Arc::new(Mutex::new(jobs));
+        for _ in 0..4 {
+            let jobs = jobs.clone();
+            let _ = std::thread::Builder::new().spawn(move || {
+                loop {
+                    // ロックは次の仕事を取り出す間だけ保持し、作業は並列に行う。
+                    let job = jobs.lock().ok().and_then(|queue| queue.recv().ok());
+                    let Some(job) = job else { break };
+                    job();
+                }
+            });
+        }
+        Self {
+            queue,
+            sender,
+            results,
+            ctx,
+        }
+    }
+
+    pub fn next(&self) -> Option<Message> {
+        self.results.try_recv().ok()
+    }
+
+    pub fn submit(
+        &self,
+        work: impl FnOnce(Task) -> Message + Send + 'static,
+        failed: Message,
+    ) -> Task {
+        let task = Task::default();
+        let token = task.clone();
+        let sender = self.sender.clone();
+        let ctx = self.ctx.clone();
+        let fallback = failed.clone();
+        let job = move || {
+            if token.is_cancelled() {
+                return;
+            }
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(token.clone())))
+                    .unwrap_or(fallback);
+            if !token.is_cancelled() && sender.send(result).is_ok() {
+                ctx.request_repaint();
+            }
+        };
+        // キューが満杯でもUIスレッドを待たせない。
+        if self.queue.try_send(Box::new(job)).is_err() {
+            let _ = self.sender.send(failed);
+            self.ctx.request_repaint();
+        }
+        task
+    }
+}

@@ -26,7 +26,6 @@ pub fn breadcrumbs(path: &Path) -> Vec<Breadcrumb> {
         .collect();
     items.reverse();
 
-    // Reactor 0.100は選択位置の代わりに表示文字列を返す。
     // 同名の階層だけを区別し、実際のパスは元のPathBufから取得する。
     let mut used: HashSet<_> = items.iter().map(|item| item.label.clone()).collect();
     let mut seen = HashSet::new();

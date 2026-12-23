@@ -40,7 +40,8 @@ impl Entry {
         &self.extension
     }
 
-    fn new(name: OsString, attributes: u32, size: u64, modified: u64) -> Self {
+    /// 列挙済みのWindows属性、サイズ、更新日時から行を作る。ディスクへのアクセスは行わない。
+    pub fn new(name: OsString, attributes: u32, size: u64, modified: u64) -> Self {
         let directory = attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
         let extension = if directory {
             String::new()

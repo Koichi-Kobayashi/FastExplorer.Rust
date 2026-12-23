@@ -7,43 +7,27 @@ use crate::{
     context_menu::{self, HistoryCommand, RowCommand},
     keyboard::Key,
     view,
+    worker::{Task, Workers},
 };
+use eframe::egui;
 use fast_explorer::{
     entries::{self, Column, Entry, Method, Sort},
-    icons::{self, IconBatch, IconKey},
+    icons::{self, IconKey},
     navigation::{Direction, Generation, History},
     shell::{self, NewItem, Operation, Place},
 };
 use std::{
-    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     io,
     path::{Path, PathBuf},
-    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 use windows::Win32::{Foundation::POINT, UI::Input::KeyboardAndMouse::GetDoubleClickTime};
-use windows_reactor::{
-    Component, ComponentContext, ComponentTask, ElementRef, EncodedImage, LocalSender, TextBox,
-    View, ViewContext, VirtualSource, WindowSize,
-};
 
 // 実測で1万件の列挙時間の中央値が最も短く、10万件でも遅い回の時間を抑えられた方式。
 const ENUMERATION: Method = Method::Large;
-
-thread_local! {
-    static EDITING: Cell<bool> = const { Cell::new(false) };
-}
-
-pub fn handles_key(key: Key) -> bool {
-    // 編集中は確定・取消だけをアプリ側で処理し、Ctrl+Aなどのキーは入力欄に渡す。
-    if EDITING.get() {
-        return matches!(key, Key::Escape | Key::Enter);
-    }
-    !matches!(key, Key::Escape | Key::Enter)
-}
 
 #[derive(Clone, Copy)]
 pub enum Action {
@@ -85,14 +69,12 @@ pub enum Message {
     Refresh,
     AddTab,
     ClosedTabMenu,
-    ActivateNewTab(u64),
     CloseTab(u64),
     Switch(Option<usize>),
     Loaded(u64, u64, Arc<io::Result<Loaded>>),
     Sorted(u64, u64, Option<Arc<ListOrder>>),
     Filter,
     ClearFilter,
-    Scheme(windows_reactor::ColorScheme),
     Sort(Column),
     Row(u64, u64, usize, bool, bool, Instant),
     BlankMenu(u64, u64, POINT),
@@ -100,7 +82,6 @@ pub enum Message {
     TreeExpand(PathBuf, bool),
     TreeLoaded(PathBuf, Arc<io::Result<Vec<OsString>>>),
     Pane(bool),
-    WindowSize(WindowSize),
     Keyboard(Key),
     EditAddress,
     AddressAncestor(u64, PathBuf),
@@ -112,8 +93,7 @@ pub enum Message {
     RowMenu(u64, u64, usize, POINT),
     OperationDone(u64, Generation, bool, Arc<OperationResult>),
     DropFiles(Vec<PathBuf>),
-    LoadIcons,
-    Icons(Arc<IconBatch>),
+    Icons(Arc<Vec<(IconKey, Option<egui::ColorImage>)>>),
 }
 
 // 並べ替え結果と絞り込み結果を一緒に差し替え、異なる世代の混在を防ぐ。
@@ -172,44 +152,35 @@ pub struct Explorer {
     pub active: usize,
     next_tab: u64,
     closed: ClosedTabs,
-    pub pending_tab: Option<u64>,
     pub places: Arc<(Vec<Place>, Vec<Place>)>,
     pub tree: std::collections::HashMap<PathBuf, TreeState>,
     pub pane: bool,
-    pub scheme: windows_reactor::ColorScheme,
-    pub window_width: f64,
-    pub window_height: f64,
     pub edit: Option<Edit>,
     edit_id: u64,
-    pub input: ElementRef<TextBox>,
     pub busy: bool,
     pub note: String,
     initial: Option<PathBuf>,
-    pub probe: Rc<Probe>,
-    pub icons: Rc<RefCell<IconCache>>,
+    pub probe: Probe,
+    pub icons: IconCache,
 }
 
-/// 拡張子やフォルダー種別ごとに、取得したアイコンを再利用する。
+/// 画面に現れた種類だけをまとめて取得し、登録済みのテクスチャを使い回す。
 #[derive(Default)]
 pub struct IconCache {
-    entries: HashMap<IconKey, Option<EncodedImage>>,
+    entries: HashMap<IconKey, Option<egui::TextureHandle>>,
     pending: Vec<IconKey>,
     loading: bool,
 }
 
 impl IconCache {
-    pub fn image(&mut self, entry: &Entry, sender: &LocalSender<Message>) -> Option<EncodedImage> {
+    pub fn image(&mut self, entry: &Entry) -> Option<egui::TextureId> {
         let key = IconKey::for_entry(entry);
         if let Some(image) = self.entries.get(&key) {
-            return image.clone();
+            return image.as_ref().map(|tex| tex.id());
         }
         if self.entries.len() < 128 {
-            // 取得予定のキーも先に登録し、同じ種類の行が続いても要求を重複させない。
             self.entries.insert(key.clone(), None);
             self.pending.push(key);
-            if !self.loading && self.pending.len() == 1 {
-                let _ = sender.send(Message::LoadIcons);
-            }
         }
         None
     }
@@ -219,7 +190,7 @@ impl IconCache {
 pub struct Probe {
     pub path: Option<PathBuf>,
     pub start: Instant,
-    pub rows: Cell<u64>,
+    pub rows: u64,
 }
 
 impl Probe {
@@ -267,7 +238,9 @@ pub struct Tab {
     pub sort: Sort,
     pub dataset: u64,
     pub order_revision: u64,
-    pub source: RefCell<Option<VirtualSource>>,
+    pub offset: f32,
+    pub reveal: Option<usize>,
+    pub cursor: Option<usize>,
     pub selection: Arc<Selection>,
     pub loading: bool,
     pub error: Option<String>,
@@ -276,8 +249,8 @@ pub struct Tab {
     request: Generation,
     sort_request: Generation,
     pending: Option<Destination>,
-    load_task: Option<ComponentTask>,
-    sort_task: Option<ComponentTask>,
+    load_task: Option<Task>,
+    sort_task: Option<Task>,
     anchor: Option<usize>,
     last_click: Option<(usize, Instant)>,
     last_blank_click: Option<((f64, f64), Instant)>,
@@ -432,7 +405,9 @@ impl Tab {
             pending_path: None,
             load_task: None,
             sort_task: None,
-            source: RefCell::new(None),
+            offset: 0.0,
+            reveal: None,
+            cursor: None,
             selection: Arc::default(),
             anchor: None,
             last_click: None,
@@ -446,7 +421,7 @@ impl Tab {
     }
 
     // フォルダーを読む処理とソートを別スレッドに任せ、読み込み中も画面を操作できるようにする。
-    fn load(&mut self, target: Destination, context: &ComponentContext<Explorer>) {
+    fn load(&mut self, target: Destination, context: &Workers) {
         let path = match &target {
             Destination::Visit(path) => Some(path.as_path()),
             Destination::Step(Direction::Back) => self.history.back(),
@@ -483,7 +458,7 @@ impl Tab {
         let ticket = self.request.advance();
         let id = self.id;
         let sort = self.sort;
-        self.load_task = Some(context.spawn_background_with_rejection(
+        self.load_task = Some(context.submit(
             move |token| {
                 let start = Instant::now();
                 let result = entries::enumerate(&path, ENUMERATION, || token.is_cancelled()).map(
@@ -561,6 +536,7 @@ impl Tab {
                     Destination::Refresh | Destination::Reveal(_) => false,
                 };
                 if moved {
+                    self.offset = 0.0;
                     self.dataset = self.dataset.wrapping_add(1);
                 }
                 self.entries = Arc::clone(&data.entries);
@@ -568,9 +544,12 @@ impl Tab {
                 self.timing = Some((data.enumerate, data.sort));
                 self.selection = Arc::default();
                 self.anchor = None;
+                self.cursor = None;
+                self.reveal = None;
                 self.last_click = None;
                 if let Some(index) = data.reselect {
                     self.select(index, false, false);
+                    self.reveal = Some(index);
                     if created {
                         return self.path(index);
                     }
@@ -589,6 +568,9 @@ impl Tab {
         if self.order.filter != order.filter {
             self.selection = Arc::default();
             self.anchor = None;
+            self.offset = 0.0;
+            self.reveal = None;
+            self.cursor = None;
             self.last_click = None;
             self.last_blank_click = None;
             self.dataset = self.dataset.wrapping_add(1);
@@ -605,6 +587,7 @@ impl Tab {
     fn select_top(&mut self) {
         if let Some(&first) = self.order.visible.first() {
             self.select(first, false, false);
+            self.reveal = Some(first);
         }
     }
 
@@ -614,10 +597,9 @@ impl Tab {
 
     fn invalidate_order(&mut self) {
         self.order_revision = self.order_revision.wrapping_add(1);
-        self.source.get_mut().take();
     }
 
-    fn request_order(&mut self, context: &ComponentContext<Explorer>) {
+    fn request_order(&mut self, context: &Workers) {
         if let Some(task) = self.sort_task.take() {
             task.cancel();
         }
@@ -628,7 +610,7 @@ impl Tab {
         let entries = Arc::clone(&self.entries);
         // 文字入力だけならソート済みの配列を使い回す。
         let cached = (self.order.sort == sort).then(|| Arc::clone(&self.order.sorted));
-        self.sort_task = Some(context.spawn_background_with_rejection(
+        self.sort_task = Some(context.submit(
             move |token| {
                 let sorted =
                     cached.unwrap_or_else(|| Arc::new(entries::sort_indices(&entries, sort)));
@@ -640,6 +622,7 @@ impl Tab {
     }
 
     fn select(&mut self, index: usize, control: bool, shift: bool) {
+        self.cursor = Some(index);
         if !control {
             self.selection = Arc::default();
         }
@@ -658,7 +641,30 @@ impl Tab {
             selected.toggle(index);
             self.anchor = Some(index);
         }
-        self.source.get_mut().take();
+    }
+
+    // 表示順で移動する。Shiftを押している間は範囲の終点だけを変える。
+    fn move_cursor(&mut self, movement: crate::keyboard::Movement, extend: bool) {
+        use crate::keyboard::Movement::*;
+        let rows = &self.order.visible;
+        if self.loading || self.filtering() || rows.is_empty() {
+            return;
+        }
+        let last = rows.len() - 1;
+        let position = self
+            .cursor
+            .and_then(|cursor| rows.iter().position(|&i| i == cursor));
+        let to = match movement {
+            First => 0,
+            Last => last,
+            By(delta) => position.map_or(if delta < 0 { last } else { 0 }, |pos| {
+                pos.saturating_add_signed(delta).min(last)
+            }),
+        };
+        let index = rows[to];
+        self.select(index, false, extend);
+        self.reveal = Some(index);
+        self.last_click = None;
     }
 
     fn path(&self, index: usize) -> Option<PathBuf> {
@@ -675,47 +681,40 @@ impl Tab {
     }
 }
 
-impl Component for Explorer {
-    type Input = Option<PathBuf>;
-    type Message = Message;
-
-    fn create(initial: &Self::Input, _: &ComponentContext<Self>) -> Self {
+impl Explorer {
+    pub fn create(initial: Option<PathBuf>) -> Self {
         Self {
             tabs: vec![Tab::new(0)],
             active: 0,
             next_tab: 1,
             closed: ClosedTabs::default(),
-            pending_tab: None,
             places: Arc::default(),
             tree: Default::default(),
             pane: true,
-            scheme: Default::default(),
-            window_width: view::INITIAL_WINDOW_WIDTH,
-            window_height: view::INITIAL_WINDOW_HEIGHT,
             edit: None,
             edit_id: 0,
-            input: ElementRef::new(),
             busy: false,
             note: String::new(),
-            initial: initial.clone(),
-            probe: Rc::new(Probe {
+            initial,
+            probe: Probe {
                 path: std::env::var_os("FAST_EXPLORER_METRICS").map(PathBuf::from),
                 start: Instant::now(),
-                rows: Cell::new(0),
-            }),
-            icons: Rc::default(),
+                rows: 0,
+            },
+            icons: IconCache::default(),
         }
     }
 
-    fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
+    pub fn update(&mut self, message: Message, context: &Workers) {
         match message {
             Message::Start => {
                 if let Some(path) = self.initial.take() {
                     self.current().load(Destination::Visit(path), context);
                 }
-                _ = context.spawn_background(|_| {
-                    Message::Places(Arc::new((shell::places(), shell::drives())))
-                });
+                _ = context.submit(
+                    |_| Message::Places(Arc::new((shell::places(), shell::drives()))),
+                    Message::Places(Arc::default()),
+                );
             }
             Message::Places(places) => {
                 self.places = places;
@@ -775,14 +774,6 @@ impl Component for Explorer {
                 }
             }
             Message::ClosedTabMenu => {}
-            Message::ActivateNewTab(id) => {
-                if self.pending_tab == Some(id) {
-                    self.pending_tab = None;
-                    if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
-                        self.switch(index);
-                    }
-                }
-            }
             Message::CloseTab(id) => {
                 if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
                     if self.tabs.len() == 1 {
@@ -844,15 +835,9 @@ impl Component for Explorer {
                     tab.request_order(context);
                 }
             }
-            Message::Scheme(scheme) => {
-                if self.scheme != scheme {
-                    self.scheme = scheme;
-                    self.invalidate_row_views();
-                }
-            }
             Message::Filter => {
                 if self.edit.is_none() && !self.current().loading {
-                    self.begin_edit(EditKind::Filter, String::new());
+                    self.begin_edit(EditKind::Filter, self.tabs[self.active].filter.clone());
                     self.note.clear();
                 }
             }
@@ -865,7 +850,7 @@ impl Component for Explorer {
                 }
             }
             Message::Row(id, revision, index, control, shift, when) => {
-                self.finish_filter_edit();
+                self.cancel_edit();
                 let tab = self.current();
                 if tab.id != id
                     || tab.order_revision != revision
@@ -944,7 +929,7 @@ impl Component for Explorer {
                             children: None,
                         },
                     );
-                    _ = context.spawn_background_with_rejection(
+                    _ = context.submit(
                         {
                             let path = path.clone();
                             move |token| {
@@ -977,21 +962,7 @@ impl Component for Explorer {
                     state.children = Some(result);
                 }
             }
-            Message::Pane(open) => {
-                if self.pane != open {
-                    self.pane = open;
-                    self.invalidate_row_views();
-                }
-            }
-            Message::WindowSize(size) => {
-                if size.height > 0.0 {
-                    self.window_height = size.height;
-                }
-                if size.width > 0.0 && self.window_width != size.width {
-                    self.window_width = size.width;
-                    self.invalidate_row_views();
-                }
-            }
+            Message::Pane(open) => self.pane = open,
             Message::Keyboard(key) => self.keyboard(key, context),
             Message::EditAddress => {
                 let tab = &self.tabs[self.active];
@@ -1024,6 +995,9 @@ impl Component for Explorer {
                     .as_ref()
                     .is_some_and(|edit| edit.id == id && matches!(edit.kind, EditKind::Filter))
                 {
+                    if let Some(edit) = self.edit.as_mut() {
+                        edit.text.clone_from(&text);
+                    }
                     let tab = self.current();
                     if !tab.loading && tab.filter != text {
                         tab.filter = text;
@@ -1036,7 +1010,7 @@ impl Component for Explorer {
             Message::Cancel => self.cancel_edit(),
             Message::Action(action) => self.action(action, context),
             Message::RowMenu(id, revision, index, point) => {
-                self.finish_filter_edit();
+                self.cancel_edit();
                 let tab = self.current();
                 if tab.id != id
                     || tab.order_revision != revision
@@ -1099,53 +1073,55 @@ impl Component for Explorer {
                     self.run(Operation::CopyTo(paths, path, false), true, context);
                 }
             }
-            Message::LoadIcons => self.load_icons(context),
             Message::Icons(batch) => {
-                let mut cache = self.icons.borrow_mut();
-                cache.loading = false;
-                let mut changed = false;
-                for (key, data) in batch.iter() {
-                    if let Some(data) = data {
-                        cache
-                            .entries
-                            .insert(key.clone(), Some(EncodedImage::new(Arc::clone(data))));
-                        changed = true;
+                self.icons.loading = false;
+                for (key, image) in batch.iter() {
+                    if let Some(image) = image {
+                        let handle = context.ctx.load_texture(
+                            "shell",
+                            image.clone(),
+                            egui::TextureOptions::LINEAR,
+                        );
+                        self.icons.entries.insert(key.clone(), Some(handle));
                     }
                 }
-                drop(cache);
-                if changed {
-                    for tab in &mut self.tabs {
-                        tab.source.get_mut().take();
-                    }
-                }
-                self.load_icons(context);
             }
         }
     }
 
-    fn view(&self, _: &Self::Input, context: &mut ViewContext<Self>) -> View {
-        view::explorer(self, context)
-    }
-}
-
-impl Explorer {
-    fn invalidate_row_views(&mut self) {
-        for tab in &mut self.tabs {
-            tab.source.get_mut().take();
-        }
-    }
-    fn load_icons(&self, context: &ComponentContext<Self>) {
-        let mut cache = self.icons.borrow_mut();
+    pub fn load_icons(&mut self, context: &Workers) {
+        let cache = &mut self.icons;
         if cache.loading || cache.pending.is_empty() {
             return;
         }
         let keys = std::mem::take(&mut cache.pending);
         cache.loading = true;
-        _ = context.spawn_background_with_rejection(
-            move |token| Message::Icons(Arc::new(icons::load_batch(keys, || token.is_cancelled()))),
+        _ = context.submit(
+            move |token| {
+                let batch = icons::load_batch(keys, || token.is_cancelled())
+                    .into_iter()
+                    .map(|(key, bytes)| {
+                        let image = bytes
+                            .and_then(|data| {
+                                image::load_from_memory_with_format(&data, image::ImageFormat::Png)
+                                    .ok()
+                            })
+                            .map(|bitmap| {
+                                let rgba = bitmap.to_rgba8();
+                                egui::ColorImage::from_rgba_unmultiplied(
+                                    [rgba.width() as usize, rgba.height() as usize],
+                                    &rgba,
+                                )
+                            });
+                        (key, image)
+                    })
+                    .collect();
+                Message::Icons(Arc::new(batch))
+            },
             Message::Icons(Arc::default()),
         );
     }
+
     fn current(&mut self) -> &mut Tab {
         &mut self.tabs[self.active]
     }
@@ -1154,13 +1130,13 @@ impl Explorer {
         self.places.0.first().map(|place| place.path.clone())
     }
 
-    fn navigate(&mut self, path: PathBuf, context: &ComponentContext<Self>) {
+    fn navigate(&mut self, path: PathBuf, context: &Workers) {
         self.cancel_edit();
         self.note.clear();
         self.current().load(Destination::Visit(path), context);
     }
 
-    fn add_tab(&mut self, path: Option<PathBuf>, context: &ComponentContext<Self>) {
+    fn add_tab(&mut self, path: Option<PathBuf>, context: &Workers) {
         let mut tab = Tab::new(self.next_tab);
         self.next_tab = self.next_tab.wrapping_add(1);
         if let Some(path) = path {
@@ -1171,12 +1147,8 @@ impl Explorer {
 
     fn insert_tab(&mut self, index: usize, tab: Tab) {
         let index = index.min(self.tabs.len());
-        // WinUIに挿入されるまで、今見ているタブがずれないようにする。
-        if index <= self.active {
-            self.active += 1;
-        }
-        self.pending_tab = Some(tab.id);
         self.tabs.insert(index, tab);
+        self.switch(index);
     }
 
     pub fn restoring_tab(&self) -> bool {
@@ -1187,7 +1159,7 @@ impl Explorer {
         !self.closed.recent.is_empty() && !self.restoring_tab()
     }
 
-    fn restore_tab(&mut self, id: u64, context: &ComponentContext<Self>) {
+    fn restore_tab(&mut self, id: u64, context: &Workers) {
         if let Some(tab) = self.closed.prepare(id, self.next_tab) {
             self.next_tab = self.next_tab.wrapping_add(1);
             self.note.clear();
@@ -1202,7 +1174,7 @@ impl Explorer {
         self.note.clear();
     }
 
-    fn keyboard(&mut self, key: Key, context: &ComponentContext<Self>) {
+    fn keyboard(&mut self, key: Key, context: &Workers) {
         let message = match key {
             Key::NewTab => Message::AddTab,
             Key::NewFolder => Message::Action(Action::Create(NewItem::Folder)),
@@ -1222,8 +1194,11 @@ impl Explorer {
             Key::Filter => Message::Filter,
             Key::Refresh => Message::Refresh,
             Key::Rename => Message::Action(Action::Rename),
-            Key::Escape => Message::Cancel,
-            Key::Enter => Message::Submit,
+            Key::Enter => Message::Action(Action::Open),
+            Key::Move(movement, extend) => {
+                self.current().move_cursor(movement, extend);
+                return;
+            }
             Key::Copy => Message::Action(Action::Copy),
             Key::Cut => Message::Action(Action::Cut),
             Key::Paste => Message::Action(Action::Paste),
@@ -1237,7 +1212,6 @@ impl Explorer {
                     all: true,
                     exceptions: HashSet::new(),
                 });
-                tab.source.get_mut().take();
                 return;
             }
         };
@@ -1263,6 +1237,13 @@ impl Explorer {
             .to_string_lossy()
             .into_owned();
         self.note.clear();
+        let tab = self.current();
+        tab.reveal = tab
+            .order
+            .visible
+            .iter()
+            .copied()
+            .find(|&i| tab.selection.contains(i));
         self.begin_edit(EditKind::Rename(path), name);
     }
 
@@ -1273,7 +1254,6 @@ impl Explorer {
             kind,
             text,
         });
-        EDITING.set(true);
     }
 
     fn cancel_edit(&mut self) {
@@ -1285,10 +1265,9 @@ impl Explorer {
             self.note.clear();
         }
         self.edit = None;
-        EDITING.set(false);
     }
 
-    fn submit(&mut self, context: &ComponentContext<Self>) {
+    fn submit(&mut self, context: &Workers) {
         // 無効な名前なら入力欄を残し、同じ場所で修正できるようにする。
         if let Some(Edit {
             kind: EditKind::Rename(_),
@@ -1298,11 +1277,13 @@ impl Explorer {
             && let Err(error) = shell::validate_name(text)
         {
             self.note = error.to_string();
-            let _ = self.input.request_focus();
+            self.edit_id = self.edit_id.wrapping_add(1);
+            if let Some(edit) = self.edit.as_mut() {
+                edit.id = self.edit_id;
+            }
             return;
         }
         let Some(edit) = self.edit.take() else { return };
-        EDITING.set(false);
         match edit.kind {
             EditKind::Filter => {
                 let tab = self.current();
@@ -1353,7 +1334,7 @@ impl Explorer {
         }
     }
 
-    fn action(&mut self, action: Action, context: &ComponentContext<Self>) {
+    fn action(&mut self, action: Action, context: &Workers) {
         self.finish_filter_edit();
         if self.busy || self.edit.is_some() {
             return;
@@ -1423,7 +1404,7 @@ impl Explorer {
         }
     }
 
-    fn open_row(&mut self, index: usize, context: &ComponentContext<Self>) {
+    fn open_row(&mut self, index: usize, context: &Workers) {
         let tab = self.current();
         if tab.loading {
             return;
@@ -1437,7 +1418,7 @@ impl Explorer {
         }
     }
 
-    fn run(&mut self, operation: Operation, refresh: bool, context: &ComponentContext<Self>) {
+    fn run(&mut self, operation: Operation, refresh: bool, context: &Workers) {
         self.run_background(move || operation.run().map(|()| None), refresh, context);
     }
 
@@ -1445,7 +1426,7 @@ impl Explorer {
         &mut self,
         operation: impl FnOnce() -> OperationResult + Send + 'static,
         refresh: bool,
-        context: &ComponentContext<Self>,
+        context: &Workers,
     ) {
         if self.busy {
             return;
@@ -1454,7 +1435,7 @@ impl Explorer {
         self.note.clear();
         let id = self.current().id;
         let generation = self.current().request;
-        _ = context.spawn_background_with_rejection(
+        _ = context.submit(
             move |_| Message::OperationDone(id, generation, refresh, Arc::new(operation())),
             Message::OperationDone(
                 id,
@@ -1469,6 +1450,64 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn egui_virtualizes_100000_rows_and_restores_scroll() {
+        use crate::keyboard::Movement;
+        // ディスクの列挙速度とは切り離し、実際の画面と同じ描画関数を使う。
+        let mut app = Explorer::create(None);
+        app.probe.path = None;
+        let tab = app.current();
+        tab.history.visit(PathBuf::from("テスト"));
+        tab.entries = Arc::new(
+            (0..100_000)
+                .map(|i| Entry::new(format!("資料{i:06}.txt").into(), 0, i, 0))
+                .collect(),
+        );
+        tab.order = Arc::new(ListOrder::new(
+            &tab.entries,
+            Arc::new((0..100_000).collect()),
+            Sort::default(),
+            String::new(),
+            || false,
+        ));
+        let ctx = egui::Context::default();
+        view::install_fonts(&ctx);
+        let mut screen = view::Screen::default();
+        let mut draw = |app: &mut Explorer| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1160.0, 760.0),
+                )),
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(input, |ui| {
+                screen.draw(ui, app);
+            });
+            // テストではGPUに転送しないので、フォント画像などの更新を明示的に破棄する。
+            frame.textures_delta.clear();
+            screen.visible_rows.clone()
+        };
+        let top = draw(&mut app);
+        assert_eq!(top.start, 0);
+        assert!((1..=30).contains(&top.len()));
+        app.current().move_cursor(Movement::Last, false);
+        let bottom = draw(&mut app);
+        assert_eq!(bottom.end, 100_000);
+        assert!((1..=30).contains(&bottom.len()));
+        app.insert_tab(1, Tab::new(1));
+        assert!(draw(&mut app).is_empty());
+        app.switch(0);
+        assert_eq!(draw(&mut app), bottom);
+        app.current().move_cursor(Movement::By(-1), true);
+        assert_eq!(app.current().selection.count(100_000), 2);
+        app.current().move_cursor(Movement::By(1), true);
+        assert_eq!(app.current().selection.count(100_000), 1);
+        app.current().move_cursor(Movement::First, false);
+        assert_eq!(draw(&mut app), top);
+        println!("egui show_rows: top={top:?}, bottom={bottom:?}");
+    }
 
     #[test]
     fn late_operation_does_not_select_in_another_folder_or_tab() {

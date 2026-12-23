@@ -1,24 +1,21 @@
 # FastExplorer.Rust
 
-Windows 11 x64向けの「Fast Explorer」試作です。RustとMicrosoftのWindows ReactorでWinUI 3のネイティブ画面を構築しています。試作の評価条件と実測は[性能計測](docs/performance.md)に記載しています。
+Windows 11 x64向けの「Fast Explorer」試作です。画面にはRust製の [egui](https://docs.rs/egui/0.38.1/egui/) と [eframe](https://docs.rs/eframe/0.38.1/eframe/) を使い、ファイル操作や右クリックメニューにはWindowsのAPIを使います。[性能計測](docs/performance.md)では旧Windows Reactor版と現行版の結果を分けて記録しています。
 
 ## クリーンなWindows 11で実行
 
-1. Microsoftの配布ページから **Windows App Runtime 2.4.0以上の2.x系 x64版** のインストーラーを入手して実行します。Reactor 0.100.0は起動時に `Microsoft.WindowsAppRuntime.2` の互換パッケージを解決します。[Microsoftのランタイム配布ページ](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads)
-2. `FastExplorer.exe` を任意のフォルダーに配置し、エクスプローラーから実行します。初期フォルダーを指定する場合は、PowerShellで `& .\FastExplorer.exe 'C:\作業フォルダー'` を実行します。
+1. OpenGL対応のグラフィックスドライバーが入っていることを確認します。描画にはeframeのglowを使います。
+2. Releaseビルドの `FastExplorer.exe` を任意のフォルダーにコピーし、ダブルクリックで起動します。Windows App Runtime、.NET、Rustのインストールは不要です。
+3. 初期フォルダーを指定する場合は、PowerShellで `& .\FastExplorer.exe 'C:\作業フォルダー'` を実行します。
 
-アプリ本体はフレームワーク依存のアンパッケージ形式です。別PCへコピーする際に必要な本体ファイルは `FastExplorer.exe` です。インストール済みランタイムの確認には以下を使用します。
-
-```powershell
-Get-AppxPackage Microsoft.WindowsAppRuntime.2 | Select-Object Name, Version, Architecture
-```
+日本語や絵文字にはWindowsのインストール済みフォントを使います。日本語が表示できない環境では、Windowsの言語設定で日本語フォントを追加してください。絵文字は単色表示です。
 
 ## 開発環境
 
 - Windows 11 x64
 - Visual Studio Build Toolsの「C++によるデスクトップ開発」、MSVC x64ツールセット、Windows SDK
 - rustupとRust 1.100.1。固定バージョンと開発コンポーネントは `rust-toolchain.toml` に定義
-- UI計測スクリプトにはWindows上のPowerShell 7
+- 計測用データの生成にはWindows上のPowerShell 7
 
 ```powershell
 cargo fmt --check
@@ -43,7 +40,8 @@ cargo build --release --target x86_64-pc-windows-msvc
 | 戻る、進む、親フォルダー | Alt+←、Alt+→、Alt+↑ |
 | 更新 | F5、Ctrl+R |
 | 一覧で複数選択 | Ctrl+クリック、Shift+クリック、Ctrl+A |
-| 一覧の先頭、末尾へ移動 | Home、End |
+| 一覧で行を移動、範囲を伸縮 | ↑・↓、PageUp・PageDown、Home・End、Shiftを押しながら移動 |
+| 選択項目を開く | Enter |
 | コピー、切り取り、貼り付け | Ctrl+C、Ctrl+X、Ctrl+V |
 | 新しいフォルダーを作成 | Ctrl+N |
 | 空のテキストファイルを作成 | Ctrl+Shift+N |
@@ -54,7 +52,7 @@ cargo build --release --target x86_64-pc-windows-msvc
 
 新規作成はツールバーのフォルダーと用紙のボタン、または一覧の余白の右クリックからも実行できます。WPF版と同じキー割り当てです。同名の項目があるときは `(1)` から連番を付けます。
 
-作成後は対象の行を選択し、一覧の上に名前入力欄を表示します。Ctrl+Aで拡張子を含む名前全体を選択し、入力後にEnterで確定します。**Escは名前変更だけを取り消し、作成した項目は残します。** 作成・変更した名前が絞り込み条件に合わないときは、対象を表示するために絞り込みを解除します。
+新規作成後やF2を押したときは、対象の行までスクロールして名前列で直接編集できます。ファイルは拡張子を除いた部分、フォルダーは名前全体が選択されます。Ctrl+Aで拡張子を含む名前全体を選択し、入力後にEnterで確定します。**Escは名前変更だけを取り消し、作成した項目は残します。** 作成・変更した名前が絞り込み条件に合わないときは、対象を表示するために絞り込みを解除します。
 
 ツールバーの「この一覧を絞り込む」では、今のフォルダー内の名前を大文字・小文字を区別せず部分一致で検索します。`*.txt` や `資料1?.TXT` などのワイルドカードも使えます。条件はタブごとに保持し、別のフォルダーへ移動すると解除します。絞り込み後の全選択は表示中の結果だけが対象です。
 
@@ -68,5 +66,5 @@ cargo build --release --target x86_64-pc-windows-msvc
 
 - [アーキテクチャとロードマップ](docs/architecture.md)
 - [WPF版の機能一覧とRust移植状況](docs/feature-matrix.md)
-- [Windows ReactorのAPIと制約](docs/reactor-limitations.md)
+- [旧版のWindows Reactor調査記録](docs/reactor-limitations.md)
 - [性能計測と再現手順](docs/performance.md)

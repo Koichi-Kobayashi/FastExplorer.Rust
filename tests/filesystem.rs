@@ -237,7 +237,7 @@ fn shell_copies_and_renames_unicode_files() {
 }
 
 #[test]
-fn shell_type_icon_is_encoded_for_winui() {
+fn shell_type_icon_is_encoded_as_png() {
     use fast_explorer::icons::{IconKey, load_batch};
     let icons = load_batch(
         vec![IconKey::Folder, IconKey::Extension("TXT".into())],

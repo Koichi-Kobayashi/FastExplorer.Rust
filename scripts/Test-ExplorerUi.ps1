@@ -1,3 +1,4 @@
+# Legacy Windows Reactor build only. The egui build does not expose the WinUI row IDs.
 param(
     [Parameter(Mandatory)][string]$Folder,
     [string]$Binary = (Join-Path $PSScriptRoot '..\target\release\FastExplorer.exe'),
