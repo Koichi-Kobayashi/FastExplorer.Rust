@@ -42,6 +42,49 @@ pub fn breadcrumbs(path: &Path) -> Vec<Breadcrumb> {
     items
 }
 
+// 仮想的な場所はタブの履歴には残すが、ファイル操作の宛先には使わせない。
+pub const BIN: &str = "shell:RecycleBinFolder";
+pub const NETWORK: &str = "shell:NetworkPlacesFolder";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Virtual {
+    RecycleBin,
+    Network,
+    Server,
+}
+
+pub fn virtual_place(path: &Path) -> Option<Virtual> {
+    let text = path.to_str()?;
+    if text.eq_ignore_ascii_case(BIN) {
+        return Some(Virtual::RecycleBin);
+    }
+    if text.eq_ignore_ascii_case(NETWORK) {
+        return Some(Virtual::Network);
+    }
+    let host = text.strip_prefix(r"\\")?.trim_end_matches('\\');
+    if host.is_empty()
+        || matches!(host, "." | "..")
+        || host.contains(['\\', '/', ':', '?', '*', '"', '|', '<', '>'])
+        || host.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(Virtual::Server)
+}
+
+pub fn location_name(path: &Path) -> std::borrow::Cow<'_, str> {
+    match virtual_place(path) {
+        Some(Virtual::RecycleBin) => "ごみ箱".into(),
+        Some(Virtual::Network) => "ネットワーク".into(),
+        Some(Virtual::Server) => path.to_string_lossy(),
+        None if path.as_os_str().is_empty() => "ホーム".into(),
+        None => path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy(),
+    }
+}
+
 #[derive(Default)]
 pub struct History {
     entries: Vec<PathBuf>,
@@ -52,7 +95,38 @@ impl History {
     // 履歴の空パスは仮想的なホームを表す。ファイル操作に渡す current() では
     // ホームを必ず None にし、誤ってプロセスの作業フォルダーを操作しないようにする。
     pub fn current(&self) -> Option<&Path> {
-        self.location().filter(|p| !p.as_os_str().is_empty())
+        self.location()
+            .filter(|p| !p.as_os_str().is_empty() && virtual_place(p).is_none())
+    }
+
+    pub fn special(&self) -> Option<Virtual> {
+        self.location().and_then(virtual_place)
+    }
+
+    pub fn parent(&self) -> Option<PathBuf> {
+        match self.special() {
+            Some(Virtual::RecycleBin | Virtual::Network) => Some(PathBuf::new()),
+            Some(Virtual::Server) => Some(NETWORK.into()),
+            None => {
+                let path = self.current()?;
+                if let Some(p) = path.parent() {
+                    return Some(p.to_owned());
+                }
+                // 共有のルートはPath::parentではサーバー名を取得できない。
+                let std::path::Component::Prefix(prefix) = path.components().next()? else {
+                    return None;
+                };
+                match prefix.kind() {
+                    std::path::Prefix::UNC(server, _)
+                    | std::path::Prefix::VerbatimUNC(server, _) => {
+                        let mut name = std::ffi::OsString::from(r"\\");
+                        name.push(server);
+                        Some(name.into())
+                    }
+                    _ => None,
+                }
+            }
+        }
     }
 
     pub fn is_home(&self) -> bool {
@@ -90,6 +164,32 @@ impl History {
             Direction::Forward if self.forward().is_some() => self.cursor += 1,
             _ => {}
         }
+    }
+}
+
+#[test]
+fn virtual_history_never_supplies_a_filesystem_target() {
+    let mut h = History::default();
+    h.visit(BIN.into());
+    assert_eq!(h.current(), None);
+    assert_eq!(h.parent(), Some(PathBuf::new()));
+    h.visit(NETWORK.into());
+    h.visit(r"\\example".into());
+    assert_eq!(h.current(), None);
+    assert_eq!(h.parent(), Some(NETWORK.into()));
+    h.visit(r"\\example\share".into());
+    assert!(h.current().is_some());
+    assert_eq!(h.parent(), Some(r"\\example".into()));
+    h.step(Direction::Back);
+    assert_eq!(h.special(), Some(Virtual::Server));
+    for path in [
+        r"\\.",
+        r"\\?",
+        r"\\?\C:\",
+        r"\\.\device",
+        r"\\example\share\folder",
+    ] {
+        assert!(virtual_place(Path::new(path)).is_none());
     }
 }
 

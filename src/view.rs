@@ -437,12 +437,11 @@ impl Screen {
             review.show(ui, &mut out);
             return out;
         }
-        if let Some(dialog) = &mut app.bin {
+        if let Some(bin) = &mut app.tabs[app.active].bin
+            && bin.blocked()
+        {
             out.clear();
-            if dialog.show(ui, &mut out) {
-                app.bin = None;
-                ui.ctx().request_repaint();
-            }
+            bin.confirm(ui, &mut out);
             return out;
         }
         if let Some(job) = app.archive.as_ref() {
@@ -533,7 +532,9 @@ impl Screen {
             r
         });
         let status = strip(main, area.bottom() - STATUS, STATUS);
-        if app.tabs[app.active].preview.is_some() && !app.tabs[app.active].history.is_home() {
+        if app.tabs[app.active].preview.is_some()
+            && app.tabs[app.active].history.current().is_some()
+        {
             main.max.x = preview_pane(
                 ui,
                 app,
@@ -542,8 +543,9 @@ impl Screen {
                 &mut out,
             );
         }
-        let details = app.tabs[app.active].mode == grid::Mode::Details
-            || app.tabs[app.active].history.is_home();
+        // ごみ箱とネットワークは専用の見出しを描く。通常の列見出しの背景を重ねない。
+        let tab = &app.tabs[app.active];
+        let details = tab.mode == grid::Mode::Details && tab.history.special().is_none();
         let header = strip(main, commands.bottom(), if details { HEADER } else { 0.0 });
         let list = strip(main, header.bottom(), status.top() - header.bottom());
         for (r, fill) in [
@@ -644,6 +646,30 @@ impl Screen {
         address_bar(ui, app, p, address, focus, &mut self.trail, &mut out);
         command_bar(ui, app, p, commands, focus, self.split, &mut out);
         self.swipe_area = Some(list);
+        if app.tabs[app.active].history.special().is_some() {
+            self.visible_rows = 0..0;
+            self.column_drag = None;
+            self.marquee = Default::default();
+            self.file_drag = Default::default();
+            let tab = &mut app.tabs[app.active];
+            let mut pane = child(ui, header.union(list).shrink(10.), "special");
+            pane.push_id(tab.id, |ui| {
+                if let Some(bin) = &mut tab.bin {
+                    bin.list(ui, p, &mut out);
+                }
+                if let Some(network) = &tab.network {
+                    home::network(ui, network, &mut out);
+                }
+            });
+            let info = tab.error.as_deref().unwrap_or(if tab.loading {
+                "読み込み中…"
+            } else {
+                &app.note
+            });
+            label(ui, status.shrink(6.), info, p.muted, 13.);
+            out.extend(finish);
+            return out;
+        }
         if app.tabs[app.active].history.is_home() {
             self.visible_rows = 0..0;
             self.column_drag = None;
@@ -1044,11 +1070,10 @@ fn address_bar(
         label(
             ui,
             field,
-            if tab.history.is_home() {
-                "ホーム"
-            } else {
-                "フォルダーのパスを入力"
-            },
+            &tab.history
+                .location()
+                .map(fast_explorer::navigation::location_name)
+                .unwrap_or_else(|| "フォルダーのパスを入力".into()),
             p.muted,
             14.0,
         );
@@ -1295,6 +1320,9 @@ fn command_bar(
     let t = &app.tabs[app.active];
     let y = r.top() + 6.0;
     let field = toolbar::draw(ui, app, p, r, split, out);
+    if t.history.special().is_some() {
+        return;
+    }
     if t.history.is_home() {
         if !app.library.files.is_empty() || !app.library.folders.is_empty() {
             child(ui, field.shrink2(vec2(0., 4.)), "manage-history").menu_button(
@@ -1485,7 +1513,15 @@ fn navigation(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Me
             if row('\u{e8ec}', "タグ", false).clicked() {
                 out.push(Message::ShowTags);
             }
-            if row('\u{e74d}', "ごみ箱", false).clicked() {
+            let bin = row(
+                '\u{e74d}',
+                "ごみ箱",
+                current.special() == Some(fast_explorer::navigation::Virtual::RecycleBin),
+            );
+            if bin.middle_clicked() {
+                out.push(Message::OpenInTab(fast_explorer::navigation::BIN.into()));
+            }
+            if bin.clicked() {
                 out.push(Message::ShowBin);
             }
             for f in app.library.favorites.iter().filter(|f| f.pinned) {
@@ -1664,6 +1700,9 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
                 p.text,
                 14.,
             );
+            if response.middle_clicked() {
+                out.push(Message::OpenInTab(fast_explorer::navigation::BIN.into()));
+            }
             if response.clicked() {
                 out.push(Message::ShowBin);
             }

@@ -432,7 +432,11 @@ impl eframe::App for Desktop {
             let working = |pane: &Pane| {
                 pane.explorer.busy
                     || pane.explorer.archive.is_some()
-                    || pane.explorer.bin.as_ref().is_some_and(|b| b.running())
+                    || pane
+                        .explorer
+                        .tabs
+                        .iter()
+                        .any(|t| t.bin.as_ref().is_some_and(|b| b.running()))
             };
             if working(&self.left) || self.right.as_ref().is_some_and(working) {
                 ui.ctx()

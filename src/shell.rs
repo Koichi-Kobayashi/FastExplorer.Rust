@@ -339,6 +339,65 @@ pub fn recent_files(
     result
 }
 
+/// Windowsの「ネットワーク」または指定されたPCの直下だけを列挙する。
+/// 共有へのログインやドライブの割り当てはアプリから行わない。
+pub fn network_items(folder: &Path, expired: impl Fn() -> bool) -> Result<Vec<PathBuf>> {
+    use crate::navigation::{Virtual, virtual_place};
+    let _com = ComApartment::initialize()?;
+    let mut found = Vec::new();
+    unsafe {
+        let server = matches!(virtual_place(folder), Some(Virtual::Server));
+        let root: IShellItem = if server {
+            item(folder)?
+        } else {
+            SHGetKnownFolderItem(&FOLDERID_NetworkFolder, KF_FLAG_DEFAULT, None)?
+        };
+        let items: IEnumShellItems = root.BindToHandler(None, &BHID_EnumItems)?;
+        while !expired() {
+            let mut batch = [None];
+            let mut fetched = 0;
+            items.Next(&mut batch, Some(&mut fetched))?;
+            let [Some(child)] = batch else {
+                break;
+            };
+            let Ok(name) = child.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) else {
+                continue;
+            };
+            let path = PathBuf::from(OsString::from_wide(name.as_wide()));
+            CoTaskMemFree(Some(name.0.cast()));
+            if (!server && virtual_place(&path) == Some(Virtual::Server))
+                || (server && is_share(folder, &path))
+            {
+                found.push(path);
+            }
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    Ok(found)
+}
+
+fn is_share(server: &Path, path: &Path) -> bool {
+    let (Some(host), Some(item)) = (server.to_str(), path.to_str()) else {
+        return false;
+    };
+    let Some((pc, share)) = item.trim_end_matches('\\').rsplit_once('\\') else {
+        return false;
+    };
+    pc.eq_ignore_ascii_case(host.trim_end_matches('\\'))
+        && !matches!(share, "" | "." | "..")
+        && !share.contains(['/', ':'])
+}
+
+#[test]
+fn shell_results_must_be_shares_on_the_selected_host() {
+    let valid = |s: &str| is_share(Path::new(r"\\Example"), Path::new(s));
+    assert!(valid(r"\\example\共有\"));
+    assert!(!valid(r"\\other\share"));
+    assert!(!valid(r"\\Example\share\dir"));
+    assert!(!valid(r"\\Example\.."));
+}
+
 fn quick_access(cancelled: impl Fn() -> bool, mut add: impl FnMut(PathBuf) -> bool) -> Result<()> {
     let _com = ComApartment::initialize()?;
     // 列挙子と各項目のCOM参照は、この関数を抜ける前に同じスレッドで解放される。

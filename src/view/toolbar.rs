@@ -16,7 +16,7 @@ impl Bar<'_> {
         let history = &self.tab.history;
         match b {
             Back => history.back().is_some(),
-            Up => history.current().and_then(Path::parent).is_some(),
+            Up => history.parent().is_some(),
             Forward => history.forward().is_some(),
             Refresh => history.location().is_some(),
             Favorite => {
@@ -106,7 +106,7 @@ pub(super) fn draw(
                 .is_none_or(|e| matches!(e.kind, EditKind::Filter)),
     };
     let buttons = &app.preferences.toolbar;
-    let home = tab.history.is_home();
+    let home = tab.history.is_home() || tab.history.special().is_some();
     let allowed =
         |b: &Button| !home || matches!(b, Back | Up | Forward | Refresh | Favorite | Split);
     let wanted = buttons

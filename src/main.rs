@@ -13,6 +13,7 @@ mod file_drop;
 mod journal;
 mod keyboard;
 mod library;
+mod network;
 mod overlay;
 mod preferences;
 mod preview;

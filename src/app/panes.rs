@@ -58,7 +58,10 @@ impl Explorer {
             || self.edit.is_some()
             || other.edit.is_some()
             || self.tabs[range.clone()].iter().any(|t| {
-                t.loading || t.filtering() || (t.locked && matches!(unit, TabUnit::Single(_)))
+                t.loading
+                    || t.filtering()
+                    || t.bin.as_ref().is_some_and(|b| b.pending())
+                    || (t.locked && matches!(unit, TabUnit::Single(_)))
             })
         {
             return false;

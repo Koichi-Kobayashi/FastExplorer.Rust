@@ -334,7 +334,6 @@ pub struct Explorer {
     pub library: Arc<Library>,
     pub tags: Arc<Tags>,
     pub tag_dialog: Option<view::tags::Dialog>,
-    pub bin: Option<view::recycle::Dialog>,
     pub review: Option<crate::transfer::Review>,
     pub sort_dialog: Option<view::sort_file::Dialog>,
     pub archive: Option<Arc<crate::archive::Job>>,
@@ -422,6 +421,8 @@ pub struct Edit {
 /// タブごとに現在のフォルダー、ファイル一覧、並び順、選択状態を保持する。
 pub struct Tab {
     pub preview: Option<f32>,
+    pub bin: Option<Box<view::recycle::Dialog>>,
+    pub network: Option<crate::network::Browser>,
     pub mode: view::grid::Mode,
     grouping: sections::Settings,
     pub id: u64,
@@ -661,6 +662,8 @@ impl Tab {
         Self {
             locked: false,
             preview: None,
+            bin: None,
+            network: None,
             mode: Default::default(),
             grouping: Default::default(),
             group: None,
@@ -741,11 +744,21 @@ impl Tab {
         self.cancel_tasks();
         self.sort_request.advance();
         let ticket = self.request.advance();
-        if path.as_os_str().is_empty() {
-            // ホームには実体のあるフォルダーがない。既存の読み込みを取り消して、
-            // 履歴と選択を通常の移動と同じ手順で同期的に更新する。
+        let special = fast_explorer::navigation::virtual_place(&path);
+        if path.as_os_str().is_empty() || special.is_some() {
+            // 仮想フォルダーでは履歴だけを先に切り替え、Shellの列挙結果は後で受け取る。
+            let refresh = matches!(self.pending, Some(Destination::Refresh)) && !restoring;
             self.receive(ticket, &Ok(Loaded::default()));
             self.timing = None;
+            match special {
+                Some(fast_explorer::navigation::Virtual::RecycleBin) => {
+                    self.bin
+                        .get_or_insert_with(Default::default)
+                        .start(context, false);
+                }
+                Some(_) => self.network = Some(crate::network::Browser::open(&path, refresh)),
+                None => {}
+            }
             return;
         }
         let id = self.id;
@@ -862,6 +875,8 @@ impl Tab {
                     Destination::Refresh | Destination::Reveal(_) => false,
                 };
                 if moved {
+                    self.bin = None;
+                    self.network = None;
                     self.offset = 0.0;
                     self.horizontal_offset = 0.0;
                     self.dataset = self.dataset.wrapping_add(1);
@@ -971,6 +986,9 @@ impl Tab {
 
     // 読み込み中に別タブから列が非表示になった場合も、完了後に並び順を揃える。
     fn ensure_visible_sort(&mut self, layout: columns::Layout, context: &Workers) {
+        if self.history.special().is_some() {
+            return;
+        }
         if !self.loading && !layout.visible(self.sort.column) {
             self.sort = Sort::default();
             self.request_order(context);
@@ -1188,7 +1206,6 @@ impl Explorer {
             library: Arc::default(),
             tags: Arc::default(),
             tag_dialog: None,
-            bin: None,
             review: None,
             sort_dialog: None,
             archive: None,
@@ -1211,7 +1228,11 @@ impl Explorer {
             self.edit.as_ref().map(|e| &e.kind),
             Some(EditKind::Recycle(_))
         ) || self.favorites.is_some()
-            || self.bin.is_some()
+            || self
+                .tabs
+                .get(self.active)
+                .and_then(|tab| tab.bin.as_ref())
+                .is_some_and(|b| b.blocked())
             || self.review.is_some()
             || self.options.is_some()
             || self.group_editor.is_some()
@@ -1538,20 +1559,17 @@ impl Explorer {
             Message::OpenInTab(path) => self.add_tab(Some(path), context),
             Message::ShowBin => {
                 if !self.busy && !self.modal_open() {
-                    self.cancel_edit();
-                    let mut dialog = view::recycle::Dialog::default();
-                    dialog.start(context, false);
-                    self.bin = Some(dialog);
+                    self.navigate(fast_explorer::navigation::BIN.into(), context);
                 }
             }
             Message::BinRead(confirmed) => {
-                if let Some(dialog) = &mut self.bin {
+                if let Some(dialog) = &mut self.current().bin {
                     dialog.start(context, confirmed);
                 }
             }
             Message::BinReady(token, result) => {
-                if let Some(dialog) = &mut self.bin {
-                    dialog.finish(token, &result);
+                for dialog in self.tabs.iter_mut().filter_map(|tab| tab.bin.as_mut()) {
+                    dialog.finish(token.clone(), &result);
                 }
             }
             Message::ShowTags => {
@@ -1591,13 +1609,7 @@ impl Explorer {
                 self.current().load(Destination::Step(direction), context)
             }
             Message::Up => {
-                if let Some(path) = self
-                    .current()
-                    .history
-                    .current()
-                    .and_then(Path::parent)
-                    .map(Path::to_path_buf)
-                {
+                if let Some(path) = self.current().history.parent() {
                     self.navigate(path, context);
                 }
             }
@@ -1791,7 +1803,7 @@ impl Explorer {
             Message::Filter => {
                 if self.edit.is_none()
                     && !self.current().loading
-                    && !self.current().history.is_home()
+                    && self.current().history.current().is_some()
                 {
                     self.begin_edit(EditKind::Filter, self.tabs[self.active].filter.clone());
                     self.note.clear();
@@ -2049,7 +2061,7 @@ impl Explorer {
                 let path = tab
                     .pending_path
                     .as_deref()
-                    .or_else(|| tab.history.current());
+                    .or_else(|| tab.history.location());
                 let text = path
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
@@ -2514,7 +2526,7 @@ impl Explorer {
                 .closed
                 .recent
                 .iter()
-                .position(|t| t.id == id && t.history.is_home())
+                .position(|t| t.id == id && t.history.current().is_none())
         {
             let entry = self.closed.recent.remove(pos);
             let mut tab = Tab::new(self.next_tab);
@@ -2524,6 +2536,9 @@ impl Explorer {
             tab.group = entry.group;
             tab.sort = entry.sort;
             tab.mode = entry.mode;
+            if tab.history.special().is_some() {
+                tab.load(Destination::Refresh, context);
+            }
             self.insert_tab(entry.index, tab);
             return;
         }
@@ -2637,6 +2652,12 @@ impl Explorer {
             Key::Forward => Message::History(Direction::Forward),
             Key::Up => Message::Up,
             Key::Recycle => Message::Action(Action::Recycle),
+            Key::SelectAll if self.current().bin.is_some() => {
+                if let Some(bin) = self.current().bin.as_mut() {
+                    bin.select_all();
+                }
+                return;
+            }
             Key::SelectAll => {
                 self.note.clear();
                 self.current().select_all();

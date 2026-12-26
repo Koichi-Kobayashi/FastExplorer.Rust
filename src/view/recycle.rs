@@ -131,9 +131,22 @@ impl Dialog {
         }
     }
 
-    pub fn show(&mut self, ui: &Ui, out: &mut Vec<Message>) -> bool {
-        let mut close = false;
-        let confirming = self.confirm.is_some();
+    pub fn blocked(&self) -> bool {
+        self.confirm.is_some() || self.running
+    }
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn select_all(&mut self) {
+        if self.pending.is_none() && self.confirm.is_none() {
+            self.selection = Arc::new((0..self.data.rows.len()).collect());
+        }
+    }
+
+    pub fn confirm(&mut self, ui: &Ui, out: &mut Vec<Message>) {
+        if self.confirm.is_none() {
+            return;
+        }
         let response = egui::Modal::new(Id::unique("recycle-bin")).show(ui.ctx(), |ui| {
             let size = ui.ctx().content_rect().size();
             ui.set_width((size.x - 66.).clamp(580., 960.));
@@ -155,7 +168,7 @@ impl Dialog {
                             let row = &self.data.rows[index];
                             ui.label(format!(
                                 "{}　（{}、削除日時 {}）",
-                                row.name.to_string_lossy(),
+                                row.display_name().to_string_lossy(),
                                 row.origin.to_string_lossy(),
                                 clock.text(row.deleted)
                             ));
@@ -178,137 +191,142 @@ impl Dialog {
                         out.push(Message::BinRead(true));
                     }
                 });
-                return;
             }
-            let idle = self.pending.is_none();
-            let active = idle && !self.selection.is_empty();
-            ui.horizontal(|ui| {
-                if ui.add_enabled(active, egui::Button::new("復元…")).clicked() {
-                    self.confirm = Some(Command::Restore);
-                }
-                if ui
-                    .add_enabled(active, egui::Button::new("完全に削除…"))
-                    .clicked()
-                {
-                    self.confirm = Some(Command::PermanentDelete);
-                }
-                if ui.add_enabled(idle, egui::Button::new("更新")).clicked() {
-                    out.push(Message::BinRead(false));
-                }
-                if ui
-                    .add_enabled(idle, egui::Button::new("すべて選択"))
-                    .clicked()
-                {
-                    self.selection = Arc::new((0..self.data.rows.len()).collect());
-                }
-                ui.label(format!(
-                    "{} 項目　{} 件選択",
-                    self.data.rows.len(),
-                    self.selection.len()
-                ));
-            });
-            if idle && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::A)) {
+        });
+        if response.should_close() {
+            self.confirm = None;
+        }
+    }
+
+    pub(super) fn list(&mut self, ui: &mut Ui, palette: Palette, out: &mut Vec<Message>) {
+        let size = ui.available_size();
+        let idle = self.pending.is_none() && self.confirm.is_none();
+        ui.spacing_mut().item_spacing = vec2(6., 5.);
+        ui.spacing_mut().interact_size.y = 26.;
+        let active = idle && !self.selection.is_empty();
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(active, egui::Button::new("復元…")).clicked() {
+                self.confirm = Some(Command::Restore);
+            }
+            if ui
+                .add_enabled(active, egui::Button::new("完全に削除…"))
+                .clicked()
+            {
+                self.confirm = Some(Command::PermanentDelete);
+            }
+            if ui.add_enabled(idle, egui::Button::new("更新")).clicked() {
+                out.push(Message::BinRead(false));
+            }
+            if ui
+                .add_enabled(idle, egui::Button::new("すべて選択"))
+                .clicked()
+            {
                 self.selection = Arc::new((0..self.data.rows.len()).collect());
             }
-            let palette = Palette::themed(ui.visuals().dark_mode, Default::default());
-            let width = ui.available_width() - 18.;
-            let bounds = |line: Rect| {
-                let w = (width - 250.) * 0.48;
-                [
-                    rect(line.left() + 5., line.top(), w - 10., line.height()),
-                    rect(line.left() + w, line.top(), width - w - 260., line.height()),
-                    rect(line.left() + width - 250., line.top(), 158., line.height()),
-                    rect(line.left() + width - 88., line.top(), 88., line.height()),
-                ]
-            };
-            let (_, header) = ui.allocate_space(vec2(width, 25.));
-            for (r, name) in
-                bounds(header)
-                    .into_iter()
-                    .zip(["名前", "元の場所", "削除日時", "サイズ"])
-            {
-                label(ui, r, name, palette.text, 13.);
-            }
-            ui.separator();
-            let clock = dates::Clock::new(dates::Format::Universal);
-            ScrollArea::vertical()
-                .id_salt("bin-list")
-                .max_height((size.y - 250.).clamp(100., 520.))
-                .auto_shrink([false, false])
-                .show_rows(ui, 24., self.data.rows.len(), |ui, range| {
-                    for i in range {
-                        let (_, line) = ui.allocate_space(vec2(width, 24.));
-                        let hit = hit(ui, line, ui.scope_id().with(("bin-row", i)), "ごみ箱の項目");
-                        if idle
-                            && (hit.clicked()
-                                || (hit.secondary_clicked() && !self.selection.contains(&i)))
-                        {
-                            let keys = ui.input(|i| i.modifiers);
-                            self.select(i, keys.ctrl, keys.shift);
-                        }
-                        if self.selection.contains(&i) || hit.hovered() {
-                            ui.painter().rect_filled(
-                                line,
-                                3.,
-                                if self.selection.contains(&i) {
-                                    palette.selection
-                                } else {
-                                    palette.hover
-                                },
-                            );
-                        }
-                        let row = &self.data.rows[i];
-                        let [name, path, deleted, bytes] = bounds(line);
-                        label(ui, name, &row.name.to_string_lossy(), palette.text, 13.);
-                        label(ui, path, &row.origin.to_string_lossy(), palette.text, 13.);
-                        label(ui, deleted, &clock.text(row.deleted), palette.text, 13.);
-                        if let Some(size) = row.size {
+            ui.label(format!(
+                "{} 項目　{} 件選択",
+                self.data.rows.len(),
+                self.selection.len()
+            ));
+        });
+        ScrollArea::horizontal()
+            .id_salt("bin-columns")
+            .show(ui, |ui| {
+                ui.set_min_width(570.);
+                let width = (size.x - 18.).max(570.);
+                let bounds = |line: Rect| {
+                    let w = (width - 250.) * 0.48;
+                    [
+                        rect(line.left() + 5., line.top(), w - 10., line.height()),
+                        rect(line.left() + w, line.top(), width - w - 260., line.height()),
+                        rect(line.left() + width - 250., line.top(), 158., line.height()),
+                        rect(line.left() + width - 88., line.top(), 88., line.height()),
+                    ]
+                };
+                let (_, header) = ui.allocate_space(vec2(width, 25.));
+                for (r, name) in
+                    bounds(header)
+                        .into_iter()
+                        .zip(["名前", "元の場所", "削除日時", "サイズ"])
+                {
+                    label(ui, r, name, palette.text, 13.);
+                }
+                ui.separator();
+                let clock = dates::Clock::new(dates::Format::Universal);
+                ScrollArea::vertical()
+                    .id_salt("bin-list")
+                    .max_height((ui.available_height() - 65.).max(64.))
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 24., self.data.rows.len(), |ui, range| {
+                        for i in range {
+                            let (_, line) = ui.allocate_space(vec2(width, 24.));
+                            let hit =
+                                hit(ui, line, ui.scope_id().with(("bin-row", i)), "ごみ箱の項目");
+                            if idle
+                                && (hit.clicked()
+                                    || (hit.secondary_clicked() && !self.selection.contains(&i)))
+                            {
+                                let keys = ui.input(|i| i.modifiers);
+                                self.select(i, keys.ctrl, keys.shift);
+                            }
+                            if self.selection.contains(&i) || hit.hovered() {
+                                ui.painter().rect_filled(
+                                    line,
+                                    3.,
+                                    if self.selection.contains(&i) {
+                                        palette.selection
+                                    } else {
+                                        palette.hover
+                                    },
+                                );
+                            }
+                            let row = &self.data.rows[i];
+                            let [name, path, deleted, bytes] = bounds(line);
                             label(
                                 ui,
-                                bytes,
-                                &format!("{} KB", size.div_ceil(1024)),
+                                name,
+                                &row.display_name().to_string_lossy(),
                                 palette.text,
                                 13.,
                             );
+                            label(ui, path, &row.origin.to_string_lossy(), palette.text, 13.);
+                            label(ui, deleted, &clock.text(row.deleted), palette.text, 13.);
+                            if let Some(size) = row.size {
+                                label(
+                                    ui,
+                                    bytes,
+                                    &format!("{} KB", size.div_ceil(1024)),
+                                    palette.text,
+                                    13.,
+                                );
+                            }
+                            if idle {
+                                hit.context_menu(|ui| {
+                                    if ui.button("復元…").clicked() {
+                                        self.confirm = Some(Command::Restore);
+                                        ui.close();
+                                    }
+                                    if ui.button("完全に削除…").clicked() {
+                                        self.confirm = Some(Command::PermanentDelete);
+                                        ui.close();
+                                    }
+                                });
+                            }
+                            hit.on_hover_text(format!(
+                                "{}\n{}",
+                                row.display_name().to_string_lossy(),
+                                row.origin.to_string_lossy()
+                            ));
                         }
-                        if idle {
-                            hit.context_menu(|ui| {
-                                if ui.button("復元…").clicked() {
-                                    self.confirm = Some(Command::Restore);
-                                    ui.close();
-                                }
-                                if ui.button("完全に削除…").clicked() {
-                                    self.confirm = Some(Command::PermanentDelete);
-                                    ui.close();
-                                }
-                            });
-                        }
-                        hit.on_hover_text(format!(
-                            "{}\n{}",
-                            row.name.to_string_lossy(),
-                            row.origin.to_string_lossy()
-                        ));
-                    }
-                });
-            if self.data.skipped > 0 {
-                ui.label(format!(
-                    "詳細を取得できなかった{}件を除外しました。",
-                    self.data.skipped
-                ));
-            }
-            ui.label(&self.notice);
-            if ui
-                .add_enabled(!self.running, egui::Button::new("閉じる"))
-                .clicked()
-            {
-                close = true;
-            }
-        });
-        if response.should_close() && confirming {
-            self.confirm = None;
-            return false;
+                    });
+            });
+        if self.data.skipped > 0 {
+            ui.label(format!(
+                "詳細を取得できなかった{}件を除外しました。",
+                self.data.skipped
+            ));
         }
-        !self.running && (close || response.should_close())
+        ui.label(&self.notice);
     }
 }
 

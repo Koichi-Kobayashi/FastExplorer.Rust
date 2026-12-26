@@ -45,6 +45,9 @@ fn resolve(base: Option<&Path>, value: &str) -> Option<PathBuf> {
     if value.is_empty() {
         return None;
     }
+    if fast_explorer::navigation::virtual_place(Path::new(value)).is_some() {
+        return Some(value.into());
+    }
     let mut expanded = OsString::new();
     let mut rest = value;
     while let Some((left, right)) = rest.split_once('%') {
@@ -99,6 +102,10 @@ fn paths(base: Option<&Path>, text: &str, prefix: &str, task: &Task) -> Vec<Choi
     }) else {
         return Vec::new();
     };
+    // サーバー名の入力途中に共有を探しに行かない。確定後に一覧側で取得する。
+    if parent == r"\\" || fast_explorer::navigation::virtual_place(&folder).is_some() {
+        return Vec::new();
+    }
     let Ok(dir) = std::fs::read_dir(folder) else {
         return Vec::new();
     };

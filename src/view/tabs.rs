@@ -477,6 +477,8 @@ impl Strip {
         }
         let path = t.pending_path.as_deref().or_else(|| t.history.current());
         let icon = match path {
+            None if t.bin.is_some() => '\u{e74d}',
+            None if t.network.is_some() => '\u{e968}',
             None => '\u{e80f}',
             Some(path) if path.parent().is_none() => '\u{eda2}',
             Some(path) if app.library.find(path).is_some() => '\u{e735}',
@@ -578,11 +580,7 @@ fn show_member(
 fn title(tab: &Tab) -> std::borrow::Cow<'_, str> {
     tab.pending_path
         .as_deref()
-        .or_else(|| tab.history.current())
-        .map(|path| {
-            path.file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy()
-        })
+        .or_else(|| tab.history.location())
+        .map(fast_explorer::navigation::location_name)
         .unwrap_or_else(|| "ホーム".into())
 }

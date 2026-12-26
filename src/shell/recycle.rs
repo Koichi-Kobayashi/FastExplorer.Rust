@@ -18,6 +18,14 @@ pub struct Row {
     pub size: Option<u64>,
 }
 
+impl Row {
+    // Shellの表示名が元のフルパスになる環境でも、名前列は末尾だけを表示する。
+    // 再照合には取得時の情報をそのまま使い、表示用の加工を持ち込まない。
+    pub fn display_name(&self) -> &std::ffi::OsStr {
+        Path::new(&self.name).file_name().unwrap_or(&self.name)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Restore,
@@ -198,6 +206,21 @@ mod tests {
         let _com = ComApartment::initialize()?;
         let _ = Keys::get()?;
         Ok(())
+    }
+
+    #[test]
+    fn shell_path_and_leaf_have_the_same_visible_name_but_keep_their_identity() {
+        let row = |name: &str| Row {
+            identity: vec![1].into(),
+            name: name.into(),
+            origin: r"C:\写真".into(),
+            deleted: 123,
+            size: None,
+        };
+        let path = row(r"C:\写真\春🌸.png");
+        let leaf = row("春🌸.png");
+        assert_eq!(path.display_name(), leaf.display_name());
+        assert_ne!(path, leaf);
     }
 
     #[test]

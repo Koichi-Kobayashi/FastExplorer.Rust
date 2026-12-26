@@ -108,6 +108,8 @@ fn section(
                                     status_size(free.into()),
                                     status_size(total.into())
                                 )
+                            } else if item.path == Path::new(fast_explorer::navigation::NETWORK) {
+                                "コンピューターと共有フォルダー".into()
                             } else {
                                 item.path
                                     .parent()
@@ -137,6 +139,44 @@ fn section(
             }
         });
     ui.add_space(10.0);
+}
+
+pub(super) fn network(ui: &mut Ui, browser: &crate::network::Browser, out: &mut Vec<Message>) {
+    ui.spacing_mut().item_spacing = vec2(6., 6.);
+    match browser.poll() {
+        None => {
+            ui.spinner();
+            ui.label("Windowsのネットワークの場所を取得しています…");
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(120));
+        }
+        Some(Err(e)) => {
+            ui.label(e);
+            if ui.button("再試行").clicked() {
+                out.push(Message::Refresh);
+            }
+        }
+        Some(Ok([])) => {
+            ui.label("利用できるコンピューターまたは共有フォルダーがありません。");
+        }
+        Some(Ok(paths)) => {
+            ScrollArea::vertical().show_rows(ui, 32., paths.len(), |ui, range| {
+                for i in range {
+                    let path = &paths[i];
+                    let b = ui.add_sized(
+                        [ui.available_width(), 32.],
+                        egui::Button::new(path.to_string_lossy().as_ref()).truncate(),
+                    );
+                    if b.clicked() {
+                        out.push(Message::Navigate(path.clone()));
+                    }
+                    if b.middle_clicked() {
+                        out.push(Message::OpenInTab(path.clone()));
+                    }
+                }
+            });
+        }
+    }
 }
 
 pub fn draw(
@@ -202,7 +242,7 @@ pub fn draw(
                 if (network && prefs.hide_network) || (!network && prefs.hide_pc) {
                     continue;
                 }
-                let drives = app
+                let mut drives: Vec<_> = app
                     .places
                     .1
                     .iter()
@@ -215,6 +255,18 @@ pub fn draw(
                         capacity: place.capacity,
                     })
                     .collect();
+                if network {
+                    drives.insert(
+                        0,
+                        Tile {
+                            name: "ネットワーク",
+                            path: Path::new(fast_explorer::navigation::NETWORK),
+                            icon,
+                            file: false,
+                            capacity: None,
+                        },
+                    );
+                }
                 section(ui, p, title, drives, false, out);
             }
             if prefs.hide_recent {

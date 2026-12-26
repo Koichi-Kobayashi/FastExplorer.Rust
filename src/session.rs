@@ -334,8 +334,10 @@ impl Session {
                 mode,
                 group,
                 locked,
-                path: if path.is_empty() {
-                    PathBuf::new()
+                path: if path.is_empty()
+                    || fast_explorer::navigation::virtual_place(Path::new(path)).is_some()
+                {
+                    (*path).into()
                 } else {
                     library::decode(path)?
                 },
@@ -433,6 +435,19 @@ mod tests {
         assert_eq!(Session::read(&file)?, Some(state));
         fs::remove_dir_all(folder)
     }
+    #[test]
+    fn virtual_tabs_roundtrip_without_opening_the_network() -> io::Result<()> {
+        use fast_explorer::navigation::{BIN, NETWORK};
+        for place in [BIN, NETWORK, r"\\test-server"] {
+            let state = Session::parse(&format!("0 false true\n-\n0\tfalse\t13\t{place}\t\n"))?;
+            assert_eq!(state.tabs[0].path, Path::new(place));
+            let mut saved = Vec::new();
+            state.write_to(&mut saved)?;
+            assert_eq!(Session::parse(std::str::from_utf8(&saved).unwrap())?, state);
+        }
+        Ok(())
+    }
+
     #[test]
     fn invalid_session_is_rejected() {
         for data in [
