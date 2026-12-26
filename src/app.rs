@@ -490,6 +490,7 @@ struct OrderRequest {
 pub struct Tab {
     watch: watch::Subscription,
     pub preview: Option<f32>,
+    pending_view: Option<crate::session::ViewState>,
     pub bin: Option<Box<view::recycle::Dialog>>,
     pub network: Option<crate::network::Browser>,
     pub mode: view::grid::Mode,
@@ -532,6 +533,9 @@ pub struct Tab {
 
 // 閉じた後に必要なのは場所と表示条件だけ。大量のファイル情報や画面部品は残さない。
 struct ClosedTab {
+    view: crate::session::ViewState,
+    font_size: f32,
+    density: Density,
     mode: view::grid::Mode,
     id: u64,
     group: Option<u64>,
@@ -554,6 +558,7 @@ impl ClosedTabs {
 
     fn record(&mut self, mut tab: Tab, index: usize) {
         tab.cancel_tasks();
+        let view = tab.view_state();
         // 初めての読み込みが完了する前に閉じた場合だけ、移動先を記録する。
         if tab.history.location().is_none() {
             let Some(path) = tab.pending_path else { return };
@@ -562,6 +567,9 @@ impl ClosedTabs {
         self.recent.insert(
             0,
             ClosedTab {
+                view,
+                font_size: tab.font_size,
+                density: tab.density,
                 mode: tab.mode,
                 id: tab.id,
                 locked: tab.locked,
@@ -595,6 +603,9 @@ impl ClosedTabs {
         tab.history.visit(entry.history.location()?.to_owned());
         tab.sort = entry.sort;
         tab.mode = entry.mode;
+        tab.font_size = entry.font_size;
+        tab.density = entry.density;
+        tab.restore_view(entry.view);
         tab.filter.clone_from(&entry.filter);
         Some(&mut self.restoring.insert((closed_id, tab)).1)
     }
@@ -736,11 +747,32 @@ impl SelectedPaths {
 }
 
 impl Tab {
+    pub(crate) fn view_state(&self) -> crate::session::ViewState {
+        let mut state = self
+            .pending_view
+            .unwrap_or_else(|| crate::session::ViewState {
+                preview: self.preview,
+                x: self.horizontal_offset,
+                y: self.offset,
+                by: (self.order_revision != 0 && self.history.current().is_some())
+                    .then_some(self.grouping.by),
+            });
+        state.preview = self.preview;
+        state
+    }
+
+    fn restore_view(&mut self, state: crate::session::ViewState) {
+        self.preview = state.preview;
+        // 空の一覧を描画するとスクロール位置が0に補正されるため、読み込み完了まで待つ。
+        self.pending_view = self.history.current().is_some().then_some(state);
+    }
+
     fn new(id: u64) -> Self {
         Self {
             watch: Default::default(),
             locked: false,
             preview: None,
+            pending_view: None,
             bin: None,
             network: None,
             mode: Default::default(),
@@ -794,6 +826,10 @@ impl Tab {
             return;
         };
         let previous = self.history.current();
+        if previous != Some(&path) {
+            self.pending_view = None;
+        }
+        let saved_by = self.pending_view.and_then(|state| state.by);
         let grouping = (!restoring && previous == Some(&path) && self.order_revision != 0)
             .then(|| self.grouping.clone());
         let details = self.mode == view::grid::Mode::Details;
@@ -886,10 +922,14 @@ impl Tab {
                             let downloads = shell::is_downloads(&path);
                             sections::Settings {
                                 downloads,
-                                by: if downloads && details {
-                                    sections::By::Date
-                                } else {
+                                by: if !details {
                                     sections::By::None
+                                } else {
+                                    saved_by.unwrap_or(if downloads {
+                                        sections::By::Date
+                                    } else {
+                                        sections::By::None
+                                    })
                                 },
                                 ..Default::default()
                             }
@@ -940,6 +980,7 @@ impl Tab {
         }
         let pending = self.pending.take()?;
         let created = matches!(pending, Destination::Reveal(ItemChange::Created(_)));
+        let view = self.pending_view.take();
         self.load_task = None;
         self.loading = false;
         self.pending_path = None;
@@ -976,6 +1017,10 @@ impl Tab {
                     .unwrap_or_default();
                 self.entries = Arc::clone(&data.entries);
                 self.set_order(&data.order);
+                if !moved && let Some(state) = view {
+                    self.offset = state.y;
+                    self.horizontal_offset = state.x;
+                }
                 self.timing = Some((data.enumerate, data.sort));
                 self.selection = Arc::default();
                 self.anchor = None;
@@ -1513,6 +1558,7 @@ impl Explorer {
             tab.deferred = !tab.loading && !tab.history.is_home();
             tab.sort = saved.sort;
             tab.mode = saved.mode;
+            tab.restore_view(saved.view);
             tab.density = self.preferences.density;
             tab.explorer_order = self.preferences.explorer_order;
             tab.font_size = saved.font;
@@ -2889,6 +2935,9 @@ impl Explorer {
             tab.group = entry.group;
             tab.sort = entry.sort;
             tab.mode = entry.mode;
+            tab.density = entry.density;
+            tab.font_size = entry.font_size;
+            tab.preview = entry.view.preview;
             if tab.history.special().is_some() {
                 tab.load(Destination::Refresh, context);
             }
@@ -4842,7 +4891,12 @@ mod tests {
     #[test]
     fn restore_keeps_history_and_view_when_another_tab_closes() {
         let mut closed = ClosedTabs::default();
-        closed.record(sample_tab(1), 2);
+        let mut original = sample_tab(1);
+        original.preview = Some(276.0);
+        original.font_size = 20.0;
+        original.offset = 288.5;
+        original.horizontal_offset = 120.0;
+        closed.record(original, 2);
         closed.record(sample_tab(2), 0);
         let tab = closed.prepare(1, 3).unwrap();
         assert_eq!(tab.sort, sample_tab(1).sort);
@@ -4868,6 +4922,12 @@ mod tests {
         assert!(closed.finish(3, ticket + 1, &data).unwrap().is_none());
         let (index, restored) = closed.finish(3, ticket, &data).unwrap().unwrap();
         assert_eq!((index, restored.id), (2, 3));
+        assert_eq!(restored.font_size, 20.0);
+        assert_eq!(restored.preview, Some(276.0));
+        assert_eq!(
+            (restored.horizontal_offset, restored.offset),
+            (120.0, 288.5)
+        );
         assert_eq!(restored.history.current(), Some(Path::new("資料/報告")));
         assert_eq!(restored.history.back(), Some(Path::new("資料")));
         assert_eq!(

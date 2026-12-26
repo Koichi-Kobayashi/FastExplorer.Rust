@@ -71,8 +71,82 @@ impl Window {
     }
 }
 
+// 一覧を再取得する間だけ保持する表示情報。選択したファイルやプレビュー内容は保存しない。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ViewState {
+    pub preview: Option<f32>,
+    pub x: f32,
+    pub y: f32,
+    pub by: Option<crate::app::sections::By>,
+}
+
+impl ViewState {
+    fn write(self, out: &mut impl Write) -> io::Result<()> {
+        use crate::app::sections::By;
+        if self != Self::default() {
+            let by = match self.by {
+                None => "auto",
+                Some(By::None) => "none",
+                Some(By::Name) => "name",
+                Some(By::Kind) => "kind",
+                Some(By::Date) => "date",
+            };
+            write!(
+                out,
+                "V{},{},{},{by};",
+                self.preview.unwrap_or_default(),
+                self.x,
+                self.y
+            )?;
+        }
+        Ok(())
+    }
+
+    fn read(field: &str) -> io::Result<(Self, &str)> {
+        use crate::app::sections::By;
+        // 旧形式ではVの接頭辞がない。ダウンロードの自動グループ化も従来どおり行う。
+        let Some(data) = field.strip_prefix('V') else {
+            return Ok((Self::default(), field));
+        };
+        let (values, suffix) = data.split_once(';').ok_or_else(invalid)?;
+        let mut fields = values.split(',');
+        let mut number = || parse::<f32>(fields.next().ok_or_else(invalid)?);
+        let width = number()?;
+        let x = number()?;
+        let y = number()?;
+        if (width != 0.0 && !(98.0..=32768.0).contains(&width))
+            || ![x, y]
+                .into_iter()
+                .all(|v| (0.0..=1_000_000_000.0).contains(&v))
+        {
+            return Err(invalid());
+        }
+        let by = match fields.next() {
+            Some("auto") => None,
+            Some("none") => Some(By::None),
+            Some("name") => Some(By::Name),
+            Some("kind") => Some(By::Kind),
+            Some("date") => Some(By::Date),
+            _ => return Err(invalid()),
+        };
+        if fields.next().is_some() {
+            return Err(invalid());
+        }
+        Ok((
+            Self {
+                preview: (width > 0.0).then_some(width),
+                x,
+                y,
+                by,
+            },
+            suffix,
+        ))
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct SavedTab {
+    pub view: ViewState,
     pub mode: crate::view::grid::Mode,
     pub group: Option<u64>,
     pub locked: bool,
@@ -124,6 +198,7 @@ impl Session {
                     .unwrap_or(Path::new(""))
                     .to_owned();
                 SavedTab {
+                    view: t.view_state(),
                     locked: t.locked,
                     group: t.group,
                     mode: t.mode,
@@ -186,6 +261,7 @@ impl Session {
             )?;
         }
         for t in &self.tabs {
+            t.view.write(&mut out)?;
             if let Some(id) = t.group {
                 write!(out, "{id}:")?;
             }
@@ -300,6 +376,7 @@ impl Session {
             let [id, desc, font, path, filter] = fields.as_slice() else {
                 return Err(invalid());
             };
+            let (view, id) = ViewState::read(id)?;
             let (group, id) = if let Some((key, id)) = id.split_once(':') {
                 let key = parse(key)?;
                 if !groups.contains_key(&key) {
@@ -307,7 +384,7 @@ impl Session {
                 }
                 (Some(key), id)
             } else {
-                (None, *id)
+                (None, id)
             };
             // 旧形式には表示形式がないため、詳細表示として読み込む。
             let (mode, id) = if let Some((name, suffix)) = id.split_once('/') {
@@ -331,6 +408,7 @@ impl Session {
                 return Err(invalid());
             }
             tabs.push(SavedTab {
+                view,
                 mode,
                 group,
                 locked,
@@ -399,6 +477,12 @@ mod tests {
             .into(),
             tabs: vec![
                 SavedTab {
+                    view: ViewState {
+                        preview: Some(232.5),
+                        x: 15.25,
+                        y: 10800.0,
+                        by: Some(crate::app::sections::By::Kind),
+                    },
                     mode: Default::default(),
                     locked: true,
                     group: Some(7),
@@ -408,6 +492,7 @@ mod tests {
                     filter: String::new(),
                 },
                 SavedTab {
+                    view: ViewState::default(),
                     mode: crate::view::grid::Mode::Tiles,
                     locked: false,
                     group: None,
@@ -446,6 +531,19 @@ mod tests {
             assert_eq!(Session::parse(std::str::from_utf8(&saved).unwrap())?, state);
         }
         Ok(())
+    }
+
+    #[test]
+    fn view_rejects_non_finite_or_invalid_fields() {
+        for invalid in [
+            "VNaN,0,0,auto;0",
+            "V0,-1,2,date;0",
+            "V0,1,inf,none;0",
+            "V0,0,0,unknown;0",
+        ] {
+            assert!(ViewState::read(invalid).is_err());
+        }
+        assert_eq!(ViewState::read("L0").unwrap(), (ViewState::default(), "L0"));
     }
 
     #[test]

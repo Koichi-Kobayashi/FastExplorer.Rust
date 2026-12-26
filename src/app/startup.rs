@@ -22,6 +22,7 @@ impl Prefetch {
         }
         let mut tab = Box::new(Tab::new(0));
         tab.history.visit(saved.path.clone());
+        tab.restore_view(saved.view);
         tab.deferred = true;
         // 初期化中の結果は専用の受信箱に届く。実行用スレッドは通常の移動と共用する。
         tab.load(Destination::Refresh, &inbox);
@@ -65,7 +66,14 @@ mod tests {
     #[test]
     fn ready_session_uses_the_first_listing_and_cancels_stale_work() {
         let workers = Workers::new(egui::Context::default());
-        let saved = session();
+        let mut saved = session();
+        let view = crate::session::ViewState {
+            x: 44.0,
+            y: 88.0,
+            preview: Some(255.0),
+            by: Some(sections::By::Kind),
+        };
+        saved.tabs[1].view = view;
         let start = Prefetch::start(&saved, workers.for_pane()).unwrap();
         let request = start.tab.request;
         let mut app = Explorer::create(None);
@@ -80,6 +88,8 @@ mod tests {
         assert!(app.current().request == request);
         assert!(app.current().entries.iter().any(|e| e.name == "Cargo.toml"));
         assert!(app.tabs[0].history.is_home());
+        assert_eq!(app.current().view_state(), view);
+        assert!(app.current().pending_view.is_none());
         let saved = session();
         let start = Prefetch::start(&saved, workers.for_pane()).unwrap();
         let task = start.tab.load_task.clone().unwrap();

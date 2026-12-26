@@ -26,6 +26,7 @@ impl Explorer {
         let session = crate::session::Session {
             split: None,
             tabs: vec![crate::session::SavedTab {
+                view: original.map(Tab::view_state).unwrap_or_default(),
                 mode: original.map(|t| t.mode).unwrap_or_default(),
                 path,
                 filter: original.map(|t| t.filter.clone()).unwrap_or_default(),
@@ -104,6 +105,7 @@ impl Explorer {
                 copy.group = tab.group;
                 copy.sort = tab.sort;
                 copy.mode = tab.mode;
+                copy.restore_view(tab.view_state());
                 copy.filter = tab.filter.clone();
                 copy.font_size = tab.font_size;
                 copy.density = tab.density;
@@ -205,6 +207,27 @@ mod tests {
         app.tab_command(0, TabCommand::Close, &workers);
         app.tab_command(0, TabCommand::Restore, &workers);
         assert!(app.current().locked);
+    }
+
+    #[test]
+    fn duplicating_a_tab_keeps_the_view_until_the_listing_is_ready() {
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        let tab = app.current();
+        tab.history.visit(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        tab.preview = Some(320.0);
+        tab.offset = 360.0;
+        tab.font_size = 16.0;
+        tab.grouping.by = sections::By::Name;
+        tab.order_revision = 1;
+        let view = tab.view_state();
+        app.tab_command(0, TabCommand::Duplicate, &workers);
+        assert_eq!(app.current().view_state(), view);
+        assert_eq!(app.current().font_size, 16.0);
+        assert_eq!(app.current().pending_view, Some(view));
+        assert!(app.current().entries.is_empty());
+        app.current().preview = None;
+        assert_eq!(app.tabs[0].preview, Some(320.0));
     }
 
     #[test]
