@@ -548,13 +548,22 @@ impl Strip {
         {
             text_area = tags::badges(ui, &app.tags, path, text_area);
         }
-        label(
-            ui,
-            text_area,
-            &title,
-            p.text,
-            if app.vertical { 13.0 } else { 14.0 },
-        );
+        // 文字の途中で切れないよう、閉じるボタンやタグの手前で省略する。
+        let width = text_area.width() - 6.0;
+        if width > 0.0 {
+            let mut job = egui::text::LayoutJob::simple(
+                title.to_string(),
+                FontId::proportional(if app.vertical { 13.0 } else { 14.0 }),
+                p.text,
+                width,
+            );
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('…');
+            let text = ui.painter().layout_job(job);
+            let pos = text_area.left_center() - vec2(0.0, text.size().y / 2.);
+            ui.painter_at(text_area).galley(pos, text, p.text);
+        }
         if resp.clicked() {
             out.push(Message::Switch(Some(idx)));
         }

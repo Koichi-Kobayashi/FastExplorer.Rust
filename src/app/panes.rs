@@ -8,6 +8,7 @@ impl Explorer {
         pane.current().history.visit(PathBuf::new());
         pane.places = self.places.clone();
         pane.store = self.store.clone();
+        pane.background = self.background.clone();
         pane.vertical = self.vertical;
         pane.sync_settings(self, ctx);
         pane

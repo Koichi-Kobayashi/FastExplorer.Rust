@@ -138,7 +138,7 @@ fn load(
         return Ok(Content::Empty);
     }
     if image {
-        let pixels = decode(path)?;
+        let (pixels, _) = decode(path, 800)?;
         if task.is_cancelled() {
             return Ok(Content::Empty);
         }
@@ -195,7 +195,8 @@ fn text(bytes: &[u8]) -> String {
 }
 
 // Windows標準の画像コーデックで先頭フレームを取得。UIに送る画像の長辺は最大800ピクセル。
-fn decode(path: &Path) -> windows::core::Result<egui::ColorImage> {
+/// プレビューと背景で同じデコーダーを使う。元の寸法は背景の等倍配置に必要。
+pub fn decode(path: &Path, limit: u32) -> windows::core::Result<(egui::ColorImage, [u32; 2])> {
     use windows::core::PCWSTR;
     struct Apartment;
     impl Drop for Apartment {
@@ -224,17 +225,19 @@ fn decode(path: &Path) -> windows::core::Result<egui::ColorImage> {
                 "画像サイズが範囲外です",
             ));
         }
-        let scale = 800.0 / f64::from(w.max(h).max(800));
-        let shrink = |v: u32| ((f64::from(v) * scale).round() as u32).clamp(1, 800);
+        let original = [w, h];
+        let limit = limit.clamp(1, 2048);
+        let scale = f64::from(limit) / f64::from(w.max(h).max(limit));
+        let shrink = |v: u32| ((f64::from(v) * scale).round() as u32).clamp(1, limit);
         let (w, h) = (shrink(w), shrink(h));
         let resized = factory.CreateBitmapScaler()?;
         resized.Initialize(&frame, w, h, WICBitmapInterpolationModeFant)?;
         let pixels = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &resized)?;
         let mut buf = vec![0; (4 * w * h) as usize];
         pixels.CopyPixels(std::ptr::null(), 4 * w, &mut buf)?;
-        Ok(egui::ColorImage::from_rgba_unmultiplied(
-            [w as usize, h as usize],
-            &buf,
+        Ok((
+            egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &buf),
+            original,
         ))
     }
 }
@@ -278,7 +281,8 @@ mod tests {
         image::RgbaImage::from_pixel(1600, 400, image::Rgba([80, 140, 210, 255]))
             .save(&file)
             .unwrap();
-        let image = decode(&file).unwrap();
+        let (image, original) = decode(&file, 800).unwrap();
+        assert_eq!(original, [1600, 400]);
         assert_eq!(image.resolution(), [800, 200]);
         assert_eq!(image.pixels()[0], egui::Color32::from_rgb(80, 140, 210));
     }

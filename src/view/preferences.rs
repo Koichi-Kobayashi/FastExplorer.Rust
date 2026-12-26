@@ -6,15 +6,24 @@ use egui::ThemePreference;
 #[derive(Default)]
 pub struct Dialog {
     pub draft: Preferences,
+    design: crate::background::Design,
     section: usize,
 }
 
 impl Dialog {
-    pub fn help(draft: Preferences) -> Self {
-        Self { draft, section: 6 }
+    pub fn help(draft: Preferences, design: crate::background::Design) -> Self {
+        Self {
+            draft,
+            design,
+            section: 6,
+        }
     }
-    pub fn new(draft: Preferences) -> Self {
-        Self { draft, section: 0 }
+    pub fn new(draft: Preferences, design: crate::background::Design) -> Self {
+        Self {
+            draft,
+            design,
+            section: 0,
+        }
     }
     pub fn show(&mut self, ui: &Ui, out: &mut Vec<Message>) -> bool {
         let mut close = false;
@@ -84,7 +93,10 @@ impl Dialog {
                                     "サイドバーの余白をクリックして開閉する",
                                 );
                             }
-                            1 => appearance(ui, &mut self.draft),
+                            1 => {
+                                appearance(ui, &mut self.draft);
+                                self.design.edit(ui);
+                            }
                             2 => list_settings(ui, &mut self.draft),
                             3 => {
                                 ui.checkbox(
@@ -110,7 +122,7 @@ impl Dialog {
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("保存").clicked() {
-                    out.push(Message::Preferences(self.draft));
+                    out.push(Message::Preferences(self.draft,self.design.clone()));
                     close = true;
                 }
                 if ui.button("キャンセル").clicked() {
@@ -118,6 +130,7 @@ impl Dialog {
                 }
                 if ui.button("既定値に戻す").clicked() {
                     self.draft = Preferences::default();
+                    self.design = Default::default();
                     self.section = 0;
                 }
             });

@@ -343,7 +343,10 @@ impl Explorer {
                 Message::Sort(column)
             }
             "" | "help" => {
-                self.options = Some(view::preferences::Dialog::help(self.preferences));
+                self.options = Some(view::preferences::Dialog::help(
+                    self.preferences,
+                    self.background.design(),
+                ));
                 return;
             }
             _ => {

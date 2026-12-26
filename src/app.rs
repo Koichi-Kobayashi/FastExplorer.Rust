@@ -141,7 +141,7 @@ pub enum Message {
     TabHistory(Direction),
     Vertical(bool),
     Settings,
-    Preferences(Preferences),
+    Preferences(Preferences, crate::background::Design),
     TabMenu(u64, POINT),
     MoveTab(u64, u64),
     Group(groups::GroupAction),
@@ -313,6 +313,7 @@ pub struct Explorer {
     last_space: Option<(u64, PathBuf, Instant)>,
     pub favorites: Option<view::favorites::Dialog>,
     pub preferences: Preferences,
+    pub background: crate::background::Background,
     pub options: Option<view::preferences::Dialog>,
     pub library_ready: bool,
     pub recent_files: Arc<Vec<PathBuf>>,
@@ -1118,6 +1119,7 @@ impl Explorer {
             last_space: None,
             favorites: None,
             preferences: Preferences::default(),
+            background: Default::default(),
             options: None,
             library_ready: false,
             recent_files: Arc::default(),
@@ -1170,7 +1172,10 @@ impl Explorer {
         let mut window = None;
         while let Some(result) = self.store.as_deref().and_then(Store::poll) {
             match result {
-                ResultMessage::Preferences(Ok(prefs)) => self.apply_preferences(prefs, context),
+                ResultMessage::Preferences(Ok((prefs, design))) => {
+                    self.background.configure(design, context.ctx());
+                    self.apply_preferences(prefs, context);
+                }
                 ResultMessage::Preferences(Err(e)) => {
                     self.note = format!("表示設定を読み書きできません（{e}）")
                 }
@@ -1546,14 +1551,18 @@ impl Explorer {
             Message::Vertical(vertical) => self.vertical = vertical,
             Message::Settings => {
                 self.cancel_edit();
-                self.options = Some(view::preferences::Dialog::new(self.preferences));
+                self.options = Some(view::preferences::Dialog::new(
+                    self.preferences,
+                    self.background.design(),
+                ));
             }
-            Message::Preferences(prefs) => {
+            Message::Preferences(prefs, design) => {
+                self.background.configure(design.clone(), context.ctx());
                 self.apply_preferences(prefs, context);
                 if !self
                     .store
                     .as_ref()
-                    .is_some_and(|s| s.save(Save::Preferences(prefs)))
+                    .is_some_and(|s| s.save(Save::Preferences(prefs, design)))
                 {
                     self.note = "表示設定を保存できません".into();
                 }

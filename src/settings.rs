@@ -38,14 +38,14 @@ pub fn lock(path: &Path) -> io::Result<fs::File> {
 }
 
 pub enum Save {
-    Preferences(crate::preferences::Preferences),
+    Preferences(crate::preferences::Preferences, crate::background::Design),
     Columns(Change),
     Library(Edit),
     Tags(crate::tags::Edit),
     Session(crate::session::Session),
 }
 pub enum ResultMessage {
-    Preferences(io::Result<crate::preferences::Preferences>),
+    Preferences(io::Result<(crate::preferences::Preferences, crate::background::Design)>),
     Columns(io::Result<Settings>),
     Library(io::Result<Library>),
     Tags(io::Result<crate::tags::Tags>),
@@ -93,8 +93,8 @@ impl Store {
                 ctx.request_repaint();
                 for edit in edits {
                     match edit {
-                        Save::Preferences(prefs) => {
-                            if let Err(e) = prefs.save(&preferences) {
+                        Save::Preferences(prefs, design) => {
+                            if let Err(e) = prefs.save(&preferences, &design) {
                                 let _ = tx.send(ResultMessage::Preferences(Err(e)));
                                 ctx.request_repaint();
                             }

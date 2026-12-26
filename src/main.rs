@@ -3,6 +3,7 @@
 
 mod app;
 mod archive;
+mod background;
 mod cloud;
 mod columns;
 mod context_menu;

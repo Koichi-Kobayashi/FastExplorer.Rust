@@ -389,6 +389,7 @@ impl Screen {
         let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
         let area = ui.max_rect();
         ui.painter().rect_filled(area, 0, p.window);
+        app.background.paint(ui, area);
         let side = rect(
             area.left(),
             area.top(),
@@ -415,6 +416,7 @@ impl Screen {
                 .tabs
                 .resize(ui, app, main.with_min_y(commands.bottom()), p);
             ui.painter().rect_filled(r, 0, p.bar);
+            app.background.paint(ui, r);
             ui.painter().hline(r.x_range(), r.top(), (1.0, p.stroke));
             main.min.x = r.right() + 5.0;
             r
@@ -441,6 +443,7 @@ impl Screen {
             (status, p.bar),
         ] {
             ui.painter().rect_filled(r, 0, fill);
+            app.background.paint(ui, r);
             ui.painter().hline(r.x_range(), r.top(), (1.0, p.stroke));
         }
         ui.painter()
@@ -1286,6 +1289,7 @@ pub fn shared_nav(ui: &mut Ui, app: &Explorer) -> (Rect, Vec<Message>) {
         area.height(),
     );
     ui.painter().rect_filled(side, 0, p.window);
+    app.background.paint(ui, side);
     let mut out = Vec::new();
     navigation(ui, app, p, side, &mut out);
     (side, out)

@@ -1,4 +1,5 @@
 //! ウィンドウが左右のペインにイベントを振り分ける。通常起動では右側を作らない。
+mod identity;
 mod interaction;
 mod swipe;
 mod tray;
@@ -82,6 +83,7 @@ impl Pane {
 }
 
 pub struct Desktop {
+    identity: identity::Identity,
     cut: crate::app::cut::Monitor,
     swipe: swipe::Swipe,
     tray: Option<tray::Tray>,
@@ -99,6 +101,7 @@ pub struct Desktop {
 impl Desktop {
     pub fn new(explorer: Explorer, workers: Workers, incoming: Option<PathBuf>) -> Self {
         Self {
+            identity: Default::default(),
             cut: Default::default(),
             interaction: interaction::Run::enabled(&explorer).then(interaction::Run::default),
             tray: None,
@@ -335,6 +338,9 @@ impl eframe::App for Desktop {
             self.ratio = state.ratio as f32 / 1000.0;
         }
         let pointer = file_drop::external_pointer(ui, frame);
+        if let Some(error) = self.left.explorer.background.receive() {
+            self.left.explorer.note = error;
+        }
         self.left.view.external_pointer = pointer;
         self.left.process();
         let cut = self.cut.poll(ui.ctx());
@@ -379,6 +385,8 @@ impl eframe::App for Desktop {
             self.action(true, action);
         }
         self.touchpad(ui, frame);
+        self.identity
+            .draw(ui, frame, self.left.explorer.background.border());
         // 測定専用起動では一覧の公開から2秒後に自分だけを閉じる。起動失敗時にも時間制限を設ける。
         let probe = &self.left.explorer.probe;
         if probe.benchmark && probe.path.is_some() {

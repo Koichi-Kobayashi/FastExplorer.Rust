@@ -2,6 +2,7 @@
 pub mod colors;
 pub mod menu;
 pub mod toolbar;
+use crate::background::Design;
 use eframe::egui::ThemePreference;
 use std::{fs, io, path::Path};
 
@@ -96,10 +97,10 @@ impl Preferences {
         value
     }
 
-    pub fn read(file: &Path) -> io::Result<Self> {
+    pub fn read(file: &Path) -> io::Result<(Self, Design)> {
         match fs::read_to_string(file) {
-            Ok(text) => Ok(Self::parse(&text)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Ok(text) => Ok((Self::parse(&text), Design::parse(&text))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
             Err(e) => Err(e),
         }
     }
@@ -126,10 +127,10 @@ impl Preferences {
         )
     }
 
-    pub fn save(self, file: &Path) -> io::Result<()> {
+    pub fn save(self, file: &Path, design: &Design) -> io::Result<()> {
         let _lock = crate::settings::lock(file)?;
         let tmp = file.with_extension("tmp");
-        fs::write(&tmp, self.encode())?;
+        fs::write(&tmp, self.encode() + &design.encode())?;
         fs::rename(tmp, file)
     }
 }

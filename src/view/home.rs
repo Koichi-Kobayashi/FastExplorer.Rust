@@ -148,6 +148,7 @@ pub fn draw(
     out: &mut Vec<Message>,
 ) {
     ui.painter().rect_filled(r, 0, p.list);
+    app.background.paint(ui, r);
     let tab = &app.tabs[app.active];
     let mut sub = child(ui, r.shrink2(vec2(16.0, 14.0)), "home");
     sub.spacing_mut().item_spacing = vec2(8.0, 7.0);
