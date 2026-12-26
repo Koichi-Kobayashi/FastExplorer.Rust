@@ -1,4 +1,5 @@
 //! ウィンドウが左右のペインにイベントを振り分ける。通常起動では右側を作らない。
+mod interaction;
 use crate::{
     app::{Explorer, Message, PaneAction},
     file_drop, keyboard, session, view, window_transfer,
@@ -79,6 +80,7 @@ impl Pane {
 }
 
 pub struct Desktop {
+    interaction: Option<interaction::Run>,
     left: Pane,
     right: Option<Pane>,
     incoming: Option<PathBuf>,
@@ -92,6 +94,7 @@ pub struct Desktop {
 impl Desktop {
     pub fn new(explorer: Explorer, workers: Workers, incoming: Option<PathBuf>) -> Self {
         Self {
+            interaction: interaction::Run::enabled(&explorer).then(interaction::Run::default),
             left: Pane {
                 explorer,
                 workers,
@@ -323,7 +326,13 @@ impl eframe::App for Desktop {
         } else {
             self.left.view.split = false;
             self.left.view.inactive = false;
+            if let Some(run) = &mut self.interaction {
+                run.before(&mut self.left, ui);
+            }
             self.left.render(ui);
+            if let Some(run) = &mut self.interaction {
+                run.after(&self.left, ui);
+            }
         }
         if self
             .incoming

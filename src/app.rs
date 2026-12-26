@@ -338,6 +338,7 @@ pub struct Probe {
     pub start: Instant,
     pub rows: u64,
     pub benchmark: bool,
+    pub measure_frames: bool,
     pub published: Option<Instant>,
 }
 
@@ -1082,6 +1083,7 @@ impl Explorer {
                 benchmark: std::env::var("FAST_EXPLORER_BENCHMARK").as_deref() == Ok("startup")
                     && std::env::var_os("FAST_EXPLORER_SETTINGS_DIR").is_some(),
                 published: None,
+                measure_frames: false,
             },
             icons: IconCache::default(),
             preview: Default::default(),

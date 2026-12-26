@@ -622,7 +622,7 @@ impl Screen {
             )));
         }
         self.visible_rows = range.clone();
-        if app.probe.path.is_some() {
+        if app.probe.path.is_some() && !app.probe.measure_frames {
             app.probe.rows += range.len() as u64;
             let key = (tab.id, tab.order_revision);
             if let Some((enumerate, sort)) = tab.timing

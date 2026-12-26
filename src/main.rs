@@ -46,7 +46,16 @@ fn main() {
     let initial = std::env::args_os()
         .nth(1)
         .map(|path| std::path::absolute(&path).unwrap_or_else(|_| path.into()));
+    // 垂直同期を切るのは専用の操作計測で明示した場合だけ。通常起動の既定値は変えない。
+    let compare_vsync = std::env::var("FAST_EXPLORER_BENCHMARK").as_deref() == Ok("interaction")
+        && std::env::var_os("FAST_EXPLORER_METRICS").is_some()
+        && std::env::var_os("FAST_EXPLORER_SETTINGS_DIR").is_some()
+        && std::env::var("FAST_EXPLORER_UNSYNCED").as_deref() == Ok("1");
     let options = eframe::NativeOptions {
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            vsync: !compare_vsync,
+            ..Default::default()
+        },
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1160.0, 760.0])
             .with_min_inner_size([770.0, 440.0])
@@ -72,6 +81,14 @@ fn main() {
             let ready = start.elapsed();
             view::install_fonts(&cc.egui_ctx);
             if explorer.probe.path.is_some() {
+                if let Some(gl) = cc.gl.as_ref() {
+                    use eframe::glow::{HasContext, RENDERER};
+                    // 描画環境に接続済みの作成コールバック内でだけ問い合わせる。
+                    let renderer = unsafe { gl.get_parameter_string(RENDERER) };
+                    explorer
+                        .probe
+                        .write(&format!("renderer,{renderer},vsync={}", !compare_vsync));
+                }
                 explorer.probe.write(&format!(
                     "startup,{:.3},{:.3}",
                     ready.as_secs_f64() * 1000.0,
