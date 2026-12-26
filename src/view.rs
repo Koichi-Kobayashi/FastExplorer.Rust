@@ -866,25 +866,35 @@ fn editor(
     }
     let mut value = edit.text.clone();
     let font = FontId::proportional(font_size);
-    let response = if rename {
+    let address = matches!(edit.kind, EditKind::Address);
+    let response = if rename || address {
         // 通常の label と同じ行の左中央を基準にする。枠の余白で文字を押し込まない。
-        let p = Palette::new(ui.visuals().dark_mode);
+        let color = ui.visuals().text_color();
         let mut layout = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| {
             ui.painter()
-                .layout_no_wrap(text.as_str().to_owned(), font.clone(), p.text)
+                .layout_no_wrap(text.as_str().to_owned(), font.clone(), color)
         };
         let galley = layout(ui, &value, r.width());
-        let mut inner = r;
+        let mut inner = if address { address_text(r) } else { r };
         // 125%や150%でも通常描画と同じ物理ピクセルに揃えてから入力欄を配置する。
         use egui::emath::GuiRounding as _;
         inner.min = Align2::LEFT_CENTER
-            .anchor_size(r.left_center(), galley.size())
+            .anchor_size(inner.left_center(), galley.size())
             .min
             .round_to_pixels(ui.pixels_per_point());
         let mut border = r;
-        border.min.x -= 4.0;
-        ui.painter()
-            .rect_stroke(border, 4, (1.0, p.accent), egui::StrokeKind::Inside);
+        if address {
+            ui.painter()
+                .rect_filled(border, 4, ui.visuals().extreme_bg_color);
+        } else {
+            border.min.x -= 4.0;
+        }
+        ui.painter().rect_stroke(
+            border,
+            4,
+            (1.0, ui.visuals().hyperlink_color),
+            egui::StrokeKind::Inside,
+        );
         let mut field = ui.new_child(
             UiBuilder::new()
                 .max_rect(inner)
@@ -898,7 +908,7 @@ fn editor(
                 .align(Align2::LEFT_TOP)
                 .font(font.clone())
                 .layouter(&mut layout)
-                .desired_width(r.width()),
+                .desired_width(inner.width().max(1.)),
         )
     } else {
         ui.place(
@@ -1009,6 +1019,11 @@ impl Trail {
     }
 }
 
+// パンくずとパス入力で文字の左端と縦の中心を共有する。入力枠は外側に描く。
+fn address_text(area: Rect) -> Rect {
+    area.shrink2(vec2(7., 0.))
+}
+
 fn address_bar(
     ui: &mut Ui,
     app: &Explorer,
@@ -1069,7 +1084,7 @@ fn address_bar(
         }
         label(
             ui,
-            field,
+            address_text(field),
             &tab.history
                 .location()
                 .map(fast_explorer::navigation::location_name)
@@ -1097,7 +1112,7 @@ fn address_bar(
         {
             out.push(Message::AddressAncestor(tab.id, outer.path.clone()));
         }
-        label(ui, b, "…", p.muted, 14.);
+        label(ui, address_text(b), "…", p.muted, 14.);
         x += 22.;
     }
     for (i, (crumb, width)) in trail.parts[start..].iter().enumerate() {
@@ -1119,7 +1134,7 @@ fn address_bar(
         if resp.clicked() {
             out.push(Message::AddressAncestor(tab.id, crumb.path.clone()));
         }
-        let text = b.shrink2(vec2(7., 0.));
+        let text = address_text(b);
         if w < *width {
             resp.on_hover_text(crumb.path.to_string_lossy());
             let mut job = egui::text::LayoutJob::simple(
@@ -2983,6 +2998,60 @@ mod tests {
         );
         assert_eq!(columns.cell(area, Column::Size).width(), 92.0);
         assert_eq!(columns.cell(area, Column::Created).width(), 0.0);
+    }
+
+    #[test]
+    fn address_edit_preserves_the_drive_origin_in_physical_pixels() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut app = Explorer::create(None);
+        let path = r"C:\検証用の階層\資料 12";
+        app.tabs[0].history.visit(path.into());
+        let mut trail = Trail::default();
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut origin = |editing: bool| {
+                app.edit = editing.then(|| Edit {
+                    id: 1,
+                    kind: EditKind::Address,
+                    text: path.into(),
+                });
+                let mut input = egui::RawInput::default();
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(dpi);
+                let mut frame = ctx.run_ui(input, |ui| {
+                    address_bar(
+                        ui,
+                        &app,
+                        Palette::new(false),
+                        rect(200., 89., 960., 42.),
+                        editing,
+                        &mut trail,
+                        &mut Vec::new(),
+                    );
+                });
+                frame.textures_delta.clear();
+                // レイアウト上の枠ではなく、描画されるドライブ文字の頂点を比較する。
+                frame.shapes.retain(|s| {
+                    matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.text().starts_with(r"C:\"))
+                });
+                ctx.tessellate(frame.shapes, frame.pixels_per_point)
+                    .into_iter()
+                    .find_map(|s| match s.primitive {
+                        egui::epaint::Primitive::Mesh(m) => m
+                            .vertices
+                            .iter()
+                            .find(|v| v.uv != egui::epaint::WHITE_UV)
+                            .map(|v| (v.pos * dpi).round()),
+                        _ => None,
+                    })
+                    .expect("ドライブ文字が描画される")
+            };
+            assert_eq!(origin(false), origin(true), "DPI={dpi}");
+        }
     }
 
     #[test]
