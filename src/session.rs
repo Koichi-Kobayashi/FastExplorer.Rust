@@ -140,6 +140,13 @@ impl Session {
         let _lock = settings::lock(file)?;
         let tmp = file.with_extension("tmp");
         let mut out = io::BufWriter::new(fs::File::create(&tmp)?);
+        self.write_to(&mut out)?;
+        out.flush()?;
+        drop(out);
+        fs::rename(tmp, file)
+    }
+
+    pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
         writeln!(out, "{} {} {}", self.active, self.pane, self.vertical)?;
         if let Some(Window {
             bounds: [a, b, c, d],
@@ -174,9 +181,7 @@ impl Session {
                 t.filter.replace(['\r', '\n'], "")
             )?;
         }
-        out.flush()?;
-        drop(out);
-        fs::rename(tmp, file)
+        Ok(())
     }
 
     pub fn read(file: &Path) -> io::Result<Option<Self>> {
@@ -188,7 +193,7 @@ impl Session {
         Self::parse(&text).map(Some)
     }
 
-    fn parse(text: &str) -> io::Result<Self> {
+    pub fn parse(text: &str) -> io::Result<Self> {
         let mut lines = text.lines();
         let (index, pane) = lines
             .next()

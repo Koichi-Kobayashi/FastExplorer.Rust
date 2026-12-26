@@ -149,6 +149,7 @@ pub enum Message {
     Action(Action),
     RowMenu(u64, u64, usize, POINT),
     OperationDone(u64, Generation, bool, Arc<OperationResult>),
+    WindowReady(Option<(u64, Generation)>, Result<(), String>),
     ClassicReady(
         u64,
         Generation,
@@ -1132,6 +1133,7 @@ impl Explorer {
                 | Message::Loaded(..)
                 | Message::Sorted(..)
                 | Message::OperationDone(..)
+                | Message::WindowReady(..)
                 | Message::ClassicReady(..)
         ) {
             if let Message::Keyboard(key) = message
@@ -1721,6 +1723,11 @@ impl Explorer {
                             context,
                         );
                     }
+                    Ok(Some(RowCommand::NewWindow)) => {
+                        if let Some(path) = tab.path(index) {
+                            self.launch_tab(None, path, false, context);
+                        }
+                    }
                     Ok(Some(RowCommand::OpenInNewTab)) => {
                         if let Some(path) = tab.path(index) {
                             self.add_tab(Some(path), context);
@@ -1754,6 +1761,30 @@ impl Explorer {
                     Ok(true) => self.current().load(Destination::Refresh, context),
                     Ok(false) => {}
                     Err(e) => self.note = e,
+                }
+            }
+            Message::WindowReady(source, result) => {
+                self.busy = false;
+                match result {
+                    Err(e) => self.note = e,
+                    Ok(()) => {
+                        if let Some((id, generation)) = source {
+                            // 待ち時間中にロック、移動、編集を始めたタブは閉じない。
+                            if self.tabs.len() > 1
+                                && self.edit.is_none()
+                                && !self.modal_open()
+                                && self
+                                    .tabs
+                                    .iter()
+                                    .any(|t| !t.locked && t.accepts_operation(id, generation))
+                            {
+                                self.update(Message::CloseTab(id), context);
+                            } else {
+                                self.note =
+                                    "新しいウィンドウに複製しました。元のタブは保持します".into();
+                            }
+                        }
+                    }
                 }
             }
             Message::OperationDone(id, generation, refresh, result) => {
@@ -2260,6 +2291,25 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_move_waits_for_confirmation_and_preserves_changed_tabs() {
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        app.tabs.push(Tab::new(9));
+        let source = Some((9, app.tabs[1].request));
+        app.update(Message::WindowReady(source, Err("失敗".into())), &workers);
+        assert_eq!(app.tabs.len(), 2);
+        app.tabs[1].locked = true;
+        app.update(Message::WindowReady(source, Ok(())), &workers);
+        assert_eq!(app.tabs.len(), 2);
+        app.tabs[1].locked = false;
+        app.update(Message::WindowReady(None, Ok(())), &workers);
+        assert_eq!(app.tabs.len(), 2);
+        app.update(Message::WindowReady(source, Ok(())), &workers);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].id, 0);
+    }
 
     #[test]
     fn restored_tabs_load_only_the_active_folder() {

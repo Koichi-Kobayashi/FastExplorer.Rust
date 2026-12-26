@@ -14,6 +14,7 @@ mod settings;
 mod tab_history;
 mod type_ahead;
 mod view;
+mod window_transfer;
 mod worker;
 
 use app::{Explorer, Message};
@@ -21,6 +22,7 @@ use eframe::egui;
 use worker::Workers;
 
 struct Desktop {
+    incoming: Option<std::path::PathBuf>,
     explorer: Explorer,
     workers: Workers,
     view: view::Screen,
@@ -62,6 +64,13 @@ impl eframe::App for Desktop {
         self.explorer.activate_deferred(&self.workers);
         self.explorer.sync_home(&self.workers);
         let messages = self.view.draw(ui, &mut self.explorer);
+        if self
+            .incoming
+            .as_ref()
+            .is_some_and(|path| window_transfer::acknowledge(&self.explorer, path))
+        {
+            self.incoming = None;
+        }
         self.explorer.icons.overlays.sync(
             &self.explorer.tabs[self.explorer.active],
             self.view.visible_rows.clone(),
@@ -85,6 +94,16 @@ fn main() {
         let _ = overlay::serve();
         return;
     }
+    let received = if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(window_transfer::ARG))
+    {
+        let Ok(session) = window_transfer::decode(std::io::stdin().lock()) else {
+            return;
+        };
+        Some(session)
+    } else {
+        None
+    };
     let initial = std::env::args_os()
         .nth(1)
         .map(|path| std::path::absolute(&path).unwrap_or_else(|_| path.into()));
@@ -101,10 +120,17 @@ fn main() {
         options,
         Box::new(move |cc| {
             let workers = Workers::new(cc.egui_ctx.clone());
-            let mut explorer = Explorer::create(initial);
-            explorer.update(Message::Start, &workers);
+            let (explorer, incoming) = if let Some(session) = received {
+                let path = session.tabs[0].path.clone();
+                (Explorer::receive_tab(session, &workers), Some(path))
+            } else {
+                let mut explorer = Explorer::create(initial);
+                explorer.update(Message::Start, &workers);
+                (explorer, None)
+            };
             view::install_fonts(&cc.egui_ctx);
             Ok(Box::new(Desktop {
+                incoming,
                 explorer,
                 workers,
                 view: view::Screen::default(),

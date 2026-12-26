@@ -3,6 +3,49 @@ use super::*;
 use crate::context_menu::TabCommand;
 
 impl Explorer {
+    pub fn receive_tab(session: crate::session::Session, context: &Workers) -> Self {
+        let mut app = Self::create(None);
+        app.waiting_session = false;
+        app.update(Message::Start, context);
+        app.restore_session(session);
+        app
+    }
+
+    pub(super) fn launch_tab(
+        &mut self,
+        index: Option<usize>,
+        path: PathBuf,
+        moving: bool,
+        context: &Workers,
+    ) {
+        if self.busy {
+            return;
+        }
+        let original = index.and_then(|i| self.tabs.get(i));
+        let source = original.filter(|_| moving).map(|t| (t.id, t.request));
+        let session = crate::session::Session {
+            tabs: vec![crate::session::SavedTab {
+                path,
+                filter: original.map(|t| t.filter.clone()).unwrap_or_default(),
+                sort: original.map(|t| t.sort).unwrap_or_default(),
+                font: original.map_or(self.preferences.density.sizes().1, |t| t.font_size),
+                locked: false,
+                group: None,
+            }],
+            active: 0,
+            groups: Default::default(),
+            pane: self.pane,
+            vertical: self.vertical,
+            window: None,
+        };
+        self.busy = true;
+        self.note.clear();
+        _ = context.submit(
+            move |_| Message::WindowReady(source, crate::window_transfer::send(session)),
+            Message::WindowReady(source, Err("別ウィンドウへの受け渡しに失敗しました".into())),
+        );
+    }
+
     pub(super) fn move_tab(&mut self, from: usize, to: usize) {
         let active = self.tabs[self.active].id;
         let tab = self.tabs.remove(from);
@@ -16,6 +59,17 @@ impl Explorer {
         use TabCommand::*;
         let tab = &self.tabs[index];
         match action {
+            Vertical(vertical) => self.vertical = vertical,
+            NewWindow | MoveWindow => {
+                if let Some(path) = tab.history.location() {
+                    self.launch_tab(
+                        Some(index),
+                        path.into(),
+                        matches!(action, MoveWindow),
+                        context,
+                    );
+                }
+            }
             CreateGroup => {
                 let id = tab.id;
                 self.cancel_edit();

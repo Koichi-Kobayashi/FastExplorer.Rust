@@ -29,6 +29,7 @@ pub fn cursor_position() -> Option<POINT> {
 pub enum RowCommand {
     Classic,
     OpenInNewTab,
+    NewWindow,
     Shell(Command),
     Action(Action),
 }
@@ -38,6 +39,7 @@ pub fn choose(point: POINT, directory: bool, single: bool) -> Result<Option<RowC
     menu.add("開く", RowCommand::Action(Action::Open))?;
     if directory {
         menu.add("新しいタブで開く", RowCommand::OpenInNewTab)?;
+        menu.add("新しいウィンドウで開く", RowCommand::NewWindow)?;
     } else if single {
         menu.add(
             "アプリを指定して開く…",
@@ -71,6 +73,9 @@ pub enum TabCommand {
     Assign(Option<u64>),
     ToggleLock,
     Duplicate,
+    NewWindow,
+    MoveWindow,
+    Vertical(bool),
     Close,
     CloseBefore,
     CloseAfter,
@@ -93,6 +98,12 @@ pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Opt
         (tab.locked, app.tabs.len(), app.vertical, app.can_restore());
     use TabCommand::*;
     let mut menu = PopupMenu::new()?;
+    menu.option(
+        "閉じたタブを開き直す\tCtrl+Shift+T",
+        Restore,
+        restore,
+        false,
+    )?;
     menu.add(
         if locked {
             "タブのロックを解除"
@@ -101,49 +112,68 @@ pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Opt
         },
         ToggleLock,
     )?;
+    menu.separator()?;
     menu.add("タブを複製", Duplicate)?;
-    menu.add("新しいグループを作成…", CreateGroup)?;
-    for (&id, group) in &app.groups {
-        if tab.group != Some(id) && app.group_visible(id) {
-            menu.add(
-                &format!("「{}」に追加", group.name.replace('&', "&&")),
-                Assign(Some(id)),
-            )?;
+    menu.option(
+        "新しいウィンドウにタブを複製",
+        NewWindow,
+        !tab.loading && !app.busy,
+        false,
+    )?;
+    menu.option(
+        "新しいウィンドウへ移動",
+        MoveWindow,
+        count > 1 && !locked && !tab.loading && !app.busy,
+        false,
+    )?;
+    menu.separator()?;
+    menu.option(
+        if vertical {
+            "これより上のタブを閉じる"
+        } else {
+            "これより左のタブを閉じる"
+        },
+        CloseBefore,
+        app.tabs[..index].iter().any(|t| !t.locked),
+        false,
+    )?;
+    menu.option(
+        if vertical {
+            "これより下のタブを閉じる"
+        } else {
+            "これより右のタブを閉じる"
+        },
+        CloseAfter,
+        app.tabs[index + 1..].iter().any(|t| !t.locked),
+        false,
+    )?;
+    menu.option(
+        "他のタブをすべて閉じる",
+        CloseOthers,
+        app.tabs.iter().any(|t| t.id != tab.id && !t.locked),
+        false,
+    )?;
+    menu.option("タブを閉じる", Close, count > 1, false)?;
+    menu.separator()?;
+    menu.submenu("タブ表示方式", |child| {
+        child.option("横タブ", Vertical(false), true, !vertical)?;
+        child.option("縦タブ", Vertical(true), true, vertical)
+    })?;
+    menu.submenu("タブグループ", |child| {
+        child.add("新しいグループを作成…", CreateGroup)?;
+        for (&id, group) in &app.groups {
+            if tab.group != Some(id) && app.group_visible(id) {
+                child.add(
+                    &format!("「{}」に追加", group.name.replace('&', "&&")),
+                    Assign(Some(id)),
+                )?;
+            }
         }
-    }
-    if tab.group.is_some() {
-        menu.add("グループから外す", Assign(None))?;
-    }
-    if restore {
-        menu.add("閉じたタブを開く\tCtrl+Shift+T", Restore)?;
-    }
-    if count > 1 {
-        unsafe {
-            AppendMenuW(menu.handle, MF_SEPARATOR, 0, None)?;
+        if tab.group.is_some() {
+            child.add("グループから外す", Assign(None))?;
         }
-        if index > 0 {
-            menu.add(
-                if vertical {
-                    "上のタブを閉じる"
-                } else {
-                    "左側のタブを閉じる"
-                },
-                CloseBefore,
-            )?;
-        }
-        if index + 1 < count {
-            menu.add(
-                if vertical {
-                    "下のタブを閉じる"
-                } else {
-                    "右側のタブを閉じる"
-                },
-                CloseAfter,
-            )?;
-        }
-        menu.add("ほかのタブを閉じる", CloseOthers)?;
-        menu.add("タブを閉じる", Close)?;
-    }
+        Ok(())
+    })?;
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
@@ -234,6 +264,7 @@ fn history_label(path: &Path) -> String {
 struct PopupMenu<T> {
     handle: HMENU,
     commands: Vec<T>,
+    offset: usize,
 }
 
 impl<T> PopupMenu<T> {
@@ -241,6 +272,7 @@ impl<T> PopupMenu<T> {
         Ok(Self {
             handle: unsafe { CreatePopupMenu()? },
             commands: Vec::new(),
+            offset: 0,
         })
     }
 
@@ -249,9 +281,46 @@ impl<T> PopupMenu<T> {
     }
 
     fn add(&mut self, label: &str, command: T) -> Result<()> {
+        self.option(label, command, true, false)
+    }
+
+    fn submenu(&mut self, label: &str, build: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        // 子メニューの番号も親から連番にして、どの階層の選択も同じ表で引けるようにする。
+        let mut child = Self::new()?;
+        child.offset = self.offset + self.commands.len();
+        build(&mut child)?;
+        unsafe {
+            AppendMenuW(
+                self.handle,
+                windows::Win32::UI::WindowsAndMessaging::MF_POPUP,
+                child.handle.0 as usize,
+                &HSTRING::from(label),
+            )?
+        };
+        // 追加後は親のDestroyMenuが子もまとめて解放する。
+        child.handle = HMENU::default();
+        self.commands.append(&mut child.commands);
+        Ok(())
+    }
+
+    fn option(&mut self, label: &str, command: T, enabled: bool, checked: bool) -> Result<()> {
+        let mut flags = MF_STRING;
+        if !enabled {
+            flags |= MF_GRAYED;
+        }
+        if checked {
+            flags |= MF_CHECKED;
+        }
         // AppendMenuWが文字列をコピーするまで、UTF-16のラベルを保持する。
         let label = HSTRING::from(label);
-        unsafe { AppendMenuW(self.handle, MF_STRING, self.commands.len() + 1, &label)? };
+        unsafe {
+            AppendMenuW(
+                self.handle,
+                flags,
+                self.offset + self.commands.len() + 1,
+                &label,
+            )?
+        };
         self.commands.push(command);
         Ok(())
     }
@@ -274,7 +343,9 @@ impl<T> PopupMenu<T> {
 impl<T> Drop for PopupMenu<T> {
     fn drop(&mut self) {
         // 作成したメニューを、選択やキャンセルの結果にかかわらず解放する。
-        let _ = unsafe { DestroyMenu(self.handle) };
+        if !self.handle.is_invalid() {
+            let _ = unsafe { DestroyMenu(self.handle) };
+        }
     }
 }
 
