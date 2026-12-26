@@ -23,6 +23,7 @@ impl Pane {
     fn render(&mut self, ui: &mut Ui) {
         let app = &mut self.explorer;
         app.activate_deferred(&self.workers);
+        app.watch_folder(true, &self.workers);
         app.completion
             .poll(app.tabs[app.active].history.current(), &self.workers);
         app.sync_home(&self.workers);
@@ -130,6 +131,7 @@ impl Desktop {
                 // 右側は非表示の間も状態を保持。隠れた入力欄にキーが入らないようにする。
                 if let Some(right) = &mut self.right {
                     right.explorer.update(Message::Cancel, &right.workers);
+                    right.explorer.watch_folder(false, &right.workers);
                 }
                 self.split = false;
                 self.right_active = false;

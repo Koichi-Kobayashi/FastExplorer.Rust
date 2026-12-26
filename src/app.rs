@@ -7,6 +7,7 @@ pub mod commands;
 pub mod groups;
 mod panes;
 mod tabs;
+pub mod watch;
 
 use crate::{
     columns::{self, Change, Settings},
@@ -97,6 +98,7 @@ fn double_click_delay() -> Duration {
 /// 画面の操作や、バックグラウンド処理から返ってきた結果。
 #[derive(Clone)]
 pub enum Message {
+    FolderChanged(u64, Option<Arc<watch::Change>>),
     Command,
     Suggestions(u64, Arc<Vec<commands::Choice>>),
     Complete(usize, bool),
@@ -235,6 +237,7 @@ pub enum PaneAction {
 
 /// 1ペインの状態。タブの履歴と一覧は独立させ、保存先は左右で共有する。
 pub struct Explorer {
+    watcher: watch::Watcher,
     pub completion: commands::Completion,
     pub pane_action: Option<PaneAction>,
     pub restored_split: Option<crate::session::Split>,
@@ -961,6 +964,7 @@ impl Explorer {
     pub fn create(initial: Option<PathBuf>) -> Self {
         Self {
             completion: Default::default(),
+            watcher: Default::default(),
             waiting_session: initial.is_none(),
             pane_action: None,
             restored_split: None,
@@ -1155,6 +1159,7 @@ impl Explorer {
             message,
             Message::TypeAhead(..)
                 | Message::Suggestions(..)
+                | Message::FolderChanged(..)
                 | Message::PrefixResult(..)
                 | Message::Icons(_)
                 | Message::Overlay(..)
@@ -1656,6 +1661,7 @@ impl Explorer {
             Message::ToggleSplit => self.pane_action = Some(PaneAction::Toggle),
             Message::Keyboard(key) => self.keyboard(key, context),
             Message::Suggestions(ticket, rows) => self.completion.receive(ticket, rows),
+            Message::FolderChanged(serial, change) => self.folder_changed(serial, change, context),
             Message::Command => {
                 self.begin_edit(EditKind::Command, "/".into());
                 self.completion.change("/", true);
