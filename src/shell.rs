@@ -5,6 +5,7 @@ mod onedrive;
 pub mod picker;
 pub mod recycle;
 pub mod shortcut;
+mod transferred;
 use crate::entries::wide;
 use std::{
     ffi::OsString,
@@ -304,6 +305,20 @@ impl Drop for ComApartment {
     }
 }
 
+// Shell は短い 8.3 形式のパスを長い表記に展開することがある。
+// 宛先と完了通知の両方を同じ方法で取り出して比較する。
+fn item_path(item: &IShellItem) -> Option<PathBuf> {
+    unsafe {
+        let value = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        if value.is_null() {
+            return None;
+        }
+        let path = PathBuf::from(OsString::from_wide(value.as_wide()));
+        CoTaskMemFree(Some(value.0.cast()));
+        Some(path)
+    }
+}
+
 fn item(path: &Path) -> Result<IShellItem> {
     // APIに渡すパスは末尾に0を付け、呼び出しが終わるまでメモリ上に残す。
     unsafe { SHCreateItemFromParsingName(PCWSTR(wide(path.as_os_str()).as_ptr()), None) }
@@ -415,12 +430,9 @@ fn quick_access(cancelled: impl Fn() -> bool, mut add: impl FnMut(PathBuf) -> bo
             if fetched == 0 || cancelled() {
                 break;
             }
-            let Ok(value) = item.GetDisplayName(SIGDN_FILESYSPATH) else {
-                continue;
-            };
-            let path = PathBuf::from(OsString::from_wide(value.as_wide()));
-            CoTaskMemFree(Some(value.0.cast()));
-            if add(path) {
+            if let Some(path) = item_path(&item)
+                && add(path)
+            {
                 break;
             }
         }
@@ -512,6 +524,16 @@ pub fn transfer(
     cut: bool,
     keep_both: bool,
 ) -> std::result::Result<(), String> {
+    transfer_recorded(paths, destination, cut, keep_both, &mut Default::default())
+}
+
+pub fn transfer_recorded(
+    paths: &[PathBuf],
+    destination: &Path,
+    cut: bool,
+    keep_both: bool,
+    names: &mut std::collections::HashSet<OsString>,
+) -> std::result::Result<(), String> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -519,18 +541,28 @@ pub fn transfer(
     if keep_both {
         flags |= FOF_RENAMEONCOLLISION | FOFX_PRESERVEFILEEXTENSIONS;
     }
-    with_file_operation(flags, |operation| unsafe {
+    let created = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let result = with_file_operation(flags, |operation| unsafe {
         let target = item(destination)?;
+        let sink: IFileOperationProgressSink = transferred::Completed {
+            destination: item_path(&target).unwrap_or_else(|| destination.into()),
+            names: created.clone(),
+        }
+        .into();
         for path in paths {
             let source = item(path)?;
             if cut {
-                operation.MoveItem(&source, &target, PCWSTR::null(), None)?;
+                operation.MoveItem(&source, &target, PCWSTR::null(), &sink)?;
             } else {
-                operation.CopyItem(&source, &target, PCWSTR::null(), None)?;
+                operation.CopyItem(&source, &target, PCWSTR::null(), &sink)?;
             }
         }
         Ok(())
-    })
+    });
+    if let Ok(mut finished) = created.lock() {
+        names.extend(finished.drain());
+    }
+    result
 }
 
 fn with_file_operation(

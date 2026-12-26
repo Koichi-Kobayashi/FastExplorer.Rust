@@ -9,6 +9,7 @@ name = "FastExplorer"
 path = "src/main.rs"
 
 [dependencies]
+windows-core = "=0.61.2"
 resvg = { version = "=0.49.0", default-features = false, features = ["text"] }
 zip = { version = "=9.1.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tempfile = "3.27"

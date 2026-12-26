@@ -80,6 +80,7 @@ enum Destination {
 pub enum ItemChange {
     // 作成直後にF2へ進まない出力（圧縮・展開、ショートカット）を選択する。
     Published(OsString),
+    Transferred(Arc<HashSet<OsString>>),
     Opened(PathBuf),
     Created(OsString),
     Renamed(PathBuf, OsString, Arc<Vec<crate::journal::Step>>),
@@ -274,11 +275,48 @@ impl ListOrder {
     }
 }
 
+// 「両方保持」などの確定後の名前を、再取得した一覧のインデックスへ変換する。
+// 10万件あってもUIスレッドでは、完成済みの選択と先頭の位置を受け取るだけ。
+struct TransferredRows {
+    selected: Arc<Selection>,
+    index: usize,
+    position: usize,
+}
+
+impl TransferredRows {
+    fn find(
+        entries: &[Entry],
+        order: &ListOrder,
+        names: &HashSet<OsString>,
+        task: &Task,
+    ) -> Option<Self> {
+        let mut selection = Selection::default();
+        let mut first = None;
+        for (position, &index) in order.visible.iter().enumerate() {
+            if task.is_cancelled() {
+                return None;
+            }
+            let entry = &entries[index];
+            if names.contains(&entry.name) {
+                first.get_or_insert((position, index));
+                selection.toggle(index, entry);
+            }
+        }
+        let (position, index) = first?;
+        Some(Self {
+            selected: Arc::new(selection),
+            index,
+            position,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Loaded {
     entries: Arc<Vec<Entry>>,
     order: Arc<ListOrder>,
     reselect: Option<usize>,
+    transferred: Option<TransferredRows>,
     address_file: bool,
     enumerate: Duration,
     sort: Duration,
@@ -324,6 +362,7 @@ pub struct Explorer {
     pub edit: Option<Edit>,
     edit_id: u64,
     pub busy: bool,
+    transfer_target: Option<(u64, Generation)>,
     journal: crate::journal::History,
     pub note: String,
     initial: Option<PathBuf>,
@@ -734,6 +773,10 @@ impl Tab {
         let details = self.mode == view::grid::Mode::Details;
         let address = matches!(target, Destination::Address(_));
         let reveal = matches!(target, Destination::Reveal(_));
+        let transferred = match &target {
+            Destination::Reveal(ItemChange::Transferred(names)) => Some(names.clone()),
+            _ => None,
+        };
         let reselect = match &target {
             Destination::Reveal(ItemChange::Published(name)) => Some(name.clone()),
             Destination::Reveal(ItemChange::Created(name) | ItemChange::Renamed(_, name, _)) => {
@@ -826,7 +869,11 @@ impl Tab {
                             }
                         });
                         order.group(&entries, grouping, reselect, || token.is_cancelled());
+                        let transferred = transferred.and_then(|names| {
+                            TransferredRows::find(&entries, &order, &names, &token)
+                        });
                         Loaded {
+                            transferred,
                             address_file,
                             entries: Arc::new(entries),
                             reselect,
@@ -909,7 +956,12 @@ impl Tab {
                 self.cursor = None;
                 self.reveal_position = None;
                 self.last_click = None;
-                if let Some(index) = data.reselect {
+                if let Some(rows) = &data.transferred {
+                    self.selection = rows.selected.clone();
+                    self.anchor = Some(rows.index);
+                    self.cursor = Some(rows.index);
+                    self.reveal_position = Some(rows.position);
+                } else if let Some(index) = data.reselect {
                     self.select(index, false, false);
                     self.reveal_position = self.order.visible.iter().position(|&i| i == index);
                     if created {
@@ -1242,6 +1294,7 @@ impl Explorer {
             edit: None,
             edit_id: 0,
             busy: false,
+            transfer_target: None,
             journal: Default::default(),
             note: String::new(),
             initial,
@@ -2416,6 +2469,12 @@ impl Explorer {
                 self.note.clear();
                 self.current().last_click = None;
                 self.current().last_blank_click = None;
+                let tab = &self.tabs[self.active];
+                self.transfer_target = tab
+                    .history
+                    .current()
+                    .filter(|path| file_drop::same_folder(path, &transfer.destination))
+                    .map(|_| (tab.id, tab.request));
                 let failed = Outcome::failed(transfer.destination.clone());
                 _ = context.submit(move |_| transfer.run(), Message::DropDone(Arc::new(failed)));
             }
@@ -2429,6 +2488,7 @@ impl Explorer {
                         self.busy = true;
                         review.submit(context);
                     } else {
+                        self.transfer_target = None;
                         self.note = "転送をキャンセルしました".into();
                     }
                 }
@@ -2452,6 +2512,7 @@ impl Explorer {
                     Ok(()) => "コピーしました".into(),
                     Err(error) => error.clone(),
                 };
+                let target = self.transfer_target.take();
                 // タブの切り替え後や一部だけ転送された場合も、関係する一覧を更新する。
                 for tab in &mut self.tabs {
                     if !tab.loading
@@ -2463,7 +2524,14 @@ impl Explorer {
                                     .is_some_and(|source| file_drop::same_folder(source, path))
                         })
                     {
-                        tab.load(Destination::Refresh, context);
+                        let action = if !outcome.created.is_empty()
+                            && target == Some((tab.id, tab.request))
+                        {
+                            Destination::Reveal(ItemChange::Transferred(outcome.created.clone()))
+                        } else {
+                            Destination::Refresh
+                        };
+                        tab.load(action, context);
                     }
                 }
             }
@@ -4233,6 +4301,7 @@ mod tests {
             entries: Arc::new(entries),
             order: Arc::new(order),
             reselect: Some(index),
+            transferred: None,
             enumerate: Duration::ZERO,
             sort: Duration::ZERO,
         });
@@ -4286,6 +4355,36 @@ mod tests {
     }
 
     #[test]
+    fn pasted_items_follow_visible_order_and_skip_hidden_files() {
+        let entries = [
+            Entry::new("既存.txt".into(), 0, 1, 0),
+            Entry::new("資料.txt".into(), 0, 2, 0),
+            Entry::new("資料 (2).txt".into(), 0, 3, 0),
+            Entry::new("別の画像.png".into(), 0, 4, 0),
+        ];
+        let order = ListOrder::new(
+            &entries,
+            Arc::new(vec![2, 0, 3, 1]),
+            Sort::default(),
+            "*.txt".into(),
+            || false,
+        );
+        let names = HashSet::from([
+            "資料 (2).txt".into(),
+            "資料.txt".into(),
+            "別の画像.png".into(),
+        ]);
+        let task = Task::default();
+        let rows = TransferredRows::find(&entries, &order, &names, &task).unwrap();
+        assert_eq!((rows.position, rows.index), (0, 2));
+        assert!(rows.selected.contains(1) && rows.selected.contains(2));
+        assert!(!rows.selected.contains(0) && !rows.selected.contains(3));
+        assert_eq!(rows.selected.file_bytes(), Some(5));
+        task.cancel();
+        assert!(TransferredRows::find(&entries, &order, &names, &task).is_none());
+    }
+
+    #[test]
     fn restore_keeps_history_and_view_when_another_tab_closes() {
         let mut closed = ClosedTabs::default();
         closed.record(sample_tab(1), 2);
@@ -4302,6 +4401,7 @@ mod tests {
                 ..Default::default()
             }),
             reselect: None,
+            transferred: None,
             enumerate: Duration::ZERO,
             sort: Duration::ZERO,
         });

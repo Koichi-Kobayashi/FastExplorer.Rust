@@ -138,6 +138,7 @@ impl Plan {
             .then(|| self.paths.first()?.parent().map(Path::to_owned))
             .flatten();
         let mut history = Vec::new();
+        let mut created = std::collections::HashSet::new();
         let skipped = choices.iter().filter(|&&c| c == Choice::Skip).count();
         let result = (|| {
             let (normal, both) = self.batches(choices)?;
@@ -156,8 +157,16 @@ impl Plan {
                     }
                 }
             }
-            let transfer = shell::transfer(&normal, &self.destination, self.moving, false)
-                .and_then(|()| shell::transfer(&both, &self.destination, self.moving, true));
+            let transfer = shell::transfer_recorded(
+                &normal,
+                &self.destination,
+                self.moving,
+                false,
+                &mut created,
+            )
+            .and_then(|()| {
+                shell::transfer_recorded(&both, &self.destination, self.moving, true, &mut created)
+            });
             // Shell側で中断された場合も、移動済みのものだけを記録する。
             for (path, target, version) in track {
                 if matches!(path.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
@@ -177,6 +186,7 @@ impl Plan {
             destination: self.destination.clone(),
             result,
             history: Arc::new(history),
+            created: Arc::new(created),
             skipped,
         }))
     }
@@ -292,6 +302,46 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shell_reports_created_names_including_automatic_renames() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let first = temp.path().join("資料.txt");
+        let second = temp.path().join("🗂️.txt");
+        let destination = temp.path().join("コピー先");
+        std::fs::create_dir(&destination)?;
+        std::fs::write(&first, b"one")?;
+        std::fs::write(&second, b"two")?;
+        let plan = Plan::new(
+            vec![first.clone(), second],
+            destination.clone(),
+            false,
+            None,
+        );
+        let Message::DropDone(done) = plan.start() else {
+            panic!("衝突なし")
+        };
+        assert!(done.result.is_ok(), "{:?}", done.result);
+        assert_eq!(done.created.len(), 2);
+        assert!(done.created.contains(std::ffi::OsStr::new("資料.txt")));
+
+        let plan = Plan::new(vec![first.clone()], destination.clone(), false, None);
+        let conflict = &plan.conflicts[0];
+        conflict.details.set(conflict.read(&first)).unwrap();
+        let Message::DropDone(done) = plan.execute(&[Choice::Both]) else {
+            panic!("両方保持")
+        };
+        assert!(done.result.is_ok(), "{:?}", done.result);
+        assert_eq!(done.created.len(), 1);
+        let created = done.created.iter().next().unwrap();
+        assert_ne!(created, "資料.txt");
+        assert_eq!(std::fs::read(destination.join(created))?, b"one");
+        let Message::DropDone(skipped) = plan.execute(&[Choice::Skip]) else {
+            panic!("スキップ")
+        };
+        assert!(skipped.created.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn cannot_replace_changed_file_and_skip_does_not_wait() -> std::io::Result<()> {
         let temp = tempfile::tempdir()?;
