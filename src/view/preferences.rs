@@ -127,6 +127,9 @@ impl Dialog {
 }
 
 fn appearance(ui: &mut Ui, draft: &mut Preferences) {
+    let mut visible = !draft.hide_command;
+    ui.checkbox(&mut visible, "縦タブの上部にコマンドバーを表示");
+    draft.hide_command = !visible;
     ui.strong("テーマ");
     ui.horizontal(|ui| {
         for (value, label) in [
@@ -166,6 +169,41 @@ fn appearance(ui: &mut Ui, draft: &mut Preferences) {
 }
 
 fn list_settings(ui: &mut Ui, draft: &mut Preferences) {
+    ui.collapsing("操作バーのボタンをカスタマイズ", |ui| {
+        ui.weak("チェックを外した操作や、幅に収まらない操作は「…」に入ります。");
+        let buttons = &mut draft.toolbar.0;
+        let total = buttons.len();
+        let mut change = None;
+        for (i, (b, on)) in buttons.iter_mut().enumerate() {
+            ui.push_id(*b as u8, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(i > 0, egui::Button::new("↑"))
+                        .on_hover_text("左へ移動")
+                        .clicked()
+                    {
+                        change = Some((i, i - 1));
+                    }
+                    if ui
+                        .add_enabled(i + 1 < total, egui::Button::new("↓"))
+                        .on_hover_text("右へ移動")
+                        .clicked()
+                    {
+                        change = Some((i, i + 1));
+                    }
+                    let (r, _) = ui.allocate_exact_size(vec2(18., 20.), Sense::hover());
+                    glyph(ui, r, b.icon(), ui.visuals().text_color(), 15.);
+                    ui.checkbox(on, b.label());
+                });
+            });
+        }
+        if let Some((a, b)) = change {
+            buttons.swap(a, b);
+        }
+        if ui.button("操作バーを既定に戻す").clicked() {
+            draft.toolbar = Default::default();
+        }
+    });
     ui.strong("詳細一覧");
     ui.horizontal(|ui| {
         for (value, label) in [

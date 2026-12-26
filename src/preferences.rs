@@ -1,6 +1,7 @@
 //! 一覧と外観の設定。列の幅やタブの状態とは別に、明示的な保存時だけ更新する。
 pub mod colors;
 pub mod menu;
+pub mod toolbar;
 use eframe::egui::ThemePreference;
 use std::{fs, io, path::Path};
 
@@ -27,6 +28,8 @@ impl Density {
 pub struct Preferences {
     pub resident: bool,
     pub swipe: bool,
+    pub hide_command: bool,
+    pub toolbar: toolbar::Toolbar,
     pub dates: crate::dates::Format,
     pub full_row: bool,
     pub toggle_blank: bool,
@@ -50,6 +53,8 @@ impl Preferences {
             };
             match key {
                 "resident" => value.resident = v == "true",
+                "toolbar" => value.toolbar = toolbar::Toolbar::parse(v),
+                "hide_command" => value.hide_command = v == "true",
                 "swipe" => value.swipe = v == "true",
                 "dates" => {
                     value.dates = match v {
@@ -101,7 +106,9 @@ impl Preferences {
 
     fn encode(self) -> String {
         format!(
-            "swipe={}\nresident={}\ndates={:?}\nfull_row={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            "toolbar={}\nhide_command={}\nswipe={}\nresident={}\ndates={:?}\nfull_row={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            self.toolbar.encode(),
+            self.hide_command,
             self.swipe,
             self.resident,
             self.dates,
@@ -159,6 +166,8 @@ mod tests {
         pref.resident = true;
         assert!(!pref.swipe);
         pref.swipe = true;
+        pref.hide_command = true;
+        pref.toolbar = toolbar::Toolbar::parse("Copy,Cut,-Paste");
         pref.full_row = true;
         pref.dates = crate::dates::Format::Universal;
         assert_eq!(Preferences::parse(&pref.encode()), pref);

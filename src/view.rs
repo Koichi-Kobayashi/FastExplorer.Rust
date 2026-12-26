@@ -9,6 +9,7 @@ pub mod preferences;
 pub mod sort_file;
 mod tabs;
 pub mod tags;
+mod toolbar;
 
 use crate::{
     app::{Action, Edit, EditKind, Explorer, IconCache, Message, RowClick, Tab},
@@ -160,6 +161,15 @@ fn label(ui: &Ui, r: Rect, value: &str, color: Color, size: f32) {
 }
 
 fn glyph(ui: &Ui, r: Rect, icon: char, color: Color, size: f32) {
+    // 左右分割の記号はフォントによって矢印になるため、枠と中央線で描く。
+    if icon == '\u{e89f}' {
+        let frame = Rect::from_center_size(r.center(), vec2(size, size * 0.8));
+        ui.painter_at(r)
+            .rect_stroke(frame, 2., (1., color), egui::StrokeKind::Inside);
+        ui.painter_at(r)
+            .vline(frame.center().x, frame.y_range(), (1., color));
+        return;
+    }
     ui.painter_at(r).text(
         r.center(),
         Align2::CENTER_CENTER,
@@ -504,6 +514,7 @@ impl Screen {
         }
         self.tabs.draw(ui, app, p, tabs, vertical, &mut out);
         if app.vertical
+            && !app.preferences.hide_command
             && let Some(field) = command_field(tabs)
         {
             if let Some(edit) = app
@@ -539,7 +550,7 @@ impl Screen {
             }
         }
         address_bar(ui, app, p, address, focus, &mut out);
-        command_bar(ui, app, p, commands, focus, &mut out);
+        command_bar(ui, app, p, commands, focus, self.split, &mut out);
         self.swipe_area = Some(list);
         if app.tabs[app.active].history.is_home() {
             self.visible_rows = 0..0;
@@ -875,27 +886,11 @@ fn address_bar(
     ) {
         out.push(Message::ClosedTabMenu);
     }
-    let current = tab.history.current();
-    let saved = current.is_some_and(|path| app.library.find(path).is_some());
-    if tool(
-        ui,
-        p,
-        rect(r.right() - 117.0, y, 32.0, 32.0),
-        if saved { '\u{e735}' } else { '\u{e734}' },
-        if saved {
-            "お気に入りの編集"
-        } else {
-            "お気に入りに追加"
-        },
-        app.library_ready && !tab.loading && current.is_some() && app.edit.is_none(),
-    ) {
-        out.push(Message::Favorites(current.map(Path::to_owned)));
-    }
-    let field = rect(r.left() + 44.0, y, r.width() - 168.0, 32.0);
+    let field = rect(r.left() + 44.0, y, r.width() - 130.0, 32.0);
     if let Some(edit) = &app.edit
         && (matches!(edit.kind, EditKind::Address)
             || (matches!(edit.kind, EditKind::Command)
-                && (!app.vertical || command_field(r).is_none())))
+                && (!app.vertical || app.preferences.hide_command || command_field(r).is_none())))
     {
         editor(ui, field, edit, focus, edit.text.chars().count(), 14.0, out);
         suggestions(ui, app, p, field, out);
@@ -1163,21 +1158,12 @@ fn command_bar(
     p: Palette,
     r: Rect,
     focus: bool,
+    split: bool,
     out: &mut Vec<Message>,
 ) {
     let t = &app.tabs[app.active];
-    let count = t.selection.count(t.order.visible.len());
     let y = r.top() + 6.0;
-    let mut x = r.left() + 6.0;
-    let ready = !t.loading
-        && !t.filtering()
-        && !app.busy
-        && t.history.current().is_some()
-        && app
-            .edit
-            .as_ref()
-            .is_none_or(|e| matches!(e.kind, EditKind::Filter));
-    let loc = t.history.current();
+    let x = r.left() + 8.0;
     if let Some(edit) = &app.edit
         && matches!(edit.kind, EditKind::Recycle(_))
     {
@@ -1208,50 +1194,10 @@ fn command_bar(
         }
         return;
     }
-    for (icon, name, on, msg) in [
-        (
-            '\u{e72b}',
-            "戻る",
-            t.history.back().is_some(),
-            Message::History(Direction::Back),
-        ),
-        (
-            '\u{e74a}',
-            "上へ",
-            loc.and_then(Path::parent).is_some(),
-            Message::Up,
-        ),
-        (
-            '\u{e72a}',
-            "進む",
-            t.history.forward().is_some(),
-            Message::History(Direction::Forward),
-        ),
-        (
-            '\u{e72c}',
-            "更新（F5）",
-            t.history.location().is_some(),
-            Message::Refresh,
-        ),
-    ] {
-        if tool(ui, p, rect(x, y, 32.0, 32.0), icon, name, on) {
-            out.push(msg);
-        }
-        x += 35.0;
-    }
+    let field = toolbar::draw(ui, app, p, r, split, out);
     if t.history.is_home() {
-        if tool(
-            ui,
-            p,
-            rect(x + 8.0, y, 32.0, 32.0),
-            '\u{e734}',
-            "お気に入り",
-            app.library_ready,
-        ) {
-            out.push(Message::Favorites(None));
-        }
         if !app.library.files.is_empty() || !app.library.folders.is_empty() {
-            child(ui, rect(x + 54.0, y + 4.0, 140.0, 28.0), "manage-history").menu_button(
+            child(ui, field.shrink2(vec2(0., 4.)), "manage-history").menu_button(
                 "履歴の管理",
                 |ui| {
                     if ui
@@ -1266,60 +1212,6 @@ fn command_bar(
         }
         return;
     }
-    ui.painter()
-        .vline(x + 3.0, y + 5.0..=y + 27.0, (1.0, p.stroke));
-    x += 10.0;
-    let preview = rect(x, y, 32.0, 32.0);
-    if t.preview.is_some() {
-        ui.painter().rect_filled(preview, 5, p.selection);
-    }
-    if tool(ui, p, preview, '\u{e8a1}', "プレビュー（Alt+P）", ready) {
-        out.push(Message::Keyboard(keyboard::Key::Preview));
-    }
-    x += 35.0;
-    let area = rect(x, y, 32.0, 32.0);
-    let button =
-        hit(ui, area, ui.scope_id().with("view-mode"), "表示形式").on_hover_text("表示形式");
-    if button.hovered() || t.mode != grid::Mode::Details {
-        ui.painter().rect_filled(area, 5, p.selection);
-    }
-    glyph(ui, area, '\u{eca5}', p.text, 16.0);
-    if (button.clicked() || button.secondary_clicked())
-        && let Some(pos) = context_menu::cursor_position()
-    {
-        out.push(Message::ViewMenu(pos));
-    }
-    x += 35.0;
-    for (icon, name, enabled, action) in [
-        ('\u{e71b}', "現在のパスをコピー", true, Action::CopyPath),
-        (
-            '\u{e8f4}',
-            "新しいフォルダー（Ctrl+N）",
-            true,
-            Action::Create(NewItem::Folder),
-        ),
-        (
-            '\u{e7c3}',
-            "新しいテキスト ドキュメント（Ctrl+Shift+N）",
-            true,
-            Action::Create(NewItem::TextFile),
-        ),
-        ('\u{e8c8}', "コピー（Ctrl+C）", count > 0, Action::Copy),
-        ('\u{e8c6}', "切り取り（Ctrl+X）", count > 0, Action::Cut),
-        ('\u{e77f}', "貼り付け（Ctrl+V）", true, Action::Paste),
-        ('\u{e8ac}', "名前変更（F2）", count == 1, Action::Rename),
-        ('\u{e74d}', "ごみ箱へ（Delete）", count > 0, Action::Recycle),
-    ] {
-        // 分割で狭くなったペインでも、絞り込み欄と重ねない。
-        if x + 150.0 > r.right() {
-            break;
-        }
-        if tool(ui, p, rect(x, y, 32.0, 32.0), icon, name, ready && enabled) {
-            out.push(Message::Action(action));
-        }
-        x += 35.0;
-    }
-    let field = rect(x + 6.0, y, (r.right() - x - 16.0).min(220.0), 32.0);
     if let Some(edit) = &app.edit
         && matches!(edit.kind, EditKind::Filter)
     {
@@ -1329,6 +1221,15 @@ fn command_bar(
         ui.painter()
             .rect_stroke(field, 5, (1.0, p.stroke), egui::StrokeKind::Inside);
         let mut text = field.shrink2(vec2(8.0, 0.0));
+        if t.filter.is_empty() {
+            glyph(
+                ui,
+                rect(text.right() - 18., text.top(), 18., text.height()),
+                '\u{e721}',
+                p.muted,
+                13.,
+            );
+        }
         if !t.filter.is_empty() {
             text.max.x -= 25.0;
             if tool(
@@ -1343,7 +1244,11 @@ fn command_bar(
             }
         }
         let value = if t.filter.is_empty() {
-            "この一覧を絞り込む"
+            if text.width() < 150. {
+                "検索"
+            } else {
+                "この一覧を絞り込む"
+            }
         } else {
             &t.filter
         };

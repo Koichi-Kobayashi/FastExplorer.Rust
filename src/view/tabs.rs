@@ -227,7 +227,7 @@ impl Strip {
         self.outside = None;
         self.zone = Some(
             side.map_or_else(
-                || bar.with_max_x(bar.right() - 160.0),
+                || bar.with_max_x(bar.right() - 125.0),
                 |r| r.with_min_y(r.top() + TABS),
             )
             .intersect(ui.clip_rect()),
@@ -282,20 +282,6 @@ impl Strip {
         ) {
             out.push(Message::Vertical(!app.vertical));
         }
-        if tool(
-            ui,
-            p,
-            button(bar.right() - 143.0),
-            '\u{e89f}',
-            if self.split {
-                "分割を解除"
-            } else {
-                "左右に分割"
-            },
-            true,
-        ) {
-            out.push(Message::ToggleSplit);
-        }
         let left = bar.left() + 6.0;
         if let Some(side) = side {
             label(
@@ -311,7 +297,7 @@ impl Strip {
                 rect(
                     left,
                     bar.top(),
-                    command_field(bar).map_or(bar.width() - 165.0, |f| f.left() - left - 8.0),
+                    command_field(bar).map_or(bar.width() - 130.0, |f| f.left() - left - 8.0),
                     TABS,
                 ),
                 &title(current),
@@ -361,7 +347,7 @@ impl Strip {
                 });
             app.tab_scroll = scroll.state.clamped_offset().y;
         } else {
-            let available = (bar.width() - 197.0).max(0.0);
+            let available = (bar.width() - 162.0).max(0.0);
             let width =
                 (available / (app.tabs.len() + app.groups.len()) as f32).clamp(110.0, 226.0);
             let mut sub = child(ui, rect(left, bar.top(), available, bar.height()), "tabs");
@@ -389,7 +375,7 @@ impl Strip {
                 });
             let add = button(
                 (left + width * (app.tabs.len() + app.groups.len()) as f32 + 3.0)
-                    .min(bar.right() - 186.0),
+                    .min(bar.right() - 151.0),
             );
             if tool(ui, p, add, '\u{e710}', "新しいタブ（Ctrl+T）", true) {
                 out.push(Message::AddTab);
