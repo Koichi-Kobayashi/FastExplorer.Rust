@@ -49,6 +49,7 @@ pub enum Edit {
     Remove(u64),
     Assign(u64, Targets, bool),
     Rename(PathBuf, PathBuf),
+    Moved(Arc<Vec<crate::journal::Step>>, bool),
 }
 
 #[derive(Default)]
@@ -179,6 +180,33 @@ impl Tags {
                     self.assign(id, path, add)?;
                 }
             }
+            Edit::Moved(steps, forward) => {
+                // 一括移動の全件を設定用スレッドで処理し、タグファイルの保存は1回だけ。
+                let mapping: std::collections::HashMap<_, _> = steps
+                    .iter()
+                    .map(|s| {
+                        let (from, to) = s.paths(forward);
+                        (key(from), to)
+                    })
+                    .collect();
+                for (old, (path, ids)) in std::mem::take(&mut self.paths) {
+                    let target = old.ancestors().find_map(|ancestor| {
+                        let mut to = mapping.get(ancestor)?.to_path_buf();
+                        to.extend(path.components().skip(ancestor.components().count()));
+                        Some(to)
+                    });
+                    let (k, p) = if let Some(to) = target {
+                        (key(&to), to.into())
+                    } else {
+                        (old, path)
+                    };
+                    self.paths
+                        .entry(k)
+                        .or_insert_with(|| (p, BTreeSet::new()))
+                        .1
+                        .extend(ids);
+                }
+            }
             Edit::Rename(old, new) => {
                 let prefix = key(&old);
                 let moved: Vec<_> = self
@@ -245,7 +273,7 @@ impl Tags {
     pub fn save(file: &Path, edit: Edit) -> io::Result<Self> {
         let _lock = crate::settings::lock(file)?;
         let mut tags = Self::read(file)?;
-        if matches!(edit, Edit::Rename(..)) && tags.empty() {
+        if matches!(edit, Edit::Rename(..) | Edit::Moved(..)) && tags.empty() {
             return Ok(tags);
         }
         tags.apply(edit)?;

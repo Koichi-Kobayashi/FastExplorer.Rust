@@ -320,6 +320,11 @@ impl Screen {
 
     pub fn draw(&mut self, ui: &mut Ui, app: &mut Explorer) -> Vec<Message> {
         let mut out = self.draw_main(ui, app);
+        if let Some(review) = &mut app.review {
+            out.clear();
+            review.show(ui, &mut out);
+            return out;
+        }
         if let Some(dialog) = &mut app.bin {
             out.clear();
             if dialog.show(ui, &mut out) {

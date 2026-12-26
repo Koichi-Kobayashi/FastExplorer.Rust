@@ -1,9 +1,10 @@
 //! ファイルの転送。ドラッグ中はパスの比較だけを行い、実際のアクセスはワーカーに任せる。
 use crate::app::{SelectedPaths, Tab};
+use crate::{app::Message, transfer::Plan};
 use eframe::egui::{self, Pos2, Ui};
-use fast_explorer::shell::Operation;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use windows::Win32::{Foundation::HWND, Graphics::Gdi::ScreenToClient};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +38,7 @@ pub fn blocked(path: &Path, destination: &Path) -> bool {
 
 #[derive(Clone)]
 pub enum Items {
+    Clipboard,
     Sort(PathBuf, bool),
     Selection(SelectedPaths),
     Paths(Vec<PathBuf>),
@@ -54,6 +56,20 @@ pub struct Outcome {
     pub source: Option<PathBuf>,
     pub destination: PathBuf,
     pub result: Result<(), String>,
+    pub history: Arc<Vec<crate::journal::Step>>,
+    pub skipped: usize,
+}
+
+impl Outcome {
+    pub fn failed(destination: PathBuf) -> Self {
+        Self {
+            destination,
+            source: None,
+            result: Err("ファイル転送を完了できませんでした".into()),
+            history: Arc::default(),
+            skipped: 0,
+        }
+    }
 }
 
 impl Transfer {
@@ -75,41 +91,46 @@ impl Transfer {
         })
     }
 
-    pub fn run(self) -> Outcome {
+    pub fn run(self) -> Message {
+        let destination = self.destination;
         let create_today = matches!(&self.items, Items::Sort(_, true));
+        let paste = matches!(&self.items, Items::Clipboard);
+        let mut moving = self.effect == Effect::Move;
+        let mut sequence = None;
+        let mut failed = Outcome::failed(destination.clone());
         let paths = match self.items {
             Items::Sort(path, _) => vec![path],
             Items::Selection(selection) => selection.collect(),
             Items::Paths(paths) => paths,
+            Items::Clipboard => match fast_explorer::shell::clipboard_read() {
+                Ok((paths, cut, seq)) => {
+                    moving = cut;
+                    sequence = cut.then_some(seq);
+                    paths
+                }
+                Err(e) => {
+                    failed.result = Err(e.to_string());
+                    return Message::DropDone(Arc::new(failed));
+                }
+            },
         };
-        let moving = self.effect == Effect::Move;
-        let source = if moving {
-            paths
-                .first()
-                .and_then(|path| path.parent())
-                .map(Path::to_owned)
-        } else {
-            None
-        };
-        let destination = self.destination;
-        // 選択された別のフォルダーがドロップ先の場合も、Shellに依頼する前に全体を止める。
-        let result = if paths.is_empty()
-            || !destination.is_absolute()
-            || paths
-                .iter()
-                .any(|path| !path.is_absolute() || blocked(path, &destination))
+        // 貼り付けで同じフォルダーに複製する場合は、Windows標準の採番を利用する。
+        if paths.is_empty() {
+            failed.result = Err("転送するファイルがありません".into());
+        } else if !destination.is_absolute()
+            || paths.iter().any(|path| {
+                let duplicate =
+                    paste && !moving && path.parent().is_some_and(|p| same_folder(p, &destination));
+                !path.is_absolute() || (!duplicate && blocked(path, &destination))
+            })
         {
-            Err("元の場所や選択したフォルダーの中にはドロップできません".into())
+            failed.result = Err("元の場所や選択したフォルダーの中には移動できません".into());
         } else if create_today && let Err(e) = prepare_today(&paths[0], &destination) {
-            Err(format!("仕分け先を準備できません（{e}）"))
+            failed.result = Err(format!("仕分け先を準備できません（{e}）"));
         } else {
-            Operation::CopyTo(paths, destination.clone(), moving).run()
-        };
-        Outcome {
-            source,
-            destination,
-            result,
+            return Plan::new(paths, destination, moving, sequence).start();
         }
+        Message::DropDone(Arc::new(failed))
     }
 }
 

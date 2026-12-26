@@ -185,6 +185,8 @@ pub enum Message {
     ),
     DropFiles(Transfer),
     DropDone(Arc<Outcome>),
+    ReviewTransfer(Arc<crate::transfer::Plan>),
+    ResolveTransfer(bool),
     PreviewReady(u64, Arc<crate::preview::Content>),
     Icons(Arc<Vec<(IconKey, Option<egui::ColorImage>)>>),
     Overlay(u64, Arc<crate::overlay::Pictures>, bool),
@@ -301,6 +303,7 @@ pub struct Explorer {
     pub tags: Arc<Tags>,
     pub tag_dialog: Option<view::tags::Dialog>,
     pub bin: Option<view::recycle::Dialog>,
+    pub review: Option<crate::transfer::Review>,
     pub sort_dialog: Option<view::sort_file::Dialog>,
     pub archive: Option<Arc<crate::archive::Job>>,
     last_space: Option<(u64, PathBuf, Instant)>,
@@ -1104,6 +1107,7 @@ impl Explorer {
             tags: Arc::default(),
             tag_dialog: None,
             bin: None,
+            review: None,
             sort_dialog: None,
             archive: None,
             last_space: None,
@@ -1122,6 +1126,7 @@ impl Explorer {
     pub fn modal_open(&self) -> bool {
         self.favorites.is_some()
             || self.bin.is_some()
+            || self.review.is_some()
             || self.options.is_some()
             || self.group_editor.is_some()
             || self.tag_dialog.is_some()
@@ -2128,10 +2133,12 @@ impl Explorer {
                 };
                 self.journal.finish(redo, &report);
                 self.note.clone_from(&report.note);
+                if !report.done.is_empty() && !self.tags.empty() {
+                    self.save_tags(tags::Edit::Moved(report.done.clone(), redo));
+                }
                 let mut folders = std::collections::HashSet::new();
                 for step in report.done.iter() {
                     let (old, new) = step.paths(redo);
-                    self.save_tags(tags::Edit::Rename(old.into(), new.into()));
                     folders.extend(old.parent());
                     folders.extend(new.parent());
                 }
@@ -2189,22 +2196,38 @@ impl Explorer {
                 self.note.clear();
                 self.current().last_click = None;
                 self.current().last_blank_click = None;
-                let failed = Outcome {
-                    source: None,
-                    destination: transfer.destination.clone(),
-                    result: Err("ファイル転送を完了できませんでした".into()),
-                };
-                _ = context.submit(
-                    move |_| Message::DropDone(Arc::new(transfer.run())),
-                    Message::DropDone(Arc::new(failed)),
-                );
+                let failed = Outcome::failed(transfer.destination.clone());
+                _ = context.submit(move |_| transfer.run(), Message::DropDone(Arc::new(failed)));
+            }
+            Message::ReviewTransfer(plan) => {
+                self.busy = false;
+                self.review = Some(crate::transfer::Review::new(plan, context.ctx()));
+            }
+            Message::ResolveTransfer(accepted) => {
+                if let Some(review) = self.review.take() {
+                    if accepted {
+                        self.busy = true;
+                        review.submit(context);
+                    } else {
+                        self.note = "転送をキャンセルしました".into();
+                    }
+                }
             }
             Message::DropDone(outcome) => {
                 self.busy = false;
-                if outcome.result.is_ok() {
+                if !outcome.history.is_empty() {
+                    self.journal.record(outcome.history.clone());
+                    if !self.tags.empty() {
+                        self.save_tags(tags::Edit::Moved(outcome.history.clone(), true));
+                    }
+                } else if outcome.result.is_ok() {
                     self.journal.invalidate_redo();
                 }
                 self.note = match &outcome.result {
+                    Ok(()) if outcome.skipped > 0 => format!(
+                        "転送処理が終了しました。{} 件をスキップしました",
+                        outcome.skipped
+                    ),
                     Ok(()) if outcome.source.is_some() => "移動しました".into(),
                     Ok(()) => "コピーしました".into(),
                     Err(error) => error.clone(),
@@ -2646,7 +2669,14 @@ impl Explorer {
                 false,
                 context,
             ),
-            Action::Paste => self.run(Operation::Paste(parent), true, context),
+            Action::Paste => self.update(
+                Message::DropFiles(Transfer {
+                    items: file_drop::Items::Clipboard,
+                    destination: parent,
+                    effect: file_drop::Effect::Copy,
+                }),
+                context,
+            ),
             Action::Create(kind) => self.run_background(
                 move || {
                     kind.create(&parent)

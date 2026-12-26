@@ -181,30 +181,12 @@ impl Operation {
                     return Err("クリップボードにファイルがありません".into());
                 }
                 Self::CopyTo(paths, destination, cut).run()?;
-                if cut && let Ok(_clipboard) = Clipboard::open(None) {
-                    // 移動後は切り取りの記録を消す。移動中に別のコピーが行われた場合はその内容を残す。
-                    unsafe {
-                        if GetClipboardSequenceNumber() == sequence {
-                            let _ = EmptyClipboard();
-                        }
-                    }
+                if cut {
+                    complete_cut(sequence);
                 }
                 Ok(())
             }
-            Self::CopyTo(paths, destination, cut) => {
-                with_file_operation(FOFX_ADDUNDORECORD, |operation| unsafe {
-                    let target = item(&destination)?;
-                    for path in &paths {
-                        let source = item(path)?;
-                        if cut {
-                            operation.MoveItem(&source, &target, PCWSTR::null(), None)?;
-                        } else {
-                            operation.CopyItem(&source, &target, PCWSTR::null(), None)?;
-                        }
-                    }
-                    Ok(())
-                })
-            }
+            Self::CopyTo(paths, destination, cut) => transfer(&paths, &destination, cut, false),
             Self::Rename(path, name) => {
                 validate_name(&name).map_err(|e| e.to_string())?;
                 with_file_operation(FOFX_ADDUNDORECORD, |operation| unsafe {
@@ -396,6 +378,34 @@ fn open(path: &Path) -> std::result::Result<(), String> {
     }
 }
 
+/// 通常転送ではWindowsの確認を有効にし、「両方保持」の組だけ自動採番を依頼する。
+pub fn transfer(
+    paths: &[PathBuf],
+    destination: &Path,
+    cut: bool,
+    keep_both: bool,
+) -> std::result::Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut flags = FOFX_ADDUNDORECORD;
+    if keep_both {
+        flags |= FOF_RENAMEONCOLLISION | FOFX_PRESERVEFILEEXTENSIONS;
+    }
+    with_file_operation(flags, |operation| unsafe {
+        let target = item(destination)?;
+        for path in paths {
+            let source = item(path)?;
+            if cut {
+                operation.MoveItem(&source, &target, PCWSTR::null(), None)?;
+            } else {
+                operation.CopyItem(&source, &target, PCWSTR::null(), None)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 fn with_file_operation(
     flags: FILEOPERATION_FLAGS,
     queue: impl FnOnce(&IFileOperation) -> Result<()>,
@@ -545,7 +555,18 @@ fn publish_clipboard(publish: impl FnOnce() -> Result<()>) -> Result<()> {
     publish()
 }
 
-fn clipboard_read() -> Result<(Vec<PathBuf>, bool, u32)> {
+pub fn complete_cut(sequence: u32) {
+    // 貼り付けの途中でユーザーがコピーし直したときは、新しい内容を保護する。
+    if let Ok(_clipboard) = Clipboard::open(None) {
+        unsafe {
+            if GetClipboardSequenceNumber() == sequence {
+                let _ = EmptyClipboard();
+            }
+        }
+    }
+}
+
+pub fn clipboard_read() -> Result<(Vec<PathBuf>, bool, u32)> {
     let effect_format = preferred_effect()?;
     let _clipboard = Clipboard::open(None)?;
     // クリップボードのデータはWindowsが管理している。開いている間に必要な値をコピーする。

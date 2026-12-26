@@ -1,0 +1,322 @@
+//! 直下の同名ファイルを比較してからShellに渡す。UIはファイルを開かず、
+//! 比較結果の届いていない行でもスキップやキャンセルを選べる。
+use crate::{
+    app::Message,
+    file_drop::Outcome,
+    journal::{Step, Version},
+};
+use eframe::egui::{self, Ui};
+use fast_explorer::shell;
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Choice {
+    #[default]
+    Pending,
+    Replace,
+    Skip,
+    Both,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Details(Version, Version);
+
+struct Conflict {
+    index: usize,
+    target: PathBuf,
+    details: OnceLock<Result<Details, String>>,
+}
+impl Conflict {
+    fn read(&self, source: &Path) -> Result<Details, String> {
+        let read = |p: &Path| Version::read(p).map_err(|e| format!("{}（{e}）", p.display()));
+        Ok(Details(read(source)?, read(&self.target)?))
+    }
+
+    fn ready(&self, choice: Choice) -> bool {
+        match choice {
+            Choice::Pending => false,
+            Choice::Skip => true,
+            Choice::Replace | Choice::Both => matches!(self.details.get(), Some(Ok(_))),
+        }
+    }
+}
+
+pub struct Plan {
+    paths: Vec<PathBuf>,
+    destination: PathBuf,
+    moving: bool,
+    cut: Option<u32>,
+    conflicts: Vec<Conflict>,
+}
+
+impl Plan {
+    pub fn new(paths: Vec<PathBuf>, destination: PathBuf, moving: bool, cut: Option<u32>) -> Self {
+        let mut conflicts = Vec::new();
+        for (index, source) in paths.iter().enumerate() {
+            let Some(name) = source.file_name() else {
+                continue;
+            };
+            let target = destination.join(name);
+            // フォルダーの結合、再解析ポイント、同じ場所への複製はWindowsの処理に任せる。
+            if !crate::file_drop::same_folder(source, &target)
+                && target.symlink_metadata().is_ok_and(|m| m.is_file())
+                && source.symlink_metadata().is_ok_and(|m| m.is_file())
+            {
+                conflicts.push(Conflict {
+                    index,
+                    target,
+                    details: OnceLock::new(),
+                });
+            }
+        }
+        Self {
+            paths,
+            destination,
+            moving,
+            cut,
+            conflicts,
+        }
+    }
+
+    pub fn start(self) -> Message {
+        if self.conflicts.is_empty() {
+            self.execute(&[])
+        } else {
+            Message::ReviewTransfer(Arc::new(self))
+        }
+    }
+
+    fn ready(&self, choices: &[Choice]) -> bool {
+        choices.len() == self.conflicts.len()
+            && self
+                .conflicts
+                .iter()
+                .zip(choices)
+                .all(|(c, &choice)| c.ready(choice))
+    }
+
+    fn batches(&self, choices: &[Choice]) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+        if !self.ready(choices) {
+            return Err("比較情報または選択が不足しています".into());
+        }
+        let mut normal = Vec::new();
+        let mut both = Vec::new();
+        let mut conflicts = self.conflicts.iter().zip(choices).peekable();
+        for (i, path) in self.paths.iter().enumerate() {
+            if let Some((c, &choice)) = conflicts.next_if(|(c, _)| c.index == i) {
+                if choice == Choice::Skip {
+                    continue;
+                }
+                // ファイル名だけでなく、確認画面が使用したID、更新日時、長さ、属性を再照合。
+                let now = c.read(path)?;
+                if c.details.get() != Some(&Ok(now)) {
+                    return Err(format!(
+                        "確認中に項目が変更されたため転送を中止しました。{}",
+                        path.display()
+                    ));
+                }
+                if choice == Choice::Both {
+                    both.push(path.clone());
+                    continue;
+                }
+            }
+            normal.push(path.clone());
+        }
+        Ok((normal, both))
+    }
+
+    fn execute(&self, choices: &[Choice]) -> Message {
+        let source = self
+            .moving
+            .then(|| self.paths.first()?.parent().map(Path::to_owned))
+            .flatten();
+        let mut history = Vec::new();
+        let skipped = choices.iter().filter(|&&c| c == Choice::Skip).count();
+        let result = (|| {
+            let (normal, both) = self.batches(choices)?;
+            // 置換で失われる旧ファイルは復元できない。履歴は衝突のない移動だけに限定する。
+            let mut track = Vec::new();
+            if self.moving {
+                for path in &normal {
+                    let Some(name) = path.file_name() else {
+                        continue;
+                    };
+                    let target = self.destination.join(name);
+                    if matches!(target.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+                        && let Ok(version) = Version::read(path)
+                    {
+                        track.push((path, target, version));
+                    }
+                }
+            }
+            let transfer = shell::transfer(&normal, &self.destination, self.moving, false)
+                .and_then(|()| shell::transfer(&both, &self.destination, self.moving, true));
+            // Shell側で中断された場合も、移動済みのものだけを記録する。
+            for (path, target, version) in track {
+                if matches!(path.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+                    && let Some(step) = Step::recorded(path.clone(), target, Some(version))
+                {
+                    history.push(step);
+                }
+            }
+            transfer?;
+            if skipped==0 && let Some(sequence)=self.cut && self.paths.iter().all(|p|matches!(p.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)){
+                shell::complete_cut(sequence);
+            }
+            Ok(())
+        })();
+        Message::DropDone(Arc::new(Outcome {
+            source,
+            destination: self.destination.clone(),
+            result,
+            history: Arc::new(history),
+            skipped,
+        }))
+    }
+}
+
+pub struct Review {
+    plan: Arc<Plan>,
+    choices: Vec<Choice>,
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for Review {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+impl Review {
+    pub fn new(plan: Arc<Plan>, ctx: egui::Context) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let lookup = plan.clone();
+        let worker = std::thread::Builder::new()
+            .name("transfer-details".into())
+            .spawn(move || {
+                let mut last = Instant::now();
+                for conflict in &lookup.conflicts {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let _ = conflict
+                        .details
+                        .set(conflict.read(&lookup.paths[conflict.index]));
+                    if last.elapsed() >= Duration::from_millis(80) {
+                        ctx.request_repaint();
+                        last = Instant::now();
+                    }
+                }
+                ctx.request_repaint();
+            });
+        if let Err(e) = worker {
+            for conflict in &plan.conflicts {
+                let _ = conflict.details.set(Err(e.to_string()));
+            }
+        }
+        Self {
+            choices: vec![Choice::Pending; plan.conflicts.len()],
+            plan,
+            cancel,
+        }
+    }
+    pub fn submit(mut self, ctx: &crate::worker::Workers) {
+        let failed = Outcome::failed(self.plan.destination.clone());
+        let plan = self.plan.clone();
+        let choices = std::mem::take(&mut self.choices);
+        _ = ctx.submit(
+            move |_| plan.execute(&choices),
+            Message::DropDone(Arc::new(failed)),
+        );
+    }
+    pub fn show(&mut self, ui: &Ui, out: &mut Vec<Message>) {
+        use Choice::*;
+        let mut cancel = false;
+        let response=egui::Modal::new(egui::Id::unique("transfer-conflicts")).show(ui.ctx(),|ui|{
+            let size=ui.ctx().content_rect().size();
+            ui.set_width((size.x-64.).clamp(620.,980.));
+            ui.heading(format!("同じ名前のファイルが {} 件あります",self.choices.len()));
+            ui.label(format!("{}先　{}",if self.plan.moving{"移動"}else{"コピー"},self.plan.destination.display()));
+            ui.label("置換の場合はWindowsの確認画面でも操作を確認してください。");
+            let options=[(Replace,"置換"),(Skip,"スキップ"),(Both,"両方保持")];
+            ui.horizontal(|ui|{
+                ui.strong("すべてに適用");
+                for (choice,text) in options{
+                    if ui.button(text).clicked(){self.choices.fill(choice);}
+                }
+            });
+            ui.separator();
+            let clock=crate::dates::Clock::new(crate::dates::Format::Universal);
+            let format=|v:Version|format!("{} バイト　{}",v.size,clock.text(v.modified));
+            egui::ScrollArea::vertical().id_salt("transfer-list").max_height((size.y-270.).clamp(110.,500.)).show_rows(ui,96.,self.choices.len(),|ui,rows|{
+                for index in rows{
+                    let c=&self.plan.conflicts[index];
+                    let source=&self.plan.paths[c.index];
+                    ui.allocate_ui(egui::vec2(ui.available_width(),96.),|ui|{
+                        ui.spacing_mut().item_spacing.y=2.;
+                        ui.add(egui::Label::new(egui::RichText::new(source.display().to_string()).strong()).truncate()).on_hover_text(source.display().to_string());
+                        match c.details.get(){
+                            Some(Ok(Details(a,b)))=>{
+                                ui.label(format!("元　{}",format(*a)));
+                                ui.label(format!("先　{}",format(*b)));
+                            }
+                            Some(Err(e))=>{ui.add(egui::Label::new("比較できません。スキップまたはキャンセルしてください。").truncate()).on_hover_text(e);ui.add_space(18.);}
+                            None=>{ui.label("比較情報を取得中…");ui.add_space(18.);}
+                        }
+                        ui.horizontal(|ui|{
+                            for (choice,text) in options{ui.selectable_value(&mut self.choices[index],choice,text);}
+                        });
+                    });
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui|{
+                if ui.button("キャンセル").clicked(){cancel=true;}
+                if ui.add_enabled(self.plan.ready(&self.choices),egui::Button::new("続行")).clicked(){out.push(Message::ResolveTransfer(true));}
+            });
+        });
+        if response.should_close() || cancel {
+            out.clear();
+            out.push(Message::ResolveTransfer(false));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cannot_replace_changed_file_and_skip_does_not_wait() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("資料📕.txt");
+        let folder = temp.path().join("受取先");
+        std::fs::create_dir(&folder)?;
+        let target = folder.join(source.file_name().unwrap());
+        std::fs::write(&source, b"new")?;
+        std::fs::write(&target, b"old")?;
+        let plan = Plan::new(vec![source.clone()], folder, false, None);
+        use Choice::*;
+        assert!(!plan.ready(&[Pending]));
+        assert!(!plan.ready(&[Replace]));
+        assert!(plan.ready(&[Skip]));
+        assert_eq!(plan.batches(&[Skip]).unwrap(), (vec![], vec![]));
+        let conflict = &plan.conflicts[0];
+        conflict.details.set(conflict.read(&source)).unwrap();
+        assert_eq!(
+            plan.batches(&[Both]).unwrap(),
+            (vec![], vec![source.clone()])
+        );
+        assert_eq!(plan.batches(&[Replace]).unwrap(), (vec![source], vec![]));
+        std::fs::write(&target, b"another version")?;
+        assert!(plan.batches(&[Replace]).is_err());
+        assert_eq!(std::fs::read(&target)?, b"another version");
+        Ok(())
+    }
+}

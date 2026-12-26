@@ -304,6 +304,7 @@ fn guide(ui: &mut Ui) {
     ui.strong("一覧");
     ui.label("名前の先頭を入力して検索。Ctrl+F で絞り込み、Esc で解除。");
     ui.label("F2  名前変更　　Ctrl+N  フォルダー作成　　Delete  ごみ箱へ");
+    ui.label("Ctrl+Z  名前変更・移動の取り消し　　Ctrl+Y  やり直し");
     ui.label("Ctrl+ホイール  拡大・縮小　　Ctrl+0  標準倍率に戻す");
     ui.label("名前列からドラッグで転送。Ctrlでコピー、Shiftで移動。");
 }
