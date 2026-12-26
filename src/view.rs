@@ -278,6 +278,7 @@ pub struct Screen {
     focused_edit: Option<u64>,
     focused_command: Option<u64>,
     published: Option<(u64, u64)>,
+    first_layout_logged: bool,
     composing: bool,
     preedit: String,
     shortcuts: Vec<Message>,
@@ -380,6 +381,18 @@ impl Screen {
 
     pub fn draw(&mut self, ui: &mut Ui, app: &mut Explorer) -> Vec<Message> {
         let mut out = self.draw_main(ui, app);
+        // 一覧の公開時間だけでは初回レイアウトに間に合ったか区別できない。
+        // 計測起動だけ、最初の描画を組み立てた直後にナビゲーションと行の数を残す。
+        if app.probe.benchmark && !self.first_layout_logged {
+            self.first_layout_logged = true;
+            app.probe.write(&format!(
+                "first_layout,{},{},{},{}",
+                app.places.0.len(),
+                app.places.1.len(),
+                app.tabs[app.active].entries.len(),
+                self.visible_rows.len()
+            ));
+        }
         if let Some(edit) = app.edit.as_ref()
             && matches!(edit.kind, EditKind::Recycle(_))
         {

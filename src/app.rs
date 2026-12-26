@@ -8,8 +8,10 @@ pub mod cut;
 pub mod groups;
 mod panes;
 pub mod sections;
+mod startup;
 mod tabs;
 pub mod watch;
+pub(crate) use startup::Prefetch;
 
 use crate::{
     columns::{self, Change, Settings},
@@ -297,6 +299,7 @@ pub enum PaneAction {
 /// 1ペインの状態。タブの履歴と一覧は独立させ、保存先は左右で共有する。
 pub struct Explorer {
     watcher: watch::Watcher,
+    startup: Option<(u64, Generation, Workers)>,
     pub completion: commands::Completion,
     pub pane_action: Option<PaneAction>,
     pub restored_split: Option<crate::session::Split>,
@@ -1213,6 +1216,7 @@ impl Explorer {
         Self {
             completion: Default::default(),
             watcher: Default::default(),
+            startup: None,
             waiting_session: initial.is_none(),
             pane_action: None,
             restored_split: None,
@@ -1336,12 +1340,12 @@ impl Explorer {
                 ResultMessage::Preferences(Err(e)) => {
                     self.note = format!("表示設定を読み書きできません（{e}）")
                 }
-                ResultMessage::Session(result) => {
+                ResultMessage::Session(result, prefetch) => {
                     self.save_session_on_close = result.is_ok();
                     match result {
                         Ok(Some(session)) if self.waiting_session => {
                             window = session.window;
-                            self.restore_session(session);
+                            self.restore_with_prefetch(session, prefetch);
                         }
                         Err(e) => self.note = format!("前回の状態を復元できません（{e}）"),
                         _ => {}
@@ -1372,10 +1376,20 @@ impl Explorer {
                 }
             }
         }
+        self.poll_startup(context);
         window
     }
 
     pub fn restore_session(&mut self, session: crate::session::Session) {
+        self.restore_with_prefetch(session, None);
+    }
+
+    fn restore_with_prefetch(
+        &mut self,
+        session: crate::session::Session,
+        mut prefetch: Option<Prefetch>,
+    ) {
+        self.startup = None;
         if session.active >= session.tabs.len() {
             return;
         }
@@ -1387,13 +1401,21 @@ impl Explorer {
         self.tab_width = session.tab_width;
         self.tab_scroll = session.tab_scroll;
         self.groups = session.groups;
-        for saved in session.tabs {
-            let mut tab = Tab::new(self.next_tab);
+        for (index, saved) in session.tabs.into_iter().enumerate() {
+            let mut tab = if index == self.active
+                && let Some(ready) = prefetch.take()
+            {
+                self.startup = Some((self.next_tab, ready.tab.request, ready.inbox));
+                *ready.tab
+            } else {
+                Tab::new(self.next_tab)
+            };
+            tab.id = self.next_tab;
             self.next_tab = self.next_tab.wrapping_add(1);
             tab.history.visit(saved.path);
             tab.locked = saved.locked;
             tab.group = saved.group;
-            tab.deferred = !tab.history.is_home();
+            tab.deferred = !tab.loading && !tab.history.is_home();
             tab.sort = saved.sort;
             tab.mode = saved.mode;
             tab.density = self.preferences.density;
@@ -1584,7 +1606,7 @@ impl Explorer {
                 } else {
                     self.current().history.visit(PathBuf::new());
                 }
-                match Store::start(context.wake.clone(), self.waiting_session) {
+                match Store::start(context.for_pane(), self.waiting_session) {
                     Ok(store) => {
                         self.store = Some(std::rc::Rc::new(store));
                         self.columns_loading = true;

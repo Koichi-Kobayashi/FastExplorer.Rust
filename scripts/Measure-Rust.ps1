@@ -2,7 +2,8 @@
 # egui版専用。通常のプロファイルを読み書きせず、同じサイズのウィンドウで比較する。
 param(
     [Parameter(Mandatory)][string]$Folder,
-    [ValidateRange(1,100)][int]$Repeats = 5
+    [ValidateRange(1,100)][int]$Repeats = 5,
+    [switch]$RestoreSession
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,8 +29,16 @@ function Measure-RustLaunch([int]$Index) {
     $log = Join-Path $root "$Index.csv"
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
     $start.UseShellExecute = $false
-    $start.ArgumentList.Add($path)
-    $start.Environment['FAST_EXPLORER_SETTINGS_DIR'] = Join-Path $root "profile-$Index"
+    $profileDir = Join-Path $root "profile-$Index"
+    if ($RestoreSession) {
+        # 起動要求の前に測定用の設定を準備する。通常の設定フォルダーは使用しない。
+        $null = [IO.Directory]::CreateDirectory($profileDir)
+        $session = "0 true false`n-`n0`tfalse`t13`t$path`t`n"
+        [IO.File]::WriteAllText((Join-Path $profileDir 'session-v1.txt'), $session)
+    } else {
+        $start.ArgumentList.Add($path)
+    }
+    $start.Environment['FAST_EXPLORER_SETTINGS_DIR'] = $profileDir
     $start.Environment['FAST_EXPLORER_METRICS'] = $log
     $start.Environment['FAST_EXPLORER_BENCHMARK'] = 'startup'
     $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -62,6 +71,7 @@ function Measure-RustLaunch([int]$Index) {
         $events = Read-RustMetrics $log
         $worker = $events | Where-Object { $_ -like 'icon_worker,*' } | Select-Object -Last 1
         $startup = $events | Where-Object { $_ -like 'startup,*' } | Select-Object -First 1
+        $layout = $events | Where-Object { $_ -like 'first_layout,*' } | Select-Object -First 1
         if ($worker) {
             try {
                 $child = [Diagnostics.Process]::GetProcessById([int]$worker.Split(',')[1])
@@ -73,6 +83,10 @@ function Measure-RustLaunch([int]$Index) {
             Run = $Index
             Count = [int]$cols[3]
             Rows = [int]$cols[9] - [int]$cols[8]
+            InitialPlaces = if ($layout) { [int]$layout.Split(',')[1] }
+            InitialDrives = if ($layout) { [int]$layout.Split(',')[2] }
+            InitialEntries = if ($layout) { [int]$layout.Split(',')[3] }
+            InitialRows = if ($layout) { [int]$layout.Split(',')[4] }
             WindowMs = $window
             ContextMs = if ($startup) { [double]$startup.Split(',')[1] }
             FontsReadyMs = if ($startup) { [double]$startup.Split(',')[2] }

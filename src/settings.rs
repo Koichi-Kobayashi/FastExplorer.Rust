@@ -49,7 +49,10 @@ pub enum ResultMessage {
     Columns(io::Result<Settings>),
     Library(io::Result<Library>),
     Tags(io::Result<crate::tags::Tags>),
-    Session(io::Result<Option<crate::session::Session>>),
+    Session(
+        io::Result<Option<crate::session::Session>>,
+        Option<crate::app::Prefetch>,
+    ),
 }
 
 // 変更の書き込みは1本のスレッドで順番に実行する。終了時も最後の保存を待つ。
@@ -60,7 +63,8 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn start(ctx: crate::worker::Wake, restore: bool) -> io::Result<Self> {
+    pub fn start(inbox: crate::worker::Workers, restore: bool) -> io::Result<Self> {
+        let ctx = inbox.wake.clone();
         let dir = std::env::var_os("FAST_EXPLORER_SETTINGS_DIR")
             .map(PathBuf::from)
             .or_else(|| {
@@ -83,9 +87,13 @@ impl Store {
                     crate::preferences::Preferences::read(&preferences),
                 ));
                 if restore {
-                    let _ = tx.send(ResultMessage::Session(crate::session::Session::read(
-                        &session,
-                    )));
+                    let saved = crate::session::Session::read(&session);
+                    let pending = saved
+                        .as_ref()
+                        .ok()
+                        .and_then(Option::as_ref)
+                        .and_then(|state| crate::app::Prefetch::start(state, inbox));
+                    let _ = tx.send(ResultMessage::Session(saved, pending));
                 }
                 ctx.request_repaint();
                 let _ = tx.send(ResultMessage::Library(Library::read(&library)));
