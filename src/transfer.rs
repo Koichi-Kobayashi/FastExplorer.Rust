@@ -1,5 +1,6 @@
-//! 直下の同名ファイルを比較してからShellに渡す。UIはファイルを開かず、
+//! 転送先の同名ファイルを比較してからShellに渡す。UIはファイルを開かず、
 //! 比較結果の届いていない行でもスキップやキャンセルを選べる。
+mod merge;
 use crate::{
     app::Message,
     file_drop::Outcome,
@@ -54,35 +55,57 @@ pub struct Plan {
     moving: bool,
     cut: Option<u32>,
     conflicts: Vec<Conflict>,
+    layout: merge::Layout,
 }
 
 impl Plan {
     pub fn new(paths: Vec<PathBuf>, destination: PathBuf, moving: bool, cut: Option<u32>) -> Self {
-        let mut conflicts = Vec::new();
-        for (index, source) in paths.iter().enumerate() {
-            let Some(name) = source.file_name() else {
-                continue;
-            };
-            let target = destination.join(name);
-            // フォルダーの結合、再解析ポイント、同じ場所への複製はWindowsの処理に任せる。
-            if !crate::file_drop::same_folder(source, &target)
-                && target.symlink_metadata().is_ok_and(|m| m.is_file())
-                && source.symlink_metadata().is_ok_and(|m| m.is_file())
-            {
-                conflicts.push(Conflict {
-                    index,
-                    target,
-                    details: OnceLock::new(),
-                });
-            }
-        }
-        Self {
-            paths,
+        let mut plan = Self {
+            paths: Vec::with_capacity(paths.len()),
             destination,
             moving,
             cut,
-            conflicts,
+            conflicts: Vec::new(),
+            layout: merge::Layout::default(),
+        };
+        for source in paths {
+            let Some(name) = source.file_name() else {
+                plan.paths.push(source);
+                continue;
+            };
+            let target = plan.destination.join(name);
+            if !crate::file_drop::same_folder(&source, &target)
+                && let Ok(existing) = target.symlink_metadata()
+            {
+                if existing.is_file() && source.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    plan.conflict(target);
+                } else if !moving
+                    && merge::plain_dir(&existing)
+                    && source
+                        .symlink_metadata()
+                        .is_ok_and(|m| merge::plain_dir(&m))
+                    && let Some(files) = plan.layout.expand(&source, &target)
+                {
+                    for file in files {
+                        if let Some(dest) = file.conflict {
+                            plan.conflict(dest);
+                        }
+                        plan.paths.push(file.source);
+                    }
+                    continue;
+                }
+            }
+            plan.paths.push(source);
         }
+        plan
+    }
+
+    fn conflict(&mut self, target: PathBuf) {
+        self.conflicts.push(Conflict {
+            index: self.paths.len(),
+            target,
+            details: OnceLock::new(),
+        });
     }
 
     pub fn start(self) -> Message {
@@ -106,6 +129,7 @@ impl Plan {
         if !self.ready(choices) {
             return Err("比較情報または選択が不足しています".into());
         }
+        self.layout.validate()?;
         let mut normal = Vec::new();
         let mut both = Vec::new();
         let mut conflicts = self.conflicts.iter().zip(choices).peekable();
@@ -157,16 +181,13 @@ impl Plan {
                     }
                 }
             }
-            let transfer = shell::transfer_recorded(
-                &normal,
-                &self.destination,
-                self.moving,
-                false,
-                &mut created,
-            )
-            .and_then(|()| {
-                shell::transfer_recorded(&both, &self.destination, self.moving, true, &mut created)
-            });
+            let transfer = self
+                .layout
+                .transfer(&normal, &self.destination, self.moving, false, &mut created)
+                .and_then(|()| {
+                    self.layout
+                        .transfer(&both, &self.destination, self.moving, true, &mut created)
+                });
             // Shell側で中断された場合も、移動済みのものだけを記録する。
             for (path, target, version) in track {
                 if matches!(path.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
@@ -195,6 +216,7 @@ impl Plan {
 pub struct Review {
     plan: Arc<Plan>,
     choices: Vec<Choice>,
+    pending: usize,
     cancel: Arc<AtomicBool>,
 }
 impl Drop for Review {
@@ -233,6 +255,7 @@ impl Review {
         }
         Self {
             choices: vec![Choice::Pending; plan.conflicts.len()],
+            pending: plan.conflicts.len(),
             plan,
             cancel,
         }
@@ -247,55 +270,155 @@ impl Review {
         );
     }
     pub fn show(&mut self, ui: &Ui, out: &mut Vec<Message>) {
-        use Choice::*;
         let mut cancel = false;
-        let response=egui::Modal::new(egui::Id::unique("transfer-conflicts")).show(ui.ctx(),|ui|{
-            let size=ui.ctx().content_rect().size();
-            ui.set_width((size.x-64.).clamp(620.,980.));
-            ui.heading(format!("同じ名前のファイルが {} 件あります",self.choices.len()));
-            ui.label(format!("{}先　{}",if self.plan.moving{"移動"}else{"コピー"},self.plan.destination.display()));
-            ui.label("置換の場合はWindowsの確認画面でも操作を確認してください。");
-            let options=[(Replace,"置換"),(Skip,"スキップ"),(Both,"両方保持")];
-            ui.horizontal(|ui|{
-                ui.strong("すべてに適用");
-                for (choice,text) in options{
-                    if ui.button(text).clicked(){self.choices.fill(choice);}
-                }
-            });
-            ui.separator();
-            let clock=crate::dates::Clock::new(crate::dates::Format::Universal);
-            let format=|v:Version|format!("{} バイト　{}",v.size,clock.text(v.modified));
-            egui::ScrollArea::vertical().id_salt("transfer-list").max_height((size.y-270.).clamp(110.,500.)).show_rows(ui,96.,self.choices.len(),|ui,rows|{
-                for index in rows{
-                    let c=&self.plan.conflicts[index];
-                    let source=&self.plan.paths[c.index];
-                    ui.allocate_ui(egui::vec2(ui.available_width(),96.),|ui|{
-                        ui.spacing_mut().item_spacing.y=2.;
-                        ui.add(egui::Label::new(egui::RichText::new(source.display().to_string()).strong()).truncate()).on_hover_text(source.display().to_string());
-                        match c.details.get(){
-                            Some(Ok(Details(a,b)))=>{
-                                ui.label(format!("元　{}",format(*a)));
-                                ui.label(format!("先　{}",format(*b)));
-                            }
-                            Some(Err(e))=>{ui.add(egui::Label::new("比較できません。スキップまたはキャンセルしてください。").truncate()).on_hover_text(e);ui.add_space(18.);}
-                            None=>{ui.label("比較情報を取得中…");ui.add_space(18.);}
+        let response =
+            egui::Modal::new(egui::Id::unique("transfer-conflicts")).show(ui.ctx(), |ui| {
+                let size = ui.ctx().content_rect().size();
+                ui.set_width((size.x - 74.).clamp(430., 896.));
+                ui.spacing_mut().item_spacing = egui::vec2(8., 6.);
+                ui.heading(format!(
+                    "同じ名前のファイルが {} 件あります",
+                    self.choices.len()
+                ));
+                let verb = if self.plan.moving {
+                    "移動先"
+                } else {
+                    "コピー先"
+                };
+                let path = format!("{verb}　{}", self.plan.destination.display());
+                ui.add(egui::Label::new(path.as_str()).truncate())
+                    .on_hover_text(&path);
+                ui.horizontal(|ui| {
+                    ui.strong("すべてに適用");
+                    for (choice, text) in OPTIONS {
+                        if ui.button(text).clicked() {
+                            self.choices.fill(choice);
+                            self.pending = 0;
                         }
-                        ui.horizontal(|ui|{
-                            for (choice,text) in options{ui.selectable_value(&mut self.choices[index],choice,text);}
-                        });
+                    }
+                    if ui.button("選択を解除").clicked() {
+                        self.choices.fill(Choice::Pending);
+                        self.pending = self.choices.len();
+                    }
+                });
+                ui.separator();
+                let clock = crate::dates::Clock::new(crate::dates::Format::Universal);
+                // 比較情報を待つ行も同じ高さにして、読み込み中のスクロール位置を保つ。
+                egui::ScrollArea::vertical()
+                    .id_salt("transfer-list")
+                    .max_height((size.y - 254.).clamp(108., 520.))
+                    .show_rows(ui, 110., self.choices.len(), |ui, rows| {
+                        for index in rows {
+                            let conflict = &self.plan.conflicts[index];
+                            let source = &self.plan.paths[conflict.index];
+                            let choice = &mut self.choices[index];
+                            let pending = *choice == Choice::Pending;
+                            ui.push_id(index, |ui| {
+                                ui.allocate_ui(egui::vec2(ui.available_width(), 110.), |ui| {
+                                    conflict.row(
+                                        ui,
+                                        source,
+                                        &self.plan.destination,
+                                        &clock,
+                                        choice,
+                                    );
+                                });
+                            });
+                            if pending && *choice != Choice::Pending {
+                                self.pending -= 1;
+                            }
+                        }
                     });
-                }
+                ui.separator();
+                ui.weak("置換時にはWindowsから再度確認されることがあります。");
+                ui.horizontal(|ui| {
+                    let ready = self.pending == 0 && self.plan.ready(&self.choices);
+                    if self.pending != 0 {
+                        ui.label(format!("未選択 {} 件", self.pending));
+                    } else if !ready {
+                        ui.label("比較情報を確認してください");
+                    } else {
+                        ui.label("すべて選択済み");
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("キャンセル").clicked() {
+                            cancel = true;
+                        }
+                        if ui.add_enabled(ready, egui::Button::new("続行")).clicked() {
+                            out.push(Message::ResolveTransfer(true));
+                        }
+                    });
+                });
             });
-            ui.separator();
-            ui.horizontal(|ui|{
-                if ui.button("キャンセル").clicked(){cancel=true;}
-                if ui.add_enabled(self.plan.ready(&self.choices),egui::Button::new("続行")).clicked(){out.push(Message::ResolveTransfer(true));}
-            });
-        });
         if response.should_close() || cancel {
             out.clear();
             out.push(Message::ResolveTransfer(false));
         }
+    }
+}
+
+const OPTIONS: [(Choice, &str); 3] = [
+    (Choice::Replace, "置換"),
+    (Choice::Skip, "スキップ"),
+    (Choice::Both, "両方保持"),
+];
+
+impl Conflict {
+    fn row(
+        &self,
+        ui: &mut Ui,
+        source: &Path,
+        root: &Path,
+        clock: &crate::dates::Clock,
+        choice: &mut Choice,
+    ) {
+        ui.spacing_mut().item_spacing.y = 3.;
+        // 同名ファイルでもサブフォルダーで判別できる。ホバーで省略前のパスを示す。
+        let title = self
+            .target
+            .strip_prefix(root)
+            .unwrap_or(&self.target)
+            .display()
+            .to_string();
+        ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate())
+            .on_hover_text(format!(
+                "元　{}\n先　{}",
+                source.display(),
+                self.target.display()
+            ));
+        let line = |v: Version| format!("{} バイト　{}", v.size, clock.text(v.modified));
+        match self.details.get() {
+            Some(Ok(Details(a, b))) => {
+                let newer = |left: Version, right: Version| {
+                    if left.modified > right.modified {
+                        "　新しい"
+                    } else {
+                        ""
+                    }
+                };
+                ui.add(egui::Label::new(format!("元　{}{}", line(*a), newer(*a, *b))).truncate())
+                    .on_hover_text(source.display().to_string());
+                ui.add(egui::Label::new(format!("先　{}{}", line(*b), newer(*b, *a))).truncate())
+                    .on_hover_text(self.target.display().to_string());
+            }
+            Some(Err(e)) => {
+                ui.add(
+                    egui::Label::new("比較できません。スキップまたはキャンセルしてください。")
+                        .truncate(),
+                )
+                .on_hover_text(e);
+                ui.add_space(19.);
+            }
+            None => {
+                ui.label("比較情報を取得中…");
+                ui.add_space(19.);
+            }
+        }
+        ui.horizontal(|ui| {
+            for (action, text) in OPTIONS {
+                ui.selectable_value(choice, action, text);
+            }
+        });
     }
 }
 
@@ -339,6 +462,45 @@ mod tests {
             panic!("スキップ")
         };
         assert!(skipped.created.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn merging_copies_only_selected_files_and_preserves_the_folder_structure() -> std::io::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("コピー先");
+        let source = temp.path().join("資料");
+        let input = source.join("月別");
+        let output = root.join("資料/月別");
+        std::fs::create_dir_all(input.join("新規"))?;
+        std::fs::create_dir_all(&output)?;
+        std::fs::write(input.join("競合.txt"), b"new")?;
+        std::fs::write(input.join("新規/表.txt"), b"nested")?;
+        std::fs::write(output.join("競合.txt"), b"old")?;
+        let plan = Plan::new(vec![source.clone()], root.clone(), false, None);
+        assert_eq!(plan.conflicts.len(), 1);
+        assert_eq!(plan.conflicts[0].target, output.join("競合.txt"));
+        let Message::DropDone(done) = plan.execute(&[Choice::Skip]) else {
+            panic!()
+        };
+        assert!(done.result.is_ok(), "{:?}", done.result);
+        assert_eq!(done.skipped, 1);
+        assert_eq!(
+            done.created.as_ref(),
+            &std::collections::HashSet::from(["資料".into()])
+        );
+        assert_eq!(std::fs::read(output.join("競合.txt"))?, b"old");
+        assert_eq!(std::fs::read(output.join("新規/表.txt"))?, b"nested");
+        assert_eq!(std::fs::read(input.join("競合.txt"))?, b"new");
+        let moving = Plan::new(vec![source.clone()], root.clone(), true, None);
+        assert_eq!(moving.paths, std::slice::from_ref(&source));
+        let plan = Plan::new(vec![source], root, false, None);
+        std::fs::create_dir(output.join("別の作業"))?;
+        assert!(
+            plan.batches(&vec![Choice::Skip; plan.conflicts.len()])
+                .is_err()
+        );
         Ok(())
     }
 
