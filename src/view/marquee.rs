@@ -3,7 +3,6 @@
 use super::{Columns, Palette};
 use crate::app::{Message, Tab};
 use eframe::egui::{self, Event, PointerButton, Pos2, Rect, Ui, Vec2, vec2};
-use fast_explorer::entries::Column;
 use std::ops::Range;
 
 #[derive(Default)]
@@ -66,16 +65,8 @@ impl Marquee {
         let height = tab.row_height();
         let count = tab.order.visible.len();
         let extent = count as f32 * height;
-        // バーは一覧に重なるので、開始判定からだけ除く。スクロール量は一覧全体で計算する。
-        let mut start_area = area;
-        if columns.total > area.width() {
-            start_area.max.y -= 15.0;
-        }
-        if extent > area.height() {
-            start_area.max.x -= 15.0;
-        }
+        let start_area = columns.body(ui, area, extent);
         let origin = area.min.to_vec2() - vec2(tab.horizontal_offset, tab.offset);
-        let name_end = columns.left[Column::Name as usize] + columns.width[Column::Name as usize];
         let mut release = None;
         let (pointer, dt) = ui.input(|input| {
             // 押下と解放が同じフレームに届いても、開始した列とCtrlの状態を保つ。
@@ -89,7 +80,7 @@ impl Marquee {
                     } => {
                         let start = pos - origin;
                         let allowed = start_area.contains(pos)
-                            && (start.y >= extent || start.x >= name_end)
+                            && (start.y >= extent || !columns.on_name(start.x))
                             && !modifiers.alt
                             && !modifiers.mac_cmd;
                         self.drag = allowed.then_some(Drag {

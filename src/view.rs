@@ -2,7 +2,7 @@
 mod marquee;
 
 use crate::{
-    app::{Action, Edit, EditKind, Explorer, IconCache, Message, Tab},
+    app::{Action, Edit, EditKind, Explorer, IconCache, Message, RowClick, Tab},
     columns::{self, Change, Layout, Widths},
     context_menu, keyboard,
 };
@@ -11,7 +11,7 @@ use eframe::egui::{
     TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 use fast_explorer::{
-    entries::{Column, display_size, display_time},
+    entries::{Column, Entry, display_size, display_time},
     navigation::{Direction, breadcrumbs},
     shell::NewItem,
 };
@@ -316,7 +316,9 @@ impl Screen {
             app.columns.layout,
             app.columns.widths(tab.folder_key),
         );
-        if !editing && !tab.loading && !app.columns_loading && tab.history.current().is_some() {
+        let can_resize =
+            !editing && !tab.loading && !app.columns_loading && tab.history.current().is_some();
+        if can_resize {
             columns.drag(ui, tab, header, &mut self.column_drag, &mut out);
         } else {
             self.column_drag = None;
@@ -338,6 +340,7 @@ impl Screen {
         };
         let range = ListView {
             preview,
+            body: columns.body(ui, list, tab.order.visible.len() as f32 * tab.row_height()),
             colors: p,
             columns: &columns,
             rect: list,
@@ -345,7 +348,21 @@ impl Screen {
             edit: app.edit.as_ref(),
         }
         .draw(ui, tab, &mut app.icons, &mut out);
-        columns.header(ui, tab, p, header, self.column_drag, &mut out);
+        if let Some(column) = columns.header(ui, tab, p, header, self.column_drag, &mut out)
+            && can_resize
+        {
+            // show_rowsは画面外の予備の行も返す。実際に見える範囲に限って幅を測る。
+            let row = tab.row_height();
+            let first = (tab.offset / row).floor() as usize;
+            let end = ((tab.offset + list.height()) / row).ceil() as usize;
+            let visible = range.start.max(first)..range.end.min(end);
+            let width = fit_width(ui, tab, column, visible);
+            out.push(Message::Columns(Change::Width(
+                tab.folder_key,
+                column,
+                width,
+            )));
+        }
         self.visible_rows = range.clone();
         if app.probe.path.is_some() {
             app.probe.rows += range.len() as u64;
@@ -1026,6 +1043,25 @@ impl Columns {
         )
     }
 
+    // xはスクロール前の一覧左端からの距離。区切り線の中央で操作を切り替える。
+    fn on_name(&self, x: f32) -> bool {
+        let i = Column::Name as usize;
+        x < self.left[i] + self.width[i] - 4.0
+    }
+
+    // 一覧に重なるスクロールバーを操作しても、背後の行や余白はクリックさせない。
+    // スクロール量の計算や描画には、バーを含む一覧全体の大きさを使う。
+    fn body(&self, ui: &Ui, list: Rect, extent: f32) -> Rect {
+        let mut body = list;
+        if self.total > list.width() {
+            body.max.y -= ui.spacing().scroll.bar_width;
+        }
+        if extent > list.height() {
+            body.max.x -= ui.spacing().scroll.bar_width;
+        }
+        body
+    }
+
     fn drag(
         &mut self,
         ui: &Ui,
@@ -1140,7 +1176,8 @@ impl Columns {
         area: Rect,
         drag: Option<ColumnDrag>,
         out: &mut Vec<Message>,
-    ) {
+    ) -> Option<Column> {
+        let mut fit = None;
         let mut sub = child(ui, area, "column-headers");
         let ui = &mut sub;
         let r = area.translate(vec2(-tab.horizontal_offset, 0.0));
@@ -1181,15 +1218,22 @@ impl Columns {
                     10.0,
                 );
             }
-            if resp.clicked() {
+            if resp.clicked()
+                && resp
+                    .interact_pointer_pos()
+                    .is_none_or(|pos| cell.contains(pos))
+            {
                 out.push(Message::Sort(column));
             }
 
             // 見出しのクリック領域と列幅のつまみは重ねない。幅変更でソートさせない。
             let grip = rect(cell.right(), r.top(), 8.0, r.height());
             let drag = ui
-                .interact(grip, id.with("width"), Sense::drag())
+                .interact(grip, id.with("width"), Sense::click_and_drag())
                 .on_hover_cursor(egui::CursorIcon::ResizeColumn);
+            if drag.double_clicked() && !out.iter().any(|m| matches!(m, Message::Columns(_))) {
+                fit = Some(column);
+            }
             let active = resizing == Some(column);
             let x = grip.center().x;
             ui.painter().vline(
@@ -1225,7 +1269,53 @@ impl Columns {
         {
             out.push(Message::ColumnMenu(point));
         }
+        fit
     }
+}
+
+fn icon_side(font: f32) -> f32 {
+    (18.0 * font / 13.0).round().clamp(12.0, 40.0)
+}
+
+fn kind_text(entry: &Entry) -> Option<String> {
+    if entry.directory {
+        return None;
+    }
+    let ext = Path::new(&entry.name)
+        .extension()
+        .filter(|s| !s.is_empty())?;
+    Some(format!(".{}", ext.to_string_lossy()))
+}
+
+// 文字数では日本語や絵文字の横幅を求められないので、描画時と同じフォントで測る。
+fn fit_width(ui: &Ui, tab: &Tab, column: Column, visible: std::ops::Range<usize>) -> u16 {
+    let measure = |text: String, size| {
+        ui.painter()
+            .layout_no_wrap(text, FontId::proportional(size), Color::WHITE)
+            .size()
+            .x
+    };
+    // ソートしていない列にも、後から矢印を表示できる余白を確保する。
+    let mut width = measure(columns::title(column).to_owned(), 13.0) + 16.0;
+    for pos in visible {
+        let entry = &tab.entries[tab.order.visible[pos]];
+        let size = tab.font_size;
+        let content = match column {
+            Column::Name => {
+                icon_side(size) + 8.0 + measure(entry.name.to_string_lossy().into_owned(), size)
+            }
+            Column::Size => measure(display_size(entry), size),
+            Column::Kind => kind_text(entry).map_or(0.0, |s| measure(s, size)),
+            Column::Modified if entry.modified != 0 => measure(display_time(entry.modified), size),
+            Column::Created if entry.created != 0 => measure(display_time(entry.created), size),
+            _ => 0.0,
+        };
+        width = width.max(content);
+    }
+    // 8は列境界の操作領域、4は文字の末尾の余白。
+    (width + 12.0)
+        .ceil()
+        .clamp(columns::minimum(column) as f32, 10_000.0) as u16
 }
 
 fn rename_length(name: &str, directory: bool) -> usize {
@@ -1248,6 +1338,7 @@ fn reveal_offset(offset: f32, height: f32, position: usize, row: f32) -> f32 {
 
 struct ListView<'a> {
     preview: Option<marquee::Preview>,
+    body: Rect,
     colors: Palette,
     columns: &'a Columns,
     rect: Rect,
@@ -1296,13 +1387,8 @@ impl ListView<'_> {
         tab.horizontal_offset = scroll.state.clamped_offset().x;
         let y = list.top() + rows.len() as f32 * row - tab.offset;
         // eguiは前フレームの領域を使ってクリックを判定するため、選択中も余白を登録する。
-        if y < scroll.inner_rect.bottom() {
-            let blank = rect(
-                list.left(),
-                y,
-                list.width() - 15.0,
-                scroll.inner_rect.bottom() - y,
-            );
+        if y < self.body.bottom() {
+            let blank = rect(list.left(), y, self.body.width(), self.body.bottom() - y);
             let resp = ui.interact(blank, Id::unique(("blank", tab.id)), Sense::click());
             if resp.secondary_clicked()
                 && let Some(point) = context_menu::cursor_position()
@@ -1351,7 +1437,7 @@ impl ListView<'_> {
         );
         if editing.is_none() {
             let response = ui.interact(
-                line,
+                line.intersect(self.body),
                 Id::unique(("row", tab.id, tab.dataset, &entry.name)),
                 Sense::click(),
             );
@@ -1374,10 +1460,16 @@ impl ListView<'_> {
                     p.accent,
                 );
             }
+            let pos = response.interact_pointer_pos().unwrap_or(first.center());
+            let on_name = self.columns.on_name(pos.x - line.left());
             if response.secondary_clicked()
                 && let Some(point) = context_menu::cursor_position()
             {
-                out.push(Message::RowMenu(tab.id, tab.order_revision, index, point));
+                if on_name {
+                    out.push(Message::RowMenu(tab.id, tab.order_revision, index, point));
+                } else {
+                    out.push(Message::BlankMenu(tab.id, tab.dataset, point));
+                }
             } else if self.preview.is_none() && response.clicked() {
                 let m = ui.ctx().input(|i| i.modifiers);
                 out.push(Message::Row(
@@ -1386,14 +1478,18 @@ impl ListView<'_> {
                     index,
                     m.ctrl,
                     m.shift,
-                    Instant::now(),
+                    RowClick {
+                        on_name,
+                        position: (pos.x.into(), pos.y.into()),
+                        when: Instant::now(),
+                    },
                 ));
             }
             if self.preview.is_none() && name.len() > 24 {
                 response.on_hover_text(name.as_ref());
             }
         }
-        let side = (18.0 * tab.font_size / 13.0).round().clamp(12.0, 40.0);
+        let side = icon_side(tab.font_size);
         let icon = rect(first.left() + 1.0, line.center().y - side / 2.0, side, side);
         if let Some(id) = icons.image(entry) {
             ui.painter()
@@ -1436,13 +1532,12 @@ impl ListView<'_> {
             );
         }
         if self.columns.layout.visible(Column::Kind)
-            && !entry.directory
-            && let Some(ext) = Path::new(&entry.name).extension().filter(|s| !s.is_empty())
+            && let Some(kind) = kind_text(entry)
         {
             label(
                 ui,
                 self.columns.cell(line, Column::Kind),
-                &format!(".{}", ext.to_string_lossy()),
+                &kind,
                 p.muted,
                 tab.font_size,
             );

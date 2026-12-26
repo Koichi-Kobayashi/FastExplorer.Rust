@@ -58,6 +58,27 @@ pub enum ItemChange {
 
 type OperationResult = Result<Option<ItemChange>, String>;
 
+/// 同じ行でも、名前とその右側ではダブルクリックの意味が異なる。
+#[derive(Clone, Copy)]
+pub struct RowClick {
+    pub on_name: bool,
+    pub position: (f64, f64),
+    pub when: Instant,
+}
+
+impl RowClick {
+    fn follows(self, previous: Self) -> bool {
+        self.on_name == previous.on_name
+            && view::same_click_area(previous.position, self.position)
+            && self.when.saturating_duration_since(previous.when) <= double_click_delay()
+    }
+}
+
+fn double_click_delay() -> Duration {
+    // 行と余白のどちらもWindowsで設定されている間隔を使う。
+    Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }))
+}
+
 /// 画面の操作や、バックグラウンド処理から返ってきた結果。
 #[derive(Clone)]
 pub enum Message {
@@ -77,7 +98,7 @@ pub enum Message {
     Filter,
     ClearFilter,
     Sort(Column),
-    Row(u64, u64, usize, bool, bool, Instant),
+    Row(u64, u64, usize, bool, bool, RowClick),
     Marquee {
         tab_id: u64,
         revision: u64,
@@ -274,7 +295,7 @@ pub struct Tab {
     load_task: Option<Task>,
     sort_task: Option<Task>,
     anchor: Option<usize>,
-    last_click: Option<(usize, Instant)>,
+    last_click: Option<(usize, RowClick)>,
     last_blank_click: Option<((f64, f64), Instant)>,
 }
 
@@ -1040,7 +1061,7 @@ impl Explorer {
                 self.finish_filter_edit();
                 self.note.clear();
             }
-            Message::Row(id, revision, index, control, shift, when) => {
+            Message::Row(id, revision, index, control, shift, click) => {
                 self.cancel_edit();
                 self.note.clear();
                 let tab = self.current();
@@ -1052,21 +1073,22 @@ impl Explorer {
                     return;
                 }
                 tab.last_blank_click = None;
-                let delay = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
-                let open = !control
+                let double_click = !control
                     && !shift
-                    && tab.last_click.is_some_and(|(previous, time)| {
-                        previous == index && when.saturating_duration_since(time) <= delay
-                    });
-                tab.last_click = if open || control || shift {
+                    && tab
+                        .last_click
+                        .is_some_and(|(previous, last)| previous == index && click.follows(last));
+                tab.last_click = if double_click || control || shift {
                     None
                 } else {
-                    Some((index, when))
+                    Some((index, click))
                 };
-                if open {
+                if !double_click {
+                    self.current().select(index, control, shift);
+                } else if click.on_name {
                     self.open_row(index, context);
                 } else {
-                    self.current().select(index, control, shift);
+                    self.update(Message::Up, context);
                 }
             }
             Message::ColumnMenu(point) => {
@@ -1134,9 +1156,8 @@ impl Explorer {
                     return;
                 }
                 tab.last_click = None;
-                let delay = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
                 let double_click = tab.last_blank_click.take().is_some_and(|(previous, time)| {
-                    when.saturating_duration_since(time) <= delay
+                    when.saturating_duration_since(time) <= double_click_delay()
                         && view::same_click_area(previous, position)
                 });
                 if double_click {
@@ -1770,6 +1791,113 @@ mod tests {
             frame.textures_delta.clear();
             messages
         }
+    }
+
+    #[test]
+    fn double_click_on_column_edge_fits_only_visible_rows_without_sorting() {
+        // 2回のダブルクリックが連続クリックにならないよう、各位置で新しい画面を描く。
+        let fit = |first_row: usize| {
+            let (mut app, mut screen) = list_screen(100_000);
+            let tab = app.current();
+            tab.folder_key = 42;
+            tab.offset = first_row as f32 * tab.row_height();
+            let long_name = format!("{}.txt", "長い名前の資料😀".repeat(6));
+            Arc::get_mut(&mut tab.entries).unwrap()[50] = Entry::new(long_name.into(), 0, 1, 0);
+            app.columns.edit(Change::Width(42, Column::Name, 240), None);
+            screen.draw(&mut app, vec![]);
+            // 一覧の左端200 + 余白6 + 名前列240 - 境界の半幅4。
+            let mut click = || {
+                screen.draw(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(egui::pos2(442.0, 140.0)),
+                        pointer(442.0, 140.0, true, false),
+                        pointer(442.0, 140.0, false, false),
+                    ],
+                )
+            };
+            assert!(click().is_empty());
+            let messages = click();
+            let [Message::Columns(Change::Width(42, Column::Name, width))] = messages.as_slice()
+            else {
+                panic!("対象の列幅変更だけが必要です");
+            };
+            *width
+        };
+        assert!(fit(0) < 240);
+        assert!(fit(50) > 300);
+    }
+
+    #[test]
+    fn horizontal_scroll_preserves_selection_and_moves_name_hit_area() {
+        // 下端が余白の場合と、行がバーの下まで続く場合の両方を確認する。
+        for count in [6, 100] {
+            let (mut app, mut screen) = list_screen(count);
+            app.columns.edit(Change::Width(0, Column::Name, 240), None);
+            app.columns.edit(Change::Width(0, Column::Size, 800), None);
+            app.current().select_marquee(1..4, false, false);
+            screen.draw(&mut app, vec![]);
+            let drag = |x| egui::Event::PointerMoved(egui::pos2(x, 728.0));
+            for events in [
+                vec![drag(500.0), pointer(500.0, 728.0, true, false)],
+                vec![drag(620.0)],
+                vec![pointer(620.0, 728.0, false, false)],
+            ] {
+                assert!(screen.draw(&mut app, events).is_empty());
+            }
+            assert!(app.current().horizontal_offset > 100.0);
+            let messages = screen.draw(
+                &mut app,
+                vec![
+                    drag(1140.0),
+                    pointer(1140.0, 728.0, true, false),
+                    pointer(1140.0, 728.0, false, false),
+                ],
+            );
+            assert!(messages.is_empty());
+            assert_eq!(app.current().selection.count(count), 3);
+            screen.draw(&mut app, vec![]);
+            let messages = screen.draw(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(400.0, 167.0)),
+                    pointer(400.0, 167.0, true, false),
+                    pointer(400.0, 167.0, false, false),
+                ],
+            );
+            assert!(matches!(
+                messages.as_slice(),
+                [Message::Row(_, _, 0, _, _, RowClick { on_name: false, .. })]
+            ));
+        }
+    }
+
+    #[test]
+    fn row_click_uses_current_name_boundary_and_rejects_unrelated_clicks() {
+        let (mut app, mut screen) = list_screen(3);
+        app.columns.edit(Change::Width(0, Column::Name, 240), None);
+        screen.draw(&mut app, vec![]);
+        let mut click = |x| {
+            let messages = screen.draw(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(x, 167.0)),
+                    pointer(x, 167.0, true, false),
+                    pointer(x, 167.0, false, false),
+                ],
+            );
+            let [Message::Row(_, _, 0, _, _, click)] = messages.as_slice() else {
+                panic!("行クリックが届いていません");
+            };
+            *click
+        };
+        let name = click(441.0);
+        let details = click(443.0);
+        assert!(name.on_name);
+        assert!(!details.on_name);
+        assert!(!details.follows(name));
+        assert!(click(444.0).follows(details));
+        assert!(!click(600.0).follows(details));
     }
 
     #[test]
