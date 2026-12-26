@@ -152,6 +152,7 @@ pub enum Message {
     DropFiles(Transfer),
     DropDone(Arc<Outcome>),
     Icons(Arc<Vec<(IconKey, Option<egui::ColorImage>)>>),
+    Overlay(u64, Arc<crate::overlay::Pictures>, bool),
 }
 
 // 並べ替え結果と絞り込み結果を一緒に差し替え、異なる世代の混在を防ぐ。
@@ -251,6 +252,7 @@ pub struct Explorer {
 /// 画面に現れた種類だけをまとめて取得し、登録済みのテクスチャを使い回す。
 #[derive(Default)]
 pub struct IconCache {
+    pub overlays: crate::overlay::Cache,
     entries: HashMap<IconKey, Option<egui::TextureHandle>>,
     pending: Vec<IconKey>,
     loading: bool,
@@ -337,7 +339,7 @@ pub struct Tab {
     pub pending_path: Option<PathBuf>,
     deferred: bool,
     pub timing: Option<(Duration, Duration)>,
-    request: Generation,
+    pub request: Generation,
     sort_request: Generation,
     pending: Option<Destination>,
     load_task: Option<Task>,
@@ -1117,6 +1119,7 @@ impl Explorer {
             Message::TypeAhead(..)
                 | Message::PrefixResult(..)
                 | Message::Icons(_)
+                | Message::Overlay(..)
                 | Message::TreeLoaded(..)
                 | Message::Places(_)
                 | Message::RecentFiles(..)
@@ -1768,6 +1771,11 @@ impl Explorer {
                         self.icons.entries.insert(key.clone(), Some(handle));
                     }
                 }
+            }
+            Message::Overlay(ticket, images, ok) => {
+                self.icons
+                    .overlays
+                    .receive(ticket, &images, ok, &context.ctx)
             }
         }
     }

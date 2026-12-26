@@ -7,6 +7,7 @@ mod context_menu;
 mod file_drop;
 mod keyboard;
 mod library;
+mod overlay;
 mod preferences;
 mod session;
 mod settings;
@@ -61,6 +62,11 @@ impl eframe::App for Desktop {
         self.explorer.activate_deferred(&self.workers);
         self.explorer.sync_home(&self.workers);
         let messages = self.view.draw(ui, &mut self.explorer);
+        self.explorer.icons.overlays.sync(
+            &self.explorer.tabs[self.explorer.active],
+            self.view.visible_rows.clone(),
+            &self.workers,
+        );
         if !messages.is_empty() {
             for message in messages {
                 self.explorer.update(message, &self.workers);
@@ -75,6 +81,10 @@ impl eframe::App for Desktop {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(overlay::ARG)) {
+        let _ = overlay::serve();
+        return;
+    }
     let initial = std::env::args_os()
         .nth(1)
         .map(|path| std::path::absolute(&path).unwrap_or_else(|_| path.into()));

@@ -1708,7 +1708,11 @@ impl ListView<'_> {
         }
         let side = tab.icon_side();
         let icon = rect(first.left() + 1.0, line.center().y - side / 2.0, side, side);
-        if let Some(id) = icons.image(entry) {
+        if let Some(id) = icons
+            .overlays
+            .texture(tab, index)
+            .or_else(|| icons.image(entry))
+        {
             ui.painter()
                 .image(id, icon, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
         } else {

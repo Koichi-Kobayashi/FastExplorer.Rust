@@ -4,6 +4,7 @@ use crate::{
     entries::{Entry, wide},
     shell::ComApartment,
 };
+pub mod overlays;
 use std::{ffi::OsStr, sync::Arc};
 use windows::{
     Win32::{
@@ -91,7 +92,13 @@ fn load_icon(factory: &IWICImagingFactory, key: &IconKey) -> Result<Arc<[u8]>> {
         if result == 0 || info.hIcon.is_invalid() {
             return Err(Error::from_hresult(E_FAIL));
         }
-        let icon = Icon(info.hIcon);
+        encode_icon(factory, Icon(info.hIcon))
+    }
+}
+
+fn encode_icon(factory: &IWICImagingFactory, icon: Icon) -> Result<Arc<[u8]>> {
+    // WICが読み終えるまでIconを保持し、戻る際にDropで必ず解放する。
+    unsafe {
         let source = factory.CreateBitmapFromHICON(icon.0)?;
         let stream = SHCreateMemStream(None).ok_or_else(|| Error::from_hresult(E_OUTOFMEMORY))?;
         let encoder = factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
