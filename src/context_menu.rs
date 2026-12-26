@@ -4,7 +4,10 @@ use crate::app::Action;
 use crate::columns::{Change, Layout, title};
 use crate::preferences::{Preferences, menu::Item};
 use fast_explorer::entries::Column;
-use fast_explorer::shell::{NewItem, menu::Command};
+use fast_explorer::shell::{
+    NewItem,
+    menu::{Command, Prepared, extensions},
+};
 use std::path::Path;
 use windows::{
     Win32::{
@@ -122,7 +125,6 @@ fn frequent<T: Copy>(
             }
             Ok(())
         })?;
-        menu.separator()?;
     }
     Ok(())
 }
@@ -134,11 +136,12 @@ pub fn choose(
     prefs: Preferences,
     tags: &crate::tags::Tags,
     path: Option<&Path>,
+    paths: crate::app::SelectedPaths,
 ) -> Result<Option<RowCommand>> {
     let mut menu = PopupMenu::new()?;
     let items = entries(directory, single);
-    frequent(&mut menu, prefs, &items)?;
-    for (item, cmd) in items {
+    let mut shell = None;
+    for &(item, cmd) in &items {
         if matches!(item, Item::Cut | Item::Delete | Item::Properties) {
             menu.separator()?;
         }
@@ -163,6 +166,8 @@ pub fn choose(
             {
                 menu.add("同名のフォルダーに展開", RowCommand::Archive(Mode::Extract))?;
             }
+            frequent(&mut menu, prefs, &items)?;
+            shell = Some(menu.extensions()?);
         }
         menu.add(item.title(), cmd)?;
     }
@@ -170,7 +175,12 @@ pub fn choose(
         menu.separator()?;
         menu.add("従来のWindowsメニューを表示", RowCommand::Classic)?;
     }
-    Ok(menu.show(point, TPM_LEFTALIGN))
+    menu.show_extensions(
+        point,
+        shell,
+        move || Prepared::new(&paths.collect()),
+        RowCommand::Action(Action::Refresh),
+    )
 }
 
 pub enum HistoryCommand {
@@ -331,7 +341,11 @@ pub fn status_path(point: POINT) -> Result<Option<()>> {
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
-pub fn background(point: POINT, prefs: Preferences) -> Result<Option<Action>> {
+pub fn background(
+    point: POINT,
+    prefs: Preferences,
+    folder: std::path::PathBuf,
+) -> Result<Option<Action>> {
     let mut menu = PopupMenu::new()?;
     let items = [
         (Item::Refresh, Action::Refresh),
@@ -341,7 +355,6 @@ pub fn background(point: POINT, prefs: Preferences) -> Result<Option<Action>> {
         (Item::PinToSidebar, Action::Pin),
         (Item::Properties, Action::Properties),
     ];
-    frequent(&mut menu, prefs, &items)?;
     menu.add("最新の情報に更新\tF5", Action::Refresh)?;
     menu.separator()?;
     menu.add("新しいフォルダー\tCtrl+N", Action::Create(NewItem::Folder))?;
@@ -356,8 +369,23 @@ pub fn background(point: POINT, prefs: Preferences) -> Result<Option<Action>> {
     menu.add(Item::OpenTerminal.title(), Action::Terminal)?;
     menu.add(Item::PinToSidebar.title(), Action::Pin)?;
     menu.separator()?;
+    frequent(&mut menu, prefs, &items)?;
+    let shell = menu.extensions()?;
+    menu.separator()?;
     menu.add(Item::Properties.title(), Action::Properties)?;
-    Ok(menu.show(point, TPM_LEFTALIGN))
+    if !prefs.hide_legacy {
+        menu.separator()?;
+        menu.add(
+            "従来のWindowsメニューを表示",
+            Action::ClassicBackground(point),
+        )?;
+    }
+    menu.show_extensions(
+        point,
+        Some(shell),
+        move || Prepared::background(folder),
+        Action::Refresh,
+    )
 }
 
 pub fn closed_tabs<'a>(
@@ -461,6 +489,38 @@ impl<T> PopupMenu<T> {
         };
         self.commands.push(command);
         Ok(())
+    }
+
+    fn extensions(&mut self) -> Result<HMENU> {
+        let mut child = HMENU::default();
+        self.submenu("Shell extensions", |sub| {
+            child = sub.handle;
+            unsafe { AppendMenuW(child, MF_GRAYED, 0, &HSTRING::from("準備中…")) }
+        })?;
+        Ok(child)
+    }
+
+    fn show_extensions(
+        mut self,
+        point: POINT,
+        child: Option<HMENU>,
+        prepare: impl FnOnce() -> Result<Prepared> + Send + 'static,
+        refresh: T,
+    ) -> Result<Option<T>> {
+        let Some(child) = child.filter(|_| self.commands.len() < extensions::FIRST as usize) else {
+            return Ok(self.show(point, TPM_LEFTALIGN));
+        };
+        // trackが親と子をまとめて解放する。Dropで二度解放しないようにハンドルを渡す。
+        let root = std::mem::take(&mut self.handle);
+        Ok(
+            match unsafe { extensions::track(root, child, point, prepare)? } {
+                extensions::Choice::Invoked => Some(refresh),
+                extensions::Choice::BuiltIn(i) if i < self.commands.len() => {
+                    Some(self.commands.swap_remove(i))
+                }
+                _ => None,
+            },
+        )
     }
 
     fn show(mut self, point: POINT, alignment: TRACK_POPUP_MENU_FLAGS) -> Option<T> {

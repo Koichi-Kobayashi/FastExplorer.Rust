@@ -44,6 +44,7 @@ const ENUMERATION: Method = Method::Basic;
 
 #[derive(Clone, Copy)]
 pub enum Action {
+    ClassicBackground(POINT),
     Refresh,
     Terminal,
     Pin,
@@ -1688,7 +1689,10 @@ impl Explorer {
                 }
                 tab.last_blank_click = None;
                 tab.last_click = None;
-                match context_menu::background(point, self.preferences) {
+                let Some(folder) = tab.history.current() else {
+                    return;
+                };
+                match context_menu::background(point, self.preferences, folder.into()) {
                     Ok(Some(action)) => self.action(action, context),
                     Ok(None) => {}
                     Err(error) => self.note = error.to_string(),
@@ -1841,6 +1845,9 @@ impl Explorer {
                 }
                 let single = tab.selection.count(tab.order.visible.len()) == 1;
                 let path = if single { tab.path(index) } else { None };
+                let Some(folder) = tab.history.current() else {
+                    return;
+                };
                 match context_menu::choose(
                     point,
                     tab.entries[index].directory,
@@ -1848,6 +1855,7 @@ impl Explorer {
                     prefs,
                     &tags,
                     path.as_deref(),
+                    tab.selected_paths(folder.into()),
                 ) {
                     Ok(Some(RowCommand::Archive(mode))) => {
                         let Some(parent) = tab.history.current() else {
@@ -1887,22 +1895,10 @@ impl Explorer {
                             return;
                         };
                         let paths = tab.selected_paths(parent.into());
-                        let generation = tab.request;
-                        if self.busy {
-                            return;
-                        }
-                        self.busy = true;
-                        let done = move |result| {
-                            Message::ClassicReady(id, generation, point, Arc::new(result))
-                        };
-                        _ = context.submit(
-                            move |_| {
-                                done(
-                                    shell::menu::Prepared::new(&paths.collect())
-                                        .map_err(|e| e.to_string()),
-                                )
-                            },
-                            done(Err("メニューを準備できませんでした".into())),
+                        self.classic(
+                            point,
+                            move || shell::menu::Prepared::new(&paths.collect()),
+                            context,
                         );
                     }
                     Ok(Some(RowCommand::Shell(command))) => {
@@ -2377,6 +2373,25 @@ impl Explorer {
         );
     }
 
+    fn classic(
+        &mut self,
+        point: POINT,
+        prepare: impl FnOnce() -> windows::core::Result<shell::menu::Prepared> + Send + 'static,
+        context: &Workers,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let tab = self.current();
+        let (id, generation) = (tab.id, tab.request);
+        let done = move |result| Message::ClassicReady(id, generation, point, Arc::new(result));
+        _ = context.submit(
+            move |_| done(prepare().map_err(|e| e.to_string())),
+            done(Err("メニューを準備できませんでした".into())),
+        );
+    }
+
     fn action(&mut self, action: Action, context: &Workers) {
         self.finish_filter_edit();
         if self.busy || self.edit.is_some() {
@@ -2390,6 +2405,11 @@ impl Explorer {
             return;
         };
         match action {
+            Action::ClassicBackground(point) => self.classic(
+                point,
+                move || shell::menu::Prepared::background(parent),
+                context,
+            ),
             Action::CopyPath => self.run(Operation::CopyPath(parent), false, context),
             Action::Terminal => self.run(Operation::Terminal(parent), false, context),
             Action::Pin => self.pin_folder(parent, context),

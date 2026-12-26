@@ -1,6 +1,7 @@
 //! 項目の右クリックから呼ぶWindows標準のダイアログと従来のメニュー。
 //! パスの解決はワーカーで行い、メニュー表示時だけUIスレッドへ渡す。
 use super::*;
+pub mod extensions;
 use windows::{
     Win32::{
         Foundation::{E_INVALIDARG, ERROR_CANCELLED, LPARAM, LRESULT, POINT, WPARAM},
@@ -74,7 +75,7 @@ impl Command {
 }
 
 // PIDLはShell内で場所を指す識別子。途中で失敗した場合も取得済みの分を解放する。
-pub struct Prepared(Vec<*const Common::ITEMIDLIST>);
+pub struct Prepared(Vec<*const Common::ITEMIDLIST>, bool);
 // COMオブジェクトは渡さない。タスクアロケーターが確保した識別子は不変で、
 // どのスレッドでも解放できる。ポインターは外部に公開せず、最後の所有者が解放する。
 unsafe impl Send for Prepared {}
@@ -92,7 +93,7 @@ impl Prepared {
             return Err(E_INVALIDARG.into());
         }
         let _com = ComApartment::initialize()?;
-        let mut ids = Self(Vec::with_capacity(paths.len()));
+        let mut ids = Self(Vec::with_capacity(paths.len()), false);
         for path in paths {
             let name = wide(path.as_os_str());
             let mut id = std::ptr::null_mut();
@@ -100,6 +101,26 @@ impl Prepared {
             ids.0.push(id);
         }
         Ok(ids)
+    }
+
+    // 余白の右クリックはフォルダーの中で使える操作を取得する。
+    pub fn background(path: PathBuf) -> Result<Self> {
+        let mut ids = Self::new(&[path])?;
+        ids.1 = true;
+        Ok(ids)
+    }
+
+    fn context(&self, parent: HWND) -> Result<IContextMenu> {
+        let items = self.items()?;
+        unsafe {
+            if self.1 {
+                let folder: IShellFolder =
+                    items.GetItemAt(0)?.BindToHandler(None, &BHID_SFObject)?;
+                folder.CreateViewObject(parent)
+            } else {
+                items.BindToHandler(None, &BHID_SFUIObject)
+            }
+        }
     }
 
     fn items(&self) -> Result<IShellItemArray> {
@@ -112,7 +133,7 @@ impl Prepared {
         if owner.is_invalid() || owner != unsafe { GetForegroundWindow() } {
             return Ok(false);
         }
-        classic(&self.items()?, point, owner)
+        classic(self.context(owner)?, point, owner)
     }
 }
 
@@ -147,11 +168,9 @@ unsafe extern "system" fn forward(
     unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }
 
-fn classic(items: &IShellItemArray, point: POINT, parent: HWND) -> Result<bool> {
-    let context: IContextMenu = unsafe { items.BindToHandler(None, &BHID_SFUIObject)? };
-    let handler = Handler(context.cast().ok(), context.cast().ok());
+fn owner_window(point: POINT, parent: HWND) -> Result<ClipboardOwner> {
     // メイン画面と入力キューを共有する子ウィンドウに、Shell拡張の通知だけを渡す。
-    let owner = ClipboardOwner(unsafe {
+    Ok(ClipboardOwner(unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
             w!("STATIC"),
@@ -166,13 +185,31 @@ fn classic(items: &IShellItemArray, point: POINT, parent: HWND) -> Result<bool> 
             None,
             None,
         )?
-    });
-    struct Menu(HMENU);
-    impl Drop for Menu {
-        fn drop(&mut self) {
-            let _ = unsafe { DestroyMenu(self.0) };
-        }
+    }))
+}
+struct Menu(HMENU);
+impl Drop for Menu {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyMenu(self.0) };
     }
+}
+
+fn invoke(context: &IContextMenu, offset: usize, parent: HWND) -> Result<()> {
+    // lpVerbの下位16ビットにメニュー先頭からの相対番号を渡すのがWin32の規約。
+    let info = CMINVOKECOMMANDINFO {
+        cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        hwnd: parent,
+        lpVerb: PCSTR(offset as *const u8),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { context.InvokeCommand(&info) }
+}
+
+fn classic(context: IContextMenu, point: POINT, parent: HWND) -> Result<bool> {
+    let handler = Handler(context.cast().ok(), context.cast().ok());
+    let owner = owner_window(point, parent)?;
     let menu = Menu(unsafe { CreatePopupMenu()? });
     unsafe {
         SetWindowSubclass(
@@ -194,16 +231,7 @@ fn classic(items: &IShellItemArray, point: POINT, parent: HWND) -> Result<bool> 
             None,
         );
         if chosen.0 > 0 {
-            // メニュー番号は1始まり、InvokeCommandの識別子は0始まり。整数を渡すWin32の規約。
-            let info = CMINVOKECOMMANDINFO {
-                cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
-                fMask: SEE_MASK_NOASYNC,
-                hwnd: parent,
-                lpVerb: PCSTR((chosen.0 as usize - 1) as *const u8),
-                nShow: SW_SHOWNORMAL.0,
-                ..Default::default()
-            };
-            context.InvokeCommand(&info)?;
+            invoke(&context, chosen.0 as usize - 1, parent)?;
             return Ok(true);
         }
     }
