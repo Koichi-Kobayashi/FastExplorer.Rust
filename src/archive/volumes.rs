@@ -1,0 +1,269 @@
+//! WPF版と同じバイト単位の分割書庫。番号は .001 から始まり、
+//! 先頭のファイルを最後に公開する。展開時は全体を結合した一時ファイルを作らない。
+use super::*;
+use std::io::{Seek, SeekFrom};
+use std::os::windows::fs::OpenOptionsExt;
+use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+const MAX_PARTS: u64 = 10_000;
+
+fn numbered(base: &Path, index: u64) -> PathBuf {
+    let mut path = base.as_os_str().to_owned();
+    path.push(format!(".{index:03}"));
+    path.into()
+}
+
+pub fn archive_path(path: &Path) -> PathBuf {
+    if path.extension().is_some_and(|e| e == "001") {
+        path.with_extension("")
+    } else {
+        path.to_owned()
+    }
+}
+
+impl Job {
+    pub(super) fn split(
+        &self,
+        output: &Path,
+        destination: &Path,
+        stem: &std::ffi::OsStr,
+        extension: &str,
+    ) -> io::Result<OsString> {
+        let mut input = File::open(output)?;
+        let mut remaining = input.metadata()?.len();
+        let count = remaining.div_ceil(self.part_size);
+        if !(1..=MAX_PARTS).contains(&count) {
+            return Err(io::Error::other(
+                "分割数が範囲外です。分割サイズを大きくしてください",
+            ));
+        }
+        self.split_total.store(remaining, Relaxed);
+        let mut buf = vec![0; 128 * 1024];
+        for index in 1..=count {
+            self.check()?;
+            let mut writer = File::create_new(numbered(output, index))?;
+            let mut left = remaining.min(self.part_size);
+            while left > 0 {
+                self.check()?;
+                let n = left.min(buf.len() as u64) as usize;
+                input.read_exact(&mut buf[..n])?;
+                writer.write_all(&buf[..n])?;
+                left -= n as u64;
+                remaining -= n as u64;
+                self.split_done.fetch_add(n as u64, Relaxed);
+            }
+            writer.flush()?;
+        }
+        'candidate: for suffix in 0..10_000 {
+            self.check()?;
+            let mut name = stem.to_owned();
+            if suffix != 0 {
+                name.push(format!(" ({suffix})"));
+            }
+            name.push(extension);
+            let base = destination.join(&name);
+            if base.try_exists()? {
+                continue;
+            }
+            // 最後の次の番号が既にあれば、無関係なファイルを連結しないよう別名にする。
+            for index in 1..=count + 1 {
+                self.check()?;
+                if numbered(&base, index).try_exists()? {
+                    continue 'candidate;
+                }
+            }
+            self.finishing.store(true, Relaxed);
+            for index in (1..=count).rev() {
+                fast_explorer::shell::move_without_replace(
+                    &numbered(output, index),
+                    &numbered(&base, index),
+                )
+                .map_err(|e| {
+                    io::Error::other(format!(
+                        "分割書庫の確定中に失敗しました。公開済み {} 件は残ります。{e}",
+                        count - index
+                    ))
+                })?;
+            }
+            name.push(".001");
+            return Ok(name);
+        }
+        Err(io::Error::other("分割書庫の出力名を決められません"))
+    }
+}
+
+// ZIPは末尾、7zは先頭も参照する。現在の分割片だけを開き、必要な位置へ移動する。
+pub(super) struct Reader {
+    base: PathBuf,
+    part_size: u64,
+    length: u64,
+    cursor: u64,
+    index: u64,
+    current: File,
+}
+
+fn open_part(path: &Path) -> io::Result<File> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let m = file.metadata()?;
+    if !m.is_file() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || m.len() == 0 {
+        return Err(io::Error::other("分割書庫に空のファイルやリンクがあります"));
+    }
+    Ok(file)
+}
+
+impl Reader {
+    pub(super) fn open(path: &Path, job: &Job) -> io::Result<Self> {
+        let base = archive_path(path);
+        let split = base != path;
+        let current = if split {
+            open_part(path)?
+        } else {
+            File::open(path)?
+        };
+        let mut length = current.metadata()?.len();
+        let part_size = length.max(1);
+        if split {
+            for i in 2..=MAX_PARTS + 1 {
+                job.check()?;
+                let file = match open_part(&numbered(&base, i)) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                    result => result?,
+                };
+                let n = file.metadata()?.len();
+                if i > MAX_PARTS || n > part_size || !length.is_multiple_of(part_size) {
+                    return Err(io::Error::other("分割サイズまたはファイル数が不正です"));
+                }
+                length = length
+                    .checked_add(n)
+                    .ok_or_else(|| io::Error::other("書庫が大きすぎます"))?;
+            }
+        }
+        Ok(Self {
+            base,
+            part_size,
+            length,
+            cursor: 0,
+            index: 1,
+            current,
+        })
+    }
+
+    pub(super) fn len(&self) -> u64 {
+        self.length
+    }
+}
+
+impl Read for Reader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cursor >= self.length || buf.is_empty() {
+            return Ok(0);
+        }
+        let index = self.cursor / self.part_size + 1;
+        if self.index != index {
+            self.current = open_part(&numbered(&self.base, index))?;
+            self.index = index;
+        }
+        let left = (self.length - self.cursor).min(self.part_size - self.cursor % self.part_size);
+        let n = left.min(buf.len() as u64) as usize;
+        let got = self.current.read(&mut buf[..n])?;
+        if got == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "書庫の途中でデータが途切れています",
+            ));
+        }
+        self.cursor += got as u64;
+        Ok(got)
+    }
+}
+
+impl Seek for Reader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let position = match pos {
+            SeekFrom::Current(0) => return Ok(self.cursor),
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::Current(n) => self.cursor.checked_add_signed(n),
+            SeekFrom::End(n) => self.length.checked_add_signed(n),
+        }
+        .ok_or_else(|| io::Error::other("書庫内の位置が不正です"))?;
+        if position < self.length {
+            let index = position / self.part_size + 1;
+            if self.index != index {
+                self.current = open_part(&numbered(&self.base, index))?;
+                self.index = index;
+            }
+            self.current
+                .seek(SeekFrom::Start(position % self.part_size))?;
+        }
+        self.cursor = position;
+        Ok(position)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_formats_split_and_seek_across_parts_without_overwriting() -> io::Result<()> {
+        for (mode, ext) in [(Mode::Zip(0), "zip"), (Mode::Seven(0), "7z")] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let source = root.join("資料.txt");
+            let content: Vec<u8> = (0..6500).map(|i| (i % 251) as u8).collect();
+            fs::write(&source, &content)?;
+            let occupied = root.join(format!("分割.{ext}.002"));
+            fs::write(&occupied, b"existing")?;
+            let mut job = Job::new(mode);
+            job.stem = Some("分割".into());
+            job.part_size = 1024;
+            let entry = root.join(job.process(vec![source])?);
+            assert_eq!(entry, root.join(format!("分割 (1).{ext}.001")));
+            assert_eq!(fs::read(occupied)?, b"existing");
+            assert_eq!(entry.metadata()?.len(), 1024);
+            assert_eq!(job.split_total.load(Relaxed), job.split_done.load(Relaxed));
+            let output = Job::new(Mode::Extract).process(vec![entry.clone()])?;
+            assert_eq!(output, "分割 (1)");
+            assert_eq!(fs::read(root.join(output).join("資料.txt"))?, content);
+            // このテスト専用の一部だけを別名にして、欠落時に出力が公開されないことも確認。
+            let second = numbered(&archive_path(&entry), 2);
+            fs::rename(&second, root.join("別の場所"))?;
+            let dest = tempfile::tempdir()?;
+            assert!(
+                Job::new(Mode::Here)
+                    .process_to(&[entry], dest.path())
+                    .is_err()
+            );
+            assert_eq!(fs::read_dir(dest.path())?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn custom_lzma_settings_and_cancelled_split() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("文書.txt");
+        fs::write(&source, b"abc")?;
+        let mut job = Job::new(Mode::Seven(3));
+        job.seven.dictionary = 1;
+        job.seven.word = 64;
+        job.seven.threads = 2;
+        let name = job.process(vec![source.clone()])?;
+        let archive = temp.path().join(name);
+        let output = Job::new(Mode::Here).process(vec![archive.clone()])?;
+        assert_eq!(fs::read(temp.path().join(output))?, b"abc");
+        job.cancelled.store(true, Relaxed);
+        job.part_size = 1024;
+        assert_eq!(
+            job.split(&archive, temp.path(), "test".as_ref(), ".7z")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(!temp.path().join("test.7z.001").exists());
+        Ok(())
+    }
+}

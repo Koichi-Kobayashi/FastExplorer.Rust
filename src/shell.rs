@@ -214,7 +214,7 @@ impl Operation {
 
 // 先に存在を調べても、実際の変更までに他のアプリが同じ名前で作成することがある。
 // Windowsに一度で処理を依頼し、上書きも衝突時の自動採番も許可しない。
-fn move_without_replace(source: &Path, target: &Path) -> Result<()> {
+pub fn move_without_replace(source: &Path, target: &Path) -> Result<()> {
     use windows::{
         Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW},
         core::HSTRING,

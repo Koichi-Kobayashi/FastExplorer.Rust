@@ -650,7 +650,16 @@ impl SelectionTotals {
         // 全件を探し直さず残った1件の番号をそのまま使える。
         self.index_xor ^= index;
         if !entry.directory {
-            let archive = usize::from(matches!(entry.extension(), "ZIP" | "7Z"));
+            let archive = usize::from(
+                matches!(entry.extension(), "ZIP" | "7Z")
+                    || (entry.extension() == "001"
+                        && Path::new(&entry.name)
+                            .file_stem()
+                            .and_then(|stem| Path::new(stem).extension())
+                            .is_some_and(|ext| {
+                                ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("7z")
+                            })),
+            );
             if add {
                 self.archives += archive;
                 self.files += 1;

@@ -43,8 +43,18 @@ fn failure(error: sevenz_rust2::Error) -> io::Error {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Settings {
+    pub dictionary: u32,
+    pub word: u32,
+    pub threads: u32,
+}
+
 impl Job {
-    fn seven_reader(&self, file: File) -> io::Result<ArchiveReader<BufReader<File>>> {
+    fn seven_reader<R: Read + std::io::Seek>(
+        &self,
+        file: R,
+    ) -> io::Result<ArchiveReader<BufReader<R>>> {
         ArchiveReader::new_with_memory_limit(
             BufReader::new(file),
             Password::new(&self.password),
@@ -66,10 +76,26 @@ impl Job {
             methods.push(AesEncoderOptions::new(Password::new(&self.password)).into());
             writer.set_encrypt_header(true);
         }
-        let mut lzma = Lzma2Options::from_level(level);
-        // 圧縮率優先でも大きな辞書をファイルごとに確保しない。
-        lzma.set_dictionary_size(if level < 3 { 1 << 20 } else { 1 << 23 });
-        methods.push(lzma.into());
+        if level == 0 {
+            methods.push(sevenz_rust2::EncoderMethod::COPY.into());
+        } else {
+            let dictionary = match self.seven.dictionary {
+                0 if level < 3 => 1,
+                0 => 8,
+                value => value,
+            } << 20;
+            let mut lzma = if self.seven.threads > 1 {
+                Lzma2Options::from_level_mt(level, self.seven.threads, u64::from(dictionary) * 2)
+            } else {
+                Lzma2Options::from_level(level)
+            };
+            lzma.set_dictionary_size(dictionary);
+            lzma.set_cancellation(self.cancelled.clone());
+            if self.seven.word > 0 {
+                lzma.set_nice_len(self.seven.word);
+            }
+            methods.push(lzma.into());
+        }
         writer.set_content_methods(methods);
         for input in files {
             self.check()?;
@@ -102,8 +128,8 @@ impl Job {
 
     pub(super) fn extract_seven(&self, source: &Path, output: &Path) -> io::Result<()> {
         self.ready.store(false, Relaxed);
-        let file = File::open(source)?;
-        let compressed = file.metadata()?.len();
+        let file = volumes::Reader::open(source, self)?;
+        let compressed = file.len();
         let before = self.size.load(Relaxed);
         let mut archive = self.seven_reader(file)?;
         for entry in &archive.archive().files {

@@ -1,6 +1,7 @@
 //! ZIP・7zの入出力。作業用の一時フォルダーで全件を処理し、成功した結果だけを公開する。
 mod options;
 mod seven;
+mod volumes;
 use crate::app::SelectedPaths;
 use fast_explorer::shell::{publish_unique, validate_name};
 pub use options::Options;
@@ -13,6 +14,7 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     time::Instant,
 };
+pub use volumes::archive_path;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::FileOptions};
 
@@ -47,8 +49,13 @@ impl Mode {
 pub struct Job {
     pub mode: Mode,
     password: zeroize::Zeroizing<String>,
+    part_size: u64,
+    seven: seven::Settings,
+    stem: Option<OsString>,
+    pub split_total: AtomicU64,
+    pub split_done: AtomicU64,
     pub start: Instant,
-    pub cancelled: AtomicBool,
+    pub cancelled: std::sync::Arc<AtomicBool>,
     pub total: AtomicU64,
     pub done: AtomicU64,
     pub bytes: AtomicU64,
@@ -71,8 +78,13 @@ impl Job {
         Self {
             mode,
             password: Default::default(),
+            part_size: 0,
+            seven: Default::default(),
+            stem: None,
+            split_total: 0.into(),
+            split_done: 0.into(),
             start: Instant::now(),
-            cancelled: false.into(),
+            cancelled: Default::default(),
             total: 0.into(),
             done: 0.into(),
             bytes: 0.into(),
@@ -149,7 +161,10 @@ impl Job {
             .tempdir_in(destination)?;
         if self.mode.packing() {
             let output = temp.path().join("result");
-            let stem = if paths.len() > 1 {
+            let stem = if let Some(name) = &self.stem {
+                validate_name(name.to_str().unwrap_or_default())?;
+                name.clone()
+            } else if paths.len() > 1 {
                 "アーカイブ".into()
             } else if first.is_dir() {
                 first.file_name().unwrap_or_default().to_owned()
@@ -169,6 +184,9 @@ impl Job {
                 _ => return Err(io::Error::other("未対応の圧縮形式です")),
             };
             self.check()?;
+            if self.part_size > 0 {
+                return self.split(&output, destination, &stem, extension);
+            }
             self.finishing.store(true, Relaxed);
             return publish_unique(&output, destination, stem, extension);
         }
@@ -176,7 +194,8 @@ impl Job {
         let mut outputs = Vec::new();
         for (index, source) in paths.iter().enumerate() {
             self.check()?;
-            let ext = source.extension().unwrap_or_default();
+            let archive_path = volumes::archive_path(source);
+            let ext = archive_path.extension().unwrap_or_default();
             let output = temp.path().join(index.to_string());
             if ext.eq_ignore_ascii_case("zip") {
                 self.extract(source, &output)?;
@@ -192,7 +211,7 @@ impl Job {
             if self.mode == Mode::Extract || (self.mode == Mode::Smart && multiple) {
                 outputs.push((
                     output,
-                    source.file_stem().unwrap_or_default().to_owned(),
+                    archive_path.file_stem().unwrap_or_default().to_owned(),
                     String::new(),
                 ));
             } else {
@@ -264,9 +283,13 @@ impl Job {
 
     fn compress(&self, files: Vec<Input>, output: &Path, level: i64) -> io::Result<()> {
         let mut archive = ZipWriter::new(BufWriter::new(File::create_new(output)?));
-        let options = FileOptions::<()>::default()
-            .compression_method(CompressionMethod::Deflated)
-            .compression_level(Some(level));
+        let options = if level == 0 {
+            FileOptions::<()>::default().compression_method(CompressionMethod::Stored)
+        } else {
+            FileOptions::<()>::default()
+                .compression_method(CompressionMethod::Deflated)
+                .compression_level(Some(level))
+        };
         let mut buf = vec![0; 128 * 1024];
         for Input {
             path,
@@ -301,8 +324,8 @@ impl Job {
     }
 
     fn extract(&self, source: &Path, output: &Path) -> io::Result<()> {
-        let file = File::open(source)?;
-        let compressed = file.metadata()?.len();
+        let file = volumes::Reader::open(source, self)?;
+        let compressed = file.len();
         let before = self.size.load(Relaxed);
         self.ready.store(false, Relaxed);
         let mut archive = ZipArchive::new(BufReader::new(file))?;

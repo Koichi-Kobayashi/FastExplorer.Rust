@@ -2787,6 +2787,15 @@ fn archive_progress(ui: &Ui, job: &crate::archive::Job) {
             ui.label("中止しています…");
         } else if job.finishing.load(Relaxed) {
             ui.label("出力を確定しています…");
+        } else if job.split_total.load(Relaxed) != 0 {
+            let total = job.split_total.load(Relaxed);
+            let copied = job.split_done.load(Relaxed);
+            ui.label(format!(
+                "書庫を分割中…　{} / {}",
+                status_size(copied.into()),
+                status_size(total.into())
+            ));
+            ui.add(egui::ProgressBar::new(copied as f32 / total as f32).show_percentage());
         } else if job.confirm.load(Relaxed) {
             ui.label(format!(
                 "展開後の容量は {}（{total} 項目）です。続けますか？",

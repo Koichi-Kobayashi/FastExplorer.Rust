@@ -7,6 +7,9 @@ pub struct Options {
     mode: Mode,
     single: bool,
     level: usize,
+    name: String,
+    split: u32,
+    seven: super::seven::Settings,
     password: Zeroizing<String>,
     repeat: Zeroizing<String>,
 }
@@ -16,14 +19,19 @@ impl Options {
         Self {
             mode,
             single,
-            level: 1,
+            level: 3,
+            name: String::new(),
+            split: 0,
+            seven: Default::default(),
             password: Default::default(),
             repeat: Default::default(),
         }
     }
 
     fn valid(&self) -> bool {
-        !self.mode.packing() || self.password == self.repeat
+        !self.mode.packing()
+            || (self.password == self.repeat
+                && (self.name.is_empty() || super::validate_name(&self.name).is_ok()))
     }
 
     pub fn into_job(self) -> Option<Job> {
@@ -31,10 +39,15 @@ impl Options {
             return None;
         }
         let mut job = Job::new(match self.mode {
-            Mode::Zip(_) => Mode::Zip([1, 6, 9][self.level]),
-            Mode::Seven(_) => Mode::Seven([1, 5, 7][self.level]),
+            Mode::Zip(_) => Mode::Zip([0, 1, 3, 6, 8, 9][self.level]),
+            Mode::Seven(_) => Mode::Seven([0, 1, 3, 5, 7, 9][self.level]),
             mode => mode,
         });
+        if self.mode.packing() {
+            job.stem = (!self.name.is_empty()).then(|| self.name.into());
+            job.part_size = u64::from(self.split) * 1024 * 1024;
+            job.seven = self.seven;
+        }
         job.password = self.password;
         Some(job)
     }
@@ -45,8 +58,8 @@ impl Options {
         let repeat_id = egui::Id::unique("archive-repeat");
         let pack = self.mode.packing();
         let dialog = egui::Modal::new(egui::Id::unique("archive-options")).show(ui.ctx(), |ui| {
-            ui.set_width(440.);
-            ui.spacing_mut().item_spacing = egui::vec2(8., 10.);
+            ui.set_width(480.);
+            ui.spacing_mut().item_spacing = egui::vec2(8., 7.);
             ui.heading(if pack {
                 "圧縮の設定"
             } else {
@@ -55,17 +68,70 @@ impl Options {
             ui.separator();
             if pack {
                 ui.horizontal(|ui| {
+                    ui.label("名前");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.name)
+                            .desired_width(300.)
+                            .hint_text("空欄なら自動で決定"),
+                    );
+                    ui.label(if self.mode == Mode::Zip(6) {
+                        ".zip"
+                    } else {
+                        ".7z"
+                    });
+                });
+                if !self.name.is_empty()
+                    && let Err(error) = super::validate_name(&self.name)
+                {
+                    ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                }
+                ui.horizontal(|ui| {
                     ui.label("形式");
                     ui.selectable_value(&mut self.mode, Mode::Zip(6), "ZIP");
                     ui.selectable_value(&mut self.mode, Mode::Seven(5), "7z");
                 });
                 ui.horizontal(|ui| {
                     ui.label("圧縮レベル");
-                    for (level, label) in ["速度優先", "標準", "サイズ優先"].into_iter().enumerate()
+                    for (level, label) in ["無圧縮", "最速", "低", "標準", "高", "最高"]
+                        .into_iter()
+                        .enumerate()
                     {
                         ui.selectable_value(&mut self.level, level, label);
                     }
                 });
+                ui.horizontal(|ui| {
+                    choice(
+                        ui,
+                        "分割サイズ",
+                        &mut self.split,
+                        &[
+                            0, 10, 100, 650, 700, 1024, 2048, 4092, 4480, 5120, 8128, 23040,
+                        ],
+                        "なし",
+                        " MiB",
+                    );
+                });
+                if matches!(self.mode, Mode::Seven(_)) && self.level > 0 {
+                    ui.horizontal(|ui| {
+                        choice(
+                            ui,
+                            "辞書",
+                            &mut self.seven.dictionary,
+                            &[0, 1, 2, 4, 8, 16, 32, 64],
+                            "自動",
+                            " MiB",
+                        );
+                        choice(
+                            ui,
+                            "単語",
+                            &mut self.seven.word,
+                            &[0, 16, 24, 32, 48, 64, 128, 256],
+                            "自動",
+                            "",
+                        );
+                        choice(ui, "スレッド", &mut self.seven.threads, &[0, 2, 4], "1", "");
+                    });
+                }
                 ui.weak(if matches!(self.mode, Mode::Zip(_)) {
                     "空欄なら暗号化しません。ZIPではファイル名は表示されます。"
                 } else {
@@ -100,7 +166,7 @@ impl Options {
                         .hint_text("もう一度入力")
                         .desired_width(f32::INFINITY),
                 );
-                if !self.valid() {
+                if self.password != self.repeat {
                     ui.colored_label(ui.visuals().error_fg_color, "パスワードが一致しません");
                 }
             }
@@ -130,6 +196,32 @@ impl Options {
         }
         answer
     }
+}
+
+fn choice(
+    ui: &mut egui::Ui,
+    label: &str,
+    current: &mut u32,
+    values: &[u32],
+    default: &str,
+    unit: &str,
+) {
+    let text = |v| {
+        if v == 0 {
+            default.to_owned()
+        } else {
+            format!("{v}{unit}")
+        }
+    };
+    ui.label(label);
+    egui::ComboBox::from_id_salt(label)
+        .width(82.)
+        .selected_text(text(*current))
+        .show_ui(ui, |ui| {
+            for &value in values {
+                ui.selectable_value(current, value, text(value));
+            }
+        });
 }
 
 #[cfg(test)]

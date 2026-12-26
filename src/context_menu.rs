@@ -198,6 +198,8 @@ pub fn choose(
                     )?;
                     sub.add("ここに展開", RowCommand::Archive(Mode::Here))?;
                     let stem = path
+                        .map(crate::archive::archive_path)
+                        .as_deref()
                         .and_then(Path::file_stem)
                         .map(|s| s.to_string_lossy().replace('&', "&&"))
                         .unwrap_or_else(|| "*".into());
