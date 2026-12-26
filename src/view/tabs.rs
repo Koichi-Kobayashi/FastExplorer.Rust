@@ -10,6 +10,10 @@ pub struct Strip {
     pub(super) areas: Vec<(usize, Rect)>,
     active: Option<(u64, bool)>,
     pub(super) focused: bool,
+    // 縦タブではグループ見出しにもフォーカスできる。非表示のメンバーは含めない。
+    rows: Vec<(TabUnit, Rect)>,
+    focus: Option<TabUnit>,
+    reveal_focus: bool,
     headers: Vec<(usize, Rect)>,
     zone: Option<Rect>,
     drag: Option<(TabUnit, egui::Pos2)>,
@@ -190,9 +194,13 @@ impl Strip {
                 button,
                 ..
             } => {
-                self.focused = *button == egui::PointerButton::Primary
-                    && self.active.is_some_and(|(_, vertical)| vertical)
-                    && self.areas.iter().any(|(_, r)| r.contains(*pos));
+                self.focus = self
+                    .rows
+                    .iter()
+                    .find(|(_, r)| r.contains(*pos))
+                    .map(|(unit, _)| *unit);
+                self.focused = *button == egui::PointerButton::Primary && self.focus.is_some();
+                self.reveal_focus = false;
             }
             egui::Event::Key {
                 key,
@@ -200,6 +208,14 @@ impl Strip {
                 modifiers,
                 ..
             } if self.focused && modifiers.is_none() => {
+                if matches!(key, egui::Key::Space | egui::Key::Enter)
+                    && let Some(TabUnit::Group(id)) = self.focus
+                {
+                    if !matches!(event, egui::Event::Key { repeat: true, .. }) {
+                        out.push(Message::Group(GroupAction::Toggle(id)));
+                    }
+                    return true;
+                }
                 let direction = match key {
                     egui::Key::ArrowUp => -1,
                     egui::Key::ArrowDown => 1,
@@ -209,7 +225,19 @@ impl Strip {
                     }
                     _ => return false,
                 };
-                out.push(Message::AdjacentTab(direction));
+                if let Some((next, _)) = self
+                    .rows
+                    .iter()
+                    .position(|(row, _)| Some(*row) == self.focus)
+                    .and_then(|i| i.checked_add_signed(direction))
+                    .and_then(|i| self.rows.get(i))
+                {
+                    self.focus = Some(*next);
+                    self.reveal_focus = true;
+                    if let TabUnit::Single(id) = next {
+                        out.push(Message::FocusTab(*id));
+                    }
+                }
                 return true;
             }
             _ => {}
@@ -228,6 +256,7 @@ impl Strip {
     ) {
         self.areas.clear();
         self.headers.clear();
+        self.rows.clear();
         self.outside = None;
         self.zone = Some(
             side.map_or_else(
@@ -239,6 +268,9 @@ impl Strip {
         let selected = (app.tabs[app.active].id, app.vertical);
         let reveal = self.active != Some(selected);
         self.active = Some(selected);
+        if reveal && self.focused {
+            self.focus = Some(TabUnit::Single(selected.0));
+        }
         if !app.vertical || app.edit.is_some() {
             self.focused = false;
             self.sizing = None;
@@ -267,8 +299,7 @@ impl Strip {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let width = ui.available_width();
                     for idx in 0..app.tabs.len() {
-                        if !show_member(&mut self.headers, ui, app, p, idx, vec2(width, 34.0), out)
-                        {
+                        if !show_member(self, ui, app, p, idx, vec2(width, 34.0), out) {
                             continue;
                         }
                         let (_, r) = ui.allocate_space(vec2(width, 34.0));
@@ -309,15 +340,7 @@ impl Strip {
                 .show(&mut sub, |ui| {
                     ui.horizontal(|ui| {
                         for idx in 0..app.tabs.len() {
-                            if !show_member(
-                                &mut self.headers,
-                                ui,
-                                app,
-                                p,
-                                idx,
-                                vec2(width, TABS - 3.0),
-                                out,
-                            ) {
+                            if !show_member(self, ui, app, p, idx, vec2(width, TABS - 3.0), out) {
                                 continue;
                             }
                             let (_, r) = ui.allocate_space(vec2(width, TABS - 3.0));
@@ -333,6 +356,10 @@ impl Strip {
                 out.push(Message::AddTab);
             }
         }
+        if self.focused && !self.rows.iter().any(|(row, _)| Some(*row) == self.focus) {
+            self.focus = Some(TabUnit::Single(selected.0));
+        }
+        self.reveal_focus = false;
         self.reorder(ui, app, p, out);
     }
 
@@ -427,6 +454,21 @@ impl Strip {
         }
     }
 
+    fn register_row(&mut self, ui: &mut Ui, unit: TabUnit, bounds: Rect, p: Palette) {
+        let clipped = bounds.intersect(ui.clip_rect());
+        self.rows.push((unit, clipped));
+        if self.focused && self.focus == Some(unit) {
+            let rect = bounds.shrink(2.0);
+            if self.reveal_focus && !ui.clip_rect().contains_rect(rect) {
+                ui.scroll_to_rect(rect, None);
+            }
+            if matches!(unit, TabUnit::Group(_)) {
+                ui.painter()
+                    .rect_stroke(rect, 5, (1.0, p.accent), egui::StrokeKind::Inside);
+            }
+        }
+    }
+
     fn item(
         &mut self,
         ui: &mut Ui,
@@ -459,6 +501,9 @@ impl Strip {
         let title = title(t);
         let resp = hit(ui, body, ui.scope_id().with(("tab", t.id)), &title);
         self.areas.push((idx, body.intersect(ui.clip_rect())));
+        if app.vertical {
+            self.register_row(ui, TabUnit::Single(t.id), body, p);
+        }
         if idx == app.active {
             ui.painter()
                 .rect_filled(r, 6, if app.vertical { p.active_tab } else { p.bar });
@@ -556,7 +601,7 @@ impl Strip {
 }
 
 fn show_member(
-    headers: &mut Vec<(usize, Rect)>,
+    strip: &mut Strip,
     ui: &mut Ui,
     app: &Explorer,
     p: Palette,
@@ -572,7 +617,10 @@ fn show_member(
     };
     if idx == 0 || app.tabs[idx - 1].group != Some(id) {
         let r = groups::header(ui, p, id, group, size, out);
-        headers.push((idx, r));
+        strip.headers.push((idx, r.intersect(ui.clip_rect())));
+        if app.vertical {
+            strip.register_row(ui, TabUnit::Group(id), r, p);
+        }
     }
     group.expanded
 }

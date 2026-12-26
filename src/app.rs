@@ -155,7 +155,7 @@ pub enum Message {
     MoveTab(u64, u64),
     Group(groups::GroupAction),
     GroupMenu(u64, POINT),
-    AdjacentTab(isize),
+    FocusTab(u64),
     Loaded(u64, u64, Arc<io::Result<Loaded>>),
     Sorted(u64, u64, Option<Arc<ListOrder>>),
     Filter,
@@ -338,7 +338,7 @@ pub struct Loaded {
 }
 
 // タブとグループはそれぞれ番号を持つ。同じ番号でも取り違えないように区別する。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TabUnit {
     Single(u64),
     Group(u64),
@@ -1932,13 +1932,13 @@ impl Explorer {
                     }
                 }
             }
-            Message::AdjacentTab(delta) => {
-                let next = self
-                    .active
-                    .saturating_add_signed(delta)
-                    .min(self.tabs.len() - 1);
-                if self.vertical && next != self.active {
-                    self.switch(next);
+            Message::FocusTab(id) => {
+                // キー入力後に並べ替えやクローズがあっても、同じ番号の別タブを選ばない。
+                if self.vertical
+                    && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
+                    && self.active != index
+                {
+                    self.switch(index);
                 }
             }
             Message::TabHistory(direction) => {
@@ -3972,6 +3972,69 @@ mod tests {
         frame.textures_delta.clear();
         assert!(matches!(messages.as_slice(), [Message::DropFiles(t)]
             if t.effect == file_drop::Effect::Copy && t.destination == Path::new(r"C:\一覧\受取")));
+    }
+
+    #[test]
+    fn vertical_arrows_focus_headers_skip_collapsed_members_and_keep_scroll() {
+        use egui::Key::{ArrowDown, ArrowUp, Enter};
+        let (mut app, mut screen) = list_screen(4);
+        let workers = Workers::new(screen.ctx.clone());
+        app.vertical = true;
+        app.groups.insert(
+            4,
+            groups::Group {
+                expanded: false,
+                ..Default::default()
+            },
+        );
+        for id in 1..=35 {
+            let mut tab = Tab::new(id);
+            tab.history.visit(PathBuf::new());
+            tab.group = (id < 3).then_some(4);
+            app.tabs.push(tab);
+        }
+        screen.draw(&mut app, vec![]);
+        let mut send = |app: &mut Explorer, event| {
+            let mut input = egui::RawInput {
+                events: vec![event],
+                ..Default::default()
+            };
+            screen.screen.shortcuts(&mut input, egui::Modifiers::NONE);
+            for message in screen.draw(app, input.events) {
+                app.update(message, &workers);
+            }
+            screen.draw(app, vec![]);
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        send(&mut app, pointer(285.0, 142.0, true, false));
+        send(&mut app, pointer(285.0, 142.0, false, false));
+        send(&mut app, key(ArrowDown));
+        assert_eq!(app.current().id, 0);
+        send(&mut app, key(ArrowDown));
+        assert_eq!(app.current().id, 3);
+        assert!(!app.groups[&4].expanded);
+        send(&mut app, key(ArrowUp));
+        send(&mut app, key(Enter));
+        assert!(app.groups[&4].expanded);
+        send(&mut app, key(ArrowDown));
+        assert_eq!(app.current().id, 1);
+        for _ in 0..25 {
+            send(&mut app, key(ArrowDown));
+        }
+        assert_eq!(app.current().id, 26);
+        let scroll = app.tab_scroll;
+        assert!(scroll > 0.0);
+        app.update(Message::MoveTab(26, 27), &workers);
+        app.update(Message::CloseTab(35), &workers);
+        screen.draw(&mut app, vec![]);
+        assert_eq!(app.current().id, 26);
+        assert_eq!(app.tab_scroll, scroll);
     }
 
     #[test]

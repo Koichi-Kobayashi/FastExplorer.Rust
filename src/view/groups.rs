@@ -163,5 +163,6 @@ pub(super) fn header(
         out.push(Message::GroupMenu(id, point));
     }
     response.on_hover_text(&g.name);
-    r.intersect(ui.clip_rect())
+    // 画面外の見出しにもキーボードで移動できるよう、実際の行の範囲を返す。
+    r
 }
