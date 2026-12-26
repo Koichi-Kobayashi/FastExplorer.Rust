@@ -99,6 +99,11 @@ pub fn drives() -> Vec<Place> {
         .collect()
 }
 
+/// ダウンロードの移動先はユーザーごとに異なる。列挙ワーカーでWindowsに問い合わせる。
+pub fn is_downloads(path: &Path) -> bool {
+    known_path(&FOLDERID_Downloads).is_ok_and(|p| p == path)
+}
+
 fn known_path(id: &GUID) -> Result<PathBuf> {
     // Windowsが確保した文字列をRust側にコピーし、元のメモリは対応するAPIで解放する。
     unsafe {

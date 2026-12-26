@@ -63,7 +63,7 @@ impl Marquee {
         out: &mut Vec<Message>,
     ) -> Option<Preview> {
         let height = tab.row_height();
-        let count = tab.order.visible.len();
+        let count = tab.order.lines();
         let extent = count as f32 * height;
         let start_area = columns.body(ui, area, extent);
         let origin = area.min.to_vec2() - vec2(tab.horizontal_offset, tab.offset);
@@ -80,6 +80,7 @@ impl Marquee {
                     } => {
                         let start = pos - origin;
                         let allowed = start_area.contains(pos)
+                            && tab.order.section((start.y / height) as usize).is_none()
                             && (start.y >= extent || !columns.item_at(start.x))
                             && !modifiers.alt
                             && !modifiers.mac_cmd;
@@ -140,9 +141,10 @@ impl Marquee {
         let origin = area.min.to_vec2() - vec2(tab.horizontal_offset, tab.offset);
         let end = area.clamp(pos) - origin;
         let bounds = Rect::from_two_pos(drag.origin, end);
+        let lines = hit_rows(bounds, height, count);
         let preview = Preview {
             bounds: bounds.translate(origin),
-            rows: hit_rows(bounds, height, count),
+            rows: tab.order.before(lines.start)..tab.order.before(lines.end),
             append: drag.append,
         };
         if release.is_some() {

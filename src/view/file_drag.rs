@@ -47,11 +47,8 @@ impl Areas<'_> {
                 .list
                 .with_max_x(self.list.left() + grid.width * grid.stride as f32);
         }
-        self.columns.body(
-            ui,
-            self.list,
-            tab.order.visible.len() as f32 * tab.row_height(),
-        )
+        self.columns
+            .body(ui, self.list, tab.order.lines() as f32 * tab.row_height())
     }
 
     fn name_at(&self, ui: &Ui, tab: &Tab, pos: Pos2) -> Option<(usize, Rect)> {
@@ -66,7 +63,10 @@ impl Areas<'_> {
         }
         let height = tab.row_height();
         let row = ((pos.y - self.list.top() + tab.offset) / height).floor() as usize;
-        let index = *tab.order.visible.get(row)?;
+        if tab.order.section(row).is_some() {
+            return None;
+        }
+        let index = *tab.order.visible.get(tab.order.before(row))?;
         let line = rect(
             self.list.left() - tab.horizontal_offset,
             self.list.top() + row as f32 * height - tab.offset,

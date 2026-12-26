@@ -24,7 +24,7 @@ const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
 pub struct Clock {
     format: Format,
     now: u64,
-    today: SYSTEMTIME,
+    pub(crate) today: SYSTEMTIME,
 }
 
 pub fn today() -> String {

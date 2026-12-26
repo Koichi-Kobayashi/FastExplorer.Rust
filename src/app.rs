@@ -6,6 +6,7 @@
 pub mod commands;
 pub mod groups;
 mod panes;
+pub mod sections;
 mod tabs;
 pub mod watch;
 
@@ -44,6 +45,7 @@ const ENUMERATION: Method = Method::Basic;
 
 #[derive(Clone, Copy)]
 pub enum Action {
+    GroupBy(sections::By),
     ClassicBackground(POINT),
     Refresh,
     Terminal,
@@ -109,6 +111,7 @@ pub enum Message {
     ToggleSplit,
     ViewMode(view::grid::Mode),
     ViewMenu(POINT),
+    Section(u64, u64, usize, bool),
     Start,
     Places(Arc<(Vec<Place>, Vec<Place>)>),
     Navigate(PathBuf),
@@ -186,6 +189,8 @@ pub enum Message {
 // 並べ替え結果と絞り込み結果を一緒に差し替え、異なる世代の混在を防ぐ。
 #[derive(Default)]
 pub struct ListOrder {
+    pub sections: Vec<sections::Section>,
+    grouping: sections::Settings,
     sorted: Arc<Vec<usize>>,
     pub visible: Arc<Vec<usize>>,
     totals: SelectionTotals,
@@ -205,6 +210,8 @@ impl ListOrder {
         // Ctrl+A の瞬間に全件を走査しないよう、表示対象の集計もワーカーで済ませる。
         let totals = SelectionTotals::from_rows(entries, &visible, cancelled);
         Self {
+            sections: Vec::new(),
+            grouping: Default::default(),
             sorted,
             visible,
             totals,
@@ -372,6 +379,7 @@ pub struct Edit {
 pub struct Tab {
     pub preview: Option<f32>,
     pub mode: view::grid::Mode,
+    grouping: sections::Settings,
     pub id: u64,
     pub group: Option<u64>,
     pub locked: bool,
@@ -600,6 +608,7 @@ impl Tab {
             locked: false,
             preview: None,
             mode: Default::default(),
+            grouping: Default::default(),
             group: None,
             id,
             history: History::default(),
@@ -636,6 +645,7 @@ impl Tab {
 
     // フォルダーを読む処理とソートを別スレッドに任せ、読み込み中も画面を操作できるようにする。
     fn load(&mut self, target: Destination, context: &Workers) {
+        let restoring = self.deferred;
         self.deferred = false;
         let path = match &target {
             Destination::Visit(path) => Some(path.as_path()),
@@ -647,6 +657,9 @@ impl Tab {
             return;
         };
         let previous = self.history.current();
+        let grouping = (!restoring && previous == Some(&path) && self.order_revision != 0)
+            .then(|| self.grouping.clone());
+        let details = self.mode == view::grid::Mode::Details;
         let reveal = matches!(target, Destination::Reveal(_));
         let reselect = match &target {
             Destination::Reveal(ItemChange::Archived(name)) => Some(name.clone()),
@@ -700,6 +713,19 @@ impl Tab {
                             });
                         let reselect =
                             reselect.and_then(|name| order.find_item(&entries, &name, reveal));
+                        let grouping = grouping.unwrap_or_else(|| {
+                            let downloads = shell::is_downloads(&path);
+                            sections::Settings {
+                                downloads,
+                                by: if downloads && details {
+                                    sections::By::Date
+                                } else {
+                                    sections::By::None
+                                },
+                                ..Default::default()
+                            }
+                        });
+                        order.group(&entries, grouping, reselect, || token.is_cancelled());
                         Loaded {
                             entries: Arc::new(entries),
                             reselect,
@@ -786,6 +812,7 @@ impl Tab {
             }
             Err(error) => {
                 self.filter.clone_from(&self.order.filter);
+                self.grouping.clone_from(&self.order.grouping);
                 self.sort = self.order.sort;
                 self.error = Some(error.to_string());
             }
@@ -795,7 +822,7 @@ impl Tab {
 
     fn set_order(&mut self, order: &Arc<ListOrder>) {
         self.reveal_position = None;
-        if self.order.filter != order.filter {
+        if self.order.filter != order.filter || self.order.grouping != order.grouping {
             self.selection = Arc::default();
             self.anchor = None;
             self.offset = 0.0;
@@ -805,6 +832,7 @@ impl Tab {
             self.dataset = self.dataset.wrapping_add(1);
         }
         self.filter.clone_from(&order.filter);
+        self.grouping.clone_from(&order.grouping);
         self.order = Arc::clone(order);
         self.invalidate_order();
         if self.select_first {
@@ -821,7 +849,7 @@ impl Tab {
     }
 
     pub fn filtering(&self) -> bool {
-        self.filter != self.order.filter
+        self.filter != self.order.filter || self.grouping != self.order.grouping
     }
 
     fn invalidate_order(&mut self) {
@@ -835,6 +863,7 @@ impl Tab {
         let ticket = self.sort_request.advance();
         let sort = self.sort;
         let filter = self.filter.clone();
+        let grouping = self.grouping.clone();
         let id = self.id;
         let entries = Arc::clone(&self.entries);
         // 文字入力だけならソート済みの配列を使い回す。
@@ -843,7 +872,9 @@ impl Tab {
             move |token| {
                 let sorted =
                     cached.unwrap_or_else(|| Arc::new(entries::sort_indices(&entries, sort)));
-                let order = ListOrder::new(&entries, sorted, sort, filter, || token.is_cancelled());
+                let mut order =
+                    ListOrder::new(&entries, sorted, sort, filter, || token.is_cancelled());
+                order.group(&entries, grouping, None, || token.is_cancelled());
                 Message::Sorted(id, ticket, Some(Arc::new(order)))
             },
             Message::Sorted(id, ticket, None),
@@ -1576,6 +1607,7 @@ impl Explorer {
                         tab.set_order(&order);
                     } else {
                         tab.filter.clone_from(&tab.order.filter);
+                        tab.grouping.clone_from(&tab.order.grouping);
                         tab.sort = tab.order.sort;
                         tab.select_first = false;
                         tab.error = Some("一覧の更新結果を受信できませんでした".into());
@@ -1713,7 +1745,12 @@ impl Explorer {
                 let Some(folder) = tab.history.current() else {
                     return;
                 };
-                match context_menu::background(point, self.preferences, folder.into()) {
+                match context_menu::background(
+                    point,
+                    self.preferences,
+                    folder.into(),
+                    tab.grouping.by,
+                ) {
                     Ok(Some(action)) => self.action(action, context),
                     Ok(None) => {}
                     Err(error) => self.note = error.to_string(),
@@ -1795,10 +1832,35 @@ impl Explorer {
                 Ok(None) => {}
                 Err(e) => self.note = e.to_string(),
             },
+            Message::Section(id, revision, index, select) => {
+                let tab = self.current();
+                if tab.id != id || tab.order_revision != revision || tab.loading || tab.filtering()
+                {
+                    return;
+                }
+                let Some(section) = tab.order.sections.get(index) else {
+                    return;
+                };
+                if select && !section.folded {
+                    tab.select_marquee(section.start..section.start + section.count, false, false);
+                } else {
+                    if section.folded {
+                        tab.grouping.folded.remove(&section.label);
+                    } else {
+                        tab.grouping.folded.insert(section.label.clone());
+                    }
+                    tab.request_order(context);
+                }
+            }
             Message::ViewMode(mode) => {
                 let tab = self.current();
                 if tab.mode != mode {
                     tab.mode = mode;
+                    if mode != view::grid::Mode::Details && tab.grouping.by != sections::By::None {
+                        tab.grouping.by = sections::By::None;
+                        tab.grouping.folded.clear();
+                        tab.request_order(context);
+                    }
                     tab.offset = 0.0;
                     tab.horizontal_offset = 0.0;
                     tab.last_click = None;
@@ -2452,6 +2514,12 @@ impl Explorer {
             return;
         };
         match action {
+            Action::GroupBy(by) => {
+                tab.mode = view::grid::Mode::Details;
+                tab.grouping.by = by;
+                tab.grouping.folded.clear();
+                tab.request_order(context);
+            }
             Action::ClassicBackground(point) => self.classic(
                 point,
                 move || shell::menu::Prepared::background(parent),

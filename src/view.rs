@@ -593,7 +593,7 @@ impl Screen {
             preferences: app.preferences,
             preview,
             body: if details {
-                columns.body(ui, list, tab.order.visible.len() as f32 * tab.row_height())
+                columns.body(ui, list, tab.order.lines() as f32 * tab.row_height())
             } else {
                 list
             },
@@ -612,7 +612,8 @@ impl Screen {
             let row = tab.row_height();
             let first = (tab.offset / row).floor() as usize;
             let end = ((tab.offset + list.height()) / row).ceil() as usize;
-            let visible = range.start.max(first)..range.end.min(end);
+            let visible =
+                range.start.max(tab.order.before(first))..range.end.min(tab.order.before(end));
             let width = fit_width(ui, tab, column, visible, &clock, &app.tags);
             out.push(Message::Columns(Change::Width(
                 tab.folder_key,
@@ -2137,7 +2138,7 @@ fn rename_length(name: &str, directory: bool) -> usize {
 // 矩形選択とファイルのドラッグで、端から18ポイント以内では30msに1行分スクロールする。
 fn content_height(tab: &Tab, area: Rect) -> f32 {
     grid::Grid::new(tab, area).map_or_else(
-        || tab.order.visible.len() as f32 * tab.row_height(),
+        || tab.order.lines() as f32 * tab.row_height(),
         |g| g.rows as f32 * g.height,
     )
 }
@@ -2217,7 +2218,7 @@ impl ListView<'_> {
         }
         let list = self.rect;
         let mut sub = child(ui, list, "files");
-        let rows = &tab.order.visible;
+        let lines = tab.order.lines();
         let row = tab.row_height();
         let content_width = self.columns.total.max(list.width() - 15.0);
         let viewport_height = if self.columns.total > list.width() - 15.0 {
@@ -2226,7 +2227,7 @@ impl ListView<'_> {
             list.height()
         };
         if let Some(pos) = tab.reveal_position.take() {
-            tab.offset = reveal_offset(tab.offset, viewport_height, pos, row);
+            tab.offset = reveal_offset(tab.offset, viewport_height, tab.order.line(pos), row);
         }
         // 一覧内の行高を統一すると、画面に必要な範囲だけがクロージャに渡される。
         let scroll = ScrollArea::both()
@@ -2234,17 +2235,21 @@ impl ListView<'_> {
             .auto_shrink([false, false])
             .scroll_offset(vec2(tab.horizontal_offset, tab.offset))
             .animated(false)
-            .show_rows(&mut sub, row, rows.len(), |ui, range| {
+            .show_rows(&mut sub, row, lines, |ui, range| {
                 ui.set_min_width(content_width);
                 for pos in range.clone() {
                     let (_, line) = ui.allocate_space(vec2(content_width, row));
-                    self.row(ui, tab, icons, pos, line, out);
+                    if let Some(index) = tab.order.section(pos) {
+                        self.section(ui, tab, index, line, out);
+                    } else {
+                        self.row(ui, tab, icons, tab.order.before(pos), line, out);
+                    }
                 }
-                range
+                tab.order.before(range.start)..tab.order.before(range.end)
             });
         tab.offset = scroll.state.clamped_offset().y;
         tab.horizontal_offset = scroll.state.clamped_offset().x;
-        let y = list.top() + rows.len() as f32 * row - tab.offset;
+        let y = list.top() + lines as f32 * row - tab.offset;
         // eguiは前フレームの領域を使ってクリックを判定するため、選択中も余白を登録する。
         if y < self.body.bottom() {
             let blank = rect(list.left(), y, self.body.width(), self.body.bottom() - y);
@@ -2254,6 +2259,57 @@ impl ListView<'_> {
             preview.paint(ui, scroll.inner_rect, self.colors);
         }
         scroll.inner
+    }
+
+    fn section(&self, ui: &mut Ui, tab: &Tab, index: usize, line: Rect, out: &mut Vec<Message>) {
+        let item = &tab.order.sections[index];
+        let p = self.colors;
+        let line = line.intersect(self.body);
+        if !line.is_positive() {
+            return;
+        }
+        let id = ui
+            .scope_id()
+            .with(("section", tab.id, tab.order_revision, index));
+        ui.painter().rect_filled(line, 0, p.header);
+        let area = line.with_max_x(line.right() - if item.folded { 0.0 } else { 85.0 });
+        let title = format!("{} ({})", item.label, item.count);
+        let fold = hit(ui, area, id, &title);
+        if fold.hovered() {
+            ui.painter().rect_filled(area, 2, p.hover);
+        }
+        glyph(
+            ui,
+            rect(area.left() + 3.0, line.top(), 20.0, line.height()),
+            if item.folded { '\u{e76c}' } else { '\u{e70d}' },
+            p.text,
+            11.0,
+        );
+        label(
+            ui,
+            area.with_min_x(area.left() + 26.0),
+            &title,
+            p.accent,
+            tab.font_size,
+        );
+        if fold.clicked() {
+            out.push(Message::Section(tab.id, tab.order_revision, index, false));
+        }
+        if fold.secondary_clicked()
+            && let Some(point) = context_menu::cursor_position()
+        {
+            out.push(Message::BlankMenu(tab.id, tab.dataset, point));
+        }
+        if !item.folded {
+            let select = line.with_min_x(area.right());
+            label(ui, select, "すべて選択", p.accent, 12.0);
+            if hit(ui, select, id.with("select"), "このグループをすべて選択")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                out.push(Message::Section(tab.id, tab.order_revision, index, true));
+            }
+        }
     }
 
     fn row(

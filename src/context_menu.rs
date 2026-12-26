@@ -357,6 +357,7 @@ pub fn background(
     point: POINT,
     prefs: Preferences,
     folder: std::path::PathBuf,
+    by: crate::app::sections::By,
 ) -> Result<Option<Action>> {
     let mut menu = PopupMenu::new()?;
     let items = [
@@ -367,6 +368,18 @@ pub fn background(
         (Item::PinToSidebar, Action::Pin),
         (Item::Properties, Action::Properties),
     ];
+    menu.submenu("グループで表示", |sub| {
+        use crate::app::sections::By;
+        for (key, name) in [
+            (By::None, "なし"),
+            (By::Name, "名前"),
+            (By::Kind, "種類"),
+            (By::Date, "更新日時"),
+        ] {
+            sub.option(name, Action::GroupBy(key), true, by == key)?;
+        }
+        Ok(())
+    })?;
     menu.add("最新の情報に更新\tF5", Action::Refresh)?;
     menu.separator()?;
     menu.add("新しいフォルダー\tCtrl+N", Action::Create(NewItem::Folder))?;
