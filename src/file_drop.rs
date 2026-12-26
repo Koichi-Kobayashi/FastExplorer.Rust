@@ -28,7 +28,7 @@ pub fn same_folder(a: &Path, b: &Path) -> bool {
     a == b || a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
 }
 
-fn blocked(path: &Path, destination: &Path) -> bool {
+pub fn blocked(path: &Path, destination: &Path) -> bool {
     // 元の場所、自分自身、自分の配下への転送は受け付けない。
     path.parent()
         .is_none_or(|parent| same_folder(parent, destination))
@@ -37,6 +37,7 @@ fn blocked(path: &Path, destination: &Path) -> bool {
 
 #[derive(Clone)]
 pub enum Items {
+    Sort(PathBuf, bool),
     Selection(SelectedPaths),
     Paths(Vec<PathBuf>),
 }
@@ -75,7 +76,9 @@ impl Transfer {
     }
 
     pub fn run(self) -> Outcome {
+        let create_today = matches!(&self.items, Items::Sort(_, true));
         let paths = match self.items {
+            Items::Sort(path, _) => vec![path],
             Items::Selection(selection) => selection.collect(),
             Items::Paths(paths) => paths,
         };
@@ -97,6 +100,8 @@ impl Transfer {
                 .any(|path| !path.is_absolute() || blocked(path, &destination))
         {
             Err("元の場所や選択したフォルダーの中にはドロップできません".into())
+        } else if create_today && let Err(e) = prepare_today(&paths[0], &destination) {
+            Err(format!("仕分け先を準備できません（{e}）"))
         } else {
             Operation::CopyTo(paths, destination.clone(), moving).run()
         };
@@ -105,6 +110,15 @@ impl Transfer {
             destination,
             result,
         }
+    }
+}
+
+fn prepare_today(source: &Path, path: &Path) -> std::io::Result<()> {
+    // 移動を確定する前に元の項目がなくなった場合、空のフォルダーを作らない。
+    std::fs::symlink_metadata(source)?;
+    match std::fs::create_dir(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        other => other,
     }
 }
 

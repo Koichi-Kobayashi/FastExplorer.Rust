@@ -27,6 +27,11 @@ pub struct Clock {
     today: SYSTEMTIME,
 }
 
+pub fn today() -> String {
+    let d = Clock::new(Format::App).today;
+    format!("{:04}-{:02}-{:02}", d.wYear, d.wMonth, d.wDay)
+}
+
 impl Clock {
     pub fn new(format: Format) -> Self {
         // FILETIMEは1601年から100ナノ秒単位。全行で同じ「現在」を使う。

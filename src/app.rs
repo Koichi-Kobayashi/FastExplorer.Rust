@@ -99,6 +99,7 @@ fn double_click_delay() -> Duration {
 /// 画面の操作や、バックグラウンド処理から返ってきた結果。
 #[derive(Clone)]
 pub enum Message {
+    SortSpace(Instant),
     FolderChanged(u64, Option<Arc<watch::Change>>),
     Command,
     Suggestions(u64, Arc<Vec<commands::Choice>>),
@@ -272,6 +273,8 @@ pub struct Explorer {
     pub library: Arc<Library>,
     pub tags: Arc<Tags>,
     pub tag_dialog: Option<view::tags::Dialog>,
+    pub sort_dialog: Option<view::sort_file::Dialog>,
+    last_space: Option<(u64, PathBuf, Instant)>,
     pub favorites: Option<view::favorites::Dialog>,
     pub preferences: Preferences,
     pub options: Option<view::preferences::Dialog>,
@@ -1029,6 +1032,8 @@ impl Explorer {
             library: Arc::default(),
             tags: Arc::default(),
             tag_dialog: None,
+            sort_dialog: None,
+            last_space: None,
             favorites: None,
             preferences: Preferences::default(),
             options: None,
@@ -1046,6 +1051,7 @@ impl Explorer {
             || self.options.is_some()
             || self.group_editor.is_some()
             || self.tag_dialog.is_some()
+            || self.sort_dialog.is_some()
     }
 
     fn apply_preferences(&mut self, prefs: Preferences, context: &Workers) {
@@ -1189,6 +1195,7 @@ impl Explorer {
     }
 
     pub fn stop_typing(&mut self) {
+        self.last_space = None;
         self.typing.reset();
     }
 
@@ -1216,6 +1223,9 @@ impl Explorer {
             {
                 return;
             }
+            if !matches!(message, Message::SortSpace(_)) {
+                self.last_space = None;
+            }
             self.typing.reset();
             // 読み込み待ちにユーザーが操作した場合は、その操作を優先する。
             if !matches!(message, Message::Start) {
@@ -1223,7 +1233,33 @@ impl Explorer {
             }
         }
         match message {
+            Message::SortSpace(when) => {
+                let tab = &self.tabs[self.active];
+                if self.busy
+                    || tab.loading
+                    || tab.filtering()
+                    || self.modal_open()
+                    || self.edit.is_some()
+                {
+                    self.last_space = None;
+                    return;
+                }
+                let Some(path) = tab.single_path() else {
+                    self.last_space = None;
+                    return;
+                };
+                if self.last_space.take().is_some_and(|(id, first, time)| {
+                    id == tab.id
+                        && path == first
+                        && when.saturating_duration_since(time) <= Duration::from_millis(500)
+                }) {
+                    self.sort_dialog = Some(view::sort_file::Dialog::new(path, self));
+                } else {
+                    self.last_space = Some((tab.id, path, when));
+                }
+            }
             Message::TypeAhead(input, when) => {
+                self.last_space = None;
                 let tab = &self.tabs[self.active];
                 if self.edit.is_some()
                     || self.busy
@@ -2926,6 +2962,50 @@ mod tests {
         assert!(!details.follows(name));
         assert!(click(444.0).follows(details));
         assert!(!click(600.0).follows(details));
+    }
+
+    #[test]
+    fn escape_dismisses_sort_without_moving_anything() {
+        let (mut app, mut screen) = list_screen(1);
+        app.current().select(0, false, false);
+        let source = app.current().single_path().unwrap();
+        app.sort_dialog = Some(view::sort_file::Dialog::new(source.clone(), &app));
+        screen.draw(&mut app, vec![]);
+        let messages = screen.draw(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(messages.is_empty());
+        assert!(!app.modal_open());
+        assert_eq!(app.current().single_path(), Some(source));
+    }
+
+    #[test]
+    fn sorting_requires_the_same_single_selection_and_two_presses() {
+        let (mut app, _) = list_screen(2);
+        let ctx = Workers::new(egui::Context::default());
+        let now = Instant::now();
+        let space = |ms| Message::SortSpace(now + Duration::from_millis(ms));
+        app.current().select(0, false, false);
+        app.update(space(0), &ctx);
+        app.update(space(501), &ctx);
+        assert!(!app.modal_open());
+        app.current().select(1, false, false);
+        app.update(space(510), &ctx);
+        assert!(!app.modal_open());
+        app.update(space(1010), &ctx);
+        assert!(app.sort_dialog.is_some());
+        app.sort_dialog = None;
+        app.current().select_all();
+        app.update(space(1050), &ctx);
+        app.update(space(1150), &ctx);
+        assert!(!app.modal_open());
     }
 
     #[test]

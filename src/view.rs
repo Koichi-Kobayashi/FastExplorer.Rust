@@ -5,6 +5,7 @@ pub mod groups;
 mod home;
 mod marquee;
 pub mod preferences;
+pub mod sort_file;
 mod tabs;
 pub mod tags;
 
@@ -236,6 +237,20 @@ impl Screen {
                 modifiers = *m;
             }
             let text = match event {
+                Event::Key {
+                    key: Key::Space,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } if !ime && modifiers.is_none() => {
+                    if !repeat {
+                        self.shortcuts.push(Message::SortSpace(when));
+                    }
+                    return false;
+                }
+                // 同じ打鍵から生成された文字イベントを先頭一致検索に二重で渡さない。
+                Event::Text(text) if !ime && text == " " && modifiers.is_none() => return false,
                 Event::WindowFocused(false) => {
                     self.preedit.clear();
                     self.shortcuts.push(Message::TypeAhead(Input::Reset, when));
@@ -291,6 +306,15 @@ impl Screen {
 
     pub fn draw(&mut self, ui: &mut Ui, app: &mut Explorer) -> Vec<Message> {
         let mut out = self.draw_main(ui, app);
+        if let Some(mut dialog) = app.sort_dialog.take() {
+            out.clear();
+            if !dialog.show(ui, &mut out) {
+                app.sort_dialog = Some(dialog);
+            } else {
+                ui.ctx().request_repaint();
+            }
+            return out;
+        }
         if let Some(mut dialog) = app.tag_dialog.take() {
             out.clear();
             if !dialog.show(ui, &app.tags, &mut out) {
