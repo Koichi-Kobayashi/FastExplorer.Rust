@@ -9,6 +9,7 @@ pub struct Dialog {
     design: crate::background::Design,
     picker: crate::background::Picker,
     section: usize,
+    tags: tags::Dialog,
 }
 
 impl Dialog {
@@ -17,6 +18,7 @@ impl Dialog {
             draft,
             design,
             section: 6,
+            tags: Default::default(),
             picker: Default::default(),
         }
     }
@@ -25,163 +27,205 @@ impl Dialog {
             draft,
             design,
             section: 0,
+            tags: Default::default(),
             picker: Default::default(),
         }
     }
-    pub fn show(&mut self, ui: &Ui, out: &mut Vec<Message>) -> bool {
+    pub fn show(
+        &mut self,
+        ui: &Ui,
+        tags: &std::sync::Arc<crate::tags::Tags>,
+        out: &mut Vec<Message>,
+    ) -> bool {
         let mut close = false;
-        let response = egui::Modal::new(Id::unique("settings")).show(ui.ctx(), |ui| {
-            let size = ui.ctx().content_rect().size();
-            ui.set_width((size.x - 54.0).clamp(480.0, 760.0));
-            ui.spacing_mut().item_spacing = vec2(10.0, 9.0);
-            ui.heading("設定");
-            ui.separator();
-            let pages = [
-                "全般",
-                "外観",
-                "一覧とタブ",
-                "ホーム",
-                "右クリックメニュー",
-                "タグ",
-                "操作ガイド",
-                "Fast Explorer について",
+        let dark = match self.draft.theme {
+            ThemePreference::Light => false,
+            ThemePreference::Dark => true,
+            ThemePreference::System => ui.visuals().dark_mode,
+        };
+        let p = Palette::themed(dark, self.draft.scheme);
+        let id = Id::unique("settings");
+        let frame = egui::Frame::NONE
+            .fill(p.bar)
+            .corner_radius(9)
+            .stroke((1., p.stroke))
+            .shadow(ui.visuals().window_shadow);
+        let response=egui::Modal::new(id).frame(frame).area(egui::Modal::default_area(id).fade_in(false))
+            .backdrop_color(Color::from_black_alpha(60)).show(ui.ctx(),|ui|{
+            let size=(ui.ctx().content_rect().size()-vec2(44.,44.)).min(vec2(1170.,900.)).max(vec2(520.,325.));
+            let (_,area)=ui.allocate_space(size);
+            let pages=[
+                ('\u{e713}',"全般"),('\u{e790}',"外観"),('\u{e8a5}',"一覧とタブ"),('\u{e80f}',"ホーム"),
+                ('\u{e712}',"右クリックメニュー"),('\u{e8ec}',"タグ"),('\u{e8a5}',"操作ガイド"),('\u{e946}',"Fast Explorer について"),
             ];
-            let height = (size.y - 165.0).clamp(210.0, 380.0);
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_min_height(height);
-                    ui.set_width(183.0);
-                    for (index, title) in pages.iter().enumerate() {
-                        if ui
-                            .add_sized(
-                                [183.0, 32.0],
-                                egui::Button::selectable(index == self.section, *title),
-                            )
-                            .clicked()
-                        {
-                            self.section = index;
-                        }
+            let w=(size.x*0.225).clamp(186.,248.);
+            let head=strip(area,area.top(),48.);
+            glyph(ui,rect(head.left()+8.,head.top(),32.,48.),'\u{e8b7}',p.text,15.);
+            label(ui,head.with_min_x(head.left()+46.),"設定",p.text,13.);
+            close|=tool(ui,p,rect(head.right()-46.,head.top()+3.,42.,34.),'\u{e8bb}',"閉じる",true);
+            let panel=area.with_min_x(area.left()+w).with_min_y(head.bottom());
+            ui.painter().rect_filled(panel,egui::CornerRadius{se:8,..Default::default()},p.list);
+            ui.painter().vline(panel.left(),panel.y_range(),(1.,p.stroke));
+            let nav=area.with_min_y(head.bottom()+5.).with_max_x(panel.left()).shrink2(vec2(4.,0.));
+            ScrollArea::vertical().id_salt("settings-pages").show(&mut child(ui,nav,"settings-nav"),|ui|{
+                for (i,&(icon,text)) in pages.iter().enumerate() {
+                    let (r,b)=ui.allocate_exact_size(vec2(ui.available_width(),40.),Sense::click());
+                    b.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,text));
+                    if b.clicked(){self.section=i;}
+                    if self.section==i || b.hovered(){
+                        ui.painter().rect_filled(r.shrink2(vec2(0.,1.)),5,if self.section==i{p.selection}else{p.hover});
                     }
-                });
-                let (_, line) = ui.allocate_space(vec2(1.0, height));
-                ui.painter().vline(
-                    line.left(),
-                    line.y_range(),
-                    ui.visuals().widgets.noninteractive.bg_stroke,
-                );
-                ui.vertical(|ui| {
-                    ui.set_min_height(height);
-                    ui.strong(pages[self.section]);
-                    ui.separator();
-                    ScrollArea::vertical()
-                        .id_salt(self.section)
-                        .max_height(height - 46.0)
-                        .show(ui, |ui| match self.section {
-                            0 => {
-                                ui.strong("起動と終了");
-                                ui.checkbox(
-                                    &mut self.draft.resident,
-                                    "ウィンドウを閉じたときにタスクトレイに常駐する",
-                                );
-                                ui.weak("トレイのアイコンをクリックして再表示、右クリックで終了できます。");
-                                ui.separator();
-                                ui.strong("ナビゲーション");
-                                ui.checkbox(
-                                    &mut self.draft.swipe,
-                                    "タッチパッドの2本指スワイプで戻る・進む",
-                                );
-                                ui.weak("Windows 11 24H2以降の高精度タッチパッドで、右にスワイプすると戻ります。");
-                                ui.checkbox(
-                                    &mut self.draft.toggle_blank,
-                                    "サイドバーの余白をクリックして開閉する",
-                                );
-                            }
-                            1 => {
-                                appearance(ui, &mut self.draft);
-                                self.design.edit(ui,&mut self.picker);
-                            }
-                            2 => list_settings(ui, &mut self.draft),
-                            3 => {
-                                ui.checkbox(
-                                    &mut self.draft.hide_windows_history,
-                                    "最近使用したファイルをアプリ内の履歴に限定",
-                                );
-                            }
-                            4 => menu_settings(ui, &mut self.draft),
-                            5 => {
-                                ui.label("タグ名や色を変更し、タグ付きの項目を検索できます。");
-                                if ui.button("タグの管理…").clicked() {
-                                    out.push(Message::ShowTags);
-                                }
-                            }
-                            6 => guide(ui),
-                            _ => {
-                                ui.label(concat!("Fast Explorer  ", env!("CARGO_PKG_VERSION")));
-                                ui.label("Rust 版  /  Windows 11");
-                            }
-                        });
-                });
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("保存").clicked() {
-                    out.push(Message::Preferences(self.draft,self.design.clone()));
-                    close = true;
-                }
-                if ui.button("キャンセル").clicked() {
-                    close = true
-                }
-                if ui.button("既定値に戻す").clicked() {
-                    self.draft = Preferences::default();
-                    self.design = Default::default();
-                    self.section = 0;
+                    if self.section==i {
+                        ui.painter().rect_filled(rect(r.left(),r.center().y-8.,3.,16.),2,p.accent);
+                    }
+                    glyph(ui,rect(r.left()+8.,r.top(),24.,40.),icon,p.text,15.);
+                    label(ui,r.with_min_x(r.left()+39.),text,p.text,13.);
                 }
             });
+            let body=panel.shrink2(vec2(24.,0.));
+            let title=strip(body,body.top()+9.,53.);
+            let section=self.section;
+            ui.painter().text(title.left_center(),Align2::LEFT_CENTER,pages[section].1,FontId::proportional(21.),p.text);
+            ui.painter().hline(body.x_range(),title.bottom(),(1.,p.stroke));
+            let footer=strip(panel,panel.bottom()-58.,58.);
+            let content=body.with_min_y(title.bottom()+14.).with_max_y(footer.top()-9.);
+            let mut page=child(ui,content,"settings-content");
+            page.spacing_mut().item_spacing=vec2(9.,9.);
+            page.spacing_mut().interact_size.y=28.;
+            page.spacing_mut().button_padding=vec2(10.,5.);
+            if page.visuals().dark_mode!=dark {
+                *page.visuals_mut()=if dark {egui::Visuals::dark()}else{egui::Visuals::light()};
+            }
+            p.style(page.style_mut());
+            ScrollArea::vertical().id_salt(("settings-page",section)).auto_shrink([false,false]).show(&mut page,|ui|{
+                ui.set_width((ui.available_width()-5.).max(1.));
+                ui.push_id(section,|ui|match section {
+                    0=>{
+                        heading(ui,"高速な再起動");
+                        toggle(ui,p,&mut self.draft.resident,"閉じた後もバックグラウンドで待機する");
+                        ui.colored_label(p.muted,"タブとウィンドウを保持して次回の起動を速くします。待機中もメモリを使用します。通知領域から完全に終了できます。");
+                        rule(ui);
+                        heading(ui,"サイドバー");
+                        toggle(ui,p,&mut self.draft.toggle_blank,"余白をクリックしてサイドバーを開閉する");
+                        rule(ui);
+                        heading(ui,"タッチパッド");
+                        toggle(ui,p,&mut self.draft.swipe,"2本指スワイプで戻る・進む");
+                        ui.colored_label(p.muted,"Windows 11 24H2以降の高精度タッチパッドで、右にスワイプすると戻り、左にスワイプすると進みます。");
+                    }
+                    1=> {appearance(ui,&mut self.draft,p);self.design.edit(ui,&mut self.picker);}
+                    2=>list_settings(ui,&mut self.draft),
+                    3=>{heading(ui,"最近使用したファイル");toggle(ui,p,&mut self.draft.hide_windows_history,"アプリ内の履歴に限定する");}
+                    4=>menu_settings(ui,&mut self.draft),
+                    5=>{self.tags.content(ui,tags,out,true);}
+                    6=>guide(ui),
+                    _=>{ui.heading(concat!("Fast Explorer  ", env!("CARGO_PKG_VERSION")));ui.label("Rust 版  /  Windows 11");}
+                });
+            });
+            ui.painter().hline(footer.x_range(),footer.top(),(1.,p.stroke));
+            let y=footer.top()+12.;
+            let button=|x,w|rect(x,y,w,34.);
+            if ui.place(button(body.left(),125.),egui::Button::new(egui::RichText::new("既定値に戻す").color(p.text)).fill(p.bar)).clicked(){
+                self.draft=Preferences::default();
+                self.design=Default::default();
+            }
+            if ui.place(button(body.right()-204.,94.),egui::Button::new(egui::RichText::new("保存").color(if dark{Color::BLACK}else{Color::WHITE})).fill(p.accent)).clicked(){
+                out.push(Message::Preferences(self.draft,self.design.clone()));
+                close=true;
+            }
+            close|=ui.place(button(body.right()-100.,100.),egui::Button::new(egui::RichText::new("キャンセル").color(p.text)).fill(p.bar)).clicked();
         });
         close || response.should_close()
     }
 }
 
-fn appearance(ui: &mut Ui, draft: &mut Preferences) {
-    let mut visible = !draft.hide_command;
-    ui.checkbox(&mut visible, "縦タブの上部にコマンドバーを表示");
-    draft.hide_command = !visible;
-    ui.strong("テーマ");
-    ui.horizontal(|ui| {
-        for (value, label) in [
-            (ThemePreference::System, "システムに合わせる"),
-            (ThemePreference::Light, "ライト"),
-            (ThemePreference::Dark, "ダーク"),
-        ] {
-            ui.radio_value(&mut draft.theme, value, label);
+fn rule(ui: &mut Ui) {
+    ui.add_space(7.);
+    ui.separator();
+    ui.add_space(5.);
+}
+fn heading(ui: &mut Ui, text: &str) {
+    ui.label(egui::RichText::new(text).strong().size(15.));
+}
+fn toggle(ui: &mut Ui, p: Palette, on: &mut bool, text: &str) {
+    let (r, mut b) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::click());
+    if b.clicked() {
+        *on = !*on;
+        b.mark_changed();
+    }
+    b.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, text));
+    let track = rect(r.left(), r.center().y - 10., 40., 20.);
+    let (fill, thumb) = if *on {
+        (
+            p.accent,
+            if ui.visuals().dark_mode {
+                Color::BLACK
+            } else {
+                Color::WHITE
+            },
+        )
+    } else {
+        (if b.hovered() { p.hover } else { p.header }, p.muted)
+    };
+    ui.painter().rect_filled(track, 10, fill);
+    if !*on {
+        ui.painter()
+            .rect_stroke(track, 10, (1., p.muted), egui::StrokeKind::Inside);
+    }
+    ui.painter().circle_filled(
+        pos2(track.left() + if *on { 29. } else { 11. }, track.center().y),
+        if b.hovered() { 6.8 } else { 6. },
+        thumb,
+    );
+    label(ui, r.with_min_x(track.right() + 9.), text, p.text, 14.);
+}
+
+fn appearance(ui: &mut Ui, draft: &mut Preferences, p: Palette) {
+    heading(ui, "テーマ");
+    for (value, label) in [
+        (ThemePreference::System, "システムに合わせる"),
+        (ThemePreference::Light, "ライト"),
+        (ThemePreference::Dark, "ダーク"),
+    ] {
+        ui.radio_value(&mut draft.theme, value, label);
+    }
+    rule(ui);
+    heading(ui, "テーマカラー");
+    ui.colored_label(
+        p.muted,
+        format!(
+            "ライトテーマで使う色を選択してください。現在の選択は「{}」です。",
+            draft.scheme.name
+        ),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8., 8.);
+        for &scheme in crate::preferences::colors::COLORS {
+            let (r, b) = ui.allocate_exact_size(vec2(40., 40.), Sense::click());
+            b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, scheme.name));
+            ui.painter().rect_filled(r, 5, scheme.main);
+            ui.painter().rect_stroke(
+                r,
+                5,
+                (
+                    if b.hovered() { 2. } else { 1. },
+                    Color::from_black_alpha(120),
+                ),
+                egui::StrokeKind::Inside,
+            );
+            if draft.scheme == scheme {
+                ui.painter()
+                    .circle_filled(r.center(), 12., Color::from_black_alpha(144));
+                glyph(ui, r, '\u{e73e}', Color::WHITE, 14.);
+            }
+            if b.on_hover_text(scheme.name).clicked() {
+                draft.scheme = scheme;
+            }
         }
     });
-
-    ui.add_space(6.0);
-    ui.strong("テーマカラー（ライト）");
-    ui.label(draft.scheme.name);
-    for row in crate::preferences::colors::COLORS.chunks(10) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            for &scheme in row {
-                let (r, b) = ui.allocate_exact_size(vec2(29.0, 29.0), Sense::click());
-                b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, scheme.name));
-                ui.painter().rect_filled(r, 6, scheme.main);
-                if draft.scheme == scheme {
-                    ui.painter().rect_stroke(
-                        r,
-                        6,
-                        (2.0, Color::from_rgb(0, 94, 164)),
-                        egui::StrokeKind::Inside,
-                    );
-                    glyph(ui, r, '\u{e73e}', Color::BLACK, 14.0);
-                }
-                if b.on_hover_text(scheme.name).clicked() {
-                    draft.scheme = scheme;
-                }
-            }
-        });
-    }
+    rule(ui);
+    let mut visible = !draft.hide_command;
+    toggle(ui, p, &mut visible, "タイトルバーにコマンド入力欄を表示");
+    draft.hide_command = !visible;
 }
 
 fn list_settings(ui: &mut Ui, draft: &mut Preferences) {

@@ -337,6 +337,7 @@ impl eframe::App for Desktop {
             self.right_active = state.visible && state.right_active;
             self.ratio = state.ratio as f32 / 1000.0;
         }
+        view::apply_theme(ui, &self.left.explorer);
         let pointer = file_drop::external_pointer(ui, frame);
         if let Some(error) = self.left.explorer.background.receive() {
             self.left.explorer.note = error;

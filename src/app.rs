@@ -1141,7 +1141,10 @@ impl Explorer {
     }
 
     pub fn modal_open(&self) -> bool {
-        self.favorites.is_some()
+        matches!(
+            self.edit.as_ref().map(|e| &e.kind),
+            Some(EditKind::Recycle(_))
+        ) || self.favorites.is_some()
             || self.bin.is_some()
             || self.review.is_some()
             || self.options.is_some()

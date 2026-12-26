@@ -100,6 +100,38 @@ struct Palette {
 }
 
 impl Palette {
+    // 設定と確認画面で一覧と同じテーマを使う。明暗が変わるときにも再適用する。
+    fn style(self, style: &mut egui::Style) {
+        let v = &mut style.visuals;
+        v.window_fill = self.list;
+        v.panel_fill = self.bar;
+        v.window_stroke = (1., self.stroke).into();
+        v.extreme_bg_color = if v.dark_mode {
+            self.window
+        } else {
+            Color::WHITE
+        };
+        v.faint_bg_color = self.header;
+        v.hyperlink_color = self.accent;
+        v.selection.bg_fill = self.active_tab;
+        v.selection.stroke = (1., self.text).into();
+        for (w, fill) in [
+            (&mut v.widgets.noninteractive, self.list),
+            (&mut v.widgets.inactive, self.bar),
+            (&mut v.widgets.hovered, self.header),
+            (&mut v.widgets.active, self.active_tab),
+            (&mut v.widgets.open, self.active_tab),
+        ] {
+            w.weak_bg_fill = fill;
+            w.bg_fill = fill;
+            w.bg_stroke = (1., self.stroke).into();
+            w.fg_stroke = (1., self.text).into();
+            w.corner_radius = 5.into();
+            w.expansion = 0.;
+        }
+        v.widgets.hovered.bg_stroke.color = self.accent;
+    }
+
     // WPF版のUpdateFileDetailsPaletteに合わせる。
     fn new(dark: bool) -> Self {
         Self::themed(dark, Default::default())
@@ -135,6 +167,15 @@ impl Palette {
                 hover: Color::from_black_alpha(10),
             }
         }
+    }
+}
+
+pub fn apply_theme(ui: &Ui, app: &Explorer) {
+    let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
+    if ui.ctx().global_style().visuals.window_fill != p.list
+        || ui.ctx().global_style().visuals.panel_fill != p.bar
+    {
+        ui.ctx().global_style_mut(|style| p.style(style));
     }
 }
 
@@ -320,6 +361,58 @@ impl Screen {
 
     pub fn draw(&mut self, ui: &mut Ui, app: &mut Explorer) -> Vec<Message> {
         let mut out = self.draw_main(ui, app);
+        if let Some(edit) = app.edit.as_ref()
+            && matches!(edit.kind, EditKind::Recycle(_))
+        {
+            let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
+            let tab = &app.tabs[app.active];
+            let name = tab
+                .single_path()
+                .and_then(|path| path.file_name().map(|s| s.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| {
+                    format!(
+                        "選択した {} 項目",
+                        tab.selection.count(tab.order.visible.len())
+                    )
+                });
+            out.clear();
+            let dialog = egui::Modal::new(Id::unique("recycle-question")).show(ui.ctx(), |ui| {
+                ui.set_width(424.);
+                ui.spacing_mut().item_spacing = vec2(8., 12.);
+                egui::Frame::NONE
+                    .fill(p.bar)
+                    .inner_margin(14.)
+                    .corner_radius(7)
+                    .show(ui, |ui| {
+                        ui.set_width(396.);
+                        ui.horizontal(|ui| {
+                            let (_, icon) = ui.allocate_space(vec2(25., 25.));
+                            glyph(ui, icon, '\u{e74d}', p.accent, 20.);
+                            ui.heading("ごみ箱に移動");
+                        });
+                    });
+                ui.add(egui::Label::new(format!("「{name}」をごみ箱に移動しますか？")).wrap());
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_sized([116., 34.], egui::Button::new("キャンセル"))
+                        .clicked()
+                    {
+                        out.push(Message::Cancel);
+                    }
+                    if ui
+                        .add_sized([132., 34.], egui::Button::new("ごみ箱に移動"))
+                        .clicked()
+                    {
+                        out.push(Message::Submit);
+                    }
+                });
+            });
+            if dialog.should_close() {
+                return vec![Message::Cancel];
+            }
+            return out;
+        }
         if let Some(review) = &mut app.review {
             out.clear();
             review.show(ui, &mut out);
@@ -353,7 +446,6 @@ impl Screen {
             } else {
                 ui.ctx().request_repaint();
             }
-            // 設定経由の場合は編集中の設定を保持したまま、タグ画面だけを描画する。
             return out;
         }
         if let Some(mut editor) = app.group_editor.take() {
@@ -366,7 +458,7 @@ impl Screen {
         }
         if let Some(mut dialog) = app.options.take() {
             out.clear();
-            if !dialog.show(ui, &mut out) {
+            if !dialog.show(ui, &app.tags, &mut out) {
                 app.options = Some(dialog);
             } else {
                 ui.ctx().request_repaint();
@@ -1180,37 +1272,6 @@ fn command_bar(
 ) {
     let t = &app.tabs[app.active];
     let y = r.top() + 6.0;
-    let x = r.left() + 8.0;
-    if let Some(edit) = &app.edit
-        && matches!(edit.kind, EditKind::Recycle(_))
-    {
-        label(
-            ui,
-            rect(x + 6.0, y, r.width() - 200.0, 32.0),
-            "選択項目をごみ箱に移動しますか？",
-            p.text,
-            14.0,
-        );
-        if ui
-            .place(
-                rect(r.right() - 190.0, y, 76.0, 32.0),
-                egui::Button::new("移動"),
-            )
-            .clicked()
-        {
-            out.push(Message::Submit);
-        }
-        if ui
-            .place(
-                rect(r.right() - 106.0, y, 96.0, 32.0),
-                egui::Button::new("キャンセル"),
-            )
-            .clicked()
-        {
-            out.push(Message::Cancel);
-        }
-        return;
-    }
     let field = toolbar::draw(ui, app, p, r, split, out);
     if t.history.is_home() {
         if !app.library.files.is_empty() || !app.library.folders.is_empty() {
