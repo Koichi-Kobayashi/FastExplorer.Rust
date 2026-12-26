@@ -1,6 +1,7 @@
 //! 項目の右クリックから呼ぶWindows標準のダイアログと従来のメニュー。
 //! パスの解決はワーカーで行い、メニュー表示時だけUIスレッドへ渡す。
 use super::*;
+pub mod associations;
 pub mod extensions;
 use windows::{
     Win32::{

@@ -2045,6 +2045,19 @@ impl Explorer {
                             context,
                         );
                     }
+                    Ok(Some(RowCommand::Application(key))) => {
+                        if let Some(file) = path {
+                            self.run_background(
+                                move || {
+                                    shell::menu::associations::open(file.clone(), key)
+                                        .map_err(|e| e.to_string())?;
+                                    Ok(Some(ItemChange::Opened(file)))
+                                },
+                                false,
+                                context,
+                            );
+                        }
+                    }
                     Ok(Some(RowCommand::Shell(command))) => {
                         let Some(parent) = tab.history.current() else {
                             return;

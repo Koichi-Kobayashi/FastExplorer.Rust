@@ -31,8 +31,9 @@ pub fn cursor_position() -> Option<POINT> {
     unsafe { GetCursorPos(&mut point) }.ok().map(|()| point)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum RowCommand {
+    Application(std::ffi::OsString),
     Archive(crate::archive::Mode),
     Tag(TagCommand),
     Terminal,
@@ -52,7 +53,7 @@ pub enum TagCommand {
 }
 
 // 複数選択のときは状態が混在しうる。全件を調べず、付与と解除を明示的に選ぶ。
-fn tag_menu<T: Copy>(
+fn tag_menu<T>(
     menu: &mut PopupMenu<T>,
     tags: &crate::tags::Tags,
     path: Option<&Path>,
@@ -111,7 +112,7 @@ fn entries(directory: bool, single: bool) -> Vec<(Item, RowCommand)> {
     items
 }
 
-fn frequent<T: Copy>(
+fn frequent<T: Clone>(
     menu: &mut PopupMenu<T>,
     prefs: Preferences,
     items: &[(Item, T)],
@@ -123,9 +124,9 @@ fn frequent<T: Copy>(
         .collect::<Vec<_>>();
     if !choices.is_empty() {
         menu.submenu("★ よく使う操作", |child| {
-            for &(item, cmd) in choices {
-                child.add(item.title(), cmd)?;
-                child.icon(symbol::glyph(item));
+            for (item, cmd) in choices {
+                child.add(item.title(), cmd.clone())?;
+                child.icon(symbol::glyph(*item));
             }
             Ok(())
         })?;
@@ -145,7 +146,18 @@ pub fn choose(
     let mut menu = PopupMenu::new()?;
     let items = entries(directory, single);
     let mut shell = None;
-    for &(item, cmd) in &items {
+    let mut apps = None;
+    for (item, cmd) in items.iter().cloned() {
+        if item == Item::OpenWith
+            && let Some(extension) = path.and_then(Path::extension).filter(|s| !s.is_empty())
+        {
+            menu.submenu(item.title(), |child| {
+                apps = Some((child.handle, extension.to_owned()));
+                child.add("別のアプリを選択…", cmd)
+            })?;
+            menu.icon(symbol::glyph(item));
+            continue;
+        }
         if matches!(item, Item::Cut | Item::Delete | Item::Properties) {
             menu.separator()?;
         }
@@ -185,6 +197,8 @@ pub fn choose(
     menu.show_extensions(
         point,
         shell,
+        apps,
+        Some(RowCommand::Application),
         move || Prepared::new(&paths.collect()),
         RowCommand::Action(Action::Refresh),
     )
@@ -446,6 +460,8 @@ pub fn background(
     menu.show_extensions(
         point,
         Some(shell),
+        None,
+        None,
         move || Prepared::background(folder),
         Action::Refresh,
     )
@@ -576,6 +592,8 @@ impl<T> PopupMenu<T> {
         mut self,
         point: POINT,
         child: Option<HMENU>,
+        apps: Option<(HMENU, std::ffi::OsString)>,
+        application: Option<fn(std::ffi::OsString) -> T>,
         prepare: impl FnOnce() -> Result<Prepared> + Send + 'static,
         refresh: T,
     ) -> Result<Option<T>> {
@@ -585,7 +603,8 @@ impl<T> PopupMenu<T> {
         // trackが親と子をまとめて解放する。Dropで二度解放しないようにハンドルを渡す。
         let root = std::mem::take(&mut self.handle);
         Ok(
-            match unsafe { extensions::track(root, child, point, prepare)? } {
+            match unsafe { extensions::track(root, child, apps, point, prepare)? } {
+                extensions::Choice::Application(key) => application.map(|wrap| wrap(key)),
                 extensions::Choice::Invoked => Some(refresh),
                 extensions::Choice::BuiltIn(i) if i < self.commands.len() => {
                     Some(self.commands.swap_remove(i))

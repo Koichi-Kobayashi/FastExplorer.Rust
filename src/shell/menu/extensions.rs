@@ -13,6 +13,7 @@ const LAST: u32 = 0x7fff;
 
 pub enum Choice {
     BuiltIn(usize),
+    Application(OsString),
     Invoked,
     Cancelled,
 }
@@ -20,6 +21,7 @@ pub enum Choice {
 type Prepare = Box<dyn FnOnce() -> Result<Prepared> + Send>;
 
 struct Session {
+    apps: Option<associations::List>,
     child: HMENU,
     parent: HWND,
     prepare: Cell<Option<Prepare>>,
@@ -150,6 +152,13 @@ unsafe extern "system" fn notify(
 ) -> LRESULT {
     // owner_windowが破棄されるまではtrackのスタック上にSessionが生存する。
     let session = unsafe { &*(data as *const Session) };
+    if msg == WM_INITMENUPOPUP
+        && let Some(apps) = &session.apps
+        && w.0 == apps.menu.0 as usize
+    {
+        apps.populate();
+        return LRESULT(0);
+    }
     if msg == WM_MENUSELECT
         && ((w.0 >> 16) as u32 & MF_POPUP.0) != 0
         && l.0 != 0
@@ -168,17 +177,19 @@ unsafe extern "system" fn notify(
 }
 
 /// # Safety
-/// 呼び出し側は有効なrootの所有権を渡し、childはその子でなければならない。
+/// 呼び出し側は有効なrootの所有権を渡し、childとappsのメニューはその子でなければならない。
 /// 成功・失敗ともにメニューはこの関数で破棄する。
 pub unsafe fn track(
     root: HMENU,
     child: HMENU,
+    apps: Option<(HMENU, OsString)>,
     point: POINT,
     prepare: impl FnOnce() -> Result<Prepared> + Send + 'static,
 ) -> Result<Choice> {
     let parent = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
     let com = ComApartment::initialize();
     let session = Session {
+        apps: apps.map(associations::List::prepare),
         parent,
         child,
         prepare: Cell::new(Some(Box::new(prepare))),
@@ -216,6 +227,9 @@ pub unsafe fn track(
     match selected {
         0 => Ok(Choice::Cancelled),
         n if n < FIRST => Ok(Choice::BuiltIn(n as usize - 1)),
+        n if let Some(key) = session.apps.as_ref().and_then(|a| a.key(n)) => {
+            Ok(Choice::Application(key))
+        }
         FIRST..=LAST if let Some((context, _)) = session.context.get() => {
             invoke(context, (selected - FIRST) as usize, parent)?;
             Ok(Choice::Invoked)
