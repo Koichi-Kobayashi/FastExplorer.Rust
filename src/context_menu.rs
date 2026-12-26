@@ -177,13 +177,28 @@ pub fn choose(
                 Ok(())
             })?;
             menu.icon('\u{f012}');
-            if single
-                && !directory
-                && path
-                    .and_then(Path::extension)
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-            {
-                menu.add("同名のフォルダーに展開", RowCommand::Archive(Mode::Extract))?;
+            if !directory && paths.only_zip() {
+                menu.submenu("展開", |sub| {
+                    sub.option(
+                        "ファイルを展開…\tCtrl+E",
+                        RowCommand::Archive(Mode::Choose),
+                        single,
+                        false,
+                    )?;
+                    sub.add(
+                        "ここに展開（スマート）\tCtrl+Shift+E",
+                        RowCommand::Archive(Mode::Smart),
+                    )?;
+                    sub.add("ここに展開", RowCommand::Archive(Mode::Here))?;
+                    let stem = path
+                        .and_then(Path::file_stem)
+                        .map(|s| s.to_string_lossy().replace('&', "&&"))
+                        .unwrap_or_else(|| "*".into());
+                    sub.add(
+                        &format!("{stem} へ展開"),
+                        RowCommand::Archive(Mode::Extract),
+                    )
+                })?;
                 menu.icon('\u{e8b7}');
             }
             frequent(&mut menu, prefs, &items)?;

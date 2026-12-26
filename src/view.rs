@@ -2521,6 +2521,79 @@ fn status_size(bytes: u128) -> String {
     format!("{size:.digits$} {unit}")
 }
 
+/// 圧縮や展開の進み方を直近の転送量で表示する。ワーカーへの問い合わせは不要。
+#[derive(Clone, Default)]
+struct TransferRate {
+    start: Option<Instant>,
+    previous: (f64, u64),
+    samples: std::collections::VecDeque<f32>,
+}
+
+impl TransferRate {
+    fn update(&mut self, start: Instant, elapsed: f64, bytes: u64) {
+        if self.start != Some(start) {
+            *self = Self {
+                start: Some(start),
+                ..Default::default()
+            };
+        }
+        let dt = elapsed - self.previous.0;
+        if dt < 0.2 {
+            return;
+        }
+        let rate = bytes.saturating_sub(self.previous.1) as f64 / dt;
+        self.previous = (elapsed, bytes);
+        if self.samples.len() == 64 {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(rate as f32);
+    }
+
+    fn draw(ui: &mut Ui, start: Instant, elapsed: f64, bytes: u64) {
+        let id = ui.scope_id().with("archive-rate");
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.), Sense::hover());
+        let (rate, points) = ui.data_mut(|memory| {
+            let series = memory.get_temp_mut_or_default::<Self>(id);
+            series.update(start, elapsed, bytes);
+            let peak = series.samples.iter().copied().fold(1.0, f32::max);
+            let points = series
+                .samples
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    egui::pos2(
+                        rect.left() + i as f32 * rect.width() / 63.,
+                        rect.bottom() - v / peak * (rect.height() - 6.) - 3.,
+                    )
+                })
+                .collect::<Vec<_>>();
+            (series.samples.back().copied().unwrap_or_default(), points)
+        });
+        ui.painter()
+            .rect_filled(rect, 4, ui.visuals().faint_bg_color);
+        if points.len() > 1 {
+            ui.painter().add(egui::Shape::line(
+                points,
+                (2., ui.visuals().hyperlink_color),
+            ));
+        }
+        ui.label(format!("現在 {}/秒", status_size(rate as u128)));
+    }
+}
+
+#[test]
+fn transfer_rate_is_bounded_and_resets_for_the_next_job() {
+    let mut rate = TransferRate::default();
+    let start = Instant::now();
+    for i in 1..=100 {
+        rate.update(start, i as f64 * 0.25, i * 256);
+    }
+    assert_eq!(rate.samples.len(), 64);
+    assert_eq!(rate.samples.back(), Some(&1024.));
+    rate.update(start + std::time::Duration::from_secs(30), 0.01, 0);
+    assert!(rate.samples.is_empty());
+}
+
 fn archive_progress(ui: &Ui, job: &crate::archive::Job) {
     use std::sync::atomic::Ordering::Relaxed;
     let response = egui::Modal::new(Id::unique("archive-progress")).show(ui.ctx(), |ui| {
@@ -2554,6 +2627,7 @@ fn archive_progress(ui: &Ui, job: &crate::archive::Job) {
                 bytes as f32 / size as f32
             };
             ui.add(egui::ProgressBar::new(fraction).show_percentage());
+            TransferRate::draw(ui, job.start, elapsed, bytes);
             ui.label(format!(
                 "{done} / {total} 項目　{} / {}",
                 status_size(bytes.into()),

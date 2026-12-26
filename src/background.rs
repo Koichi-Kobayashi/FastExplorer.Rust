@@ -53,6 +53,51 @@ pub struct Design {
     x: Alignment,
     y: Alignment,
 }
+
+/// 結果を受け取るのは開いた設定画面だけ。キャンセルした画面への反映は行わない。
+#[derive(Default)]
+pub struct Picker {
+    pending: Option<mpsc::Receiver<Result<Option<std::path::PathBuf>, String>>>,
+    error: String,
+}
+
+impl Picker {
+    fn button(&mut self, ui: &mut Ui, path: &mut String) {
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.pending = None;
+                    match result {
+                        Ok(Some(selected)) => *path = selected.to_string_lossy().into_owned(),
+                        Ok(None) => {}
+                        Err(e) => self.error = e,
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.error = "画像の選択画面を開けません".into();
+                    self.pending = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if ui
+            .add_enabled(self.pending.is_none(), egui::Button::new("参照…"))
+            .clicked()
+        {
+            self.error.clear();
+            let owner = fast_explorer::shell::picker::Owner::current();
+            let (tx, rx) = mpsc::channel();
+            let ctx = ui.ctx().clone();
+            self.pending = Some(rx);
+            let _ = std::thread::Builder::new()
+                .name("choose-image".into())
+                .spawn(move || {
+                    let _ = tx.send(owner.choose(None).map_err(|e| e.to_string()));
+                    ctx.request_repaint();
+                });
+        }
+    }
+}
 impl Default for Design {
     fn default() -> Self {
         Self {
@@ -98,7 +143,7 @@ impl Design {
         )
     }
 
-    pub fn edit(&mut self, ui: &mut Ui) {
+    pub fn edit(&mut self, ui: &mut Ui, picker: &mut Picker) {
         ui.separator();
         ui.checkbox(
             &mut self.border,
@@ -106,16 +151,20 @@ impl Design {
         );
         ui.strong("背景画像");
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 76.).max(120.);
+            let width = (ui.available_width() - 132.).max(120.);
             ui.add(
                 egui::TextEdit::singleline(&mut self.path)
                     .hint_text("画像のフルパスを入力または貼り付け")
                     .desired_width(width),
             );
+            picker.button(ui, &mut self.path);
             if ui.button("解除").clicked() {
                 self.path.clear();
             }
         });
+        if !picker.error.is_empty() {
+            ui.colored_label(ui.visuals().error_fg_color, &picker.error);
+        }
         self.path.retain(|c| !matches!(c, '\r' | '\n' | '"'));
         ui.add(
             egui::Slider::new(&mut self.opacity, 0..=100)

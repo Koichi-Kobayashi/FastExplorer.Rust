@@ -17,6 +17,9 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 pub enum Mode {
     Zip(i64),
     Extract,
+    Here,
+    Smart,
+    Choose,
 }
 
 impl Mode {
@@ -24,6 +27,9 @@ impl Mode {
         match self {
             Self::Zip(_) => "ZIPに圧縮",
             Self::Extract => "ZIPを同名のフォルダーに展開",
+            Self::Here => "ここに展開",
+            Self::Smart => "ここに展開（スマート）",
+            Self::Choose => "ファイルを展開",
         }
     }
 }
@@ -76,47 +82,118 @@ impl Job {
         Ok(())
     }
 
-    pub fn run(&self, paths: SelectedPaths) -> Result<OsString, String> {
-        self.process(paths.collect()).map_err(|e| e.to_string())
+    pub fn run(
+        &self,
+        paths: SelectedPaths,
+        owner: fast_explorer::shell::picker::Owner,
+    ) -> Result<Option<OsString>, String> {
+        let paths = paths.collect();
+        if self.mode == Mode::Choose {
+            let [file] = paths.as_slice() else {
+                return Err("ZIPファイルを1件選択してください".into());
+            };
+            let parent = file.parent().ok_or("親フォルダーがありません")?;
+            let destination = owner
+                .choose(Some(parent))
+                .map_err(|e| e.to_string())?
+                .ok_or("展開をキャンセルしました")?;
+            let reveal = parent == destination;
+            return self
+                .process_to(&paths, &destination)
+                .map(|name| reveal.then_some(name))
+                .map_err(|e| e.to_string());
+        }
+        self.process(paths).map(Some).map_err(|e| e.to_string())
     }
 
     fn process(&self, paths: Vec<PathBuf>) -> io::Result<OsString> {
+        let parent = paths
+            .first()
+            .and_then(|p| p.parent())
+            .ok_or_else(|| io::Error::other("対象がありません"))?;
+        self.process_to(&paths, parent)
+    }
+
+    fn process_to(&self, paths: &[PathBuf], destination: &Path) -> io::Result<OsString> {
         self.check()?;
         let first = paths
             .first()
             .ok_or_else(|| io::Error::other("対象がありません"))?;
-        let parent = first
-            .parent()
-            .ok_or_else(|| io::Error::other("親フォルダーがありません"))?;
-        if !parent.is_absolute() || paths.iter().any(|p| p.parent() != Some(parent)) {
+        if !destination.is_absolute()
+            || !first.is_absolute()
+            || paths.iter().any(|p| p.parent() != first.parent())
+        {
             return Err(io::Error::other("同じフォルダーの項目を選択してください"));
         }
-        let stem = if paths.len() > 1 {
-            "アーカイブ".into()
-        } else if matches!(self.mode, Mode::Zip(_)) && first.is_dir() {
-            first.file_name().unwrap_or_default().to_owned()
-        } else {
-            first.file_stem().unwrap_or_default().to_owned()
-        };
-        // 出力先と同じボリュームで一時データを作成する。既存のファイルは一切開いて書き換えない。
+        // 先にすべてのZIPを専用の一時フォルダーへ展開する。破損や中止で途中まで公開しない。
         let temp = tempfile::Builder::new()
             .prefix(".FastExplorer-")
-            .tempdir_in(parent)?;
-        let output = temp.path().join("result");
-        let suffix = match self.mode {
-            Mode::Zip(level) => {
-                self.compress(&paths, parent, &output, level)?;
-                ".zip"
+            .tempdir_in(destination)?;
+        if let Mode::Zip(level) = self.mode {
+            let output = temp.path().join("result");
+            let stem = if paths.len() > 1 {
+                "アーカイブ".into()
+            } else if first.is_dir() {
+                first.file_name().unwrap_or_default().to_owned()
+            } else {
+                first.file_stem().unwrap_or_default().to_owned()
+            };
+            self.compress(paths, destination, &output, level)?;
+            self.check()?;
+            self.finishing.store(true, Relaxed);
+            return publish_unique(&output, destination, stem, ".zip");
+        }
+
+        let mut outputs = Vec::new();
+        for (index, source) in paths.iter().enumerate() {
+            self.check()?;
+            if !source
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("zip"))
+            {
+                return Err(io::Error::other("ZIPファイルを選択してください"));
             }
-            Mode::Extract if paths.len() == 1 => {
-                self.extract(first, &output)?;
-                ""
+            let output = temp.path().join(index.to_string());
+            self.extract(source, &output)?;
+            let mut children = fs::read_dir(&output)?.peekable();
+            let first_child = children.next().transpose()?;
+            let multiple = children.peek().is_some();
+            // 最上位に1項目だけなら二重のフォルダーを作らない。空フォルダーも1項目。
+            if self.mode == Mode::Extract || (self.mode == Mode::Smart && multiple) {
+                outputs.push((
+                    output,
+                    source.file_stem().unwrap_or_default().to_owned(),
+                    String::new(),
+                ));
+            } else {
+                for child in first_child.into_iter().map(Ok).chain(children) {
+                    self.check()?;
+                    let child = child?;
+                    let path = child.path();
+                    let (stem, ext) = if child.file_type()?.is_file()
+                        && let Some(ext) = path.extension()
+                    {
+                        (
+                            path.file_stem().unwrap_or_default().to_owned(),
+                            format!(".{}", ext.to_string_lossy()),
+                        )
+                    } else {
+                        (child.file_name(), String::new())
+                    };
+                    outputs.push((path, stem, ext));
+                }
             }
-            Mode::Extract => return Err(io::Error::other("ZIPファイルを1件選択してください")),
-        };
+        }
         self.check()?;
         self.finishing.store(true, Relaxed);
-        publish_unique(&output, parent, stem, suffix)
+        let mut selected = None;
+        for (n, (output, stem, ext)) in outputs.into_iter().enumerate() {
+            let name = publish_unique(&output, destination, stem, &ext).map_err(|e| {
+                io::Error::other(format!("最上位の{n}件を展開後、出力に失敗しました。{e}"))
+            })?;
+            selected.get_or_insert(name);
+        }
+        selected.ok_or_else(|| io::Error::other("展開する項目がありません"))
     }
 
     fn compress(
@@ -183,6 +260,8 @@ impl Job {
     fn extract(&self, source: &Path, output: &Path) -> io::Result<()> {
         let file = File::open(source)?;
         let compressed = file.metadata()?.len();
+        let before = self.size.load(Relaxed);
+        self.ready.store(false, Relaxed);
         let mut archive = ZipArchive::new(BufReader::new(file))?;
         // 危険なパスやリンクが1件でもあれば、書き込み開始前に中止する。
         for i in 0..archive.len() {
@@ -198,9 +277,10 @@ impl Job {
         }
         let size = self.size.load(Relaxed);
         if size > 1024 * 1024 * 1024
-            || size > compressed.saturating_mul(100)
-            || archive.len() > 100_000
+            || size.saturating_sub(before) > compressed.saturating_mul(100)
+            || self.total.load(Relaxed) > 100_000
         {
+            self.approved.store(false, Relaxed);
             self.confirm.store(true, Relaxed);
             while !self.approved.load(Relaxed) {
                 self.check()?;
@@ -363,6 +443,58 @@ mod tests {
         assert!(dir.join("空").is_dir());
         assert_eq!(fs::read(dir.join("報告.txt"))?, b"abc");
         assert_eq!(fs::metadata(dir.join("報告.txt"))?.modified()?, time);
+        Ok(())
+    }
+
+    #[test]
+    fn smart_unwraps_single_item_and_here_preserves_extensions() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let file = root.join("資料.txt");
+        fs::write(&file, "original")?;
+        let zip = root.join(Job::new(Mode::Zip(6)).process(vec![file.clone()])?);
+        fs::write(&file, "new")?;
+        assert_eq!(
+            Job::new(Mode::Smart).process(vec![zip.clone()])?,
+            "資料 (1).txt"
+        );
+        assert_eq!(fs::read_to_string(&file)?, "new");
+        assert_eq!(fs::read_to_string(root.join("資料 (1).txt"))?, "original");
+        let dest = tempfile::tempdir()?;
+        let receiver = Job::new(Mode::Choose);
+        assert_eq!(receiver.process_to(&[zip], dest.path())?, "資料.txt");
+        assert_eq!(
+            fs::read_to_string(dest.path().join("資料.txt"))?,
+            "original"
+        );
+        let empty = root.join("空");
+        fs::create_dir(&empty)?;
+        let many = root.join(Job::new(Mode::Zip(6)).process(vec![file, empty])?);
+        let folder = Job::new(Mode::Smart).process(vec![many.clone()])?;
+        assert_eq!(folder, "アーカイブ");
+        assert!(root.join(folder).join("空").is_dir());
+        Job::new(Mode::Here).process(vec![many])?;
+        assert!(root.join("空 (1)").is_dir());
+        assert_eq!(fs::read_to_string(root.join("資料 (2).txt"))?, "new");
+        Ok(())
+    }
+
+    #[test]
+    fn bad_second_zip_prevents_publication_of_first() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let source = root.join("test.txt");
+        fs::write(&source, "test")?;
+        let good = root.join(Job::new(Mode::Zip(1)).process(vec![source])?);
+        let bad = root.join("bad.zip");
+        fs::write(&bad, "invalid")?;
+        let dest = tempfile::tempdir()?;
+        assert!(
+            Job::new(Mode::Here)
+                .process_to(&[good, bad], dest.path())
+                .is_err()
+        );
+        assert!(dest.path().read_dir()?.next().is_none());
         Ok(())
     }
 

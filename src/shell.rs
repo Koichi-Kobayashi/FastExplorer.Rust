@@ -2,6 +2,7 @@
 
 pub mod menu;
 mod onedrive;
+pub mod picker;
 pub mod recycle;
 pub mod shortcut;
 use crate::entries::wide;

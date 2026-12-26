@@ -7,6 +7,7 @@ use egui::ThemePreference;
 pub struct Dialog {
     pub draft: Preferences,
     design: crate::background::Design,
+    picker: crate::background::Picker,
     section: usize,
 }
 
@@ -16,6 +17,7 @@ impl Dialog {
             draft,
             design,
             section: 6,
+            picker: Default::default(),
         }
     }
     pub fn new(draft: Preferences, design: crate::background::Design) -> Self {
@@ -23,6 +25,7 @@ impl Dialog {
             draft,
             design,
             section: 0,
+            picker: Default::default(),
         }
     }
     pub fn show(&mut self, ui: &Ui, out: &mut Vec<Message>) -> bool {
@@ -95,7 +98,7 @@ impl Dialog {
                             }
                             1 => {
                                 appearance(ui, &mut self.draft);
-                                self.design.edit(ui);
+                                self.design.edit(ui,&mut self.picker);
                             }
                             2 => list_settings(ui, &mut self.draft),
                             3 => {

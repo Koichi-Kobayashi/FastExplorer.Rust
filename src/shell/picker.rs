@@ -1,0 +1,55 @@
+//! 保存先や背景画像を選ぶためのWindows標準ダイアログ。専用STAから開く。
+use super::*;
+use windows::{
+    Win32::{Foundation::ERROR_CANCELLED, UI::Input::KeyboardAndMouse::GetActiveWindow},
+    core::{HRESULT, HSTRING},
+};
+
+// HWNDを使うのはShowの親ウィンドウ指定だけ。UIスレッドで取得し、寿命中に呼び出す。
+#[derive(Clone, Copy)]
+pub struct Owner(isize);
+
+impl Owner {
+    pub fn current() -> Self {
+        Self(unsafe { GetActiveWindow() }.0 as isize)
+    }
+
+    pub fn choose(self, folder: Option<&Path>) -> Result<Option<PathBuf>> {
+        let _com = ComApartment::initialize()?;
+        unsafe {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            let mut options =
+                dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT | FOS_NOCHANGEDIR;
+            if let Some(parent) = folder {
+                options |= FOS_PICKFOLDERS;
+                dialog.SetTitle(w!("ZIPの展開先を選択"))?;
+                dialog.SetOkButtonLabel(w!("ここに展開"))?;
+                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(
+                    &HSTRING::from(parent.as_os_str()),
+                    None,
+                ) {
+                    dialog.SetFolder(&item)?;
+                }
+            } else {
+                dialog.SetTitle(w!("背景画像を選択"))?;
+                dialog.SetFileTypes(&[Common::COMDLG_FILTERSPEC {
+                    pszName: w!("画像ファイル"),
+                    pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic"),
+                }])?;
+            }
+            dialog.SetOptions(options)?;
+            let owner = HWND(self.0 as *mut _);
+            if let Err(e) = dialog.Show((!owner.is_invalid()).then_some(owner)) {
+                if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+                    return Ok(None);
+                }
+                return Err(e);
+            }
+            let value = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = PathBuf::from(OsString::from_wide(value.as_wide()));
+            CoTaskMemFree(Some(value.0.cast()));
+            Ok(Some(path))
+        }
+    }
+}

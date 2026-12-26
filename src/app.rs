@@ -46,6 +46,7 @@ const ENUMERATION: Method = Method::Basic;
 
 #[derive(Clone, Copy)]
 pub enum Action {
+    Archive(crate::archive::Mode),
     GroupBy(sections::By),
     ClassicBackground(POINT),
     Refresh,
@@ -534,6 +535,7 @@ impl ClosedTabs {
 #[derive(Clone, Copy, Default)]
 struct SelectionTotals {
     files: usize,
+    zip_files: usize,
     bytes: u128,
     index_xor: usize,
 }
@@ -557,10 +559,13 @@ impl SelectionTotals {
         // 全件を探し直さず残った1件の番号をそのまま使える。
         self.index_xor ^= index;
         if !entry.directory {
+            let zip = usize::from(entry.extension() == "ZIP");
             if add {
+                self.zip_files += zip;
                 self.files += 1;
                 self.bytes += u128::from(entry.size);
             } else {
+                self.zip_files -= zip;
                 self.files -= 1;
                 self.bytes -= u128::from(entry.size);
             }
@@ -608,6 +613,11 @@ pub struct SelectedPaths {
 }
 
 impl SelectedPaths {
+    pub fn only_zip(&self) -> bool {
+        // 右クリックのたびに10万件を走査せず、選択時の集計結果を使う。
+        let count = self.selection.count(self.order.len());
+        count > 0 && self.selection.totals.zip_files == count
+    }
     pub fn collect(self) -> Vec<PathBuf> {
         // 全選択でも絞り込みで隠れた項目にはファイル操作を行わない。
         self.order
@@ -2016,20 +2026,7 @@ impl Explorer {
                     tab.selected_paths(folder.into()),
                 ) {
                     Ok(Some(RowCommand::Archive(mode))) => {
-                        let Some(parent) = tab.history.current() else {
-                            return;
-                        };
-                        let paths = tab.selected_paths(parent.into());
-                        if self.busy {
-                            return;
-                        }
-                        let job = Arc::new(crate::archive::Job::new(mode));
-                        self.archive = Some(job.clone());
-                        self.run_background(
-                            move || job.run(paths).map(|name| Some(ItemChange::Published(name))),
-                            true,
-                            context,
-                        );
+                        self.action(Action::Archive(mode), context)
                     }
                     Ok(Some(RowCommand::Tag(cmd))) => {
                         if let Some(parent) = tab.history.current() {
@@ -2185,7 +2182,13 @@ impl Explorer {
             }
             Message::OperationDone(id, generation, refresh, result) => {
                 self.busy = false;
-                self.archive = None;
+                // 出力前の中止や保存先ダイアログのEscでは、選択をそのまま残す。
+                // 確定中の失敗は出力済みの項目があり得るため、一覧を再取得する。
+                let published = self
+                    .archive
+                    .take()
+                    .is_none_or(|job| job.finishing.load(std::sync::atomic::Ordering::Relaxed));
+                let refresh = refresh && published;
                 if refresh && result.is_ok() {
                     self.journal.invalidate_redo();
                 }
@@ -2501,6 +2504,11 @@ impl Explorer {
                 return;
             }
             Key::Copy => Message::Action(Action::Copy),
+            Key::Extract(smart) => Message::Action(Action::Archive(if smart {
+                crate::archive::Mode::Smart
+            } else {
+                crate::archive::Mode::Choose
+            })),
             Key::Cut => Message::Action(Action::Cut),
             Key::Paste => Message::Action(Action::Paste),
             Key::Back => Message::History(Direction::Back),
@@ -2688,6 +2696,29 @@ impl Explorer {
             return;
         };
         match action {
+            Action::Archive(mode) => {
+                use crate::archive::{Job, Mode};
+                let paths = tab.selected_paths(parent);
+                if !matches!(mode, Mode::Zip(_))
+                    && (!paths.only_zip()
+                        || (mode == Mode::Choose
+                            && tab.selection.count(tab.order.visible.len()) != 1))
+                {
+                    self.note="展開するZIPファイルを選択してください。展開先を指定する場合は1件だけ選択します".into();
+                    return;
+                }
+                let owner = shell::picker::Owner::current();
+                let job = Arc::new(Job::new(mode));
+                self.archive = Some(job.clone());
+                self.run_background(
+                    move || {
+                        job.run(paths, owner)
+                            .map(|name| name.map(ItemChange::Published))
+                    },
+                    true,
+                    context,
+                );
+            }
             Action::GroupBy(by) => {
                 tab.mode = view::grid::Mode::Details;
                 tab.grouping.by = by;
@@ -3563,6 +3594,43 @@ mod tests {
         assert_eq!(tab.offset, 399.);
         tab.set_order(&build(tab, sections::By::Name, false));
         assert_eq!(tab.offset, 0.);
+    }
+
+    #[test]
+    fn zip_menu_uses_selection_totals_and_cancel_keeps_selection() {
+        let (mut app, screen) = list_screen(4);
+        let workers = Workers::new(screen.ctx.clone());
+        let tab = app.current();
+        tab.entries = Arc::new(vec![
+            Entry::new("folder.zip".into(), 0x10, 0, 0),
+            Entry::new("a.zip".into(), 0, 1, 0),
+            Entry::new("b.ZIP".into(), 0, 1, 0),
+        ]);
+        tab.set_order(&Arc::new(ListOrder::new(
+            &tab.entries,
+            Arc::new(vec![0, 1, 2]),
+            Sort::default(),
+            String::new(),
+            || false,
+        )));
+        let only_zip = |tab: &Tab| tab.selected_paths(PathBuf::new()).only_zip();
+        assert!(!only_zip(tab));
+        tab.select_all();
+        assert!(!only_zip(tab));
+        tab.select(0, true, false);
+        assert!(only_zip(tab));
+        tab.select(2, false, false);
+        let (id, generation) = (tab.id, tab.request);
+        app.archive = Some(Arc::new(crate::archive::Job::new(
+            crate::archive::Mode::Choose,
+        )));
+        app.update(
+            Message::OperationDone(id, generation, true, Arc::new(Err("中止".into()))),
+            &workers,
+        );
+        assert!(!app.current().loading);
+        assert!(app.current().selection.contains(2));
+        assert!(!app.current().selection.contains(1));
     }
 
     #[test]
