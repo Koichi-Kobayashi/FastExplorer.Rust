@@ -27,6 +27,7 @@ impl Pane {
         app.completion
             .poll(app.tabs[app.active].history.current(), &self.workers);
         app.sync_home(&self.workers);
+        app.preview.sync(&app.tabs[app.active], &self.workers);
         let messages = self.view.draw(ui, app);
         let cloud = app
             .current_layout()

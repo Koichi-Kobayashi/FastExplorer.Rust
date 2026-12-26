@@ -13,6 +13,7 @@ mod keyboard;
 mod library;
 mod overlay;
 mod preferences;
+mod preview;
 mod session;
 mod settings;
 mod tab_history;

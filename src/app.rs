@@ -176,6 +176,7 @@ pub enum Message {
     ),
     DropFiles(Transfer),
     DropDone(Arc<Outcome>),
+    PreviewReady(u64, Arc<crate::preview::Content>),
     Icons(Arc<Vec<(IconKey, Option<egui::ColorImage>)>>),
     Overlay(u64, Arc<crate::overlay::Pictures>, bool),
 }
@@ -277,6 +278,7 @@ pub struct Explorer {
     initial: Option<PathBuf>,
     pub probe: Probe,
     pub icons: IconCache,
+    pub preview: crate::preview::Preview,
     pub columns: Settings,
     store: Option<std::rc::Rc<Store>>,
     waiting_session: bool,
@@ -366,6 +368,7 @@ pub struct Edit {
 
 /// タブごとに現在のフォルダー、ファイル一覧、並び順、選択状態を保持する。
 pub struct Tab {
+    pub preview: Option<f32>,
     pub id: u64,
     pub group: Option<u64>,
     pub locked: bool,
@@ -589,6 +592,7 @@ impl Tab {
     fn new(id: u64) -> Self {
         Self {
             locked: false,
+            preview: None,
             group: None,
             id,
             history: History::default(),
@@ -877,7 +881,7 @@ impl Tab {
         self.offset *= self.row_height() / old_height;
     }
 
-    fn single_index(&self) -> Option<usize> {
+    pub fn single_index(&self) -> Option<usize> {
         (self.selection.count(self.order.visible.len()) == 1)
             .then_some(self.selection.totals.index_xor)
     }
@@ -969,7 +973,7 @@ impl Tab {
         self.last_click = None;
     }
 
-    fn path(&self, index: usize) -> Option<PathBuf> {
+    pub fn path(&self, index: usize) -> Option<PathBuf> {
         Some(self.history.current()?.join(&self.entries.get(index)?.name))
     }
 
@@ -1042,6 +1046,7 @@ impl Explorer {
                 published: None,
             },
             icons: IconCache::default(),
+            preview: Default::default(),
             columns: Settings::default(),
             store: None,
             library: Arc::default(),
@@ -1242,6 +1247,7 @@ impl Explorer {
                 | Message::FolderChanged(..)
                 | Message::PrefixResult(..)
                 | Message::Icons(_)
+                | Message::PreviewReady(..)
                 | Message::Overlay(..)
                 | Message::TreeLoaded(..)
                 | Message::Places(_)
@@ -2061,6 +2067,7 @@ impl Explorer {
                     }
                 }
             }
+            Message::PreviewReady(id, result) => self.preview.accept(id, result),
             Message::Icons(batch) => {
                 self.icons.loading = false;
                 for (key, image) in batch.iter() {
@@ -2234,6 +2241,13 @@ impl Explorer {
             }
             Key::Address => Message::EditAddress,
             Key::Filter => Message::Filter,
+            Key::Preview => {
+                let tab = self.current();
+                if tab.history.current().is_some() {
+                    tab.preview = tab.preview.is_none().then_some(350.0);
+                }
+                return;
+            }
             Key::Refresh => Message::Refresh,
             Key::Rename => Message::Action(Action::Rename),
             Key::Enter => Message::Action(Action::Open),
@@ -2708,6 +2722,28 @@ mod tests {
             frame.textures_delta.clear();
             messages
         }
+    }
+
+    #[test]
+    fn resizing_preview_in_one_frame_does_not_select_the_blank_area() {
+        let (mut app, mut screen) = list_screen(2);
+        app.current().select(1, false, false);
+        app.current().preview = Some(350.0);
+        screen.draw(&mut app, vec![]);
+        let messages = screen.draw(
+            &mut app,
+            vec![
+                pointer(807.0, 400.0, true, false),
+                egui::Event::PointerMoved(egui::pos2(934.0, 400.0)),
+                pointer(934.0, 400.0, false, false),
+            ],
+        );
+        assert_eq!(app.current().preview, Some(223.0));
+        let ctx = Workers::new(screen.ctx.clone());
+        for msg in messages {
+            app.update(msg, &ctx)
+        }
+        assert_eq!(app.current().single_index(), Some(1));
     }
 
     #[test]

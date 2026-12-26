@@ -392,8 +392,17 @@ impl Screen {
             main.min.x = r.right() + 5.0;
             r
         });
-        let header = strip(main, commands.bottom(), HEADER);
         let status = strip(main, area.bottom() - STATUS, STATUS);
+        if app.tabs[app.active].preview.is_some() && !app.tabs[app.active].history.is_home() {
+            main.max.x = preview_pane(
+                ui,
+                app,
+                p,
+                main.with_min_y(commands.bottom()).with_max_y(status.top()),
+                &mut out,
+            );
+        }
+        let header = strip(main, commands.bottom(), HEADER);
         let list = strip(main, header.bottom(), status.top() - header.bottom());
         for (r, fill) in [
             (address, p.bar),
@@ -977,6 +986,159 @@ fn address_bar(
     }
 }
 
+fn preview_pane(
+    ui: &mut Ui,
+    app: &mut Explorer,
+    p: Palette,
+    area: Rect,
+    out: &mut Vec<Message>,
+) -> f32 {
+    use crate::preview::Content;
+    let tab = &mut app.tabs[app.active];
+    let Some(width) = tab.preview.as_mut() else {
+        return area.right();
+    };
+    let max = (area.width() - 150.0).max(0.0);
+    if max < 98.0 {
+        return area.right();
+    }
+    let grip_rect = |width: f32| {
+        rect(
+            area.right() - width.min(max) - 5.0,
+            area.top(),
+            5.0,
+            area.height(),
+        )
+    };
+    let divider = grip_rect(*width);
+    let grip = ui
+        .interact(
+            divider,
+            ui.scope_id().with("preview-width"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    // 押してから離すまでが1フレーム内に収まる速いドラッグも扱う。
+    ui.input(|input| {
+        for event in &input.events {
+            match *event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => {
+                    app.preview.grip_offset =
+                        divider.contains(pos).then_some(divider.right() - pos.x);
+                }
+                egui::Event::PointerMoved(pos)
+                | egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => {
+                    if let Some(dx) = app.preview.grip_offset {
+                        *width = (area.right() - pos.x - dx).clamp(98.0, max);
+                    }
+                    if matches!(event, egui::Event::PointerButton { .. }) {
+                        app.preview.grip_offset = None
+                    }
+                }
+                egui::Event::WindowFocused(false) | egui::Event::PointerGone => {
+                    app.preview.grip_offset = None
+                }
+                _ => {}
+            }
+        }
+    });
+    if grip.double_clicked() {
+        *width = 350.0
+    }
+    // 押した時点の仕切りをこのフレームの一覧の外に保つ。
+    // 先に一覧を広げると、同じドラッグが余白からの矩形選択にもなる。
+    if divider != grip_rect(*width) {
+        ui.ctx().request_repaint();
+    }
+    let edge = divider.right();
+    let panel = area.with_min_x(edge);
+    ui.painter().rect_filled(panel, 0, p.list);
+    ui.painter().vline(
+        divider.center().x,
+        divider.y_range(),
+        (
+            1.0,
+            if grip.hovered() || grip.dragged() {
+                p.accent
+            } else {
+                p.stroke
+            },
+        ),
+    );
+    let header = strip(panel, panel.top(), 40.0);
+    ui.painter().rect_filled(header, 0, p.header);
+    ui.painter()
+        .hline(header.x_range(), header.bottom(), (1.0, p.stroke));
+    label(
+        ui,
+        header
+            .with_min_x(edge + 12.0)
+            .with_max_x(header.right() - 32.0),
+        "プレビュー",
+        p.text,
+        14.0,
+    );
+    if tool(
+        ui,
+        p,
+        rect(header.right() - 35.0, header.top() + 4.0, 32.0, 32.0),
+        '\u{e711}',
+        "プレビューを閉じる",
+        true,
+    ) {
+        out.push(Message::Keyboard(keyboard::Key::Preview));
+    }
+    let content = panel.with_min_y(header.bottom()).shrink(12.0);
+    if !content.is_positive() {
+        return divider.left();
+    }
+    let mut sub = child(ui, content, "preview");
+    match app.preview.content.as_ref() {
+        Content::Image(texture) => {
+            let size = texture.resolution_vec2();
+            let scale = (content.width() / size.x).min(content.height() / size.y);
+            sub.painter().image(
+                texture.id(),
+                Rect::from_center_size(content.center(), size * scale),
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color::WHITE,
+            );
+        }
+        Content::Text(text) => {
+            ScrollArea::vertical()
+                .id_salt(("text", app.preview.generation))
+                .show(&mut sub, |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text).color(p.text).size(14.0))
+                            .wrap()
+                            .selectable(false),
+                    );
+                });
+        }
+        other => {
+            let message = match other {
+                Content::Note(s) => s.as_str(),
+                Content::Loading => "読み込み中…",
+                _ => "プレビューはありません",
+            };
+            sub.centered_and_justified(|ui| {
+                ui.add(egui::Label::new(egui::RichText::new(message).color(p.muted)).wrap())
+            });
+        }
+    }
+    divider.left()
+}
+
 fn command_bar(
     ui: &mut Ui,
     app: &Explorer,
@@ -1089,6 +1251,14 @@ fn command_bar(
     ui.painter()
         .vline(x + 3.0, y + 5.0..=y + 27.0, (1.0, p.stroke));
     x += 10.0;
+    let preview = rect(x, y, 32.0, 32.0);
+    if t.preview.is_some() {
+        ui.painter().rect_filled(preview, 5, p.selection);
+    }
+    if tool(ui, p, preview, '\u{e8a1}', "プレビュー（Alt+P）", ready) {
+        out.push(Message::Keyboard(keyboard::Key::Preview));
+    }
+    x += 35.0;
     for (icon, name, enabled, action) in [
         ('\u{e71b}', "現在のパスをコピー", true, Action::CopyPath),
         (
