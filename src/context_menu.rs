@@ -1,5 +1,6 @@
 //! 一覧の右クリックと閉じたタブの履歴で使うWindowsのポップアップメニュー。
 
+mod symbol;
 use crate::app::Action;
 use crate::columns::{Change, Layout, title};
 use crate::preferences::{Preferences, menu::Item};
@@ -80,7 +81,9 @@ fn tag_menu<T: Copy>(
         }
         child.add("新しいタグを作成…", wrap(TagCommand::Add))?;
         child.add("タグの管理…", wrap(TagCommand::Manage))
-    })
+    })?;
+    menu.icon('\u{e8ec}');
+    Ok(())
 }
 
 // 実行可能な操作を一度だけ組み立て、「よく使う操作」と通常の項目で共有する。
@@ -122,6 +125,7 @@ fn frequent<T: Copy>(
         menu.submenu("★ よく使う操作", |child| {
             for &(item, cmd) in choices {
                 child.add(item.title(), cmd)?;
+                child.icon(symbol::glyph(item));
             }
             Ok(())
         })?;
@@ -158,6 +162,7 @@ pub fn choose(
                 }
                 Ok(())
             })?;
+            menu.icon('\u{f012}');
             if single
                 && !directory
                 && path
@@ -165,11 +170,13 @@ pub fn choose(
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
             {
                 menu.add("同名のフォルダーに展開", RowCommand::Archive(Mode::Extract))?;
+                menu.icon('\u{e8b7}');
             }
             frequent(&mut menu, prefs, &items)?;
             shell = Some(menu.extensions()?);
         }
         menu.add(item.title(), cmd)?;
+        menu.icon(symbol::glyph(item));
     }
     if !prefs.hide_legacy {
         menu.separator()?;
@@ -210,9 +217,12 @@ pub fn group(point: POINT, id: u64) -> Result<Option<crate::app::groups::GroupAc
     use crate::app::groups::GroupAction::*;
     let mut menu = PopupMenu::new()?;
     menu.add("グループ名と色を編集…", Edit(id))?;
+    menu.icon('\u{e70f}');
     menu.add("グループに新しいタブを追加", AddTab(id))?;
+    menu.icon('\u{e710}');
     menu.add("グループを反対側のペインへ移動", OtherPane(id))?;
     menu.add("グループを解除", Ungroup(id))?;
+    menu.icon('\u{e711}');
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
@@ -236,14 +246,17 @@ pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Opt
         },
         ToggleLock,
     )?;
+    menu.icon(if locked { '\u{e785}' } else { '\u{e72e}' });
     menu.separator()?;
     menu.add("タブを複製", Duplicate)?;
+    menu.icon('\u{e8c8}');
     menu.option(
         "新しいウィンドウにタブを複製",
         NewWindow,
         !tab.loading && !app.busy,
         false,
     )?;
+    menu.icon('\u{e8a7}');
     menu.option(
         "反対側のペインへ移動",
         OtherPane,
@@ -284,6 +297,7 @@ pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Opt
         false,
     )?;
     menu.option("タブを閉じる", Close, count > 1, false)?;
+    menu.icon('\u{e711}');
     menu.separator()?;
     if let Some(path) = tab.history.current().filter(|_| !tab.loading) {
         tag_menu(&mut menu, &app.tags, Some(path), Tag)?;
@@ -397,23 +411,31 @@ pub fn background(
     ];
     grouping_menu(&mut menu, by, |a| a)?;
     menu.add("最新の情報に更新\tF5", Action::Refresh)?;
+    menu.icon('\u{e72c}');
     menu.separator()?;
     menu.add("新しいフォルダー\tCtrl+N", Action::Create(NewItem::Folder))?;
+    menu.icon('\u{e8f4}');
     menu.add(
         "新しいテキスト ドキュメント\tCtrl+Shift+N",
         Action::Create(NewItem::TextFile),
     )?;
+    menu.icon('\u{e7c3}');
     unsafe { AppendMenuW(menu.handle, MF_SEPARATOR, 0, None)? };
     menu.add("貼り付け\tCtrl+V", Action::Paste)?;
+    menu.icon('\u{e77f}');
     menu.add("現在のパスをコピー", Action::CopyPath)?;
+    menu.icon('\u{e71b}');
     menu.separator()?;
     menu.add(Item::OpenTerminal.title(), Action::Terminal)?;
+    menu.icon('\u{e756}');
     menu.add(Item::PinToSidebar.title(), Action::Pin)?;
+    menu.icon('\u{e718}');
     menu.separator()?;
     frequent(&mut menu, prefs, &items)?;
     let shell = menu.extensions()?;
     menu.separator()?;
     menu.add(Item::Properties.title(), Action::Properties)?;
+    menu.icon('\u{e946}');
     if !prefs.hide_legacy {
         menu.separator()?;
         menu.add(
@@ -469,6 +491,7 @@ fn history_label(path: &Path) -> String {
 
 // メニューの番号と、選択したときに実行する操作を対応付ける。
 struct PopupMenu<T> {
+    images: Vec<symbol::Bitmap>,
     handle: HMENU,
     commands: Vec<T>,
     offset: usize,
@@ -478,9 +501,16 @@ impl<T> PopupMenu<T> {
     fn new() -> Result<Self> {
         Ok(Self {
             handle: unsafe { CreatePopupMenu()? },
+            images: Vec::new(),
             commands: Vec::new(),
             offset: 0,
         })
+    }
+
+    fn icon(&mut self, glyph: char) {
+        if let Some(image) = symbol::Bitmap::attach(self.handle, glyph) {
+            self.images.push(image);
+        }
     }
 
     fn separator(&self) -> Result<()> {
@@ -507,6 +537,7 @@ impl<T> PopupMenu<T> {
         // 追加後は親のDestroyMenuが子もまとめて解放する。
         child.handle = HMENU::default();
         self.commands.append(&mut child.commands);
+        self.images.append(&mut child.images);
         Ok(())
     }
 
