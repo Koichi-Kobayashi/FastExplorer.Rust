@@ -6,6 +6,7 @@ pub mod groups;
 mod home;
 mod marquee;
 pub mod preferences;
+pub mod recycle;
 pub mod sort_file;
 mod tabs;
 pub mod tags;
@@ -319,6 +320,14 @@ impl Screen {
 
     pub fn draw(&mut self, ui: &mut Ui, app: &mut Explorer) -> Vec<Message> {
         let mut out = self.draw_main(ui, app);
+        if let Some(dialog) = &mut app.bin {
+            out.clear();
+            if dialog.show(ui, &mut out) {
+                app.bin = None;
+                ui.ctx().request_repaint();
+            }
+            return out;
+        }
         if let Some(job) = app.archive.as_ref() {
             archive_progress(ui, job);
             return Vec::new();
@@ -1384,6 +1393,9 @@ fn navigation(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Me
             if row('\u{e8ec}', "タグ", false).clicked() {
                 out.push(Message::ShowTags);
             }
+            if row('\u{e74d}', "ごみ箱", false).clicked() {
+                out.push(Message::ShowBin);
+            }
             for f in app.library.favorites.iter().filter(|f| f.pinned) {
                 let b = row('\u{e718}', &f.name, current.current() == Some(&f.path));
                 if b.clicked() {
@@ -1540,6 +1552,28 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
             );
             if response.clicked() {
                 out.push(Message::ShowTags);
+            }
+            let (_, line) = ui.allocate_space(vec2(ui.available_width(), 39.));
+            let response = hit(ui, line, ui.scope_id().with("recycle-bin"), "ごみ箱");
+            if response.hovered() {
+                ui.painter().rect_filled(line, 5, p.hover);
+            }
+            glyph(
+                ui,
+                rect(line.left() + 4., line.top(), 34., 39.),
+                '\u{e74d}',
+                p.text,
+                18.,
+            );
+            label(
+                ui,
+                line.with_min_x(line.left() + 43.),
+                "ごみ箱",
+                p.text,
+                14.,
+            );
+            if response.clicked() {
+                out.push(Message::ShowBin);
             }
             for f in app.library.favorites.iter().filter(|f| f.pinned) {
                 let (_, line) = ui.allocate_space(vec2(ui.available_width(), 35.0));

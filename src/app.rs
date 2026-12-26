@@ -103,6 +103,9 @@ fn double_click_delay() -> Duration {
 /// 画面の操作や、バックグラウンド処理から返ってきた結果。
 #[derive(Clone)]
 pub enum Message {
+    ShowBin,
+    BinRead(bool),
+    BinReady(Arc<()>, Arc<Result<view::recycle::Update, String>>),
     SortSpace(Instant),
     FolderChanged(u64, Option<Arc<watch::Change>>),
     Command,
@@ -295,6 +298,7 @@ pub struct Explorer {
     pub library: Arc<Library>,
     pub tags: Arc<Tags>,
     pub tag_dialog: Option<view::tags::Dialog>,
+    pub bin: Option<view::recycle::Dialog>,
     pub sort_dialog: Option<view::sort_file::Dialog>,
     pub archive: Option<Arc<crate::archive::Job>>,
     last_space: Option<(u64, PathBuf, Instant)>,
@@ -1096,6 +1100,7 @@ impl Explorer {
             library: Arc::default(),
             tags: Arc::default(),
             tag_dialog: None,
+            bin: None,
             sort_dialog: None,
             archive: None,
             last_space: None,
@@ -1113,6 +1118,7 @@ impl Explorer {
 
     pub fn modal_open(&self) -> bool {
         self.favorites.is_some()
+            || self.bin.is_some()
             || self.options.is_some()
             || self.group_editor.is_some()
             || self.tag_dialog.is_some()
@@ -1290,6 +1296,7 @@ impl Explorer {
             Message::TypeAhead(..)
                 | Message::Suggestions(..)
                 | Message::FolderChanged(..)
+                | Message::BinReady(..)
                 | Message::PrefixResult(..)
                 | Message::Icons(_)
                 | Message::PreviewReady(..)
@@ -1403,6 +1410,24 @@ impl Explorer {
             }
             Message::Navigate(path) => self.navigate(path, context),
             Message::OpenInTab(path) => self.add_tab(Some(path), context),
+            Message::ShowBin => {
+                if !self.busy && !self.modal_open() {
+                    self.cancel_edit();
+                    let mut dialog = view::recycle::Dialog::default();
+                    dialog.start(context, false);
+                    self.bin = Some(dialog);
+                }
+            }
+            Message::BinRead(confirmed) => {
+                if let Some(dialog) = &mut self.bin {
+                    dialog.start(context, confirmed);
+                }
+            }
+            Message::BinReady(token, result) => {
+                if let Some(dialog) = &mut self.bin {
+                    dialog.finish(token, &result);
+                }
+            }
             Message::ShowTags => {
                 self.cancel_edit();
                 self.tag_dialog = Some(Default::default());

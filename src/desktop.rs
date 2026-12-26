@@ -390,12 +390,11 @@ impl eframe::App for Desktop {
         }
         if closing {
             // 一時出力の片付けと最終名への変更が完了するまで強制終了させない。
-            if self.left.explorer.archive.is_some()
-                || self
-                    .right
-                    .as_ref()
-                    .is_some_and(|r| r.explorer.archive.is_some())
-            {
+            let working = |pane: &Pane| {
+                pane.explorer.archive.is_some()
+                    || pane.explorer.bin.as_ref().is_some_and(|b| b.running())
+            };
+            if working(&self.left) || self.right.as_ref().is_some_and(working) {
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 return;

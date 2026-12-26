@@ -2,6 +2,7 @@
 
 pub mod menu;
 mod onedrive;
+pub mod recycle;
 use crate::entries::wide;
 use std::{
     ffi::OsString,
