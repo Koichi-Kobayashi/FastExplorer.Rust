@@ -39,11 +39,13 @@ pub fn lock(path: &Path) -> io::Result<fs::File> {
 }
 
 pub enum Save {
+    Preferences(crate::preferences::Preferences),
     Columns(Change),
     Library(Edit),
     Session(crate::session::Session),
 }
 pub enum ResultMessage {
+    Preferences(io::Result<crate::preferences::Preferences>),
     Columns(io::Result<Settings>),
     Library(io::Result<Library>),
     Session(io::Result<Option<crate::session::Session>>),
@@ -66,6 +68,7 @@ impl Store {
             .filter(|p| p.is_absolute())
             .ok_or_else(|| io::Error::other("設定フォルダーが見つかりません"))?;
         let path = dir.join("columns-v1.txt");
+        let preferences = dir.join("preferences-v1.txt");
         let library = dir.join("library-v1.txt");
         let session = dir.join("session-v1.txt");
         let (sender, edits) = mpsc::channel();
@@ -74,6 +77,9 @@ impl Store {
             .name("settings".into())
             .spawn(move || {
                 let _ = tx.send(ResultMessage::Columns(Settings::read(&path)));
+                let _ = tx.send(ResultMessage::Preferences(
+                    crate::preferences::Preferences::read(&preferences),
+                ));
                 if restore {
                     let _ = tx.send(ResultMessage::Session(crate::session::Session::read(
                         &session,
@@ -84,6 +90,12 @@ impl Store {
                 ctx.request_repaint();
                 for edit in edits {
                     match edit {
+                        Save::Preferences(prefs) => {
+                            if let Err(e) = prefs.save(&preferences) {
+                                let _ = tx.send(ResultMessage::Preferences(Err(e)));
+                                ctx.request_repaint();
+                            }
+                        }
                         Save::Session(state) => {
                             if let Err(e) = state.save(&session) {
                                 eprintln!("セッションを保存できません（{e}）");

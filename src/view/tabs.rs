@@ -108,6 +108,16 @@ impl Strip {
         ) {
             out.push(Message::Vertical(!app.vertical));
         }
+        if tool(
+            ui,
+            p,
+            button(bar.right() - 143.0),
+            '\u{e713}',
+            "設定と操作ガイド",
+            true,
+        ) {
+            out.push(Message::Settings);
+        }
         let left = bar.left() + 40.0;
         let add = if let Some(side) = side {
             label(
@@ -120,7 +130,7 @@ impl Strip {
             let current = &app.tabs[app.active];
             label(
                 ui,
-                rect(left, bar.top(), bar.width() - 155.0, TABS),
+                rect(left, bar.top(), bar.width() - 190.0, TABS),
                 &title(current),
                 p.text,
                 14.0,
@@ -140,7 +150,7 @@ impl Strip {
                 .hline(side.x_range(), side.bottom(), (1.0, p.stroke));
             button(side.right() - 38.0)
         } else {
-            let available = bar.width() - 190.0;
+            let available = bar.width() - 225.0;
             let width = (available / app.tabs.len() as f32).clamp(110.0, 226.0);
             let mut sub = child(ui, rect(left, bar.top(), available, bar.height()), "tabs");
             ScrollArea::horizontal()
@@ -154,7 +164,7 @@ impl Strip {
                         }
                     });
                 });
-            button((left + width * app.tabs.len() as f32 + 3.0).min(bar.right() - 146.0))
+            button((left + width * app.tabs.len() as f32 + 3.0).min(bar.right() - 181.0))
         };
         if tool(ui, p, add, '\u{e710}', "新しいタブ（Ctrl+T）", true) {
             out.push(Message::AddTab);
@@ -164,7 +174,7 @@ impl Strip {
 
     // 押した位置がタブのときだけ並べ替えを開始し、ファイルのドロップとは区別する。
     fn reorder(&mut self, ui: &Ui, app: &Explorer, p: Palette, out: &mut Vec<Message>) {
-        if app.edit.is_some() || app.favorites.is_some() {
+        if app.edit.is_some() || app.modal_open() {
             self.drag = None;
             return;
         }

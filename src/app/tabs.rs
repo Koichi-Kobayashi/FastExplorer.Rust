@@ -42,6 +42,7 @@ impl Explorer {
                 copy.sort = tab.sort;
                 copy.filter = tab.filter.clone();
                 copy.font_size = tab.font_size;
+                copy.density = tab.density;
                 copy.deferred = !copy.history.is_home();
                 self.insert_tab(index + 1, copy);
             }

@@ -11,6 +11,7 @@ use crate::{
     file_drop::{self, Outcome, Transfer},
     keyboard::Key,
     library::{self, Library},
+    preferences::{Density, Preferences},
     settings::{ResultMessage, Save, Store},
     type_ahead::{Input, TypeAhead},
     view,
@@ -107,6 +108,8 @@ pub enum Message {
     Switch(Option<usize>),
     TabHistory(Direction),
     Vertical(bool),
+    Settings,
+    Preferences(Preferences),
     TabMenu(u64, POINT),
     MoveTab(u64, u64),
     AdjacentTab(isize),
@@ -230,6 +233,8 @@ pub struct Explorer {
     save_session_on_close: bool,
     pub library: Library,
     pub favorites: Option<view::favorites::Dialog>,
+    pub preferences: Preferences,
+    pub options: Option<view::preferences::Dialog>,
     pub library_ready: bool,
     pub recent_files: Arc<Vec<PathBuf>>,
     recent_task: Option<Task>,
@@ -317,6 +322,7 @@ pub struct Tab {
     pub horizontal_offset: f32,
     pub folder_key: u64,
     pub font_size: f32,
+    density: Density,
     pub reveal_position: Option<usize>,
     pub cursor: Option<usize>,
     pub selection: Arc<Selection>,
@@ -537,7 +543,8 @@ impl Tab {
             offset: 0.0,
             horizontal_offset: 0.0,
             folder_key: 0,
-            font_size: Self::DEFAULT_FONT,
+            font_size: Density::default().sizes().1,
+            density: Density::default(),
             reveal_position: None,
             cursor: None,
             selection: Arc::default(),
@@ -775,17 +782,30 @@ impl Tab {
         }
     }
 
-    const DEFAULT_FONT: f32 = 13.0;
+    fn set_density(&mut self, density: Density) {
+        if self.density != density {
+            let old = self.row_height();
+            self.density = density;
+            self.font_size = density.sizes().1;
+            self.offset *= self.row_height() / old;
+        }
+    }
+
+    pub fn icon_side(&self) -> f32 {
+        let (_, font, icon) = self.density.sizes();
+        (icon * self.font_size / font).round().clamp(12.0, 40.0)
+    }
 
     pub fn row_height(&self) -> f32 {
-        (24.0 * self.font_size / Self::DEFAULT_FONT).round()
+        let (height, font, _) = self.density.sizes();
+        (height * self.font_size / font).round()
     }
 
     fn zoom(&mut self, direction: i8) {
         let old_height = self.row_height();
         // WPF版と同じ増減率と上限。拡大後も画面上端の項目を維持する。
         self.font_size = match direction {
-            0 => Self::DEFAULT_FONT,
+            0 => self.density.sizes().1,
             1.. => (self.font_size * 1.1).min(24.0),
             _ => (self.font_size * 0.9).max(8.0),
         };
@@ -929,6 +949,8 @@ impl Explorer {
             store: None,
             library: Library::default(),
             favorites: None,
+            preferences: Preferences::default(),
+            options: None,
             library_ready: false,
             recent_files: Arc::default(),
             recent_task: None,
@@ -938,10 +960,30 @@ impl Explorer {
         }
     }
 
-    pub fn poll_settings(&mut self) -> Option<crate::session::Window> {
+    pub fn modal_open(&self) -> bool {
+        self.favorites.is_some() || self.options.is_some()
+    }
+
+    fn apply_preferences(&mut self, prefs: Preferences, context: &Workers) {
+        if self.preferences.hide_windows_history != prefs.hide_windows_history {
+            self.invalidate_recent();
+            self.recent_files = Arc::default();
+        }
+        context.ctx.set_theme(prefs.theme);
+        self.preferences = prefs;
+        for tab in &mut self.tabs {
+            tab.set_density(prefs.density);
+        }
+    }
+
+    pub fn poll_settings(&mut self, context: &Workers) -> Option<crate::session::Window> {
         let mut window = None;
         while let Some(result) = self.store.as_ref().and_then(Store::poll) {
             match result {
+                ResultMessage::Preferences(Ok(prefs)) => self.apply_preferences(prefs, context),
+                ResultMessage::Preferences(Err(e)) => {
+                    self.note = format!("表示設定を読み書きできません（{e}）")
+                }
                 ResultMessage::Session(result) => {
                     self.save_session_on_close = result.is_ok();
                     match result {
@@ -991,6 +1033,7 @@ impl Explorer {
             tab.locked = saved.locked;
             tab.deferred = !tab.history.is_home();
             tab.sort = saved.sort;
+            tab.density = self.preferences.density;
             tab.font_size = saved.font;
             tab.filter = saved.filter;
             self.tabs.push(tab);
@@ -1033,11 +1076,14 @@ impl Explorer {
         } else if self.library_ready && !self.recent_fresh && self.recent_task.is_none() {
             let ticket = self.recent_generation.advance();
             let history = self.library.files.clone();
+            let include_windows = !self.preferences.hide_windows_history;
             self.recent_task = Some(context.submit(
                 move |task| {
                     Message::RecentFiles(
                         ticket,
-                        Arc::new(shell::recent_files(history, || task.is_cancelled())),
+                        Arc::new(shell::recent_files(history, include_windows, || {
+                            task.is_cancelled()
+                        })),
                     )
                 },
                 Message::RecentFiles(ticket, Arc::default()),
@@ -1227,6 +1273,20 @@ impl Explorer {
                 }
             }
             Message::Vertical(vertical) => self.vertical = vertical,
+            Message::Settings => {
+                self.cancel_edit();
+                self.options = Some(view::preferences::Dialog::new(self.preferences));
+            }
+            Message::Preferences(prefs) => {
+                self.apply_preferences(prefs, context);
+                if !self
+                    .store
+                    .as_ref()
+                    .is_some_and(|s| s.save(Save::Preferences(prefs)))
+                {
+                    self.note = "表示設定を保存できません".into();
+                }
+            }
             Message::MoveTab(id, target) => {
                 if let Some(index) = self.tabs.iter().position(|t| t.id == id)
                     && let Some(to) = self.tabs.iter().position(|t| t.id == target)
@@ -1760,10 +1820,16 @@ impl Explorer {
         if let Some(path) = path {
             tab.load(Destination::Visit(path), context);
         }
-        self.insert_tab(self.tabs.len(), tab);
+        let index = if self.vertical && self.preferences.after_selected {
+            self.active + 1
+        } else {
+            self.tabs.len()
+        };
+        self.insert_tab(index, tab);
     }
 
-    fn insert_tab(&mut self, index: usize, tab: Tab) {
+    fn insert_tab(&mut self, index: usize, mut tab: Tab) {
+        tab.set_density(self.preferences.density);
         let boundary = self.tabs.partition_point(|t| t.locked);
         let index = if tab.locked {
             index.min(boundary)
@@ -2688,6 +2754,41 @@ mod tests {
         assert_eq!(tab.selection.file_bytes(), None);
         tab.select_all();
         assert_eq!(tab.selection.file_bytes(), Some(1333));
+    }
+
+    #[test]
+    fn density_updates_all_tabs_and_preserves_the_first_visible_row() {
+        let (mut app, mut screen) = list_screen(100);
+        let workers = Workers::new(screen.ctx.clone());
+        app.tabs.push(Tab::new(8));
+        app.current().offset = 240.0;
+        for density in [Density::Compact, Density::Comfortable, Density::Standard] {
+            let prefs = Preferences {
+                density,
+                horizontal_lines: true,
+                vertical_lines: true,
+                ..Default::default()
+            };
+            app.apply_preferences(prefs, &workers);
+            let (height, font, icon) = density.sizes();
+            for tab in &app.tabs {
+                assert_eq!(
+                    (tab.row_height(), tab.font_size, tab.icon_side()),
+                    (height, font, icon)
+                );
+            }
+            screen.draw(&mut app, vec![]);
+            assert_eq!(app.current().offset, height * 10.0);
+            app.current().zoom(1);
+            app.current().zoom(0);
+            assert_eq!(app.current().font_size, font);
+        }
+        app.vertical = true;
+        app.preferences.after_selected = true;
+        app.update(Message::AddTab, &workers);
+        assert_eq!(app.active, 1);
+        assert_eq!(app.tabs[2].id, 8);
+        app.current().cancel_tasks();
     }
 
     #[test]

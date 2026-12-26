@@ -1,0 +1,113 @@
+//! 一覧と外観の設定。列の幅やタブの状態とは別に、明示的な保存時だけ更新する。
+use eframe::egui::ThemePreference;
+use std::{fs, io, path::Path};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Density {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+}
+
+impl Density {
+    // WPF版の行高、フォント、アイコンの基準値。倍率はタブごとに掛ける。
+    pub fn sizes(self) -> (f32, f32, f32) {
+        match self {
+            Self::Compact => (20.0, 10.5, 16.0),
+            Self::Standard => (24.0, 13.0, 18.0),
+            Self::Comfortable => (30.0, 14.0, 20.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Preferences {
+    pub theme: ThemePreference,
+    pub density: Density,
+    pub horizontal_lines: bool,
+    pub vertical_lines: bool,
+    pub after_selected: bool,
+    pub hide_windows_history: bool,
+}
+
+impl Preferences {
+    fn parse(text: &str) -> Self {
+        let mut value = Self::default();
+        for line in text.lines() {
+            let Some((key, v)) = line.split_once('=') else {
+                continue;
+            };
+            match key {
+                "theme" => {
+                    value.theme = match v {
+                        "Light" => ThemePreference::Light,
+                        "Dark" => ThemePreference::Dark,
+                        _ => ThemePreference::System,
+                    }
+                }
+                "density" => {
+                    value.density = match v {
+                        "Compact" => Density::Compact,
+                        "Comfortable" => Density::Comfortable,
+                        _ => Density::Standard,
+                    }
+                }
+                "horizontal" => value.horizontal_lines = v == "true",
+                "vertical" => value.vertical_lines = v == "true",
+                "after_selected" => value.after_selected = v == "true",
+                "hide_windows_history" => value.hide_windows_history = v == "true",
+                _ => {}
+            }
+        }
+        value
+    }
+
+    pub fn read(file: &Path) -> io::Result<Self> {
+        match fs::read_to_string(file) {
+            Ok(text) => Ok(Self::parse(&text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn encode(self) -> String {
+        format!(
+            "theme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            self.theme,
+            self.density,
+            self.horizontal_lines,
+            self.vertical_lines,
+            self.after_selected,
+            self.hide_windows_history
+        )
+    }
+
+    pub fn save(self, file: &Path) -> io::Result<()> {
+        let _lock = crate::settings::lock(file)?;
+        let tmp = file.with_extension("tmp");
+        fs::write(&tmp, self.encode())?;
+        fs::rename(tmp, file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn invalid_density_does_not_reset_other_options() {
+        let mut pref = Preferences::parse(
+            "theme=Dark\ndensity=unknown\nvertical=true\nhorizontal=true\nafter_selected=true\nhide_windows_history=true",
+        );
+        assert_eq!(pref.density, Density::Standard);
+        assert_eq!(pref.theme, ThemePreference::Dark);
+        assert!(
+            pref.vertical_lines
+                && pref.horizontal_lines
+                && pref.after_selected
+                && pref.hide_windows_history
+        );
+        pref.density = Density::Compact;
+        assert_eq!(Preferences::parse(&pref.encode()), pref);
+    }
+}

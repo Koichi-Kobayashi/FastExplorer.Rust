@@ -3,6 +3,7 @@ pub mod favorites;
 mod file_drag;
 mod home;
 mod marquee;
+pub mod preferences;
 mod tabs;
 
 use crate::{
@@ -275,6 +276,14 @@ impl Screen {
 
     pub fn draw(&mut self, ui: &mut Ui, app: &mut Explorer) -> Vec<Message> {
         let mut out = self.draw_main(ui, app);
+        if let Some(mut dialog) = app.options.take() {
+            out.clear();
+            if !dialog.show(ui, &mut out) {
+                app.options = Some(dialog);
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
         // ダイアログ内のクリックやキーは、背面にある一覧に渡さない。
         if let Some(mut dialog) = app.favorites.take() {
             out.clear();
@@ -331,7 +340,7 @@ impl Screen {
         }
 
         // 編集中のキーはTextEditに任せ、変換中のEnterやEscでファイル操作を実行しない。
-        let editing = app.edit.is_some() || app.favorites.is_some();
+        let editing = app.edit.is_some() || app.modal_open();
         self.page =
             ((list.height() / app.tabs[app.active].row_height()).floor() as isize - 1).max(1);
         out.append(&mut self.shortcuts);
@@ -422,6 +431,7 @@ impl Screen {
             self.file_drag.scroll(ui, tab, list, self.external_pointer);
         }
         let range = ListView {
+            preferences: app.preferences,
             preview,
             body: columns.body(ui, list, tab.order.visible.len() as f32 * tab.row_height()),
             colors: p,
@@ -501,7 +511,7 @@ impl Screen {
         if let Some(message) = finish {
             out.push(message);
         }
-        if app.favorites.is_some() {
+        if app.modal_open() {
             self.file_drag = Default::default();
             self.marquee = Default::default();
             self.column_drag = None;
@@ -1444,10 +1454,6 @@ impl Columns {
     }
 }
 
-fn icon_side(font: f32) -> f32 {
-    (18.0 * font / 13.0).round().clamp(12.0, 40.0)
-}
-
 fn kind_text(entry: &Entry) -> Option<String> {
     if entry.directory {
         return None;
@@ -1473,7 +1479,7 @@ fn fit_width(ui: &Ui, tab: &Tab, column: Column, visible: std::ops::Range<usize>
         let size = tab.font_size;
         let content = match column {
             Column::Name => {
-                icon_side(size) + 8.0 + measure(entry.name.to_string_lossy().into_owned(), size)
+                tab.icon_side() + 8.0 + measure(entry.name.to_string_lossy().into_owned(), size)
             }
             Column::Size => measure(display_size(entry), size),
             Column::Kind => kind_text(entry).map_or(0.0, |s| measure(s, size)),
@@ -1528,6 +1534,7 @@ fn reveal_offset(offset: f32, height: f32, position: usize, row: f32) -> f32 {
 }
 
 struct ListView<'a> {
+    preferences: crate::preferences::Preferences,
     preview: Option<marquee::Preview>,
     body: Rect,
     colors: Palette,
@@ -1678,7 +1685,19 @@ impl ListView<'_> {
                 response.on_hover_text(name.as_ref());
             }
         }
-        let side = icon_side(tab.font_size);
+        if self.preferences.horizontal_lines {
+            ui.painter()
+                .hline(line.x_range(), line.bottom(), (1.0, p.stroke));
+        }
+        if self.preferences.vertical_lines {
+            for column in self.columns.layout.order {
+                if self.columns.layout.visible(column) {
+                    let x = self.columns.cell(line, column).right() + 4.0;
+                    ui.painter().vline(x, line.y_range(), (1.0, p.stroke));
+                }
+            }
+        }
+        let side = tab.icon_side();
         let icon = rect(first.left() + 1.0, line.center().y - side / 2.0, side, side);
         if let Some(id) = icons.image(entry) {
             ui.painter()

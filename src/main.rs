@@ -7,6 +7,7 @@ mod context_menu;
 mod file_drop;
 mod keyboard;
 mod library;
+mod preferences;
 mod session;
 mod settings;
 mod tab_history;
@@ -41,7 +42,7 @@ impl eframe::App for Desktop {
         }) {
             self.explorer.stop_typing();
         }
-        if self.explorer.edit.is_some() || self.explorer.favorites.is_some() {
+        if self.explorer.edit.is_some() || self.explorer.modal_open() {
             keyboard::text_shortcuts(input);
         } else {
             self.view.shortcuts(input, ctx.input(|i| i.modifiers));
@@ -50,7 +51,7 @@ impl eframe::App for Desktop {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.view.external_pointer = file_drop::external_pointer(ui, frame);
-        if let Some(window) = self.explorer.poll_settings() {
+        if let Some(window) = self.explorer.poll_settings(&self.workers) {
             window.restore(frame);
         }
         // 画面の状態を変えるのはこのスレッドだけ。ワーカーからは結果が届く。

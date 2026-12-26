@@ -251,7 +251,11 @@ fn item(path: &Path) -> Result<IShellItem> {
 
 /// WPF版と同じ順序で、アプリ内の履歴を優先し、残りをクイックアクセスから補う。
 /// 共有先の確認を伴うためワーカー上でだけ呼ぶ。Shellから得たパスは保存しない。
-pub fn recent_files(history: Vec<PathBuf>, cancelled: impl Fn() -> bool) -> Vec<PathBuf> {
+pub fn recent_files(
+    history: Vec<PathBuf>,
+    include_windows: bool,
+    cancelled: impl Fn() -> bool,
+) -> Vec<PathBuf> {
     let mut result = Vec::<PathBuf>::new();
     let mut seen = std::collections::HashSet::new();
     let mut add = |path: PathBuf| {
@@ -268,7 +272,7 @@ pub fn recent_files(history: Vec<PathBuf>, cancelled: impl Fn() -> bool) -> Vec<
             return result;
         }
     }
-    if !cancelled() {
+    if include_windows && !cancelled() {
         // Shellが使えない環境ではアプリ内の履歴だけを返す。
         let _ = quick_access(&cancelled, add);
     }
