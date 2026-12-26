@@ -115,7 +115,7 @@ impl Watcher {
             work.cancel();
         }
         if self.monitor.is_none() && next.is_some() {
-            self.monitor = Monitor::start(ctx.ctx.clone()).ok();
+            self.monitor = Monitor::start(ctx.ctx()).ok();
         }
         if let Some(m) = &self.monitor {
             let path = tab.and_then(|t| t.history.current()).map(Path::to_owned);
@@ -211,7 +211,7 @@ impl Explorer {
             && tab.sort_task.is_none()
             && self.edit.is_none()
             && !self.modal_open()
-            && !ctx.ctx.input(|i| i.pointer.any_down())
+            && !ctx.ctx().input(|i| i.pointer.any_down())
     }
 
     pub fn watch_folder(&mut self, visible: bool, ctx: &Workers) {
@@ -230,7 +230,7 @@ impl Explorer {
             return;
         };
         if let Some(wait) = due.checked_duration_since(Instant::now()) {
-            ctx.ctx.request_repaint_after(wait);
+            ctx.ctx().request_repaint_after(wait);
             return;
         }
         if self.watcher.task.is_some() || !self.can_replace(ctx) {

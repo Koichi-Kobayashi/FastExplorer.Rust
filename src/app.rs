@@ -39,8 +39,8 @@ use std::{
 };
 use windows::Win32::{Foundation::POINT, UI::Input::KeyboardAndMouse::GetDoubleClickTime};
 
-// 実測で1万件の列挙時間の中央値が最も短く、10万件でも遅い回の時間を抑えられた方式。
-const ENUMERATION: Method = Method::Large;
+// 現行版の実ファイル10万件で列挙時間の中央値・最大値が最小だった方式。docs/performance.md 参照。
+const ENUMERATION: Method = Method::Basic;
 
 #[derive(Clone, Copy)]
 pub enum Action {
@@ -1053,7 +1053,7 @@ impl Explorer {
             self.invalidate_recent();
             self.recent_files = Arc::default();
         }
-        context.ctx.set_theme(prefs.theme);
+        context.ctx().set_theme(prefs.theme);
         self.preferences = prefs;
         for tab in &mut self.tabs {
             tab.set_density(prefs.density);
@@ -1258,7 +1258,7 @@ impl Explorer {
                 } else {
                     self.current().history.visit(PathBuf::new());
                 }
-                match Store::start(context.ctx.clone(), self.waiting_session) {
+                match Store::start(context.wake.clone(), self.waiting_session) {
                     Ok(store) => {
                         self.store = Some(std::rc::Rc::new(store));
                         self.columns_loading = true;
@@ -1983,7 +1983,7 @@ impl Explorer {
                 self.icons.loading = false;
                 for (key, image) in batch.iter() {
                     if let Some(image) = image {
-                        let handle = context.ctx.load_texture(
+                        let handle = context.ctx().load_texture(
                             "shell",
                             image.clone(),
                             egui::TextureOptions::LINEAR,
@@ -1995,7 +1995,7 @@ impl Explorer {
             Message::Overlay(ticket, images, ok) => {
                 self.icons
                     .overlays
-                    .receive(ticket, &images, ok, &context.ctx)
+                    .receive(ticket, &images, ok, &context.ctx())
             }
         }
     }

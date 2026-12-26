@@ -13,6 +13,17 @@ $root = Join-Path $PSScriptRoot ('..\measurements\rust-' + [guid]::NewGuid().ToS
 $root = [IO.Directory]::CreateDirectory($root).FullName
 Write-Host "測定ログ $root"
 
+function Read-RustMetrics([string]$Path) {
+    # 最初の記録から監視する。読み取りの間も本体とアイコンプロセス側の追記を妨げない。
+    $stream = [IO.File]::Open($Path, 'Open', 'Read', [IO.FileShare]::ReadWrite)
+    try {
+        $reader = [IO.StreamReader]::new($stream)
+        try {
+            $reader.ReadToEnd() -split "\n" | Where-Object { $_ }
+        } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
 function Measure-RustLaunch([int]$Index) {
     $log = Join-Path $root "$Index.csv"
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
@@ -34,7 +45,7 @@ function Measure-RustLaunch([int]$Index) {
             }
             if ($null -eq $published -and [IO.File]::Exists($log)) {
                 try {
-                    $event = [IO.File]::ReadLines($log) | Where-Object { $_ -like 'list_published,*' } | Select-Object -First 1
+                    $event = Read-RustMetrics $log | Where-Object { $_ -like 'list_published,*' } | Select-Object -First 1
                     if ($event -and $event.Split(',').Count -eq 10) { $published = $timer.Elapsed.TotalMilliseconds }
                 } catch [IO.IOException] { }
             }
@@ -48,7 +59,9 @@ function Measure-RustLaunch([int]$Index) {
         $working = $app.WorkingSet64
         $privateBytes = $app.PrivateMemorySize64
         $cpu = $app.TotalProcessorTime.TotalMilliseconds
-        $worker = [IO.File]::ReadLines($log) | Where-Object { $_ -like 'icon_worker,*' } | Select-Object -Last 1
+        $events = Read-RustMetrics $log
+        $worker = $events | Where-Object { $_ -like 'icon_worker,*' } | Select-Object -Last 1
+        $startup = $events | Where-Object { $_ -like 'startup,*' } | Select-Object -First 1
         if ($worker) {
             try {
                 $child = [Diagnostics.Process]::GetProcessById([int]$worker.Split(',')[1])
@@ -61,6 +74,8 @@ function Measure-RustLaunch([int]$Index) {
             Count = [int]$cols[3]
             Rows = [int]$cols[9] - [int]$cols[8]
             WindowMs = $window
+            ContextMs = if ($startup) { [double]$startup.Split(',')[1] }
+            FontsReadyMs = if ($startup) { [double]$startup.Split(',')[2] }
             PublishedMs = $published
             InternalMs = [double]$cols[4]
             EnumMs = [double]$cols[5]

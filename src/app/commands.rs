@@ -196,7 +196,7 @@ impl Completion {
             return;
         };
         if let Some(wait) = due.checked_duration_since(Instant::now()) {
-            ctx.ctx.request_repaint_after(wait);
+            ctx.ctx().request_repaint_after(wait);
             return;
         }
         let Some((_, text, command)) = self.pending.take() else {

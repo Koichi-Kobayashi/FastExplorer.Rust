@@ -25,6 +25,7 @@ use eframe::egui;
 use worker::Workers;
 
 fn main() {
+    let start = std::time::Instant::now();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(overlay::ARG)) {
         let _ = overlay::serve();
         return;
@@ -50,20 +51,30 @@ fn main() {
         clipboard_shortcuts: false,
         ..Default::default()
     };
+    // GPU・ウィンドウの初期化と並行して、フォルダー列挙、設定読み込み、ドライブ取得を進める。
+    let workers = Workers::prepare();
+    let (explorer, incoming) = if let Some(session) = received {
+        let path = session.tabs[0].path.clone();
+        (Explorer::receive_tab(session, &workers), Some(path))
+    } else {
+        let mut explorer = Explorer::create(initial);
+        explorer.update(Message::Start, &workers);
+        (explorer, None)
+    };
     let result = eframe::run_native(
         "Fast Explorer",
         options,
         Box::new(move |cc| {
-            let workers = Workers::new(cc.egui_ctx.clone());
-            let (explorer, incoming) = if let Some(session) = received {
-                let path = session.tabs[0].path.clone();
-                (Explorer::receive_tab(session, &workers), Some(path))
-            } else {
-                let mut explorer = Explorer::create(initial);
-                explorer.update(Message::Start, &workers);
-                (explorer, None)
-            };
+            workers.attach(cc.egui_ctx.clone());
+            let ready = start.elapsed();
             view::install_fonts(&cc.egui_ctx);
+            if explorer.probe.path.is_some() {
+                explorer.probe.write(&format!(
+                    "startup,{:.3},{:.3}",
+                    ready.as_secs_f64() * 1000.0,
+                    start.elapsed().as_secs_f64() * 1000.0
+                ));
+            }
             Ok(Box::new(desktop::Desktop::new(explorer, workers, incoming)))
         }),
     );

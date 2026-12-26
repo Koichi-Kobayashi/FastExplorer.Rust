@@ -2,12 +2,25 @@
 use crate::app::Message;
 use eframe::egui;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
 
 type Job = Box<dyn FnOnce() + Send>;
+
+/// 描画環境が完成するまでは、完了した処理を受信箱に入れるだけでよい。
+/// 初回描画で受信箱を確認するので、通知先の登録よりも結果が先に届いても失われない。
+#[derive(Default, Clone)]
+pub struct Wake(Arc<OnceLock<egui::Context>>);
+
+impl Wake {
+    pub fn request_repaint(&self) {
+        if let Some(ctx) = self.0.get() {
+            ctx.request_repaint();
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct Task(Arc<AtomicBool>);
@@ -25,7 +38,7 @@ pub struct Workers {
     queue: mpsc::SyncSender<Job>,
     sender: mpsc::Sender<Message>,
     results: mpsc::Receiver<Message>,
-    pub ctx: egui::Context,
+    pub wake: Wake,
 }
 
 impl Workers {
@@ -36,11 +49,26 @@ impl Workers {
             queue: self.queue.clone(),
             sender,
             results,
-            ctx: self.ctx.clone(),
+            wake: self.wake.clone(),
         }
     }
 
+    #[cfg(test)]
     pub fn new(ctx: egui::Context) -> Self {
+        let w = Self::prepare();
+        w.attach(ctx);
+        w
+    }
+
+    pub fn attach(&self, ctx: egui::Context) {
+        let _ = self.wake.0.set(ctx);
+    }
+
+    pub fn ctx(&self) -> egui::Context {
+        self.wake.0.get().cloned().unwrap_or_default()
+    }
+
+    pub fn prepare() -> Self {
         let (sender, results) = mpsc::channel();
         // フォルダー移動やキー入力ごとに新しいスレッドを作らない。
         let (queue, jobs) = mpsc::sync_channel::<Job>(64);
@@ -60,7 +88,7 @@ impl Workers {
             queue,
             sender,
             results,
-            ctx,
+            wake: Wake::default(),
         }
     }
 
@@ -76,7 +104,7 @@ impl Workers {
         let task = Task::default();
         let token = task.clone();
         let sender = self.sender.clone();
-        let ctx = self.ctx.clone();
+        let ctx = self.wake.clone();
         let fallback = failed.clone();
         let job = move || {
             if token.is_cancelled() {
@@ -92,8 +120,29 @@ impl Workers {
         // キューが満杯でもUIスレッドを待たせない。
         if self.queue.try_send(Box::new(job)).is_err() {
             let _ = self.sender.send(failed);
-            self.ctx.request_repaint();
+            self.wake.request_repaint();
         }
         task
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_results_survive_late_ui_attachment() {
+        let workers = Workers::prepare();
+        // GUIよりも先に届いた結果を模擬する。
+        assert!(workers.sender.send(Message::Refresh).is_ok());
+        workers.wake.request_repaint();
+        workers.attach(egui::Context::default());
+        assert!(matches!(workers.next(), Some(Message::Refresh)));
+        assert!(workers.next().is_none());
+        let _ = workers.submit(|_| Message::Home, Message::Cancel);
+        let result = workers
+            .results
+            .recv_timeout(std::time::Duration::from_secs(5));
+        assert!(matches!(result, Ok(Message::Home)));
     }
 }

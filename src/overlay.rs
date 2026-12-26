@@ -205,7 +205,7 @@ impl Cache {
             .retry
             .and_then(|until| until.checked_duration_since(Instant::now()))
         {
-            workers.ctx.request_repaint_after(delay);
+            workers.ctx().request_repaint_after(delay);
             return;
         }
         // 高速スクロール中に通過しただけの行には問い合わせない。
@@ -213,7 +213,7 @@ impl Cache {
             .changed
             .and_then(|when| Duration::from_millis(110).checked_sub(when.elapsed()))
         {
-            workers.ctx.request_repaint_after(delay);
+            workers.ctx().request_repaint_after(delay);
             return;
         }
         let Some(visible) = tab.order.visible.get(rows) else {

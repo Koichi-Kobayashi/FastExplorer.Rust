@@ -3,7 +3,6 @@ use crate::{
     columns::{Change, Settings},
     library::{Edit, Library},
 };
-use eframe::egui;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -61,7 +60,7 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn start(ctx: egui::Context, restore: bool) -> io::Result<Self> {
+    pub fn start(ctx: crate::worker::Wake, restore: bool) -> io::Result<Self> {
         let dir = std::env::var_os("FAST_EXPLORER_SETTINGS_DIR")
             .map(PathBuf::from)
             .or_else(|| {
