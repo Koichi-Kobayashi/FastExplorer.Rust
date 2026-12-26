@@ -1,4 +1,5 @@
 //! 一覧と外観の設定。列の幅やタブの状態とは別に、明示的な保存時だけ更新する。
+pub mod colors;
 use eframe::egui::ThemePreference;
 use std::{fs, io, path::Path};
 
@@ -23,6 +24,7 @@ impl Density {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Preferences {
+    pub scheme: colors::Scheme,
     pub theme: ThemePreference,
     pub density: Density,
     pub horizontal_lines: bool,
@@ -39,6 +41,11 @@ impl Preferences {
                 continue;
             };
             match key {
+                "color" => {
+                    if let Some(scheme) = colors::COLORS.iter().find(|c| c.key == v) {
+                        value.scheme = *scheme;
+                    }
+                }
                 "theme" => {
                     value.theme = match v {
                         "Light" => ThemePreference::Light,
@@ -73,7 +80,8 @@ impl Preferences {
 
     fn encode(self) -> String {
         format!(
-            "theme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            "color={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            self.scheme.key,
             self.theme,
             self.density,
             self.horizontal_lines,
@@ -94,6 +102,17 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn theme_colors_round_trip_by_name() {
+        for &scheme in colors::COLORS {
+            let pref = Preferences {
+                scheme,
+                ..Default::default()
+            };
+            assert_eq!(Preferences::parse(&pref.encode()), pref);
+        }
+        assert_eq!(Preferences::parse("color=unknown").scheme.key, "Blue");
+    }
     #[test]
     fn invalid_density_does_not_reset_other_options() {
         let mut pref = Preferences::parse(

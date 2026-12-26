@@ -59,16 +59,6 @@ impl Strip {
             self.focused = false;
         }
         let button = |x| rect(x, bar.top() + 4.0, 32.0, 32.0);
-        if tool(
-            ui,
-            p,
-            button(bar.left() + 4.0),
-            '\u{e700}',
-            "ナビゲーションペイン",
-            true,
-        ) {
-            out.push(Message::Pane(!app.pane));
-        }
         for (x, icon, title, direction) in [
             (
                 bar.right() - 108.0,
@@ -108,18 +98,8 @@ impl Strip {
         ) {
             out.push(Message::Vertical(!app.vertical));
         }
-        if tool(
-            ui,
-            p,
-            button(bar.right() - 143.0),
-            '\u{e713}',
-            "設定と操作ガイド",
-            true,
-        ) {
-            out.push(Message::Settings);
-        }
-        let left = bar.left() + 40.0;
-        let add = if let Some(side) = side {
+        let left = bar.left() + 6.0;
+        if let Some(side) = side {
             label(
                 ui,
                 side.shrink2(vec2(16.0, 0.0)).with_max_y(side.top() + TABS),
@@ -148,12 +128,31 @@ impl Strip {
                         let (_, r) = ui.allocate_space(vec2(width, 35.0));
                         self.item(ui, app, p, idx, (r, reveal), out);
                     }
+                    let (_, bounds) = ui.allocate_space(vec2(width, 35.0));
+                    let add = hit(ui, bounds, Id::unique("add-vertical"), "新しいタブ");
+                    if add.hovered() {
+                        ui.painter().rect_filled(bounds.shrink(2.0), 6, p.hover);
+                    }
+                    glyph(
+                        ui,
+                        rect(bounds.left() + 6.0, bounds.top(), 24.0, bounds.height()),
+                        '\u{e710}',
+                        p.text,
+                        14.0,
+                    );
+                    label(
+                        ui,
+                        bounds.with_min_x(bounds.left() + 35.0),
+                        "新しいタブ",
+                        p.text,
+                        13.0,
+                    );
+                    if add.on_hover_text("新しいタブ（Ctrl+T）").clicked() {
+                        out.push(Message::AddTab);
+                    }
                 });
-            ui.painter()
-                .hline(side.x_range(), side.bottom(), (1.0, p.stroke));
-            button(side.right() - 38.0)
         } else {
-            let available = bar.width() - 225.0;
+            let available = (bar.width() - 162.0).max(0.0);
             let width =
                 (available / (app.tabs.len() + app.groups.len()) as f32).clamp(110.0, 226.0);
             let mut sub = child(ui, rect(left, bar.top(), available, bar.height()), "tabs");
@@ -171,13 +170,13 @@ impl Strip {
                         }
                     });
                 });
-            button(
+            let add = button(
                 (left + width * (app.tabs.len() + app.groups.len()) as f32 + 3.0)
-                    .min(bar.right() - 181.0),
-            )
-        };
-        if tool(ui, p, add, '\u{e710}', "新しいタブ（Ctrl+T）", true) {
-            out.push(Message::AddTab);
+                    .min(bar.right() - 151.0),
+            );
+            if tool(ui, p, add, '\u{e710}', "新しいタブ（Ctrl+T）", true) {
+                out.push(Message::AddTab);
+            }
         }
         self.reorder(ui, app, p, out);
     }
@@ -299,7 +298,8 @@ impl Strip {
         let resp = hit(ui, body, Id::unique(("tab", t.id)), &title);
         self.areas.push((idx, body.intersect(ui.clip_rect())));
         if idx == app.active {
-            ui.painter().rect_filled(r, 6, p.bar);
+            ui.painter()
+                .rect_filled(r, 6, if app.vertical { p.active_tab } else { p.bar });
             let line = if app.vertical {
                 rect(r.left(), r.top() + 4.0, 3.0, r.height() - 8.0)
             } else {
@@ -344,7 +344,7 @@ impl Strip {
             body.with_min_x(body.left() + 33.0),
             &title,
             p.text,
-            14.0,
+            if app.vertical { 13.0 } else { 14.0 },
         );
         if resp.clicked() {
             out.push(Message::Switch(Some(idx)));

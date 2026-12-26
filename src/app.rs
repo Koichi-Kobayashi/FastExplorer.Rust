@@ -2511,7 +2511,7 @@ mod tests {
             app.tabs.push(Tab::new(7));
             screen.draw(&mut app, vec![]);
             let (x, y, tx, ty) = if vertical {
-                (85.0, 56.0, 85.0, 92.0)
+                (285.0, 182.0, 285.0, 217.0)
             } else {
                 (280.0, 20.0, 510.0, 20.0)
             };

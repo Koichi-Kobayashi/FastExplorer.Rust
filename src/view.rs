@@ -87,6 +87,7 @@ struct Palette {
     list: Color,
     stroke: Color,
     selection: Color,
+    active_tab: Color,
     text: Color,
     muted: Color,
     accent: Color,
@@ -96,6 +97,10 @@ struct Palette {
 impl Palette {
     // WPF版のUpdateFileDetailsPaletteに合わせる。
     fn new(dark: bool) -> Self {
+        Self::themed(dark, Default::default())
+    }
+
+    fn themed(dark: bool, colors: crate::preferences::colors::Scheme) -> Self {
         if dark {
             Self {
                 window: Color::from_gray(30),
@@ -104,6 +109,7 @@ impl Palette {
                 list: Color::from_rgb(46, 46, 47),
                 stroke: Color::from_rgb(63, 63, 70),
                 selection: Color::from_white_alpha(25),
+                active_tab: Color::from_white_alpha(32),
                 text: Color::from_gray(244),
                 muted: Color::from_gray(190),
                 accent: Color::from_rgb(110, 193, 255),
@@ -111,12 +117,13 @@ impl Palette {
             }
         } else {
             Self {
-                window: Color::from_gray(245),
-                bar: Color::from_gray(252),
-                header: Color::from_gray(253),
-                list: Color::from_gray(254),
-                stroke: Color::from_gray(224),
-                selection: Color::from_black_alpha(16),
+                window: colors.main,
+                bar: colors.bar,
+                header: colors.secondary,
+                list: colors.bar.lerp_to_gamma(Color::WHITE, 0.5),
+                stroke: colors.bar.lerp_to_gamma(Color::BLACK, 0.14),
+                selection: Color::from_rgba_unmultiplied(0, 100, 175, 28),
+                active_tab: colors.bar.lerp_to_gamma(Color::from_rgb(0, 120, 212), 0.20),
                 text: Color::from_gray(29),
                 muted: Color::from_gray(90),
                 accent: Color::from_rgb(0, 100, 175),
@@ -307,29 +314,34 @@ impl Screen {
 
     fn draw_main(&mut self, ui: &mut Ui, app: &mut Explorer) -> Vec<Message> {
         let mut out = Vec::new();
-        let p = Palette::new(ui.visuals().dark_mode);
+        let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
         let area = ui.max_rect();
         ui.painter().rect_filled(area, 0, p.window);
-        let mut main = area;
-        let side = rect(area.left(), area.top(), PANE, area.height());
-        if app.pane || app.vertical {
-            main.min.x += PANE;
-        }
-        let vertical = app.vertical.then(|| {
-            let height = if app.pane {
-                (42.0 + (app.tabs.len() + app.groups.len()) as f32 * 35.0).min(side.height() * 0.48)
-            } else {
-                side.height()
-            };
-            side.with_max_y(side.top() + height)
-        });
-        if app.pane {
-            let nav = side.with_min_y(vertical.map_or(side.top(), |r| r.bottom()));
-            sidebar(ui, app, p, nav, &mut out);
-        }
+        let side = rect(
+            area.left(),
+            area.top(),
+            if app.pane { PANE } else { 52.0 },
+            area.height(),
+        );
+        navigation(ui, app, p, side, &mut out);
+        let mut main = area.with_min_x(side.right());
         let tabs = strip(main, area.top(), TABS);
         let address = strip(main, tabs.bottom(), ADDRESS);
         let commands = strip(main, address.bottom(), COMMANDS);
+        // 縦タブは一覧と並べる。アドレスバーとツールバーは幅いっぱいに使える。
+        let vertical = app.vertical.then(|| {
+            let r = rect(
+                main.left(),
+                commands.bottom(),
+                PANE.min(main.width() * 0.36),
+                area.bottom() - commands.bottom(),
+            );
+            ui.painter().rect_filled(r, 0, p.bar);
+            ui.painter().hline(r.x_range(), r.top(), (1.0, p.stroke));
+            ui.painter().vline(r.right(), r.y_range(), (1.0, p.stroke));
+            main.min.x = r.right();
+            r
+        });
         let header = strip(main, commands.bottom(), HEADER);
         let status = strip(main, area.bottom() - STATUS, STATUS);
         let list = strip(main, header.bottom(), status.top() - header.bottom());
@@ -343,10 +355,8 @@ impl Screen {
             ui.painter().rect_filled(r, 0, fill);
             ui.painter().hline(r.x_range(), r.top(), (1.0, p.stroke));
         }
-        if app.pane || app.vertical {
-            ui.painter()
-                .vline(main.left(), main.y_range(), (1.0, p.stroke));
-        }
+        ui.painter()
+            .vline(side.right(), side.y_range(), (1.0, p.stroke));
 
         // 編集中のキーはTextEditに任せ、変換中のEnterやEscでファイル操作を実行しない。
         let editing = app.edit.is_some() || app.modal_open();
@@ -947,6 +957,108 @@ fn command_bar(
     }
 }
 
+fn navigation(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {
+    let icon = |y| rect(r.left() + 6.0, y, 40.0, 36.0);
+    if tool(
+        ui,
+        p,
+        icon(r.top() + 2.0),
+        '\u{e700}',
+        "ナビゲーションペイン",
+        true,
+    ) {
+        out.push(Message::Pane(!app.pane));
+    }
+    let top = r.top() + 42.0;
+    let bottom = r.bottom() - 46.0;
+    for y in [top, bottom] {
+        ui.painter()
+            .hline(r.left() + 8.0..=r.right() - 8.0, y, (1.0, p.stroke));
+    }
+    let settings = r.with_min_y(bottom + 4.0).shrink2(vec2(6.0, 2.0));
+    let response = hit(ui, settings, Id::unique("nav-settings"), "設定");
+    if response.hovered() {
+        ui.painter().rect_filled(settings, 5, p.hover);
+    }
+    glyph(ui, icon(bottom + 5.0), '\u{e713}', p.text, 18.0);
+    if app.pane {
+        label(
+            ui,
+            settings.with_min_x(settings.left() + 44.0),
+            "設定",
+            p.text,
+            14.0,
+        );
+    }
+    if response.on_hover_text("設定と操作ガイド").clicked() {
+        out.push(Message::Settings);
+    }
+    let middle = r.with_min_y(top + 2.0).with_max_y(bottom - 2.0);
+    if app.pane {
+        sidebar(ui, app, p, middle, out);
+        return;
+    }
+    let mut sub = child(ui, middle, "rail");
+    ScrollArea::vertical()
+        .id_salt("rail-scroll")
+        .show(&mut sub, |ui| {
+            let mut row = |icon, name: &str, selected: bool| {
+                let (_, line) = ui.allocate_space(vec2(ui.available_width(), 40.0));
+                let b = hit(ui, line, ui.next_auto_id(), name);
+                let bounds = line.shrink2(vec2(5.0, 2.0));
+                if selected || b.hovered() {
+                    ui.painter().rect_filled(
+                        bounds,
+                        6,
+                        if selected { p.selection } else { p.hover },
+                    );
+                }
+                glyph(ui, bounds, icon, p.text, 18.0);
+                b.on_hover_text(name)
+            };
+            let current = &app.tabs[app.active].history;
+            let home = row('\u{e80f}', "ホーム", current.is_home());
+            if home.clicked() {
+                out.push(Message::Home);
+            }
+            if home.middle_clicked() {
+                out.push(Message::OpenInTab(PathBuf::new()));
+            }
+            if row('\u{e734}', "お気に入り", false).clicked() && app.library_ready {
+                out.push(Message::Favorites(None));
+            }
+            for f in app.library.favorites.iter().filter(|f| f.pinned) {
+                let b = row('\u{e718}', &f.name, current.current() == Some(&f.path));
+                if b.clicked() {
+                    out.push(Message::Navigate(f.path.clone()));
+                }
+                if b.middle_clicked() {
+                    out.push(Message::OpenInTab(f.path.clone()));
+                }
+                if b.secondary_clicked() {
+                    out.push(Message::Favorites(Some(f.path.clone())));
+                }
+            }
+            for place in &app.places.1 {
+                let b = row(
+                    if place.network {
+                        '\u{e968}'
+                    } else {
+                        '\u{eda2}'
+                    },
+                    &place.label,
+                    current.current() == Some(&place.path),
+                );
+                if b.clicked() {
+                    out.push(Message::Navigate(place.path.clone()));
+                }
+                if b.middle_clicked() {
+                    out.push(Message::OpenInTab(place.path.clone()));
+                }
+            }
+        });
+}
+
 fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {
     let mut sub = child(ui, r.shrink2(vec2(6.0, 8.0)), "places");
     ScrollArea::vertical()
@@ -1393,12 +1505,7 @@ impl Columns {
             if column == tab.sort.column {
                 glyph(
                     ui,
-                    rect(
-                        cell.left() + title.chars().count() as f32 * 13.0 + 2.0,
-                        r.top(),
-                        14.0,
-                        r.height(),
-                    ),
+                    rect(cell.right() - 16.0, r.top(), 14.0, r.height()),
                     if tab.sort.descending {
                         '\u{e70d}'
                     } else {

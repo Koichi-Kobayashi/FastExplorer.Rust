@@ -6,75 +6,74 @@ use egui::ThemePreference;
 #[derive(Default)]
 pub struct Dialog {
     pub draft: Preferences,
-    guide: bool,
+    section: usize,
 }
 
 impl Dialog {
     pub fn new(draft: Preferences) -> Self {
-        Self {
-            draft,
-            guide: false,
-        }
+        Self { draft, section: 0 }
     }
     pub fn show(&mut self, ui: &Ui, out: &mut Vec<Message>) -> bool {
         let mut close = false;
         let response = egui::Modal::new(Id::unique("settings")).show(ui.ctx(), |ui| {
-            ui.set_width(496.0);
+            let size = ui.ctx().content_rect().size();
+            ui.set_width((size.x - 54.0).clamp(480.0, 760.0));
             ui.spacing_mut().item_spacing = vec2(10.0, 9.0);
-            ui.horizontal(|ui| {
-                ui.heading("設定");
-                ui.selectable_value(&mut self.guide, false, "外観と操作");
-                ui.selectable_value(&mut self.guide, true, "操作ガイド");
-            });
+            ui.heading("設定");
             ui.separator();
-            ScrollArea::vertical().max_height(265.0).show(ui, |ui| {
-                if self.guide {
-                    ui.strong("タブと移動");
-                    ui.label("Ctrl+T  新しいタブ　　Ctrl+W  タブを閉じる");
-                    ui.label("Ctrl+Shift+T  閉じたタブを復元　　Ctrl+Tab  次のタブ");
-                    ui.label("Ctrl+L  パスを編集　　Alt+↑  親フォルダー　　F5  更新");
-                    ui.label("タブの右クリックでロック・複製。縦タブでは上下キーで選択。");
-                    ui.strong("一覧");
-                    ui.label("名前の先頭を入力して検索。Ctrl+F で絞り込み、Esc で解除。");
-                    ui.label("F2  名前変更　　Ctrl+N  フォルダー作成　　Delete  ごみ箱へ");
-                    ui.label("Ctrl+ホイール  拡大・縮小　　Ctrl+0  標準倍率に戻す");
-                    ui.label("名前列からドラッグで転送。Ctrlでコピー、Shiftで移動。");
-                    return;
-                }
-                let draft = &mut self.draft;
-                ui.strong("テーマ");
-                ui.horizontal(|ui| {
-                    for (value, label) in [
-                        (ThemePreference::System, "システムに合わせる"),
-                        (ThemePreference::Light, "ライト"),
-                        (ThemePreference::Dark, "ダーク"),
-                    ] {
-                        ui.radio_value(&mut draft.theme, value, label);
+            let pages = [
+                "外観",
+                "一覧とタブ",
+                "ホーム",
+                "操作ガイド",
+                "Fast Explorer について",
+            ];
+            let height = (size.y - 165.0).clamp(210.0, 380.0);
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_min_height(height);
+                    ui.set_width(183.0);
+                    for (index, title) in pages.iter().enumerate() {
+                        if ui
+                            .add_sized(
+                                [183.0, 32.0],
+                                egui::Button::selectable(index == self.section, *title),
+                            )
+                            .clicked()
+                        {
+                            self.section = index;
+                        }
                     }
                 });
-                ui.strong("詳細一覧");
-                ui.horizontal(|ui| {
-                    for (value, label) in [
-                        (Density::Compact, "コンパクト"),
-                        (Density::Standard, "標準"),
-                        (Density::Comfortable, "ゆったり"),
-                    ] {
-                        ui.radio_value(&mut draft.density, value, label);
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut draft.horizontal_lines, "横罫線を表示");
-                    ui.checkbox(&mut draft.vertical_lines, "縦罫線を表示");
-                });
-                ui.strong("タブとホーム");
-                ui.checkbox(
-                    &mut draft.after_selected,
-                    "縦タブの新規タブを選択中のタブの直後に追加",
+                let (_, line) = ui.allocate_space(vec2(1.0, height));
+                ui.painter().vline(
+                    line.left(),
+                    line.y_range(),
+                    ui.visuals().widgets.noninteractive.bg_stroke,
                 );
-                ui.checkbox(
-                    &mut draft.hide_windows_history,
-                    "最近使用したファイルをアプリ内の履歴に限定",
-                );
+                ui.vertical(|ui| {
+                    ui.set_min_height(height);
+                    ui.strong(pages[self.section]);
+                    ui.separator();
+                    ScrollArea::vertical()
+                        .id_salt(self.section)
+                        .max_height(height - 46.0)
+                        .show(ui, |ui| match self.section {
+                            0 => appearance(ui, &mut self.draft),
+                            1 => list_settings(ui, &mut self.draft),
+                            2 => {
+                                ui.checkbox(
+                                    &mut self.draft.hide_windows_history,
+                                    "最近使用したファイルをアプリ内の履歴に限定",
+                                );
+                            }
+                            3 => guide(ui),
+                            _ => {
+                                ui.label(concat!("Fast Explorer  ", env!("CARGO_PKG_VERSION")));
+                                ui.label("Rust 版  /  Windows 11");
+                            }
+                        });
+                });
             });
             ui.separator();
             ui.horizontal(|ui| {
@@ -87,10 +86,85 @@ impl Dialog {
                 }
                 if ui.button("既定値に戻す").clicked() {
                     self.draft = Preferences::default();
-                    self.guide = false;
+                    self.section = 0;
                 }
             });
         });
         close || response.should_close()
     }
+}
+
+fn appearance(ui: &mut Ui, draft: &mut Preferences) {
+    ui.strong("テーマ");
+    ui.horizontal(|ui| {
+        for (value, label) in [
+            (ThemePreference::System, "システムに合わせる"),
+            (ThemePreference::Light, "ライト"),
+            (ThemePreference::Dark, "ダーク"),
+        ] {
+            ui.radio_value(&mut draft.theme, value, label);
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.strong("テーマカラー（ライト）");
+    ui.label(draft.scheme.name);
+    for row in crate::preferences::colors::COLORS.chunks(10) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for &scheme in row {
+                let (r, b) = ui.allocate_exact_size(vec2(29.0, 29.0), Sense::click());
+                b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, scheme.name));
+                ui.painter().rect_filled(r, 6, scheme.main);
+                if draft.scheme == scheme {
+                    ui.painter().rect_stroke(
+                        r,
+                        6,
+                        (2.0, Color::from_rgb(0, 94, 164)),
+                        egui::StrokeKind::Inside,
+                    );
+                    glyph(ui, r, '\u{e73e}', Color::BLACK, 14.0);
+                }
+                if b.on_hover_text(scheme.name).clicked() {
+                    draft.scheme = scheme;
+                }
+            }
+        });
+    }
+}
+
+fn list_settings(ui: &mut Ui, draft: &mut Preferences) {
+    ui.strong("詳細一覧");
+    ui.horizontal(|ui| {
+        for (value, label) in [
+            (Density::Compact, "コンパクト"),
+            (Density::Standard, "標準"),
+            (Density::Comfortable, "ゆったり"),
+        ] {
+            ui.radio_value(&mut draft.density, value, label);
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut draft.horizontal_lines, "横罫線を表示");
+        ui.checkbox(&mut draft.vertical_lines, "縦罫線を表示");
+    });
+
+    ui.strong("縦タブ");
+    ui.checkbox(
+        &mut draft.after_selected,
+        "新規タブを選択中のタブの直後に追加",
+    );
+}
+
+fn guide(ui: &mut Ui) {
+    ui.strong("タブと移動");
+    ui.label("Ctrl+T  新しいタブ　　Ctrl+W  タブを閉じる");
+    ui.label("Ctrl+Shift+T  閉じたタブを復元　　Ctrl+Tab  次のタブ");
+    ui.label("Ctrl+L  パスを編集　　Alt+↑  親フォルダー　　F5  更新");
+    ui.label("タブの右クリックでロック・複製。縦タブでは上下キーで選択。");
+    ui.strong("一覧");
+    ui.label("名前の先頭を入力して検索。Ctrl+F で絞り込み、Esc で解除。");
+    ui.label("F2  名前変更　　Ctrl+N  フォルダー作成　　Delete  ごみ箱へ");
+    ui.label("Ctrl+ホイール  拡大・縮小　　Ctrl+0  標準倍率に戻す");
+    ui.label("名前列からドラッグで転送。Ctrlでコピー、Shiftで移動。");
 }
