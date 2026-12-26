@@ -216,6 +216,8 @@ pub struct Explorer {
     pub icons: IconCache,
     pub columns: Settings,
     store: Option<Store>,
+    waiting_session: bool,
+    save_session_on_close: bool,
     pub library: Library,
     pub favorites: Option<view::favorites::Dialog>,
     pub library_ready: bool,
@@ -310,6 +312,7 @@ pub struct Tab {
     pub loading: bool,
     pub error: Option<String>,
     pub pending_path: Option<PathBuf>,
+    deferred: bool,
     pub timing: Option<(Duration, Duration)>,
     request: Generation,
     sort_request: Generation,
@@ -513,6 +516,7 @@ impl Tab {
             sort_request: Generation::default(),
             pending: None,
             pending_path: None,
+            deferred: false,
             load_task: None,
             sort_task: None,
             offset: 0.0,
@@ -535,6 +539,7 @@ impl Tab {
 
     // フォルダーを読む処理とソートを別スレッドに任せ、読み込み中も画面を操作できるようにする。
     fn load(&mut self, target: Destination, context: &Workers) {
+        self.deferred = false;
         let path = match &target {
             Destination::Visit(path) => Some(path.as_path()),
             Destination::Step(Direction::Back) => self.history.back(),
@@ -881,6 +886,8 @@ impl Tab {
 impl Explorer {
     pub fn create(initial: Option<PathBuf>) -> Self {
         Self {
+            waiting_session: initial.is_none(),
+            save_session_on_close: false,
             typing: TypeAhead::default(),
             tabs: vec![Tab::new(0)],
             active: 0,
@@ -913,9 +920,22 @@ impl Explorer {
         }
     }
 
-    pub fn poll_settings(&mut self) {
+    pub fn poll_settings(&mut self) -> Option<crate::session::Window> {
+        let mut window = None;
         while let Some(result) = self.store.as_ref().and_then(Store::poll) {
             match result {
+                ResultMessage::Session(result) => {
+                    self.save_session_on_close = result.is_ok();
+                    match result {
+                        Ok(Some(session)) if self.waiting_session => {
+                            window = session.window;
+                            self.restore_session(session);
+                        }
+                        Err(e) => self.note = format!("前回の状態を復元できません（{e}）"),
+                        _ => {}
+                    }
+                    self.waiting_session = false;
+                }
                 ResultMessage::Columns(result) => {
                     self.columns_loading = false;
                     match result {
@@ -934,6 +954,43 @@ impl Explorer {
                     self.note = format!("お気に入り・履歴を読み書きできません（{e}）")
                 }
             }
+        }
+        window
+    }
+
+    fn restore_session(&mut self, session: crate::session::Session) {
+        if session.active >= session.tabs.len() {
+            return;
+        }
+        self.tabs.clear();
+        self.active = session.active;
+        self.pane = session.pane;
+        for saved in session.tabs {
+            let mut tab = Tab::new(self.next_tab);
+            self.next_tab = self.next_tab.wrapping_add(1);
+            tab.history.visit(saved.path);
+            tab.deferred = !tab.history.is_home();
+            tab.sort = saved.sort;
+            tab.font_size = saved.font;
+            tab.filter = saved.filter;
+            self.tabs.push(tab);
+        }
+    }
+
+    pub fn activate_deferred(&mut self, context: &Workers) {
+        // 復元したタブを初めて表示するときだけ読み込む。非表示の共有先には接続しない。
+        if self.current().deferred {
+            self.current().load(Destination::Refresh, context);
+        }
+    }
+
+    pub fn save_session(&self, window: Option<crate::session::Window>) {
+        if self.save_session_on_close
+            && let Some(store) = &self.store
+        {
+            store.save(Save::Session(crate::session::Session::capture(
+                self, window,
+            )));
         }
     }
 
@@ -991,6 +1048,10 @@ impl Explorer {
                 return;
             }
             self.typing.reset();
+            // 読み込み待ちにユーザーが操作した場合は、その操作を優先する。
+            if !matches!(message, Message::Start) {
+                self.waiting_session = false;
+            }
         }
         match message {
             Message::TypeAhead(input, when) => {
@@ -1028,7 +1089,7 @@ impl Explorer {
                 } else {
                     self.current().history.visit(PathBuf::new());
                 }
-                match Store::start(context.ctx.clone()) {
+                match Store::start(context.ctx.clone(), self.waiting_session) {
                     Ok(store) => {
                         self.store = Some(store);
                         self.columns_loading = true;
@@ -1928,6 +1989,33 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_tabs_load_only_the_active_folder() {
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(PathBuf::new());
+        let mut other = Tab::new(1);
+        other.history.visit(std::env::temp_dir());
+        other.filter = "*.txt".into();
+        app.tabs.push(other);
+        let session = crate::session::Session::capture(&app, None);
+        let mut restored = Explorer::create(None);
+        restored.restore_session(session);
+        restored.activate_deferred(&workers);
+        assert!(restored.current().history.is_home());
+        assert!(restored.tabs[1].deferred);
+        assert!(!restored.tabs[1].loading);
+        restored.switch(1);
+        restored.activate_deferred(&workers);
+        assert!(restored.current().loading);
+        assert!(!restored.current().deferred);
+        assert_eq!(restored.current().filter, "*.txt");
+        let generation = restored.current().request;
+        restored.activate_deferred(&workers);
+        assert!(generation == restored.current().request);
+        restored.current().cancel_tasks();
+    }
 
     #[test]
     fn home_cancels_pending_load_and_restores_without_a_file_path() {

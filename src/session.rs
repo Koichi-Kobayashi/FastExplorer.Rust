@@ -1,0 +1,286 @@
+//! 前回終了時のウィンドウとタブを復元する。ファイル一覧や選択中の項目は保存しない。
+use crate::{app::Explorer, columns::COLUMNS, library, settings};
+use fast_explorer::entries::Sort;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+use windows::Win32::{
+    Foundation::{HWND, RECT},
+    UI::WindowsAndMessaging::{
+        GetWindowPlacement, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SetWindowPlacement, WINDOWPLACEMENT,
+    },
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Window {
+    bounds: [i32; 4],
+    maximized: bool,
+}
+
+fn hwnd(frame: &eframe::Frame) -> Option<HWND> {
+    let RawWindowHandle::Win32(h) = frame.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    Some(HWND(h.hwnd.get() as *mut _))
+}
+
+impl Window {
+    pub fn capture(frame: &eframe::Frame) -> Option<Self> {
+        let mut w = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // Windowsに通常時の位置を問い合わせ、最大化したまま終了した場合も元の大きさを残す。
+        unsafe { GetWindowPlacement(hwnd(frame)?, &mut w) }.ok()?;
+        let r = w.rcNormalPosition;
+        Some(Self {
+            bounds: [r.left, r.top, r.right, r.bottom],
+            maximized: w.showCmd == SW_SHOWMAXIMIZED.0 as u32,
+        })
+    }
+
+    pub fn restore(self, frame: &eframe::Frame) {
+        let Some(handle) = hwnd(frame) else { return };
+        let [left, top, right, bottom] = self.bounds;
+        if !(300..=32768).contains(&right.saturating_sub(left))
+            || !(200..=32768).contains(&bottom.saturating_sub(top))
+        {
+            return;
+        }
+        let w = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            showCmd: if self.maximized {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOWNORMAL
+            }
+            .0 as u32,
+            rcNormalPosition: RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            ..Default::default()
+        };
+        // 画面構成の変化による画面外の位置補正はWindowsに任せる。
+        let _ = unsafe { SetWindowPlacement(handle, &w) };
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct SavedTab {
+    pub path: PathBuf,
+    pub sort: Sort,
+    pub font: f32,
+    pub filter: String,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Session {
+    pub tabs: Vec<SavedTab>,
+    pub active: usize,
+    pub pane: bool,
+    pub window: Option<Window>,
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "セッションの形式が不正です")
+}
+
+fn parse<T: std::str::FromStr>(s: &str) -> io::Result<T> {
+    s.parse().map_err(|_| invalid())
+}
+
+impl Session {
+    pub fn capture(app: &Explorer, window: Option<Window>) -> Self {
+        let tabs = app
+            .tabs
+            .iter()
+            .map(|t| {
+                let path = t
+                    .history
+                    .location()
+                    .or(t.pending_path.as_deref())
+                    .unwrap_or(Path::new(""))
+                    .to_owned();
+                SavedTab {
+                    path,
+                    sort: t.sort,
+                    font: t.font_size,
+                    filter: t.filter.clone(),
+                }
+            })
+            .collect();
+        Self {
+            tabs,
+            active: app.active,
+            pane: app.pane,
+            window,
+        }
+    }
+
+    pub fn save(&self, file: &Path) -> io::Result<()> {
+        let _lock = settings::lock(file)?;
+        let tmp = file.with_extension("tmp");
+        let mut out = io::BufWriter::new(fs::File::create(&tmp)?);
+        writeln!(out, "{} {}", self.active, self.pane)?;
+        if let Some(Window {
+            bounds: [a, b, c, d],
+            maximized,
+        }) = self.window
+        {
+            writeln!(out, "{a} {b} {c} {d} {maximized}")?;
+        } else {
+            writeln!(out, "-")?;
+        }
+        for t in &self.tabs {
+            // 最後のフィールドだけはタブを含む入力を許す。改行は単一行の検索欄では使わない。
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}",
+                t.sort.column as u8,
+                t.sort.descending,
+                t.font,
+                library::encode(&t.path),
+                t.filter.replace(['\r', '\n'], "")
+            )?;
+        }
+        out.flush()?;
+        drop(out);
+        fs::rename(tmp, file)
+    }
+
+    pub fn read(file: &Path) -> io::Result<Option<Self>> {
+        let text = match fs::read_to_string(file) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Self::parse(&text).map(Some)
+    }
+
+    fn parse(text: &str) -> io::Result<Self> {
+        let mut lines = text.lines();
+        let (index, pane) = lines
+            .next()
+            .and_then(|s| s.split_once(' '))
+            .ok_or_else(invalid)?;
+        let active = parse(index)?;
+        let pane = parse(pane)?;
+        let window = match lines
+            .next()
+            .ok_or_else(invalid)?
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            ["-"] => None,
+            [a, b, c, d, m] => Some(Window {
+                bounds: [parse(a)?, parse(b)?, parse(c)?, parse(d)?],
+                maximized: parse(m)?,
+            }),
+            _ => return Err(invalid()),
+        };
+        let mut tabs = Vec::new();
+        for line in lines {
+            let fields = line.splitn(5, '\t').collect::<Vec<_>>();
+            let [id, desc, font, path, filter] = fields.as_slice() else {
+                return Err(invalid());
+            };
+            let id: u8 = parse(id)?;
+            let column = COLUMNS
+                .into_iter()
+                .find(|c| *c as u8 == id)
+                .ok_or_else(invalid)?;
+            let font = parse(font)?;
+            if !(8.0..=24.0).contains(&font) {
+                return Err(invalid());
+            }
+            tabs.push(SavedTab {
+                path: if path.is_empty() {
+                    PathBuf::new()
+                } else {
+                    library::decode(path)?
+                },
+                font,
+                filter: (*filter).into(),
+                sort: Sort {
+                    column,
+                    descending: parse(desc)?,
+                },
+            });
+        }
+        if active >= tabs.len() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            tabs,
+            active,
+            pane,
+            window,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn roundtrip_window_home_unicode_and_display_settings() -> io::Result<()> {
+        let folder = std::env::temp_dir().join(format!(
+            "FastExplorer-session-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&folder)?;
+        let file = folder.join("test.txt");
+        let state = Session {
+            tabs: vec![
+                SavedTab {
+                    path: PathBuf::new(),
+                    sort: Sort::default(),
+                    font: 13.0,
+                    filter: String::new(),
+                },
+                SavedTab {
+                    path: r"C:\写真😀\旅行".into(),
+                    sort: Sort {
+                        column: fast_explorer::entries::Column::Size,
+                        descending: true,
+                    },
+                    font: 17.0,
+                    filter: "資料\t*.jpg".into(),
+                },
+            ],
+            active: 1,
+            pane: false,
+            window: Some(Window {
+                bounds: [-1000, 50, 0, 850],
+                maximized: true,
+            }),
+        };
+        assert!(Session::read(&file)?.is_none());
+        state.save(&file)?;
+        assert_eq!(Session::read(&file)?, Some(state));
+        fs::remove_dir_all(folder)
+    }
+    #[test]
+    fn invalid_session_is_rejected() {
+        for data in [
+            "",
+            "0 true\n-\n",
+            "1 false\n-\n0\ttrue\t13\t\t",
+            "0 true\n-\n0\ttrue\tNaN\t\t",
+            "0 true\n-\n0\ttrue\t13\trelative\t",
+        ] {
+            assert!(Session::parse(data).is_err());
+        }
+    }
+}

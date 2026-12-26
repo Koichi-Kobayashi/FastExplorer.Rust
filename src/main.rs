@@ -7,6 +7,7 @@ mod context_menu;
 mod file_drop;
 mod keyboard;
 mod library;
+mod session;
 mod settings;
 mod type_ahead;
 mod view;
@@ -48,11 +49,14 @@ impl eframe::App for Desktop {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.view.external_pointer = file_drop::external_pointer(ui, frame);
-        self.explorer.poll_settings();
+        if let Some(window) = self.explorer.poll_settings() {
+            window.restore(frame);
+        }
         // 画面の状態を変えるのはこのスレッドだけ。ワーカーからは結果が届く。
         while let Some(message) = self.workers.next() {
             self.explorer.update(message, &self.workers);
         }
+        self.explorer.activate_deferred(&self.workers);
         self.explorer.sync_home(&self.workers);
         let messages = self.view.draw(ui, &mut self.explorer);
         if !messages.is_empty() {
@@ -62,6 +66,9 @@ impl eframe::App for Desktop {
             ui.ctx().request_repaint();
         }
         self.explorer.load_icons(&self.workers);
+        if ui.ctx().input(|i| i.viewport().close_requested()) {
+            self.explorer.save_session(session::Window::capture(frame));
+        }
     }
 }
 
