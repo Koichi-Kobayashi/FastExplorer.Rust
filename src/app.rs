@@ -3412,6 +3412,32 @@ mod tests {
     }
 
     #[test]
+    fn escape_cancels_only_the_recycle_question() {
+        // 架空の一覧を使い、実ファイルには触れずに確認画面とEscだけを検証する。
+        let (mut app, mut screen) = list_screen(2);
+        let workers = Workers::new(screen.ctx.clone());
+        app.current().select(0, false, false);
+        let selected = app.current().single_path().unwrap();
+        app.update(Message::Action(Action::Recycle), &workers);
+        assert!(app.modal_open());
+        assert!(screen.draw(&mut app, vec![]).is_empty());
+        let messages = screen.draw(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(matches!(messages.as_slice(), [Message::Cancel]));
+        app.update(Message::Cancel, &workers);
+        assert!(!app.modal_open());
+        assert_eq!(app.current().single_path(), Some(selected));
+    }
+
+    #[test]
     fn escape_dismisses_sort_without_moving_anything() {
         let (mut app, mut screen) = list_screen(1);
         app.current().select(0, false, false);

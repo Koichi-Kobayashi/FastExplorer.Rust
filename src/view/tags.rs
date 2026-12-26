@@ -8,6 +8,56 @@ fn color(tag: &Tag) -> Color {
     Color::from_rgb(r, g, b)
 }
 
+// 名前もパスも左端に揃える。長い場合にだけ全文をヒントで表示する。
+fn list_button(
+    ui: &mut Ui,
+    text: &str,
+    width: f32,
+    selected: bool,
+    tags: &[&Tag],
+) -> egui::Response {
+    let (r, response) = ui.allocate_exact_size(vec2(width.max(1.), 30.), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, text));
+    let v = ui.visuals();
+    if selected || response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(
+            r,
+            5,
+            if selected {
+                v.selection.bg_fill
+            } else {
+                v.widgets.hovered.weak_bg_fill
+            },
+        );
+    }
+    let mut name = r.shrink2(vec2(8., 0.));
+    for &tag in tags {
+        glyph(
+            ui,
+            name.with_max_x(name.left() + 17.),
+            '\u{e8ec}',
+            color(tag),
+            15.,
+        );
+        name.min.x += 22.;
+    }
+    let font = FontId::proportional(14.);
+    let line = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, v.text_color());
+    let clipped = line.size().x > name.width();
+    ui.painter_at(name).galley(
+        name.left_center() - vec2(0., line.size().y * 0.5),
+        line,
+        v.text_color(),
+    );
+    if clipped {
+        response.on_hover_text(text)
+    } else {
+        response
+    }
+}
+
 pub fn column(ui: &Ui, tags: &Tags, path: &Path, mut area: Rect, text: Color, size: f32) {
     for tag in tags.badges(path) {
         if area.width() < 20.0 {
@@ -221,22 +271,27 @@ impl Dialog {
             .id_salt("definitions")
             .max_height(height * 0.4)
             .show(ui, |ui| {
-                if ui
-                    .selectable_label(self.filter.is_none(), "すべてのタグ")
-                    .clicked()
+                if list_button(
+                    ui,
+                    "すべてのタグ",
+                    ui.available_width(),
+                    self.filter.is_none(),
+                    &[],
+                )
+                .clicked()
                 {
                     self.filter = None;
                 }
                 for (&id, tag) in &tags.definitions {
                     ui.horizontal(|ui| {
-                        ui.colored_label(color(tag), "●");
-                        if ui
-                            .add_sized(
-                                [ui.available_width() - 132.0, 24.0],
-                                egui::Button::selectable(self.filter == Some(id), &tag.name)
-                                    .truncate(),
-                            )
-                            .clicked()
+                        if list_button(
+                            ui,
+                            &tag.name,
+                            ui.available_width() - 132.,
+                            self.filter == Some(id),
+                            &[tag],
+                        )
+                        .clicked()
                         {
                             self.filter = Some(id);
                         }
@@ -269,24 +324,27 @@ impl Dialog {
         ScrollArea::vertical()
             .id_salt(("tagged", self.filter, &self.query))
             .max_height(height * 0.6)
-            .show_rows(ui, 25.0, paths.len(), |ui, rows| {
+            .show_rows(ui, 30.0, paths.len(), |ui, rows| {
                 for i in rows {
                     let path = paths[i].as_ref();
-                    ui.horizontal(|ui| {
-                        for tag in tags.badges(path).take(3) {
-                            ui.colored_label(color(tag), "●").on_hover_text(&tag.name);
+                    let badges: Vec<_> = tags.badges(path).take(3).collect();
+                    if list_button(
+                        ui,
+                        &path.to_string_lossy(),
+                        ui.available_width(),
+                        false,
+                        &badges,
+                    )
+                    .on_hover_ui(|ui| {
+                        for tag in badges {
+                            ui.colored_label(color(tag), &tag.name);
                         }
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 25.0],
-                                egui::Button::new(path.to_string_lossy().as_ref()).truncate(),
-                            )
-                            .on_hover_text("タグの割り当てを編集")
-                            .clicked()
-                        {
-                            self.selected = Some(path.into());
-                        }
-                    });
+                        ui.label("タグの割り当てを編集");
+                    })
+                    .clicked()
+                    {
+                        self.selected = Some(path.into());
+                    }
                 }
             });
         ui.separator();

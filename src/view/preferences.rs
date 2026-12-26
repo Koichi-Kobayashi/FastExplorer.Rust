@@ -37,11 +37,13 @@ impl Dialog {
         tags: &std::sync::Arc<crate::tags::Tags>,
         out: &mut Vec<Message>,
     ) -> bool {
-        let mut close = false;
         let dark = match self.draft.theme {
             ThemePreference::Light => false,
             ThemePreference::Dark => true,
-            ThemePreference::System => ui.visuals().dark_mode,
+            ThemePreference::System => ui
+                .ctx()
+                .system_theme()
+                .map_or(ui.visuals().dark_mode, |t| t == egui::Theme::Dark),
         };
         let p = Palette::themed(dark, self.draft.scheme);
         let id = Id::unique("settings");
@@ -50,54 +52,139 @@ impl Dialog {
             .corner_radius(9)
             .stroke((1., p.stroke))
             .shadow(ui.visuals().window_shadow);
-        let response=egui::Modal::new(id).frame(frame).area(egui::Modal::default_area(id).fade_in(false))
-            .backdrop_color(Color::from_black_alpha(60)).show(ui.ctx(),|ui|{
-            let size=(ui.ctx().content_rect().size()-vec2(44.,44.)).min(vec2(1170.,900.)).max(vec2(520.,325.));
-            let (_,area)=ui.allocate_space(size);
-            let pages=[
-                ('\u{e713}',"全般"),('\u{e790}',"外観"),('\u{e8a5}',"一覧とタブ"),('\u{e80f}',"ホーム"),
-                ('\u{e712}',"右クリックメニュー"),('\u{e8ec}',"タグ"),('\u{e8a5}',"操作ガイド"),('\u{e946}',"Fast Explorer について"),
-            ];
-            let w=(size.x*0.225).clamp(186.,248.);
-            let head=strip(area,area.top(),48.);
-            glyph(ui,rect(head.left()+8.,head.top(),32.,48.),'\u{e8b7}',p.text,15.);
-            label(ui,head.with_min_x(head.left()+46.),"設定",p.text,13.);
-            close|=tool(ui,p,rect(head.right()-46.,head.top()+3.,42.,34.),'\u{e8bb}',"閉じる",true);
-            let panel=area.with_min_x(area.left()+w).with_min_y(head.bottom());
-            ui.painter().rect_filled(panel,egui::CornerRadius{se:8,..Default::default()},p.list);
-            ui.painter().vline(panel.left(),panel.y_range(),(1.,p.stroke));
-            let nav=area.with_min_y(head.bottom()+5.).with_max_x(panel.left()).shrink2(vec2(4.,0.));
-            ScrollArea::vertical().id_salt("settings-pages").show(&mut child(ui,nav,"settings-nav"),|ui|{
-                for (i,&(icon,text)) in pages.iter().enumerate() {
-                    let (r,b)=ui.allocate_exact_size(vec2(ui.available_width(),40.),Sense::click());
-                    b.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,text));
-                    if b.clicked(){self.section=i;}
-                    if self.section==i || b.hovered(){
-                        ui.painter().rect_filled(r.shrink2(vec2(0.,1.)),5,if self.section==i{p.selection}else{p.hover});
+        let response = egui::Modal::new(id)
+            .frame(frame)
+            .area(egui::Modal::default_area(id).fade_in(false))
+            .backdrop_color(Color::from_black_alpha(60))
+            .show(ui.ctx(), |ui| self.body(ui, tags, out, p, dark));
+        response.inner || response.should_close()
+    }
+
+    fn body(
+        &mut self,
+        ui: &mut Ui,
+        tags: &std::sync::Arc<crate::tags::Tags>,
+        out: &mut Vec<Message>,
+        p: Palette,
+        dark: bool,
+    ) -> bool {
+        let mut close = false;
+        // ヘッダー・フッターも含め、保存前の配色をこの画面だけに反映する。
+        if ui.visuals().dark_mode != dark {
+            *ui.visuals_mut() = if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            };
+        }
+        p.style(ui.style_mut());
+        let size = (ui.ctx().content_rect().size() - vec2(44., 44.))
+            .min(vec2(1170., 900.))
+            .max(vec2(520., 325.));
+        let (_, area) = ui.allocate_space(size);
+        let pages = [
+            ('\u{e713}', "全般"),
+            ('\u{e790}', "外観"),
+            ('\u{e8a5}', "一覧とタブ"),
+            ('\u{e80f}', "ホーム"),
+            ('\u{e712}', "右クリックメニュー"),
+            ('\u{e8ec}', "タグ"),
+            ('\u{e8a5}', "操作ガイド"),
+            ('\u{e946}', "Fast Explorer について"),
+        ];
+        let w = (size.x * 0.225).clamp(186., 248.);
+        let head = strip(area, area.top(), 48.);
+        glyph(
+            ui,
+            rect(head.left() + 8., head.top(), 32., 48.),
+            '\u{e8b7}',
+            p.text,
+            15.,
+        );
+        label(ui, head.with_min_x(head.left() + 46.), "設定", p.text, 13.);
+        close |= tool(
+            ui,
+            p,
+            rect(head.right() - 46., head.top() + 3., 42., 34.),
+            '\u{e8bb}',
+            "閉じる",
+            true,
+        );
+        let panel = area.with_min_x(area.left() + w).with_min_y(head.bottom());
+        ui.painter().rect_filled(
+            panel,
+            egui::CornerRadius {
+                se: 8,
+                ..Default::default()
+            },
+            p.list,
+        );
+        ui.painter()
+            .vline(panel.left(), panel.y_range(), (1., p.stroke));
+        let nav = area
+            .with_min_y(head.bottom() + 5.)
+            .with_max_x(panel.left())
+            .shrink2(vec2(4., 0.));
+        ScrollArea::vertical().id_salt("settings-pages").show(
+            &mut child(ui, nav, "settings-nav"),
+            |ui| {
+                for (i, &(icon, text)) in pages.iter().enumerate() {
+                    let (r, b) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::click());
+                    b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
+                    if b.clicked() {
+                        self.section = i;
                     }
-                    if self.section==i {
-                        ui.painter().rect_filled(rect(r.left(),r.center().y-8.,3.,16.),2,p.accent);
+                    if self.section == i || b.hovered() {
+                        ui.painter().rect_filled(
+                            r.shrink2(vec2(0., 1.)),
+                            5,
+                            if self.section == i {
+                                p.selection
+                            } else {
+                                p.hover
+                            },
+                        );
                     }
-                    glyph(ui,rect(r.left()+8.,r.top(),24.,40.),icon,p.text,15.);
-                    label(ui,r.with_min_x(r.left()+39.),text,p.text,13.);
+                    if self.section == i {
+                        ui.painter().rect_filled(
+                            rect(r.left(), r.center().y - 8., 3., 16.),
+                            2,
+                            p.accent,
+                        );
+                    }
+                    glyph(
+                        ui,
+                        rect(r.left() + 8., r.top(), 24., 40.),
+                        icon,
+                        p.text,
+                        15.,
+                    );
+                    label(ui, r.with_min_x(r.left() + 39.), text, p.text, 13.);
                 }
-            });
-            let body=panel.shrink2(vec2(24.,0.));
-            let title=strip(body,body.top()+9.,53.);
-            let section=self.section;
-            ui.painter().text(title.left_center(),Align2::LEFT_CENTER,pages[section].1,FontId::proportional(21.),p.text);
-            ui.painter().hline(body.x_range(),title.bottom(),(1.,p.stroke));
-            let footer=strip(panel,panel.bottom()-58.,58.);
-            let content=body.with_min_y(title.bottom()+14.).with_max_y(footer.top()-9.);
-            let mut page=child(ui,content,"settings-content");
-            page.spacing_mut().item_spacing=vec2(9.,9.);
-            page.spacing_mut().interact_size.y=28.;
-            page.spacing_mut().button_padding=vec2(10.,5.);
-            if page.visuals().dark_mode!=dark {
-                *page.visuals_mut()=if dark {egui::Visuals::dark()}else{egui::Visuals::light()};
-            }
-            p.style(page.style_mut());
-            ScrollArea::vertical().id_salt(("settings-page",section)).auto_shrink([false,false]).show(&mut page,|ui|{
+            },
+        );
+        let body = panel.shrink2(vec2(24., 0.));
+        let title = strip(body, body.top() + 9., 53.);
+        let section = self.section;
+        ui.painter().text(
+            title.left_center(),
+            Align2::LEFT_CENTER,
+            pages[section].1,
+            FontId::proportional(21.),
+            p.text,
+        );
+        ui.painter()
+            .hline(body.x_range(), title.bottom(), (1., p.stroke));
+        let footer = strip(panel, panel.bottom() - 58., 58.);
+        let content = body
+            .with_min_y(title.bottom() + 14.)
+            .with_max_y(footer.top() - 9.);
+        let mut page = child(ui, content, "settings-content");
+        page.spacing_mut().item_spacing = vec2(9., 9.);
+        page.spacing_mut().interact_size.y = 28.;
+        page.spacing_mut().button_padding = vec2(10., 5.);
+        ScrollArea::vertical().id_salt(("settings-page",section)).auto_shrink([false,false]).show(&mut page,|ui|{
                 ui.set_width((ui.available_width()-5.).max(1.));
                 ui.push_id(section,|ui|match section {
                     0=>{
@@ -112,7 +199,9 @@ impl Dialog {
                         toggle(ui,p,&mut self.draft.swipe,"2本指スワイプで戻る・進む");
                         ui.colored_label(p.muted,"Windows 11 24H2以降の高精度タッチパッドで、右にスワイプすると戻り、左にスワイプすると進みます。");
                     }
-                    1=> {appearance(ui,&mut self.draft,p);self.design.edit(ui,&mut self.picker);}
+                    1=> {appearance(ui,&mut self.draft,p);
+                    toggle(ui,p,&mut self.design.border,"複数のウィンドウを開いたときに識別枠を表示");
+                    self.design.edit(ui,&mut self.picker);}
                     2=>list_settings(ui,&mut self.draft),
                     3=>{heading(ui,"最近使用したファイル");toggle(ui,p,&mut self.draft.hide_windows_history,"アプリ内の履歴に限定する");}
                     4=>menu_settings(ui,&mut self.draft),
@@ -121,20 +210,42 @@ impl Dialog {
                     _=>{ui.heading(concat!("Fast Explorer  ", env!("CARGO_PKG_VERSION")));ui.label("Rust 版  /  Windows 11");}
                 });
             });
-            ui.painter().hline(footer.x_range(),footer.top(),(1.,p.stroke));
-            let y=footer.top()+12.;
-            let button=|x,w|rect(x,y,w,34.);
-            if ui.place(button(body.left(),125.),egui::Button::new(egui::RichText::new("既定値に戻す").color(p.text)).fill(p.bar)).clicked(){
-                self.draft=Preferences::default();
-                self.design=Default::default();
-            }
-            if ui.place(button(body.right()-204.,94.),egui::Button::new(egui::RichText::new("保存").color(if dark{Color::BLACK}else{Color::WHITE})).fill(p.accent)).clicked(){
-                out.push(Message::Preferences(self.draft,self.design.clone()));
-                close=true;
-            }
-            close|=ui.place(button(body.right()-100.,100.),egui::Button::new(egui::RichText::new("キャンセル").color(p.text)).fill(p.bar)).clicked();
-        });
-        close || response.should_close()
+        ui.painter()
+            .hline(footer.x_range(), footer.top(), (1., p.stroke));
+        let y = footer.top() + 12.;
+        let button = |x, w| rect(x, y, w, 34.);
+        if ui
+            .place(
+                button(body.left(), 125.),
+                egui::Button::new(egui::RichText::new("既定値に戻す").color(p.text)).fill(p.bar),
+            )
+            .clicked()
+        {
+            self.draft = Preferences::default();
+            self.design = Default::default();
+        }
+        if ui
+            .place(
+                button(body.right() - 204., 94.),
+                egui::Button::new(egui::RichText::new("保存").color(if dark {
+                    Color::BLACK
+                } else {
+                    Color::WHITE
+                }))
+                .fill(p.accent),
+            )
+            .clicked()
+        {
+            out.push(Message::Preferences(self.draft, self.design.clone()));
+            close = true;
+        }
+        close |= ui
+            .place(
+                button(body.right() - 100., 100.),
+                egui::Button::new(egui::RichText::new("キャンセル").color(p.text)).fill(p.bar),
+            )
+            .clicked();
+        close
     }
 }
 

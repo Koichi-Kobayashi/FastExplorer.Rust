@@ -46,7 +46,7 @@ impl Alignment {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Design {
-    border: bool,
+    pub(crate) border: bool,
     path: String,
     opacity: u8,
     mode: Stretch,
@@ -145,10 +145,6 @@ impl Design {
 
     pub fn edit(&mut self, ui: &mut Ui, picker: &mut Picker) {
         ui.separator();
-        ui.checkbox(
-            &mut self.border,
-            "複数のウィンドウを開いたときに識別枠を表示",
-        );
         ui.strong("背景画像");
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 132.).max(120.);
