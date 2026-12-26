@@ -1,7 +1,7 @@
-//! 表示中のフォルダー直下に変更があった時だけ、バックグラウンドで一覧を再構築する。
+//! 監視対象のフォルダー直下に変更があった時だけ、バックグラウンドで一覧を再構築する。
 use super::*;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
     mpsc,
 };
 use windows::{
@@ -23,6 +23,16 @@ impl Drop for Notification {
 impl Notification {
     fn open(path: &Path) -> Option<Self> {
         // 接続待ちを避けるためローカルの固定ディスクのみ。共有先はF5で更新する。
+        // UNCはドライブ種別の問い合わせでも接続待ちになるため、この時点で除く。
+        let std::path::Component::Prefix(prefix) = path.components().next()? else {
+            return None;
+        };
+        if !matches!(
+            prefix.kind(),
+            std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+        ) {
+            return None;
+        }
         let root = path.ancestors().last()?;
         let root = entries::wide(root.as_os_str());
         if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != 3 {
@@ -40,86 +50,112 @@ impl Notification {
     }
 }
 
-type Request = (u64, Option<PathBuf>);
-
-struct Monitor {
-    send: mpsc::Sender<Request>,
-    dirty: Arc<AtomicU64>,
-}
+// 通知待ちのスレッドはペインに1本。タブが消えるとWeakが無効になり、
+// 次の確認時にそのタブのハンドルも解放される。
+type Request = (PathBuf, std::sync::Weak<AtomicBool>, bool);
+struct Monitor(mpsc::Sender<Request>);
 
 impl Monitor {
     fn start(ctx: egui::Context) -> io::Result<Self> {
-        let (send, requests) = mpsc::channel::<Request>();
-        let dirty = Arc::new(AtomicU64::new(0));
-        let signal = dirty.clone();
-        // 通知待ちは列挙や並べ替え用のワーカーを占有しない。移動が連続したら最後の場所だけ開く。
+        let (send, receive) = mpsc::channel::<Request>();
         std::thread::Builder::new()
             .name("folder-watch".into())
             .spawn(move || {
-                let mut watch: Option<Notification> = None;
-                let mut serial = 0;
+                let mut open = Vec::<(Notification, std::sync::Weak<AtomicBool>)>::new();
                 loop {
-                    if let Some(handle) = watch.as_ref() {
-                        match unsafe { WaitForSingleObject(handle.0, 250) } {
-                            WAIT_TIMEOUT => {}
-                            WAIT_OBJECT_0 => {
-                                let armed = unsafe { FindNextChangeNotification(handle.0) }.is_ok();
-                                if signal.swap(serial, Ordering::Release) != serial {
-                                    ctx.request_repaint();
-                                }
-                                if !armed {
-                                    watch = None;
-                                }
-                            }
-                            _ => watch = None,
-                        }
-                    }
-                    let request = if watch.is_some() {
-                        match requests.try_recv() {
-                            Ok(r) => r,
-                            Err(mpsc::TryRecvError::Disconnected) => break,
-                            Err(mpsc::TryRecvError::Empty) => continue,
-                        }
+                    let next = if open.is_empty() {
+                        receive.recv().ok()
                     } else {
-                        let Ok(r) = requests.recv() else { break };
-                        r
+                        match receive.recv_timeout(Duration::from_millis(150)) {
+                            Ok(item) => Some(item),
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                open.retain(|(handle, weak)| {
+                                    let Some(flag) = weak.upgrade() else {
+                                        return false;
+                                    };
+                                    match unsafe { WaitForSingleObject(handle.0, 0) } {
+                                        WAIT_TIMEOUT => true,
+                                        WAIT_OBJECT_0 => {
+                                            let armed =
+                                                unsafe { FindNextChangeNotification(handle.0) }
+                                                    .is_ok();
+                                            if !flag.swap(true, Ordering::Release) {
+                                                ctx.request_repaint();
+                                            }
+                                            armed
+                                        }
+                                        _ => false,
+                                    }
+                                });
+                                continue;
+                            }
+                        }
                     };
-                    let (next, path) = requests.try_iter().last().unwrap_or(request);
-                    serial = next;
-                    watch = path.as_deref().and_then(Notification::open);
+                    let Some((path, weak, resume)) = next else {
+                        break;
+                    };
+                    if weak.strong_count() == 0 {
+                        continue;
+                    }
+                    if let Some(handle) = Notification::open(&path) {
+                        if resume && let Some(flag) = weak.upgrade() {
+                            flag.store(true, Ordering::Release);
+                            ctx.request_repaint();
+                        }
+                        open.push((handle, weak));
+                    }
                 }
             })?;
-        Ok(Self { send, dirty })
+        Ok(Self(send))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Subscription {
+    dirty: Option<Arc<AtomicBool>>,
+    due: Option<Instant>,
+    paused: bool,
+}
+
+impl Subscription {
+    pub(super) fn pause(&mut self) {
+        self.dirty = None;
+        self.due = None;
+        self.paused = true;
     }
 }
 
 #[derive(Default)]
 pub struct Watcher {
     monitor: Option<Monitor>,
-    source: Option<(u64, u64)>,
     serial: u64,
-    pending: Option<Instant>,
-    task: Option<Task>,
+    // 連続した大量更新でワーカーを占有しないよう、再列挙はペインごとに1件まで。
+    task: Option<(u64, u64, Task)>,
 }
 
 impl Watcher {
-    fn change(&mut self, tab: Option<&Tab>, ctx: &Workers) {
-        let next = tab.and_then(|t| t.history.current().map(|_| (t.id, t.folder_key)));
-        if self.source == next {
+    fn register(&mut self, tab: &mut Tab, enabled: bool, ctx: &Workers) {
+        if !enabled {
+            tab.watch.pause();
             return;
         }
-        self.source = next;
-        self.serial = self.serial.wrapping_add(1);
-        self.pending = None;
-        if let Some(work) = self.task.take() {
-            work.cancel();
+        if tab.watch.dirty.is_some() || tab.deferred || tab.loading {
+            return;
         }
-        if self.monitor.is_none() && next.is_some() {
+        let Some(path) = tab.history.current() else {
+            return;
+        };
+        if self.monitor.is_none() {
             self.monitor = Monitor::start(ctx.ctx()).ok();
         }
-        if let Some(m) = &self.monitor {
-            let path = tab.and_then(|t| t.history.current()).map(Path::to_owned);
-            let _ = m.send.send((self.serial, path));
+        if let Some(monitor) = &self.monitor {
+            let flag = Arc::new(AtomicBool::new(false));
+            let request = (path.to_owned(), Arc::downgrade(&flag), tab.watch.paused);
+            if monitor.0.send(request).is_ok() {
+                tab.watch.dirty = Some(flag);
+                tab.watch.paused = false;
+            }
         }
     }
 }
@@ -211,8 +247,7 @@ pub struct Change {
 }
 
 impl Explorer {
-    fn can_replace(&self, ctx: &Workers) -> bool {
-        let tab = &self.tabs[self.active];
+    fn can_replace(&self, tab: &Tab, ctx: &Workers) -> bool {
         !self.busy
             && !tab.loading
             && !tab.deferred
@@ -223,44 +258,56 @@ impl Explorer {
             && !ctx.ctx().input(|i| i.pointer.any_down())
     }
 
-    // 待機中に変わったファイルも、復帰時に選択を保ったまま更新する。
-    pub fn resume_folder(&mut self, ctx: &Workers) {
-        self.watch_folder(true, ctx);
-        if self.watcher.source.is_some() {
-            self.watcher.pending = Some(Instant::now());
-        }
-    }
-
-    pub fn watch_folder(&mut self, visible: bool, ctx: &Workers) {
-        let tab = &self.tabs[self.active];
-        self.watcher.change(visible.then_some(tab), ctx);
-        let Some(m) = self.watcher.monitor.as_ref() else {
-            return;
-        };
-        let serial = self.watcher.serial;
-        if m.dirty.swap(0, Ordering::Acquire) == serial {
+    // 0はウィンドウやペインが非表示のとき。表示中は左右の合計タブ数で判断する。
+    pub fn watch_folder(&mut self, count: usize, ctx: &Workers) {
+        let background = self.preferences.refresh.keep_updated(count);
+        let now = Instant::now();
+        let mut candidate = None;
+        let mut live = false;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let active = index == self.active;
             self.watcher
-                .pending
-                .get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+                .register(tab, count != 0 && (active || background), ctx);
+            let Some(flag) = &tab.watch.dirty else {
+                continue;
+            };
+            live |= matches!(&self.watcher.task, Some((id, key, _)) if (*id,*key) == (tab.id, tab.folder_key));
+            if flag.swap(false, Ordering::Acquire) {
+                tab.watch
+                    .due
+                    .get_or_insert(now + Duration::from_millis(150));
+            }
+            if let Some(due) = tab.watch.due {
+                if due > now {
+                    ctx.ctx().request_repaint_after(due - now);
+                } else if (active || candidate.is_none()) && !tab.loading && tab.sort_task.is_none()
+                {
+                    candidate = Some(index);
+                }
+            }
         }
-        let Some(due) = self.watcher.pending else {
-            return;
-        };
-        if let Some(wait) = due.checked_duration_since(Instant::now()) {
-            ctx.ctx().request_repaint_after(wait);
+        if live {
             return;
         }
-        if self.watcher.task.is_some() || !self.can_replace(ctx) {
+        if let Some((_, _, task)) = self.watcher.task.take() {
+            task.cancel();
+        }
+        let Some(index) = candidate else { return };
+        if !self.can_replace(&self.tabs[index], ctx) {
+            ctx.ctx().request_repaint_after(Duration::from_millis(250));
             return;
         }
-        self.watcher.pending = None;
+        let tab = &mut self.tabs[index];
         let Some(path) = tab.history.current().map(Path::to_owned) else {
             return;
         };
+        tab.watch.due = None;
         let old = Snapshot::capture(tab);
         let request = tab.request;
         let rev = tab.order_revision;
-        self.watcher.task = Some(ctx.submit(
+        self.watcher.serial = self.watcher.serial.wrapping_add(1);
+        let serial = self.watcher.serial;
+        let task = ctx.submit(
             move |task| {
                 let result = entries::enumerate(&path, ENUMERATION, || task.is_cancelled())
                     .ok()
@@ -276,33 +323,43 @@ impl Explorer {
                 Message::FolderChanged(serial, result)
             },
             Message::FolderChanged(serial, None),
-        ));
+        );
+        self.watcher.task = Some((tab.id, tab.folder_key, task));
     }
 
     pub(super) fn folder_changed(&mut self, serial: u64, next: Option<Arc<Change>>, ctx: &Workers) {
         if serial != self.watcher.serial {
             return;
         }
-        self.watcher.task = None;
-        let Some(next) = next else {
-            self.note = "自動更新できませんでした。F5で再試行できます".into();
+        let Some((id, key, _)) = self.watcher.task.take() else {
             return;
         };
-        let tab = &self.tabs[self.active];
-        if self.watcher.source != Some((tab.id, tab.folder_key)) {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|t| (t.id, t.folder_key) == (id, key))
+        else {
+            return;
+        };
+        let tab = &self.tabs[index];
+        if tab.watch.dirty.is_none() {
             return;
         }
+        let Some(next) = next else {
+            self.tabs[index].error = Some("自動更新できませんでした。F5で再試行できます".into());
+            return;
+        };
         // 処理中にユーザーが選択などを変えた場合は、最新の状態でやり直す。
-        if !self.can_replace(ctx)
+        if !self.can_replace(tab, ctx)
             || tab.order_revision != next.rev
             || tab.request != next.request
             || !Arc::ptr_eq(&tab.selection, &next.old_selection)
         {
-            self.watcher.pending = Some(Instant::now() + Duration::from_millis(250));
+            self.tabs[index].watch.due = Some(Instant::now() + Duration::from_millis(250));
             return;
         }
         let snapshot = &next.snapshot;
-        let tab = self.current();
+        let tab = &mut self.tabs[index];
         tab.request.advance();
         tab.entries = snapshot.entries.clone();
         tab.set_order(&snapshot.order);
@@ -318,6 +375,48 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hidden_tab_gets_notifications_then_catches_up_after_pause() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Explorer::create(None);
+        let workers = Workers::new(egui::Context::default());
+        app.tabs[0].history.visit(PathBuf::new());
+        let mut other = Tab::new(1);
+        other.history.visit(root.path().to_owned());
+        other.folder_key = columns::folder_key(root.path());
+        app.tabs.push(other);
+
+        // タブ数が閾値を下回ると、非表示のまま監視を再開する。
+        app.watch_folder(5, &workers);
+        assert!(app.tabs[1].watch.dirty.is_none());
+        std::fs::write(root.path().join("再開.txt"), b"").unwrap();
+        let wait = |app: &mut Explorer, count, expected| {
+            let end = Instant::now() + Duration::from_secs(8);
+            while app.tabs[1].entries.len() != expected {
+                assert!(Instant::now() < end, "監視結果を受信できません");
+                app.watch_folder(count, &workers);
+                while let Some(message) = workers.next() {
+                    app.update(message, &workers);
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+        wait(&mut app, 2, 1);
+        std::fs::write(root.path().join("通知.txt"), b"").unwrap();
+        wait(&mut app, 2, 2);
+        assert!(app.tabs[0].entries.is_empty());
+        app.tabs[1].select_all();
+        app.watch_folder(5, &workers);
+        std::fs::write(root.path().join("休止中.txt"), b"").unwrap();
+        app.watch_folder(5, &workers);
+        assert_eq!(app.tabs[1].entries.len(), 2);
+        app.switch(1);
+        wait(&mut app, 5, 3);
+        assert_eq!(app.tabs[1].selection.count(3), 2);
+        app.watch_folder(0, &workers);
+        assert!(app.tabs[1].watch.dirty.is_none());
+    }
+
     #[test]
     fn folder_changes_keep_groups_and_descending_files_first() {
         let dir = windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY.0;

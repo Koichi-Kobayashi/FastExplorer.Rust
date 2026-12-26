@@ -27,7 +27,6 @@ impl Pane {
     fn render(&mut self, ui: &mut Ui) {
         let app = &mut self.explorer;
         app.activate_deferred(&self.workers);
-        app.watch_folder(true, &self.workers);
         app.completion
             .poll(app.tabs[app.active].history.current(), &self.workers);
         app.sync_home(&self.workers);
@@ -152,7 +151,7 @@ impl Desktop {
                 // 右側は非表示の間も状態を保持。隠れた入力欄にキーが入らないようにする。
                 if let Some(right) = &mut self.right {
                     right.explorer.update(Message::Cancel, &right.workers);
-                    right.explorer.watch_folder(false, &right.workers);
+                    right.explorer.watch_folder(0, &right.workers);
                 }
                 self.split = false;
                 self.right_active = false;
@@ -318,14 +317,7 @@ impl eframe::App for Desktop {
                 return;
             }
             self.tray = None;
-            if !closing {
-                self.left.explorer.resume_folder(&self.left.workers);
-                if self.split
-                    && let Some(right) = &mut self.right
-                {
-                    right.explorer.resume_folder(&right.workers);
-                }
-            }
+            // 休止中に外した監視は、次にペインを描くときに再開して差分を取り込む。
         }
         if let Some(window) = self.left.explorer.poll_settings(&self.left.workers) {
             window.restore(frame);
@@ -365,6 +357,14 @@ impl eframe::App for Desktop {
                 .sync_settings(&self.left.explorer, &right.workers);
             right.view.external_pointer = pointer;
             right.process();
+        }
+        let count = self.left.explorer.tabs.len()
+            + self.right.as_ref().map_or(0, |p| p.explorer.tabs.len());
+        self.left.explorer.watch_folder(count, &self.left.workers);
+        if self.split
+            && let Some(right) = &mut self.right
+        {
+            right.explorer.watch_folder(count, &right.workers);
         }
         self.caption.attach(frame);
         let active = self.active();
@@ -450,9 +450,9 @@ impl eframe::App for Desktop {
                 && let Some(tray) = tray::Tray::hide(hwnd, &self.active().explorer)
             {
                 self.tray = Some(tray);
-                self.left.explorer.watch_folder(false, &self.left.workers);
+                self.left.explorer.watch_folder(0, &self.left.workers);
                 if let Some(right) = &mut self.right {
-                    right.explorer.watch_folder(false, &right.workers);
+                    right.explorer.watch_folder(0, &right.workers);
                 }
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);

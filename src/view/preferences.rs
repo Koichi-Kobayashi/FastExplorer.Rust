@@ -248,6 +248,24 @@ impl Dialog {
                 );
                 ui.colored_label(p.muted,"タブとウィンドウを保持して次回の起動を速くします。待機中もメモリを使用します。通知領域から完全に終了できます。");
                 rule(ui);
+                use crate::preferences::BackgroundRefresh::*;
+                heading(ui, "非表示タブの自動更新");
+                let policy = &mut self.draft.refresh;
+                ui.radio_value(&mut policy.mode, AlwaysUpdate, "常に更新する");
+                ui.horizontal_wrapped(|ui| {
+                    ui.radio_value(&mut policy.mode, WhenManyTabs, "タブの合計が");
+                    ui.add_enabled(
+                        policy.mode == WhenManyTabs,
+                        egui::DragValue::new(&mut policy.threshold).range(2..=100),
+                    );
+                    ui.label("枚以上のときに停止する");
+                });
+                ui.radio_value(&mut policy.mode, AlwaysPause, "常に停止する");
+                ui.colored_label(
+                    p.muted,
+                    "停止中の変更はタブを再表示したときに読み込みます。",
+                );
+                rule(ui);
                 heading(ui, "サイドバー");
                 toggle(
                     ui,

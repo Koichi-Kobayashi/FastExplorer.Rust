@@ -118,6 +118,7 @@ impl Explorer {
         for tab in &mut moving {
             self.cancel_redirect(tab.id);
             self.tab_history.close(tab.id, self.tabs[next].id);
+            tab.watch.pause();
             tab.id = other.next_tab;
             other.next_tab = other.next_tab.wrapping_add(1);
             tab.group = group;

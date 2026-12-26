@@ -429,6 +429,7 @@ struct OrderRequest {
 
 /// タブごとに現在のフォルダー、ファイル一覧、並び順、選択状態を保持する。
 pub struct Tab {
+    watch: watch::Subscription,
     pub preview: Option<f32>,
     pub bin: Option<Box<view::recycle::Dialog>>,
     pub network: Option<crate::network::Browser>,
@@ -669,6 +670,7 @@ impl SelectedPaths {
 impl Tab {
     fn new(id: u64) -> Self {
         Self {
+            watch: Default::default(),
             locked: false,
             preview: None,
             bin: None,
@@ -884,6 +886,7 @@ impl Tab {
                     Destination::Refresh | Destination::Reveal(_) => false,
                 };
                 if moved {
+                    self.watch = Default::default();
                     self.bin = None;
                     self.network = None;
                     self.offset = 0.0;

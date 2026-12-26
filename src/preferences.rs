@@ -25,8 +25,43 @@ impl Density {
     }
 }
 
+/// 非表示タブはタブ数が多いときだけ更新を休むのがWPF版の既定動作。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BackgroundRefresh {
+    AlwaysUpdate,
+    #[default]
+    WhenManyTabs,
+    AlwaysPause,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RefreshPolicy {
+    pub mode: BackgroundRefresh,
+    pub threshold: usize,
+}
+
+impl Default for RefreshPolicy {
+    fn default() -> Self {
+        Self {
+            mode: BackgroundRefresh::WhenManyTabs,
+            threshold: 5,
+        }
+    }
+}
+
+impl RefreshPolicy {
+    pub fn keep_updated(self, tabs: usize) -> bool {
+        match self.mode {
+            BackgroundRefresh::AlwaysUpdate => true,
+            BackgroundRefresh::WhenManyTabs => tabs < self.threshold,
+            BackgroundRefresh::AlwaysPause => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Preferences {
+    pub refresh: RefreshPolicy,
     pub resident: bool,
     pub swipe: bool,
     pub mouse_history: bool,
@@ -63,6 +98,16 @@ impl Preferences {
                 "toolbar" => value.toolbar = toolbar::Toolbar::parse(v),
                 "hide_command" => value.hide_command = v == "true",
                 "mouse_history" => value.mouse_history = v == "true",
+                "background_refresh" => {
+                    value.refresh.mode = match v {
+                        "AlwaysPause" => BackgroundRefresh::AlwaysPause,
+                        "AlwaysUpdate" => BackgroundRefresh::AlwaysUpdate,
+                        _ => BackgroundRefresh::WhenManyTabs,
+                    }
+                }
+                "refresh_threshold" => {
+                    value.refresh.threshold = v.parse::<usize>().unwrap_or(5).clamp(2, 100)
+                }
                 "swipe" => value.swipe = v == "true",
                 "dates" => {
                     value.dates = match v {
@@ -119,7 +164,9 @@ impl Preferences {
 
     fn encode(self) -> String {
         format!(
-            "toolbar={}\nhide_command={}\nswipe={}\nmouse_history={}\nresident={}\ndates={:?}\nfull_row={}\nexplorer_order={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_quick={}\nhide_pc={}\nhide_network={}\nhide_recent={}\nhide_windows_history={}\n",
+            "background_refresh={:?}\nrefresh_threshold={}\ntoolbar={}\nhide_command={}\nswipe={}\nmouse_history={}\nresident={}\ndates={:?}\nfull_row={}\nexplorer_order={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_quick={}\nhide_pc={}\nhide_network={}\nhide_recent={}\nhide_windows_history={}\n",
+            self.refresh.mode,
+            self.refresh.threshold,
             self.toolbar.encode(),
             self.hide_command,
             self.swipe,
@@ -167,6 +214,36 @@ mod tests {
         }
         assert_eq!(Preferences::parse("color=unknown").scheme.key, "Blue");
     }
+    #[test]
+    fn hidden_tab_refresh_tracks_the_total_tab_count() {
+        let mut prefs = Preferences::default();
+        assert!(prefs.refresh.keep_updated(4));
+        assert!(!prefs.refresh.keep_updated(5));
+        for (mode, expected) in [
+            (BackgroundRefresh::AlwaysPause, false),
+            (BackgroundRefresh::AlwaysUpdate, true),
+        ] {
+            prefs.refresh = RefreshPolicy {
+                mode,
+                threshold: 10,
+            };
+            let saved = Preferences::parse(&prefs.encode());
+            assert_eq!(saved, prefs);
+            assert_eq!(saved.refresh.keep_updated(2), expected);
+            assert_eq!(saved.refresh.keep_updated(100), expected);
+        }
+        assert_eq!(
+            Preferences::parse("refresh_threshold=0").refresh.threshold,
+            2
+        );
+        assert_eq!(
+            Preferences::parse("refresh_threshold=101")
+                .refresh
+                .threshold,
+            100
+        );
+    }
+
     #[test]
     fn invalid_density_does_not_reset_other_options() {
         let mut pref = Preferences::parse(
