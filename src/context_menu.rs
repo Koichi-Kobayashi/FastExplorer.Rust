@@ -38,6 +38,7 @@ pub enum RowCommand {
     Tag(TagCommand),
     Terminal,
     Pin,
+    PinToStart,
     Classic,
     OpenInNewTab,
     NewWindow,
@@ -106,6 +107,7 @@ fn entries(directory: bool, single: bool) -> Vec<(Item, RowCommand)> {
     ]);
     if single {
         items.push((Item::Rename, Act(Action::Rename)));
+        items.push((Item::PinToStart, RowCommand::PinToStart));
     }
     items.push((Item::Delete, Act(Action::Recycle)));
     items.push((Item::Properties, Shell(Command::Properties)));
@@ -418,6 +420,8 @@ pub fn background(
     let items = [
         (Item::Refresh, Action::Refresh),
         (Item::Paste, Action::Paste),
+        (Item::PasteShortcut, Action::PasteShortcut),
+        (Item::PinToStart, Action::PinToStart),
         (Item::CopyPath, Action::CopyPath),
         (Item::OpenTerminal, Action::Terminal),
         (Item::PinToSidebar, Action::Pin),
@@ -437,6 +441,8 @@ pub fn background(
     unsafe { AppendMenuW(menu.handle, MF_SEPARATOR, 0, None)? };
     menu.add("貼り付け\tCtrl+V", Action::Paste)?;
     menu.icon('\u{e77f}');
+    menu.add(Item::PasteShortcut.title(), Action::PasteShortcut)?;
+    menu.icon(symbol::glyph(Item::PasteShortcut));
     menu.add("現在のパスをコピー", Action::CopyPath)?;
     menu.icon('\u{e71b}');
     menu.separator()?;
@@ -444,6 +450,8 @@ pub fn background(
     menu.icon('\u{e756}');
     menu.add(Item::PinToSidebar.title(), Action::Pin)?;
     menu.icon('\u{e718}');
+    menu.add(Item::PinToStart.title(), Action::PinToStart)?;
+    menu.icon(symbol::glyph(Item::PinToStart));
     menu.separator()?;
     frequent(&mut menu, prefs, &items)?;
     let shell = menu.extensions()?;
@@ -649,6 +657,7 @@ mod tests {
                 let items = entries(directory, single);
                 let has = |item| items.iter().any(|(key, _)| *key == item);
                 assert_eq!(has(Item::Rename), single);
+                assert_eq!(has(Item::PinToStart), single);
                 assert_eq!(has(Item::OpenWith), single && !directory);
                 assert_eq!(has(Item::OpenTerminal), single && directory);
                 assert!(has(Item::CopyPath));

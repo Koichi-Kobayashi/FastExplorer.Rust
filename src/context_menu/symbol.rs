@@ -25,6 +25,8 @@ pub(super) fn glyph(item: Item) -> char {
         Properties => '\u{e946}',
         Refresh => '\u{e72c}',
         Paste => '\u{e77f}',
+        PasteShortcut => '\u{e71b}',
+        PinToStart => '\u{e80a}',
         OpenTerminal => '\u{e756}',
         PinToSidebar => '\u{e718}',
     }

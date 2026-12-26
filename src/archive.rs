@@ -1,6 +1,6 @@
 //! ZIPの入出力。作業用の一時フォルダーで全件を処理し、成功した結果だけを公開する。
 use crate::app::SelectedPaths;
-use fast_explorer::shell::validate_name;
+use fast_explorer::shell::{publish_unique, validate_name};
 use std::{
     ffi::OsString,
     fs::{self, File},
@@ -10,10 +10,7 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     time::Instant,
 };
-use windows::{
-    Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, MOVE_FILE_FLAGS, MoveFileExW},
-    core::HSTRING,
-};
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,7 +116,7 @@ impl Job {
         };
         self.check()?;
         self.finishing.store(true, Relaxed);
-        publish(&output, parent, stem, suffix)
+        publish_unique(&output, parent, stem, suffix)
     }
 
     fn compress(
@@ -319,34 +316,6 @@ fn relative(name: &str) -> io::Result<PathBuf> {
         return Err(io::Error::other("空のファイル名です"));
     }
     Ok(path)
-}
-
-fn publish(source: &Path, parent: &Path, stem: OsString, suffix: &str) -> io::Result<OsString> {
-    for n in 0..10_000 {
-        let mut name = stem.clone();
-        if n > 0 {
-            name.push(format!(" ({n})"));
-        }
-        name.push(suffix);
-        validate_name(
-            name.to_str()
-                .ok_or_else(|| io::Error::other("出力名を変換できません"))?,
-        )?;
-        let target = parent.join(&name);
-        // 置換フラグを付けない。別プロセスが同時に同名の項目を作成しても上書きしない。
-        match unsafe {
-            MoveFileExW(
-                &HSTRING::from(source.as_os_str()),
-                &HSTRING::from(target.as_os_str()),
-                MOVE_FILE_FLAGS(0),
-            )
-        } {
-            Ok(()) => return Ok(name),
-            Err(_) if target.try_exists()? => continue,
-            Err(e) => return Err(io::Error::other(e)),
-        }
-    }
-    Err(io::Error::other("空いている出力名が見つかりません"))
 }
 
 #[cfg(test)]

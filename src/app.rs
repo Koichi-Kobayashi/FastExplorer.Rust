@@ -57,6 +57,8 @@ pub enum Action {
     CopyPath,
     Cut,
     Paste,
+    PasteShortcut,
+    PinToStart,
     Rename,
     Create(NewItem),
     Recycle,
@@ -72,7 +74,8 @@ enum Destination {
 
 #[derive(Clone)]
 pub enum ItemChange {
-    Archived(OsString),
+    // 作成直後にF2へ進まない出力（圧縮・展開、ショートカット）を選択する。
+    Published(OsString),
     Opened(PathBuf),
     Created(OsString),
     Renamed(PathBuf, OsString, Arc<Vec<crate::journal::Step>>),
@@ -674,7 +677,7 @@ impl Tab {
         let details = self.mode == view::grid::Mode::Details;
         let reveal = matches!(target, Destination::Reveal(_));
         let reselect = match &target {
-            Destination::Reveal(ItemChange::Archived(name)) => Some(name.clone()),
+            Destination::Reveal(ItemChange::Published(name)) => Some(name.clone()),
             Destination::Reveal(ItemChange::Created(name) | ItemChange::Renamed(_, name, _)) => {
                 Some(name.clone())
             }
@@ -2014,7 +2017,7 @@ impl Explorer {
                         let job = Arc::new(crate::archive::Job::new(mode));
                         self.archive = Some(job.clone());
                         self.run_background(
-                            move || job.run(paths).map(|name| Some(ItemChange::Archived(name))),
+                            move || job.run(paths).map(|name| Some(ItemChange::Published(name))),
                             true,
                             context,
                         );
@@ -2029,6 +2032,11 @@ impl Explorer {
                     Ok(Some(RowCommand::Terminal)) => {
                         if let Some(path) = tab.path(index) {
                             self.run(Operation::Terminal(path), false, context);
+                        }
+                    }
+                    Ok(Some(RowCommand::PinToStart)) => {
+                        if let Some(path) = tab.path(index) {
+                            self.start_shortcut(path, context);
                         }
                     }
                     Ok(Some(RowCommand::Pin)) => {
@@ -2646,6 +2654,18 @@ impl Explorer {
         );
     }
 
+    fn start_shortcut(&mut self, target: PathBuf, context: &Workers) {
+        self.run_background(
+            move || {
+                shell::shortcut::start_menu(&target)
+                    .map(|()| None)
+                    .map_err(|e| e.to_string())
+            },
+            false,
+            context,
+        );
+    }
+
     fn action(&mut self, action: Action, context: &Workers) {
         self.finish_filter_edit();
         if self.busy || self.edit.is_some() {
@@ -2673,6 +2693,16 @@ impl Explorer {
             Action::CopyPath => self.run(Operation::CopyPath(parent), false, context),
             Action::Terminal => self.run(Operation::Terminal(parent), false, context),
             Action::Pin => self.pin_folder(parent, context),
+            Action::PinToStart => self.start_shortcut(parent, context),
+            Action::PasteShortcut => self.run_background(
+                move || {
+                    shell::shortcut::paste(&parent)
+                        .map(|name| Some(ItemChange::Published(name)))
+                        .map_err(|e| e.to_string())
+                },
+                true,
+                context,
+            ),
             Action::Refresh => self.update(Message::Refresh, context),
             Action::Properties => self.run_background(
                 move || {

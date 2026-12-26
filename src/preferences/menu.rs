@@ -13,6 +13,8 @@ pub enum Item {
     Properties,
     Refresh,
     Paste,
+    PasteShortcut,
+    PinToStart,
     OpenTerminal,
     PinToSidebar,
 }
@@ -31,6 +33,8 @@ impl Item {
         Self::Properties,
         Self::Refresh,
         Self::Paste,
+        Self::PasteShortcut,
+        Self::PinToStart,
         Self::OpenTerminal,
         Self::PinToSidebar,
     ];
@@ -49,6 +53,8 @@ impl Item {
             Self::Properties => "プロパティ",
             Self::Refresh => "最新の情報に更新",
             Self::Paste => "貼り付け",
+            Self::PasteShortcut => "ショートカットを貼り付け",
+            Self::PinToStart => "スタートメニューにショートカットを作る",
             Self::OpenTerminal => "ターミナルで開く",
             Self::PinToSidebar => "サイドバーにピン留め",
         }
