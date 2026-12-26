@@ -1,6 +1,8 @@
 //! 一覧の右クリックと閉じたタブの履歴で使うWindowsのポップアップメニュー。
 
 use crate::app::Action;
+use crate::columns::{Change, Layout, title};
+use fast_explorer::entries::Column;
 use fast_explorer::shell::NewItem;
 use std::path::Path;
 use windows::{
@@ -9,9 +11,9 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::GetActiveWindow,
             WindowsAndMessaging::{
-                AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, MF_SEPARATOR,
-                MF_STRING, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
-                TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx,
+                AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, MF_CHECKED,
+                MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+                TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx,
             },
         },
     },
@@ -49,6 +51,32 @@ pub fn choose(point: POINT, directory: bool) -> Result<Option<RowCommand>> {
 pub enum HistoryCommand {
     Restore(u64),
     Clear,
+}
+
+pub fn columns(point: POINT, layout: Layout, key: u64) -> Result<Option<Change>> {
+    let mut menu = PopupMenu::new()?;
+    for column in layout.order {
+        let visible = layout.visible(column);
+        let mut flags = MF_STRING;
+        if visible {
+            flags |= MF_CHECKED;
+        }
+        if column == Column::Name {
+            flags |= MF_GRAYED;
+        }
+        let label = HSTRING::from(title(column));
+        // 名前列は編集と選択に必要なので、チェックを外せないようにする。
+        unsafe {
+            AppendMenuW(menu.handle, flags, menu.commands.len() + 1, &label)?;
+        }
+        menu.commands.push(Change::Show(column, !visible));
+    }
+    unsafe {
+        AppendMenuW(menu.handle, MF_SEPARATOR, 0, None)?;
+    }
+    menu.add("このフォルダーの列幅を元に戻す", Change::ResetWidths(key))?;
+    menu.add("表示列と順序を元に戻す", Change::ResetLayout)?;
+    Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
 pub fn status_path(point: POINT) -> Result<Option<()>> {

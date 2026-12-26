@@ -1,6 +1,7 @@
 //! eguiの座標はDPI補正済み。見出しと各行は同じ列幅を使う。
 use crate::{
     app::{Action, Edit, EditKind, Explorer, IconCache, Message, Tab},
+    columns::{self, Change, Layout, Widths},
     context_menu, keyboard,
 };
 use eframe::egui::{
@@ -187,6 +188,7 @@ fn child(ui: &mut Ui, r: Rect, id: &str) -> Ui {
 
 #[derive(Default)]
 pub struct Screen {
+    column_drag: Option<ColumnDrag>,
     focused_edit: Option<u64>,
     published: Option<(u64, u64)>,
     composing: bool,
@@ -305,8 +307,17 @@ impl Screen {
         address_bar(ui, app, p, address, focus, &mut out);
         command_bar(ui, app, p, commands, focus, &mut out);
         let tab = &mut app.tabs[app.active];
-        let columns = Columns::new(list, tab.font_size);
-        columns.header(ui, tab, p, header, &mut out);
+        let mut columns = Columns::new(
+            list,
+            tab.font_size,
+            app.columns.layout,
+            app.columns.widths(tab.folder_key),
+        );
+        if !editing && !tab.loading && !app.columns_loading && tab.history.current().is_some() {
+            columns.drag(ui, tab, header, &mut self.column_drag, &mut out);
+        } else {
+            self.column_drag = None;
+        }
         let range = ListView {
             colors: p,
             columns: &columns,
@@ -315,6 +326,7 @@ impl Screen {
             edit: app.edit.as_ref(),
         }
         .draw(ui, tab, &mut app.icons, &mut out);
+        columns.header(ui, tab, p, header, self.column_drag, &mut out);
         self.visible_rows = range.clone();
         if app.probe.path.is_some() {
             app.probe.rows += range.len() as u64;
@@ -924,39 +936,210 @@ fn tree(
     }
 }
 
-struct Columns([f32; 5]);
+#[derive(Clone, Copy)]
+struct ColumnDrag {
+    tab: u64,
+    dataset: u64,
+    column: Column,
+    start: f32,
+    resize: bool,
+}
+
+// 列の位置は一覧の左端からの距離で持つ。横スクロール時も見出しと行で共用する。
+struct Columns {
+    layout: Layout,
+    left: [f32; 5],
+    width: [f32; 5],
+    total: f32,
+}
 
 impl Columns {
-    fn new(list: Rect, font_size: f32) -> Self {
-        let end = list.right() - 15.0;
+    fn new(list: Rect, font: f32, layout: Layout, saved: Widths) -> Self {
         let narrow = list.width() < 710.0;
-        // 大きい文字で日時とサイズが重ならないよう、名前列の余白を使う。
-        let scale = (font_size / 13.0).clamp(1.0, ((list.width() - 230.0) / 240.0).max(1.0));
-        let date = end - (137.0 * scale).max(if narrow { 137.0 } else { 180.0 });
-        let kind = date - if narrow { 62.0 } else { 90.0 };
-        let size = kind - (82.0 * scale).max(if narrow { 82.0 } else { 100.0 });
-        Self([list.left() + 6.0, size, kind, date, end])
+        let scale = (font / 13.0).max(1.0);
+        let mut width = [0.0_f32; 5];
+        for c in layout.order {
+            if layout.visible(c) {
+                width[c as usize] = match c {
+                    Column::Name => 0.0,
+                    Column::Size => (82.0 * scale).max(if narrow { 82.0 } else { 100.0 }),
+                    Column::Kind => {
+                        if narrow {
+                            62.0
+                        } else {
+                            90.0
+                        }
+                    }
+                    Column::Modified | Column::Created => {
+                        (137.0 * scale).max(if narrow { 137.0 } else { 180.0 })
+                    }
+                }
+                .round();
+            }
+        }
+        // 自動幅は標準の他列幅から計算する。サイズ列を広げた分だけ名前列が縮むのを防ぐ。
+        width[Column::Name as usize] = (list.width() - 21.0 - width.iter().sum::<f32>()).max(160.0);
+        let mut left = [0.0; 5];
+        let mut total = 6.0;
+        for c in layout.order {
+            let i = c as usize;
+            if layout.visible(c) && saved[i] != 0 {
+                width[i] = saved[i] as f32;
+            }
+            left[i] = total;
+            total += width[i];
+        }
+        Self {
+            layout,
+            left,
+            width,
+            total,
+        }
     }
-    fn cell(&self, r: Rect, n: usize) -> Rect {
+
+    fn cell(&self, r: Rect, c: Column) -> Rect {
+        let i = c as usize;
         rect(
-            self.0[n],
+            r.left() + self.left[i],
             r.top(),
-            self.0[n + 1] - self.0[n] - 7.0,
+            self.width[i] - 8.0,
             r.height(),
         )
     }
-    fn header(&self, ui: &Ui, tab: &Tab, p: Palette, r: Rect, out: &mut Vec<Message>) {
-        for (n, (column, title)) in [
-            (Column::Name, "名前"),
-            (Column::Size, "サイズ"),
-            (Column::Kind, "種類"),
-            (Column::Modified, "更新日時"),
-        ]
-        .into_iter()
-        .enumerate()
+
+    fn drag(
+        &mut self,
+        ui: &Ui,
+        tab: &Tab,
+        area: Rect,
+        state: &mut Option<ColumnDrag>,
+        out: &mut Vec<Message>,
+    ) {
+        if state.is_some_and(|s| (s.tab, s.dataset) != (tab.id, tab.dataset)) {
+            *state = None;
+        }
+        let r = area.translate(vec2(-tab.horizontal_offset, 0.0));
+        // 高速な操作では押下と解放が同じフレームに届く。元の押下位置を基準にする。
+        let mut release = None;
+        let pointer = ui.input(|input| {
+            for event in &input.events {
+                match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    } => {
+                        *state = None;
+                        if !area.contains(*pos) {
+                            continue;
+                        }
+                        for column in self.layout.order {
+                            if !self.layout.visible(column) {
+                                continue;
+                            }
+                            let cell = self.cell(r, column);
+                            let resize = (cell.right()..cell.right() + 8.0).contains(&pos.x);
+                            if resize || (column != Column::Name && cell.contains(*pos)) {
+                                *state = Some(ColumnDrag {
+                                    tab: tab.id,
+                                    dataset: tab.dataset,
+                                    column,
+                                    start: pos.x,
+                                    resize,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    } => release = Some(*pos),
+                    egui::Event::WindowFocused(false) => *state = None,
+                    _ => {}
+                }
+            }
+            input.pointer.latest_pos()
+        });
+        let Some(drag) = *state else { return };
+        if release.is_some() {
+            *state = None;
+        }
+        let Some(pos) = release.or(pointer) else {
+            return;
+        };
+        let delta = pos.x - drag.start;
+        if delta.abs() < 2.0 {
+            return;
+        }
+        if drag.resize {
+            let i = drag.column as usize;
+            let width = (self.width[i] + delta)
+                .round()
+                .clamp(columns::minimum(drag.column) as f32, 10_000.0);
+            let change = width - self.width[i];
+            let left = self.left[i];
+            for x in &mut self.left {
+                if *x > left {
+                    *x += change;
+                }
+            }
+            self.width[i] = width;
+            self.total += change;
+            if release.is_some() {
+                out.push(Message::Columns(Change::Width(
+                    tab.folder_key,
+                    drag.column,
+                    width as u16,
+                )));
+            }
+        } else if release.is_some()
+            && area.contains(pos)
+            && let Some(to) = self.target(r, pos, drag.column)
         {
-            let cell = self.cell(r, n);
-            let resp = hit(ui, cell, Id::unique(("head", n)), title);
+            out.push(Message::Columns(Change::Move(drag.column, to)));
+        }
+    }
+
+    fn target(&self, r: Rect, pos: egui::Pos2, from: Column) -> Option<Column> {
+        self.layout.order.into_iter().find(|&to| {
+            to != Column::Name
+                && from != to
+                && self.layout.visible(to)
+                && self.cell(r, to).expand2(vec2(4.0, 0.0)).contains(pos)
+        })
+    }
+
+    fn header(
+        &self,
+        ui: &mut Ui,
+        tab: &Tab,
+        p: Palette,
+        area: Rect,
+        drag: Option<ColumnDrag>,
+        out: &mut Vec<Message>,
+    ) {
+        let mut sub = child(ui, area, "column-headers");
+        let ui = &mut sub;
+        let r = area.translate(vec2(-tab.horizontal_offset, 0.0));
+        let resizing = drag.filter(|d| d.resize).map(|d| d.column);
+        for column in self.layout.order {
+            if !self.layout.visible(column) {
+                continue;
+            }
+            let cell = self.cell(r, column);
+            let title = columns::title(column);
+            let id = Id::unique(("column", tab.id, tab.dataset, column));
+            let sense = if column == Column::Name {
+                Sense::click()
+            } else {
+                Sense::click_and_drag()
+            };
+            let resp = ui.interact(cell, id, sense);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
             if resp.hovered() {
                 ui.painter().rect_filled(cell, 3, p.hover);
             }
@@ -965,9 +1148,9 @@ impl Columns {
                 glyph(
                     ui,
                     rect(
-                        cell.left() + title.chars().count() as f32 * 14.0 + 4.0,
+                        cell.left() + title.chars().count() as f32 * 13.0 + 2.0,
                         r.top(),
-                        15.0,
+                        14.0,
                         r.height(),
                     ),
                     if tab.sort.descending {
@@ -982,6 +1165,46 @@ impl Columns {
             if resp.clicked() {
                 out.push(Message::Sort(column));
             }
+
+            // 見出しのクリック領域と列幅のつまみは重ねない。幅変更でソートさせない。
+            let grip = rect(cell.right(), r.top(), 8.0, r.height());
+            let drag = ui
+                .interact(grip, id.with("width"), Sense::drag())
+                .on_hover_cursor(egui::CursorIcon::ResizeColumn);
+            let active = resizing == Some(column);
+            let x = grip.center().x;
+            ui.painter().vline(
+                x,
+                r.top() + 5.0..=r.bottom() - 5.0,
+                if drag.hovered() || active {
+                    (2.0, p.accent)
+                } else {
+                    (1.0, p.stroke)
+                },
+            );
+        }
+        if let Some(drag) = drag.filter(|d| !d.resize)
+            && let Some(pos) = ui.input(|i| i.pointer.latest_pos())
+            && area.contains(pos)
+            && let Some(to) = self.target(r, pos, drag.column)
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            let cell = self.cell(r, to);
+            let x = if cell.left() < self.cell(r, drag.column).left() {
+                cell.left() - 4.0
+            } else {
+                cell.right() + 4.0
+            };
+            ui.painter().vline(x, r.y_range(), (2.0, p.accent));
+        }
+        if ui.input(|i| {
+            i.pointer.secondary_clicked()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|pos| area.contains(pos))
+        }) && let Some(point) = context_menu::cursor_position()
+        {
+            out.push(Message::ColumnMenu(point));
         }
     }
 }
@@ -1024,28 +1247,41 @@ impl ListView<'_> {
         let mut sub = child(ui, list, "files");
         let rows = &tab.order.visible;
         let row = tab.row_height();
+        let content_width = self.columns.total.max(list.width() - 15.0);
+        let viewport_height = if self.columns.total > list.width() - 15.0 {
+            list.height() - 15.0
+        } else {
+            list.height()
+        };
         if let Some(index) = tab.reveal.take()
             && let Some(pos) = rows.iter().position(|&i| i == index)
         {
-            tab.offset = reveal_offset(tab.offset, list.height(), pos, row);
+            tab.offset = reveal_offset(tab.offset, viewport_height, pos, row);
         }
         // 一覧内の行高を統一すると、画面に必要な範囲だけがクロージャに渡される。
-        let scroll = ScrollArea::vertical()
+        let scroll = ScrollArea::both()
             .id_salt(("files", tab.id))
             .auto_shrink([false, false])
-            .vertical_scroll_offset(tab.offset)
+            .scroll_offset(vec2(tab.horizontal_offset, tab.offset))
             .animated(false)
             .show_rows(&mut sub, row, rows.len(), |ui, range| {
+                ui.set_min_width(content_width);
                 for pos in range.clone() {
-                    let (_, line) = ui.allocate_space(vec2(list.width() - 15.0, row));
+                    let (_, line) = ui.allocate_space(vec2(content_width, row));
                     self.row(ui, tab, icons, rows[pos], line, out);
                 }
                 range
             });
         tab.offset = scroll.state.clamped_offset().y;
+        tab.horizontal_offset = scroll.state.clamped_offset().x;
         let y = list.top() + rows.len() as f32 * row - tab.offset;
-        if y < list.bottom() {
-            let blank = rect(list.left(), y, list.width() - 15.0, list.bottom() - y);
+        if y < scroll.inner_rect.bottom() {
+            let blank = rect(
+                list.left(),
+                y,
+                list.width() - 15.0,
+                scroll.inner_rect.bottom() - y,
+            );
             let resp = ui.interact(blank, Id::unique(("blank", tab.id)), Sense::click());
             if resp.secondary_clicked()
                 && let Some(point) = context_menu::cursor_position()
@@ -1079,7 +1315,7 @@ impl ListView<'_> {
         let entry = &tab.entries[index];
         let name = entry.name.to_string_lossy();
         let selected = tab.selection.contains(index);
-        let mut first = self.columns.cell(line, 0);
+        let mut first = self.columns.cell(line, Column::Name);
         let editing = self.edit.filter(
             |e| matches!(&e.kind,EditKind::Rename(path) if path.file_name()==Some(&entry.name)),
         );
@@ -1159,32 +1395,38 @@ impl ListView<'_> {
         } else {
             label(ui, first, &name, p.text, tab.font_size);
         }
-        let size = self.columns.cell(line, 1);
-        ui.painter_at(size).text(
-            size.right_center(),
-            Align2::RIGHT_CENTER,
-            display_size(entry),
-            FontId::proportional(tab.font_size),
-            p.text,
-        );
-        if !entry.directory
+        let size = self.columns.cell(line, Column::Size);
+        if ui.is_rect_visible(size) && size.is_positive() {
+            ui.painter_at(size).text(
+                size.right_center(),
+                Align2::RIGHT_CENTER,
+                display_size(entry),
+                FontId::proportional(tab.font_size),
+                p.text,
+            );
+        }
+        if self.columns.layout.visible(Column::Kind)
+            && !entry.directory
             && let Some(ext) = Path::new(&entry.name).extension().filter(|s| !s.is_empty())
         {
             label(
                 ui,
-                self.columns.cell(line, 2),
+                self.columns.cell(line, Column::Kind),
                 &format!(".{}", ext.to_string_lossy()),
                 p.muted,
                 tab.font_size,
             );
         }
-        label(
-            ui,
-            self.columns.cell(line, 3),
-            &display_time(entry.modified),
-            p.text,
-            tab.font_size,
-        );
+        // 画面内の日時だけを文字列に変換する。非表示の作成日時には変換コストをかけない。
+        for (column, time) in [
+            (Column::Modified, entry.modified),
+            (Column::Created, entry.created),
+        ] {
+            let cell = self.columns.cell(line, column);
+            if cell.is_positive() && ui.is_rect_visible(cell) && time != 0 {
+                label(ui, cell, &display_time(time), p.text, tab.font_size);
+            }
+        }
     }
 }
 
@@ -1290,6 +1532,49 @@ fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_header_drag_changes_only_the_requested_column() {
+        let ctx = egui::Context::default();
+        let mut app = Explorer::create(None);
+        let tab = &mut app.tabs[0];
+        tab.folder_key = 42;
+        let area = rect(200.0, 126.0, 960.0, HEADER);
+        let mut columns = Columns::new(area, 13.0, Layout::default(), Widths::default());
+        let name = columns.cell(area, Column::Name);
+        let width = columns.width[Column::Name as usize];
+        let start = name.right_center() + vec2(4.0, 0.0);
+        let mut state = None;
+        let mut actions = Vec::new();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let input = egui::RawInput {
+            events: vec![button(start, true), button(start - vec2(80.0, 0.0), false)],
+            ..Default::default()
+        };
+        let mut frame = ctx.run_ui(input, |ui| {
+            columns.drag(ui, tab, area, &mut state, &mut actions);
+        });
+        frame.textures_delta.clear();
+        assert!(state.is_none());
+        assert!(
+            matches!(actions.as_slice(),[Message::Columns(Change::Width(42,Column::Name,w))] if *w == width as u16 - 80)
+        );
+        assert_eq!(
+            columns.cell(area, Column::Name).width(),
+            name.width() - 80.0
+        );
+        assert_eq!(
+            columns.cell(area, Column::Size).left(),
+            name.right() + 8.0 - 80.0
+        );
+        assert_eq!(columns.cell(area, Column::Size).width(), 92.0);
+        assert_eq!(columns.cell(area, Column::Created).width(), 0.0);
+    }
 
     #[test]
     fn rename_preserves_filename_pixels() {

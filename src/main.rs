@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod columns;
 mod context_menu;
 mod keyboard;
 mod view;
@@ -27,6 +28,7 @@ impl eframe::App for Desktop {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        self.explorer.poll_columns();
         // 画面の状態を変えるのはこのスレッドだけ。ワーカーからは結果が届く。
         while let Some(message) = self.workers.next() {
             self.explorer.update(message, &self.workers);

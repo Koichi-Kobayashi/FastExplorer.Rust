@@ -72,6 +72,7 @@ fn unicode_metadata_and_long_paths() {
         let entry = rows.iter().find(|entry| entry.name == name).unwrap();
         assert_eq!(entry.size, 5);
         assert!(entry.modified > 0);
+        assert!(entry.created > 0);
         assert!(!entry.directory);
         assert!(
             rows.iter()

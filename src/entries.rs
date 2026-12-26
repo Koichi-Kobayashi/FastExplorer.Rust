@@ -31,6 +31,7 @@ pub struct Entry {
     pub directory: bool,
     pub size: u64,
     pub modified: u64,
+    pub created: u64,
     wide_name: Vec<u16>,
     extension: String,
 }
@@ -42,6 +43,10 @@ impl Entry {
 
     /// 列挙済みのWindows属性、サイズ、更新日時から行を作る。ディスクへのアクセスは行わない。
     pub fn new(name: OsString, attributes: u32, size: u64, modified: u64) -> Self {
+        Self::with_times(name, attributes, size, modified, 0)
+    }
+
+    fn with_times(name: OsString, attributes: u32, size: u64, modified: u64, created: u64) -> Self {
         let directory = attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
         let extension = if directory {
             String::new()
@@ -58,6 +63,7 @@ impl Entry {
             directory,
             size,
             modified,
+            created,
             wide_name,
             extension,
         }
@@ -150,13 +156,16 @@ pub enum Method {
     Large,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(u8)]
 pub enum Column {
+    // 列設定の保存にも使う固定番号。画面上の並び順は別に管理する。
     #[default]
-    Name,
-    Modified,
-    Kind,
-    Size,
+    Name = 0,
+    Modified = 1,
+    Kind = 2,
+    Size = 3,
+    Created = 4,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -175,6 +184,7 @@ pub fn sort_indices(entries: &[Entry], sort: Sort) -> Vec<usize> {
             let order = match sort.column {
                 Column::Name => Ordering::Equal,
                 Column::Modified => a.modified.cmp(&b.modified),
+                Column::Created => a.created.cmp(&b.created),
                 Column::Kind => a.extension.cmp(&b.extension),
                 Column::Size => a.size.cmp(&b.size),
             }
@@ -210,11 +220,12 @@ pub fn enumerate(
                 check_cancelled(&cancelled)?;
                 let item = result?;
                 let metadata = item.metadata()?;
-                Ok(Entry::new(
+                Ok(Entry::with_times(
                     item.file_name(),
                     metadata.file_attributes(),
                     metadata.file_size(),
                     metadata.last_write_time(),
+                    metadata.creation_time(),
                 ))
             })
             .collect();
@@ -271,13 +282,17 @@ pub fn enumerate(
             .unwrap_or(data.cFileName.len());
         let name = &data.cFileName[..len];
         if name != [46] && name != [46, 46] {
-            entries.push(Entry::new(
+            entries.push(Entry::with_times(
                 OsString::from_wide(name),
                 data.dwFileAttributes,
                 join_words(data.nFileSizeHigh, data.nFileSizeLow),
                 join_words(
                     data.ftLastWriteTime.dwHighDateTime,
                     data.ftLastWriteTime.dwLowDateTime,
+                ),
+                join_words(
+                    data.ftCreationTime.dwHighDateTime,
+                    data.ftCreationTime.dwLowDateTime,
                 ),
             ));
         }
@@ -437,6 +452,27 @@ fn user_locale_value(kind: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn created_sort_uses_creation_time_and_keeps_folders_first() {
+        let entries = [
+            Entry::with_times("file10".into(), 0, 0, 10, 20),
+            Entry::with_times("file2".into(), 0, 0, 30, 20),
+            Entry::with_times("folder".into(), FILE_ATTRIBUTE_DIRECTORY.0, 0, 0, 50),
+            Entry::with_times("file3".into(), 0, 0, 40, 10),
+        ];
+        let order = |descending| {
+            sort_indices(
+                &entries,
+                Sort {
+                    column: Column::Created,
+                    descending,
+                },
+            )
+        };
+        assert_eq!(order(false), [2, 3, 1, 0]);
+        assert_eq!(order(true), [2, 0, 1, 3]);
+    }
 
     #[test]
     fn size_column_rounds_to_kilobytes_and_marks_directories() {

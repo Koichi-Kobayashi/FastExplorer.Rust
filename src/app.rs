@@ -4,6 +4,7 @@
 //! `view.rs` がその状態から画面を組み立てる。
 
 use crate::{
+    columns::{self, Change, Settings, Store},
     context_menu::{self, HistoryCommand, RowCommand},
     keyboard::Key,
     view,
@@ -79,6 +80,8 @@ pub enum Message {
     Row(u64, u64, usize, bool, bool, Instant),
     BlankMenu(u64, u64, POINT),
     StatusMenu(POINT),
+    ColumnMenu(POINT),
+    Columns(Change),
     BlankListClick(u64, u64, (f64, f64), Instant),
     TreeExpand(PathBuf, bool),
     TreeLoaded(PathBuf, Arc<io::Result<Vec<OsString>>>),
@@ -168,6 +171,9 @@ pub struct Explorer {
     initial: Option<PathBuf>,
     pub probe: Probe,
     pub icons: IconCache,
+    pub columns: Settings,
+    column_store: Option<Store>,
+    pub columns_loading: bool,
 }
 
 /// 画面に現れた種類だけをまとめて取得し、登録済みのテクスチャを使い回す。
@@ -245,6 +251,8 @@ pub struct Tab {
     pub dataset: u64,
     pub order_revision: u64,
     pub offset: f32,
+    pub horizontal_offset: f32,
+    pub folder_key: u64,
     pub font_size: f32,
     pub reveal: Option<usize>,
     pub cursor: Option<usize>,
@@ -457,6 +465,8 @@ impl Tab {
             load_task: None,
             sort_task: None,
             offset: 0.0,
+            horizontal_offset: 0.0,
+            folder_key: 0,
             font_size: Self::DEFAULT_FONT,
             reveal: None,
             cursor: None,
@@ -589,8 +599,14 @@ impl Tab {
                 };
                 if moved {
                     self.offset = 0.0;
+                    self.horizontal_offset = 0.0;
                     self.dataset = self.dataset.wrapping_add(1);
                 }
+                self.folder_key = self
+                    .history
+                    .current()
+                    .map(columns::folder_key)
+                    .unwrap_or_default();
                 self.entries = Arc::clone(&data.entries);
                 self.set_order(&data.order);
                 self.timing = Some((data.enumerate, data.sort));
@@ -671,6 +687,14 @@ impl Tab {
             },
             Message::Sorted(id, ticket, None),
         ));
+    }
+
+    // 読み込み中に別タブから列が非表示になった場合も、完了後に並び順を揃える。
+    fn ensure_visible_sort(&mut self, layout: columns::Layout, context: &Workers) {
+        if !self.loading && !layout.visible(self.sort.column) {
+            self.sort = Sort::default();
+            self.request_order(context);
+        }
     }
 
     const DEFAULT_FONT: f32 = 13.0;
@@ -788,6 +812,19 @@ impl Explorer {
                 rows: 0,
             },
             icons: IconCache::default(),
+            columns: Settings::default(),
+            column_store: None,
+            columns_loading: false,
+        }
+    }
+
+    pub fn poll_columns(&mut self) {
+        while let Some(result) = self.column_store.as_ref().and_then(Store::poll) {
+            self.columns_loading = false;
+            match result {
+                Ok(settings) => self.columns = settings,
+                Err(e) => self.note = format!("列設定を読み書きできません（{e}）"),
+            }
         }
     }
 
@@ -796,6 +833,13 @@ impl Explorer {
             Message::Start => {
                 if let Some(path) = self.initial.take() {
                     self.current().load(Destination::Visit(path), context);
+                }
+                match Store::start(context.ctx.clone()) {
+                    Ok(store) => {
+                        self.column_store = Some(store);
+                        self.columns_loading = true;
+                    }
+                    Err(e) => self.note = format!("列設定を保存できません（{e}）"),
                 }
                 _ = context.submit(
                     |_| Message::Places(Arc::new((shell::places(), shell::drives()))),
@@ -879,7 +923,9 @@ impl Explorer {
             Message::Switch(_) => {}
             Message::Loaded(id, ticket, result) => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-                    if let Some(path) = tab.receive(ticket, &result)
+                    let rename = tab.receive(ticket, &result);
+                    tab.ensure_visible_sort(self.columns.layout, context);
+                    if let Some(path) = rename
                         && self.tabs[self.active].id == id
                         && self.edit.is_none()
                     {
@@ -887,7 +933,10 @@ impl Explorer {
                     }
                 } else {
                     match self.closed.finish(id, ticket, &result) {
-                        Ok(Some((index, tab))) => self.insert_tab(index, tab),
+                        Ok(Some((index, mut tab))) => {
+                            tab.ensure_visible_sort(self.columns.layout, context);
+                            self.insert_tab(index, tab);
+                        }
                         Ok(None) => {}
                         Err(error) => self.note = error,
                     }
@@ -962,6 +1011,31 @@ impl Explorer {
                     self.open_row(index, context);
                 } else {
                     self.current().select(index, control, shift);
+                }
+            }
+            Message::ColumnMenu(point) => {
+                if self.columns_loading || self.edit.is_some() {
+                    return;
+                }
+                let key = self.tabs[self.active].folder_key;
+                match context_menu::columns(point, self.columns.layout, key) {
+                    Ok(Some(change)) => self.update(Message::Columns(change), context),
+                    Ok(None) => {}
+                    Err(e) => self.note = e.to_string(),
+                }
+            }
+            Message::Columns(change) => {
+                if self.columns_loading {
+                    return;
+                }
+                self.columns.edit(change, self.column_store.as_ref());
+                if !matches!(change, Change::Width(..)) {
+                    self.current().horizontal_offset = 0.0;
+                }
+                if matches!(change, Change::Show(..) | Change::ResetLayout) {
+                    for tab in &mut self.tabs {
+                        tab.ensure_visible_sort(self.columns.layout, context);
+                    }
                 }
             }
             Message::StatusMenu(point) => {
@@ -1343,6 +1417,7 @@ impl Explorer {
         self.note.clear();
         let tab = self.current();
         tab.reveal = tab.single_index();
+        tab.horizontal_offset = 0.0;
         self.begin_edit(EditKind::Rename(path), name);
     }
 
