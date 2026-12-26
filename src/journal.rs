@@ -1,7 +1,8 @@
 //! 名前変更と同一ボリューム内の移動を取り消す履歴。操作の前後で同一のものと
 //! 確認できた項目だけを記録し、再実行の際も名前だけを信用しない。
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
+    ffi::OsString,
     fs::{File, OpenOptions},
     io,
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
@@ -10,7 +11,7 @@ use std::{
 };
 use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Version {
     volume: u32,
     file: u64,
@@ -76,6 +77,33 @@ impl Step {
         (Version::read(&to).ok() == Some(version)).then_some(Self { from, to, version })
     }
 
+    // 「両方保持」の移動先はShellが決める。通知順も名前の採番規則も仮定せず、
+    // 移動前のファイルIDと属性が一致したものだけを、元の選択順で記録する。
+    pub fn renamed_moves(
+        before: Vec<(PathBuf, Version)>,
+        folder: &Path,
+        created: &HashSet<OsString>,
+    ) -> Vec<Self> {
+        let mut targets = HashMap::new();
+        for name in created {
+            let path = folder.join(name);
+            if let Ok(version) = Version::read(&path) {
+                targets.insert(version, path);
+            }
+        }
+        before
+            .into_iter()
+            .filter_map(|(from, version)| {
+                let to = targets.remove(&version)?;
+                if !matches!(from.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                {
+                    return None;
+                }
+                Some(Self { from, to, version })
+            })
+            .collect()
+    }
+
     pub fn paths(&self, redo: bool) -> (&Path, &Path) {
         if redo {
             (&self.from, &self.to)
@@ -130,6 +158,8 @@ pub struct History {
 
 pub struct Report {
     pub done: Group,
+    // 空集合は移動元だけが該当することを示す。移動先には成功した名前を入れる。
+    pub affected: HashMap<PathBuf, Arc<HashSet<OsString>>>,
     failed: Group,
     pub note: String,
 }
@@ -159,7 +189,19 @@ pub fn replay(group: &[Step], redo: bool) -> Report {
     } else {
         format!("{} 件を元に戻しました", done.len())
     };
+    // 大量の取り消しでも、パスを整理する作業はここで完了させてから画面へ返す。
+    let mut affected: HashMap<PathBuf, Arc<HashSet<OsString>>> = HashMap::new();
+    for step in &done {
+        let (from, to) = step.paths(redo);
+        if let Some(parent) = from.parent() {
+            affected.entry(parent.to_owned()).or_default();
+        }
+        if let (Some(parent), Some(name)) = (to.parent(), to.file_name()) {
+            Arc::make_mut(affected.entry(parent.to_owned()).or_default()).insert(name.to_owned());
+        }
+    }
     Report {
+        affected,
         done: Arc::new(done),
         failed: Arc::new(failed),
         note,
@@ -242,6 +284,10 @@ mod tests {
         history.record(Arc::new(steps));
         let undo = replay(&history.next(false).unwrap(), false);
         assert_eq!(undo.done.len(), 1, "{}", undo.note);
+        assert_eq!(
+            *undo.affected[root],
+            HashSet::from([OsString::from("前📁.txt")])
+        );
         history.finish(false, &undo);
         assert_eq!(std::fs::read(root.join("前📁.txt"))?, b"original");
         assert_eq!(std::fs::read(root.join("a"))?, b"occupied");

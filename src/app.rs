@@ -112,7 +112,7 @@ fn double_click_delay() -> Duration {
 /// 画面の操作や、バックグラウンド処理から返ってきた結果。
 #[derive(Clone)]
 pub enum Message {
-    Replayed(bool, Option<Arc<crate::journal::Report>>),
+    Replayed(bool, u64, Generation, Option<Arc<crate::journal::Report>>),
     ShowBin,
     BinRead(bool),
     BinReady(Arc<()>, Arc<Result<view::recycle::Update, String>>),
@@ -2402,7 +2402,7 @@ impl Explorer {
                     }
                 }
             }
-            Message::Replayed(redo, result) => {
+            Message::Replayed(redo, id, generation, result) => {
                 self.busy = false;
                 let Some(report) = result else {
                     self.note = "履歴の操作を完了できませんでした".into();
@@ -2413,18 +2413,18 @@ impl Explorer {
                 if !report.done.is_empty() && !self.tags.empty() {
                     self.save_tags(tags::Edit::Moved(report.done.clone(), redo));
                 }
-                let mut folders = std::collections::HashSet::new();
-                for step in report.done.iter() {
-                    let (old, new) = step.paths(redo);
-                    folders.extend(old.parent());
-                    folders.extend(new.parent());
-                }
                 for tab in &mut self.tabs {
                     if !tab.loading
                         && !tab.deferred
-                        && tab.history.current().is_some_and(|p| folders.contains(p))
+                        && let Some(names) =
+                            tab.history.current().and_then(|p| report.affected.get(p))
                     {
-                        tab.load(Destination::Refresh, context);
+                        let target = if tab.accepts_operation(id, generation) && !names.is_empty() {
+                            Destination::Reveal(ItemChange::Transferred(names.clone()))
+                        } else {
+                            Destination::Refresh
+                        };
+                        tab.load(target, context);
                     }
                 }
             }
@@ -2829,14 +2829,18 @@ impl Explorer {
                 };
                 self.busy = true;
                 self.note.clear();
+                let tab = self.current();
+                let (id, generation) = (tab.id, tab.request);
                 _ = context.submit(
                     move |_| {
                         Message::Replayed(
                             redo,
+                            id,
+                            generation,
                             Some(Arc::new(crate::journal::replay(&group, redo))),
                         )
                     },
-                    Message::Replayed(redo, None),
+                    Message::Replayed(redo, id, generation, None),
                 );
                 return;
             }

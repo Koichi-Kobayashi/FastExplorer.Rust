@@ -166,7 +166,7 @@ impl Plan {
         let skipped = choices.iter().filter(|&&c| c == Choice::Skip).count();
         let result = (|| {
             let (normal, both) = self.batches(choices)?;
-            // 置換で失われる旧ファイルは復元できない。履歴は衝突のない移動だけに限定する。
+            // 置換で失われる旧ファイルは復元できないため履歴に残さない。
             let mut track = Vec::new();
             if self.moving {
                 for path in &normal {
@@ -181,13 +181,26 @@ impl Plan {
                     }
                 }
             }
+            let mut renamed = Vec::new();
+            if self.moving {
+                for path in &both {
+                    if let Ok(version) = Version::read(path) {
+                        renamed.push((path.clone(), version));
+                    }
+                }
+            }
+            let mut numbered = std::collections::HashSet::new();
             let transfer = self
                 .layout
                 .transfer(&normal, &self.destination, self.moving, false, &mut created)
                 .and_then(|()| {
                     self.layout
-                        .transfer(&both, &self.destination, self.moving, true, &mut created)
+                        .transfer(&both, &self.destination, self.moving, true, &mut numbered)
                 });
+            if !renamed.is_empty() {
+                history.extend(Step::renamed_moves(renamed, &self.destination, &numbered));
+            }
+            created.extend(numbered);
             // Shell側で中断された場合も、移動済みのものだけを記録する。
             for (path, target, version) in track {
                 if matches!(path.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
@@ -462,6 +475,38 @@ mod tests {
             panic!("スキップ")
         };
         assert!(skipped.created.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn undo_and_redo_keep_both_leave_existing_file_untouched() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("記録.txt");
+        let folder = temp.path().join("移動先");
+        let original = folder.join("記録.txt");
+        std::fs::create_dir(&folder)?;
+        std::fs::write(&source, b"moved")?;
+        std::fs::write(&original, b"existing")?;
+        let plan = Plan::new(vec![source.clone()], folder.clone(), true, None);
+        let conflict = &plan.conflicts[0];
+        conflict.details.set(conflict.read(&source)).unwrap();
+        let Message::DropDone(outcome) = plan.execute(&[Choice::Both]) else {
+            panic!()
+        };
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert_eq!(outcome.history.len(), 1);
+        let numbered = folder.join(outcome.created.iter().next().unwrap());
+        assert_ne!(original, numbered);
+        assert_eq!(std::fs::read(&numbered)?, b"moved");
+        let undo = crate::journal::replay(&outcome.history, false);
+        assert_eq!(undo.done.len(), 1, "{}", undo.note);
+        assert!(undo.affected[temp.path()].contains(source.file_name().unwrap()));
+        assert_eq!(std::fs::read(&source)?, b"moved");
+        assert_eq!(std::fs::read(&original)?, b"existing");
+        let redo = crate::journal::replay(&undo.done, true);
+        assert_eq!(redo.done.len(), 1, "{}", redo.note);
+        assert_eq!(std::fs::read(numbered)?, b"moved");
+        assert_eq!(std::fs::read(original)?, b"existing");
         Ok(())
     }
 
