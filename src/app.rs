@@ -205,6 +205,8 @@ pub enum Message {
     ReviewTransfer(Arc<crate::transfer::Plan>),
     ResolveTransfer(bool),
     ArchiveOptions(bool),
+    PropertyAction(crate::properties::Action),
+    PropertyReady(Arc<()>, Result<crate::properties::Info, String>),
     PreviewReady(u64, Arc<crate::preview::Content>),
     Icons(Arc<Vec<(IconKey, Option<egui::ColorImage>)>>),
     Overlay(u64, Arc<crate::overlay::Pictures>, bool),
@@ -389,6 +391,7 @@ pub struct Explorer {
     pub sort_dialog: Option<view::sort_file::Dialog>,
     pub archive: Option<Arc<crate::archive::Job>>,
     pub archive_options: Option<crate::archive::Options>,
+    pub properties: Option<crate::properties::Dialog>,
     last_space: Option<(u64, PathBuf, Instant)>,
     pub favorites: Option<view::favorites::Dialog>,
     pub preferences: Preferences,
@@ -1337,6 +1340,7 @@ impl Explorer {
             sort_dialog: None,
             archive: None,
             archive_options: None,
+            properties: None,
             last_space: None,
             favorites: None,
             preferences: Preferences::default(),
@@ -1367,6 +1371,7 @@ impl Explorer {
             || self.tag_dialog.is_some()
             || self.sort_dialog.is_some()
             || self.archive_options.is_some()
+            || self.properties.is_some()
             || self.archive.is_some()
     }
 
@@ -1604,6 +1609,7 @@ impl Explorer {
                 | Message::Replayed(..)
                 | Message::WindowReady(..)
                 | Message::DragReady(..)
+                | Message::PropertyReady(..)
                 | Message::ClassicReady(..)
         ) {
             if let Message::Keyboard(key) = message
@@ -2338,6 +2344,11 @@ impl Explorer {
                             );
                         }
                     }
+                    Ok(Some(RowCommand::Shell(shell::menu::Command::Properties))) if single => {
+                        if let Some(path) = path {
+                            self.properties = Some(crate::properties::Dialog::load(path, context));
+                        }
+                    }
                     Ok(Some(RowCommand::Shell(command))) => {
                         let Some(parent) = tab.history.current() else {
                             return;
@@ -2602,6 +2613,52 @@ impl Explorer {
             Message::ReviewTransfer(plan) => {
                 self.busy = false;
                 self.review = Some(crate::transfer::Review::new(plan, context.ctx()));
+            }
+            Message::PropertyAction(action) => {
+                use crate::properties::Action;
+                let Some(dialog) = &mut self.properties else {
+                    return;
+                };
+                if dialog.saving {
+                    return;
+                }
+                match action {
+                    Action::Close => self.properties = None,
+                    Action::Save => dialog.save(context),
+                    Action::Windows => {
+                        let path = dialog.path.clone();
+                        self.properties = None;
+                        self.run_background(
+                            move || {
+                                shell::menu::Command::Properties
+                                    .run(&[path])
+                                    .map(|()| None)
+                                    .map_err(|e| e.to_string())
+                            },
+                            true,
+                            context,
+                        );
+                    }
+                }
+            }
+            Message::PropertyReady(token, result) => {
+                if let Some(dialog) = &mut self.properties
+                    && Arc::ptr_eq(&token, &dialog.token)
+                    && dialog.finish(result)
+                {
+                    let path = dialog.path.clone();
+                    self.properties = None;
+                    self.note = "属性を保存しました".into();
+                    let tab = self.current();
+                    let action = if path.parent() == tab.history.current()
+                        && let Some(name) = path.file_name()
+                    {
+                        Destination::Reveal(ItemChange::Published(name.into()))
+                    } else {
+                        Destination::Refresh
+                    };
+                    tab.load(action, context);
+                }
             }
             Message::ArchiveOptions(accepted) => {
                 if let Some(options) = self.archive_options.take()
@@ -2894,6 +2951,37 @@ impl Explorer {
             Key::Refresh => Message::Refresh,
             Key::Rename => Message::Action(Action::Rename),
             Key::Enter => Message::Action(Action::Open),
+            Key::Properties => {
+                if self.busy || self.modal_open() || self.edit.is_some() {
+                    return;
+                }
+                let tab = self.current();
+                let Some(folder) = tab.history.current() else {
+                    return;
+                };
+                if tab.loading || tab.filtering() {
+                    return;
+                }
+                if let Some(path) = tab.single_path() {
+                    self.properties = Some(crate::properties::Dialog::load(path, context));
+                    return;
+                }
+                if tab.selection.count(tab.order.visible.len()) > 1 {
+                    let paths = tab.selected_paths(folder.into());
+                    self.run_background(
+                        move || {
+                            shell::menu::Command::Properties
+                                .run(&paths.collect())
+                                .map(|()| None)
+                                .map_err(|e| e.to_string())
+                        },
+                        true,
+                        context,
+                    );
+                    return;
+                }
+                Message::Action(Action::Properties)
+            }
             Key::Move(movement, extend) => {
                 self.note.clear();
                 self.current().move_cursor(movement, extend);
@@ -3188,16 +3276,9 @@ impl Explorer {
                 context,
             ),
             Action::Refresh => self.update(Message::Refresh, context),
-            Action::Properties => self.run_background(
-                move || {
-                    shell::menu::Command::Properties
-                        .run(&[parent])
-                        .map(|()| None)
-                        .map_err(|e| e.to_string())
-                },
-                false,
-                context,
-            ),
+            Action::Properties => {
+                self.properties = Some(crate::properties::Dialog::load(parent, context));
+            }
             Action::Paste => self.update(
                 Message::DropFiles(Transfer {
                     items: file_drop::Items::Clipboard,

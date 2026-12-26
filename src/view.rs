@@ -475,6 +475,13 @@ impl Screen {
             bin.confirm(ui, &mut out);
             return out;
         }
+        if let Some(dialog) = &mut app.properties {
+            return dialog
+                .show(ui)
+                .map(Message::PropertyAction)
+                .into_iter()
+                .collect();
+        }
         if let Some(options) = &mut app.archive_options {
             return options
                 .show(ui)
@@ -2676,7 +2683,7 @@ impl ListView<'_> {
 }
 
 // 一覧のKB列は切り上げ表示だが、ステータスバーは元のバイト数を合計してから変換する。
-fn status_size(bytes: u128) -> String {
+pub(crate) fn status_size(bytes: u128) -> String {
     let mut size = bytes as f64;
     let mut unit = "B";
     for next in ["KB", "MB", "GB", "TB"] {

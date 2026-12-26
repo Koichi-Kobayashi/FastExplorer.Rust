@@ -23,6 +23,7 @@ pub enum Key {
     Refresh,
     Rename,
     Enter,
+    Properties,
     SelectAll,
     Copy,
     Cut,
@@ -117,6 +118,7 @@ pub fn command(event: &Event, page: isize, stride: isize) -> Option<Key> {
         (false, false, false, K::Delete) => Key::Recycle,
         (false, false, false, K::F2) => Key::Rename,
         (false, false, false, K::Enter) => Key::Enter,
+        (false, true, false, K::Enter) => Key::Properties,
         (false, false, shift, key) => Key::Move(
             match key {
                 K::Home => Movement::First,

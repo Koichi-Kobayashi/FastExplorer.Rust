@@ -39,7 +39,7 @@ impl Version {
     pub fn read(path: &Path) -> io::Result<Self> {
         Self::inspect(&handle(path, false)?)
     }
-    fn inspect(file: &File) -> io::Result<Self> {
+    pub(crate) fn inspect(file: &File) -> io::Result<Self> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         unsafe {
             GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;

@@ -17,6 +17,7 @@ mod network;
 mod overlay;
 mod preferences;
 mod preview;
+mod properties;
 mod session;
 mod settings;
 mod tab_history;
