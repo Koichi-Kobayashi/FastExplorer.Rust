@@ -74,7 +74,7 @@ pub enum ItemChange {
     Archived(OsString),
     Opened(PathBuf),
     Created(OsString),
-    Renamed(PathBuf, OsString),
+    Renamed(PathBuf, OsString, Arc<Vec<crate::journal::Step>>),
 }
 
 type OperationResult = Result<Option<ItemChange>, String>;
@@ -103,6 +103,7 @@ fn double_click_delay() -> Duration {
 /// 画面の操作や、バックグラウンド処理から返ってきた結果。
 #[derive(Clone)]
 pub enum Message {
+    Replayed(bool, Option<Arc<crate::journal::Report>>),
     ShowBin,
     BinRead(bool),
     BinReady(Arc<()>, Arc<Result<view::recycle::Update, String>>),
@@ -286,6 +287,7 @@ pub struct Explorer {
     pub edit: Option<Edit>,
     edit_id: u64,
     pub busy: bool,
+    journal: crate::journal::History,
     pub note: String,
     initial: Option<PathBuf>,
     pub probe: Probe,
@@ -668,7 +670,7 @@ impl Tab {
         let reveal = matches!(target, Destination::Reveal(_));
         let reselect = match &target {
             Destination::Reveal(ItemChange::Archived(name)) => Some(name.clone()),
-            Destination::Reveal(ItemChange::Created(name) | ItemChange::Renamed(_, name)) => {
+            Destination::Reveal(ItemChange::Created(name) | ItemChange::Renamed(_, name, _)) => {
                 Some(name.clone())
             }
             _ => previous
@@ -1082,6 +1084,7 @@ impl Explorer {
             edit: None,
             edit_id: 0,
             busy: false,
+            journal: Default::default(),
             note: String::new(),
             initial,
             probe: Probe {
@@ -1307,6 +1310,7 @@ impl Explorer {
                 | Message::Loaded(..)
                 | Message::Sorted(..)
                 | Message::OperationDone(..)
+                | Message::Replayed(..)
                 | Message::WindowReady(..)
                 | Message::ClassicReady(..)
         ) {
@@ -2116,10 +2120,38 @@ impl Explorer {
                     }
                 }
             }
+            Message::Replayed(redo, result) => {
+                self.busy = false;
+                let Some(report) = result else {
+                    self.note = "履歴の操作を完了できませんでした".into();
+                    return;
+                };
+                self.journal.finish(redo, &report);
+                self.note.clone_from(&report.note);
+                let mut folders = std::collections::HashSet::new();
+                for step in report.done.iter() {
+                    let (old, new) = step.paths(redo);
+                    self.save_tags(tags::Edit::Rename(old.into(), new.into()));
+                    folders.extend(old.parent());
+                    folders.extend(new.parent());
+                }
+                for tab in &mut self.tabs {
+                    if !tab.loading
+                        && !tab.deferred
+                        && tab.history.current().is_some_and(|p| folders.contains(p))
+                    {
+                        tab.load(Destination::Refresh, context);
+                    }
+                }
+            }
             Message::OperationDone(id, generation, refresh, result) => {
                 self.busy = false;
                 self.archive = None;
-                if let Ok(Some(ItemChange::Renamed(old, name))) = result.as_ref() {
+                if refresh && result.is_ok() {
+                    self.journal.invalidate_redo();
+                }
+                if let Ok(Some(ItemChange::Renamed(old, name, record))) = result.as_ref() {
+                    self.journal.record(record.clone());
                     self.save_tags(tags::Edit::Rename(old.clone(), old.with_file_name(name)));
                 }
                 if let Ok(Some(ItemChange::Opened(path))) = result.as_ref()
@@ -2169,6 +2201,9 @@ impl Explorer {
             }
             Message::DropDone(outcome) => {
                 self.busy = false;
+                if outcome.result.is_ok() {
+                    self.journal.invalidate_redo();
+                }
                 self.note = match &outcome.result {
                     Ok(()) if outcome.source.is_some() => "移動しました".into(),
                     Ok(()) => "コピーしました".into(),
@@ -2348,6 +2383,33 @@ impl Explorer {
 
     fn keyboard(&mut self, key: Key, context: &Workers) {
         let message = match key {
+            Key::Undo | Key::Redo => {
+                if self.busy || self.edit.is_some() || self.modal_open() {
+                    return;
+                }
+                let redo = matches!(key, Key::Redo);
+                let Some(group) = self.journal.next(redo) else {
+                    self.note = if redo {
+                        "やり直せる操作はありません"
+                    } else {
+                        "元に戻せる操作はありません"
+                    }
+                    .into();
+                    return;
+                };
+                self.busy = true;
+                self.note.clear();
+                _ = context.submit(
+                    move |_| {
+                        Message::Replayed(
+                            redo,
+                            Some(Arc::new(crate::journal::replay(&group, redo))),
+                        )
+                    },
+                    Message::Replayed(redo, None),
+                );
+                return;
+            }
             Key::NewTab => Message::AddTab,
             Key::NewFolder => Message::Action(Action::Create(NewItem::Folder)),
             Key::NewTextFile => Message::Action(Action::Create(NewItem::TextFile)),
@@ -2486,8 +2548,18 @@ impl Explorer {
                 self.run_background(
                     move || {
                         let name = OsString::from(&edit.text);
+                        let before = crate::journal::Version::read(&path).ok();
                         Operation::Rename(path.clone(), edit.text).run()?;
-                        Ok(Some(ItemChange::Renamed(path, name)))
+                        let step = crate::journal::Step::recorded(
+                            path.clone(),
+                            path.with_file_name(&name),
+                            before,
+                        );
+                        Ok(Some(ItemChange::Renamed(
+                            path,
+                            name,
+                            Arc::new(step.into_iter().collect()),
+                        )))
                     },
                     true,
                     context,
@@ -3599,7 +3671,11 @@ mod tests {
         let ticket = tab.request.advance();
         assert_eq!(tab.receive(ticket, &data), Some(root.join(&name)));
         assert!(tab.selection.contains(index));
-        tab.pending = Some(Destination::Reveal(ItemChange::Renamed("old".into(), name)));
+        tab.pending = Some(Destination::Reveal(ItemChange::Renamed(
+            "old".into(),
+            name,
+            Arc::default(),
+        )));
         let ticket = tab.request.advance();
         assert_eq!(tab.receive(ticket, &data), None);
         assert!(tab.selection.contains(index));

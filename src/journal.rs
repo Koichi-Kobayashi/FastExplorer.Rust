@@ -1,0 +1,256 @@
+//! 名前変更と同一ボリューム内の移動を取り消す履歴。操作の前後で同一のものと
+//! 確認できた項目だけを記録し、再実行の際も名前だけを信用しない。
+use std::{
+    collections::VecDeque,
+    fs::{File, OpenOptions},
+    io,
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Version {
+    volume: u32,
+    file: u64,
+    created: u64,
+    pub size: u64,
+    pub modified: u64,
+    pub attrs: u32,
+}
+
+fn handle(path: &Path, rename: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options
+        .access_mode(FILE_READ_ATTRIBUTES.0 | if rename { DELETE.0 } else { 0 })
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0);
+    if rename {
+        // 照合から変更完了まで、別の名前変更と書き込みを受け付けない。
+        options.share_mode(FILE_SHARE_READ.0);
+    }
+    options.open(path)
+}
+fn pair(hi: u32, lo: u32) -> u64 {
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+impl Version {
+    pub fn read(path: &Path) -> io::Result<Self> {
+        Self::inspect(&handle(path, false)?)
+    }
+    fn inspect(file: &File) -> io::Result<Self> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe {
+            GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;
+        }
+        let created = info.ftCreationTime;
+        let modified = info.ftLastWriteTime;
+        let id = pair(info.nFileIndexHigh, info.nFileIndexLow);
+        if id == 0
+            || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            || info.nNumberOfLinks > 1
+        {
+            return Err(io::Error::other("リンクまたは識別できない項目です"));
+        }
+        Ok(Self {
+            volume: info.dwVolumeSerialNumber,
+            file: id,
+            created: pair(created.dwHighDateTime, created.dwLowDateTime),
+            size: pair(info.nFileSizeHigh, info.nFileSizeLow),
+            modified: pair(modified.dwHighDateTime, modified.dwLowDateTime),
+            attrs: info.dwFileAttributes,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Step {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    version: Version,
+}
+
+impl Step {
+    pub fn recorded(from: PathBuf, to: PathBuf, before: Option<Version>) -> Option<Self> {
+        let version = before?;
+        (Version::read(&to).ok() == Some(version)).then_some(Self { from, to, version })
+    }
+
+    pub fn paths(&self, redo: bool) -> (&Path, &Path) {
+        if redo {
+            (&self.from, &self.to)
+        } else {
+            (&self.to, &self.from)
+        }
+    }
+
+    fn execute(&self, redo: bool) -> io::Result<()> {
+        let (source, dest) = self.paths(redo);
+        let file = handle(source, true)?;
+        if Version::inspect(&file)? != self.version {
+            return Err(io::Error::other("操作後に項目が変更されました"));
+        }
+        if !dest.is_absolute() {
+            return Err(io::Error::other("移動先のパスが不正です"));
+        }
+        let name: Vec<u16> = dest.as_os_str().encode_wide().collect();
+        if name.is_empty() || name.len() > 32767 || name.contains(&0) {
+            return Err(io::Error::other("移動先のパスが不正です"));
+        }
+        let bytes = name.len() * 2;
+        let size = size_of::<FILE_RENAME_INFO>() + bytes;
+        // FILE_RENAME_INFOの末尾に可変長のUTF-16配列を配置する。64ビット境界に揃え、
+        // ReplaceIfExistsは0のまま、検証したファイルハンドルそのものに操作する。
+        let mut storage = vec![0u64; size.div_ceil(8)];
+        let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        unsafe {
+            (*info).FileNameLength = bytes as u32;
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                std::ptr::addr_of_mut!((*info).FileName).cast(),
+                name.len(),
+            );
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileRenameInfo,
+                info.cast(),
+                size as u32,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+type Group = Arc<Vec<Step>>;
+#[derive(Default)]
+pub struct History {
+    undo: VecDeque<Group>,
+    redo: VecDeque<Group>,
+}
+
+pub struct Report {
+    pub done: Group,
+    failed: Group,
+    pub note: String,
+}
+
+pub fn replay(group: &[Step], redo: bool) -> Report {
+    let mut done = Vec::new();
+    let mut failed = Vec::new();
+    let mut error = None;
+    for i in 0..group.len() {
+        let step = &group[if redo { i } else { group.len() - 1 - i }];
+        match step.execute(redo) {
+            Ok(()) => done.push(step.clone()),
+            Err(e) => {
+                error.get_or_insert_with(|| format!("{}（{e}）", step.paths(redo).0.display()));
+                failed.push(step.clone());
+            }
+        }
+    }
+    if !redo {
+        done.reverse();
+        failed.reverse();
+    }
+    let note = if let Some(first) = error {
+        format!("{} 件完了、{} 件失敗　{first}", done.len(), failed.len())
+    } else if redo {
+        format!("{} 件をやり直しました", done.len())
+    } else {
+        format!("{} 件を元に戻しました", done.len())
+    };
+    Report {
+        done: Arc::new(done),
+        failed: Arc::new(failed),
+        note,
+    }
+}
+
+impl History {
+    pub fn record(&mut self, group: Group) {
+        self.redo.clear();
+        if !group.is_empty() {
+            self.undo.push_back(group);
+            if self.undo.len() > 32 {
+                self.undo.pop_front();
+            }
+        }
+    }
+    pub fn next(&self, redo: bool) -> Option<Group> {
+        (if redo { &self.redo } else { &self.undo }).back().cloned()
+    }
+    pub fn invalidate_redo(&mut self) {
+        self.redo.clear();
+    }
+    pub fn finish(&mut self, redo: bool, report: &Report) {
+        let (from, to) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        from.pop_back();
+        // 成功した項目だけを反対側に送り、失敗分は再試行できるよう残す。
+        if !report.failed.is_empty() {
+            from.push_back(report.failed.clone());
+        }
+        if !report.done.is_empty() {
+            to.push_back(report.done.clone());
+            if to.len() > 32 {
+                to.pop_front();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn renamed(root: &Path, from: &str, to: &str) -> io::Result<Step> {
+        let a = root.join(from);
+        let b = root.join(to);
+        std::fs::write(&a, b"original")?;
+        let before = Version::read(&a)?;
+        std::fs::rename(&a, &b)?;
+        Step::recorded(a, b, Some(before)).ok_or(io::Error::other("IDが変わりました"))
+    }
+
+    #[test]
+    fn file_with_same_name_and_contents_is_not_the_original() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let step = renamed(root, "old", "new")?;
+        std::fs::rename(root.join("new"), root.join("other"))?;
+        std::fs::write(root.join("new"), b"original")?;
+        assert!(step.execute(false).is_err());
+        assert!(!root.join("old").exists());
+        assert!(root.join("other").is_file() && root.join("new").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn only_successful_items_can_be_redone() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut history = History::default();
+        let steps = vec![
+            renamed(root, "前📁.txt", "後📁.txt")?,
+            renamed(root, "a", "b")?,
+            renamed(root, "c", "d")?,
+        ];
+        std::fs::write(root.join("a"), b"occupied")?;
+        std::fs::write(root.join("d"), b"changed after rename")?;
+        history.record(Arc::new(steps));
+        let undo = replay(&history.next(false).unwrap(), false);
+        assert_eq!(undo.done.len(), 1, "{}", undo.note);
+        history.finish(false, &undo);
+        assert_eq!(std::fs::read(root.join("前📁.txt"))?, b"original");
+        assert_eq!(std::fs::read(root.join("a"))?, b"occupied");
+        assert_eq!(std::fs::read(root.join("d"))?, b"changed after rename");
+        assert_eq!(history.next(false).unwrap().len(), 2);
+        let redo = replay(&history.next(true).unwrap(), true);
+        history.finish(true, &redo);
+        assert!(history.next(true).is_none());
+        assert_eq!(std::fs::read(root.join("後📁.txt"))?, b"original");
+        Ok(())
+    }
+}

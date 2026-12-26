@@ -9,6 +9,7 @@ mod context_menu;
 mod dates;
 mod desktop;
 mod file_drop;
+mod journal;
 mod keyboard;
 mod library;
 mod overlay;
