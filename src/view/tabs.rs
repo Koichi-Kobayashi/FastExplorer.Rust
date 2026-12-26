@@ -333,19 +333,12 @@ impl Strip {
             None => '\u{e80f}',
             Some(path) if path.parent().is_none() => '\u{eda2}',
             Some(path) if app.library.find(path).is_some() => '\u{e735}',
-            Some(path) => match app
+            Some(path) => app
                 .places
                 .0
                 .iter()
                 .find(|place| place.path == path)
-                .map(|place| place.label.as_str())
-            {
-                Some("デスクトップ") => '\u{e7f4}',
-                Some("ダウンロード") => '\u{e896}',
-                Some("ドキュメント") => '\u{e8a5}',
-                Some("ピクチャ") => '\u{e8b9}',
-                _ => '\u{e8b7}',
-            },
+                .map_or('\u{e8b7}', place_glyph),
         };
         glyph(
             ui,

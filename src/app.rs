@@ -2531,6 +2531,20 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_blank_toggle_is_opt_in_and_separate_from_rows() {
+        let (mut app, mut screen) = list_screen(5);
+        for enabled in [false, true] {
+            app.preferences.toggle_blank = enabled;
+            screen.draw(&mut app, vec![]);
+            screen.draw(&mut app, vec![pointer(72.0, 439.0, true, false)]);
+            let events = screen.draw(&mut app, vec![pointer(72.0, 439.0, false, false)]);
+            assert_eq!(
+                events.iter().any(|m| matches!(m, Message::Pane(false))),
+                enabled
+            );
+        }
+    }
+    #[test]
     fn file_drag_uses_the_pressed_row_or_the_full_selection_and_honors_ctrl() {
         use crate::file_drop::{Effect, Items};
         let (mut app, mut screen) = list_screen(4);

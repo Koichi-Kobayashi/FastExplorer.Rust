@@ -25,6 +25,7 @@ impl Density {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Preferences {
+    pub toggle_blank: bool,
     pub menu: menu::Favorites,
     pub hide_legacy: bool,
     pub scheme: colors::Scheme,
@@ -44,6 +45,7 @@ impl Preferences {
                 continue;
             };
             match key {
+                "toggle_blank" => value.toggle_blank = v == "true",
                 "menu" => value.menu = menu::Favorites::parse(v),
                 "hide_legacy" => value.hide_legacy = v == "true",
                 "color" => {
@@ -85,7 +87,8 @@ impl Preferences {
 
     fn encode(self) -> String {
         format!(
-            "menu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            "toggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            self.toggle_blank,
             self.menu.encode(),
             self.hide_legacy,
             self.scheme.key,

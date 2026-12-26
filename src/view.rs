@@ -995,6 +995,40 @@ pub fn shared_nav(ui: &mut Ui, app: &Explorer) -> (Rect, Vec<Message>) {
     (side, out)
 }
 
+fn place_glyph(place: &fast_explorer::shell::Place) -> char {
+    if place.cloud {
+        return '\u{e753}';
+    }
+    match place.label.as_str() {
+        "ミュージック" => '\u{e8d6}',
+        "ビデオ" => '\u{e714}',
+        "デスクトップ" => '\u{e7f4}',
+        "ダウンロード" => '\u{e896}',
+        "ドキュメント" => '\u{e8a5}',
+        "ピクチャ" => '\u{e8b9}',
+        _ => '\u{e8b7}',
+    }
+}
+
+// 余白だけにクリック領域を置く。アイコンやスクロールバーでは開閉しない。
+fn blank_navigation(ui: &mut Ui, app: &Explorer, out: &mut Vec<Message>) {
+    if !app.preferences.toggle_blank {
+        return;
+    }
+    let area = ui.clip_rect().with_min_y(ui.next_widget_position().y);
+    if area.is_positive()
+        && hit(
+            ui,
+            area,
+            ui.scope_id().with("nav-blank"),
+            "ナビゲーションの開閉",
+        )
+        .clicked()
+    {
+        out.push(Message::Pane(!app.pane));
+    }
+}
+
 fn navigation(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {
     let icon = |y| rect(r.left() + 6.0, y, 40.0, 36.0);
     if tool(
@@ -1077,9 +1111,17 @@ fn navigation(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Me
                     out.push(Message::Favorites(Some(f.path.clone())));
                 }
             }
-            for place in &app.places.1 {
+            for place in app
+                .places
+                .0
+                .iter()
+                .filter(|place| place.cloud)
+                .chain(&app.places.1)
+            {
                 let b = row(
-                    if place.network {
+                    if place.cloud {
+                        '\u{e753}'
+                    } else if place.network {
                         '\u{e968}'
                     } else {
                         '\u{eda2}'
@@ -1094,6 +1136,7 @@ fn navigation(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Me
                     out.push(Message::OpenInTab(place.path.clone()));
                 }
             }
+            blank_navigation(ui, app, out);
         });
 }
 
@@ -1133,15 +1176,7 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
                 if place.label == "ユーザーフォルダー" {
                     continue;
                 }
-                let icon = match place.label.as_str() {
-                    "ミュージック" => '\u{e8d6}',
-                    "ビデオ" => '\u{e714}',
-                    "デスクトップ" => '\u{e7f4}',
-                    "ダウンロード" => '\u{e896}',
-                    "ドキュメント" => '\u{e8a5}',
-                    "ピクチャ" => '\u{e8b9}',
-                    _ => '\u{e8b7}',
-                };
+                let icon = place_glyph(place);
                 let (_, line) = ui.allocate_space(vec2(ui.available_width(), 39.0));
                 let resp = hit(ui, line, ui.scope_id().with(("place", i)), &place.label);
                 if app.tabs[app.active].history.current() == Some(&place.path) {
@@ -1238,6 +1273,7 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
             for place in &app.places.1 {
                 tree(ui, app, p, &place.path, 0, out);
             }
+            blank_navigation(ui, app, out);
         });
 }
 

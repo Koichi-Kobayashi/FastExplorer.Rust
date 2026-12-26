@@ -22,6 +22,7 @@ impl Dialog {
             ui.heading("設定");
             ui.separator();
             let pages = [
+                "全般",
                 "外観",
                 "一覧とタブ",
                 "ホーム",
@@ -60,16 +61,23 @@ impl Dialog {
                         .id_salt(self.section)
                         .max_height(height - 46.0)
                         .show(ui, |ui| match self.section {
-                            0 => appearance(ui, &mut self.draft),
-                            1 => list_settings(ui, &mut self.draft),
-                            2 => {
+                            0 => {
+                                ui.strong("ナビゲーション");
+                                ui.checkbox(
+                                    &mut self.draft.toggle_blank,
+                                    "サイドバーの余白をクリックして開閉する",
+                                );
+                            }
+                            1 => appearance(ui, &mut self.draft),
+                            2 => list_settings(ui, &mut self.draft),
+                            3 => {
                                 ui.checkbox(
                                     &mut self.draft.hide_windows_history,
                                     "最近使用したファイルをアプリ内の履歴に限定",
                                 );
                             }
-                            3 => menu_settings(ui, &mut self.draft),
-                            4 => guide(ui),
+                            4 => menu_settings(ui, &mut self.draft),
+                            5 => guide(ui),
                             _ => {
                                 ui.label(concat!("Fast Explorer  ", env!("CARGO_PKG_VERSION")));
                                 ui.label("Rust 版  /  Windows 11");

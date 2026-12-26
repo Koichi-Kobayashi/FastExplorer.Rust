@@ -1,6 +1,7 @@
 //! Windowsとの連携処理。既知のフォルダー、既定アプリ、ファイル操作、クリップボードを扱う。
 
 pub mod menu;
+mod onedrive;
 use crate::entries::wide;
 use std::{
     ffi::OsString,
@@ -24,6 +25,8 @@ use windows::{
 };
 
 pub struct Place {
+    pub cloud: bool,
+    pub capacity: Option<(u64, u64)>,
     pub label: String,
     pub path: PathBuf,
     pub network: bool,
@@ -44,11 +47,14 @@ pub fn places() -> Vec<Place> {
         .into_iter()
         .filter_map(|(label, id)| {
             known_path(&id).ok().map(|path| Place {
+                cloud: false,
+                capacity: None,
                 label: label.into(),
                 path,
                 network: false,
             })
         })
+        .chain(onedrive::detect())
         .collect()
 }
 
@@ -62,8 +68,29 @@ pub fn drives() -> Vec<Place> {
             let path = PathBuf::from(format!("{label}\\"));
             // DRIVE_REMOTE = 4。ドライブの種類もワーカー上でまとめて取得する。
             let root = wide(path.as_os_str());
-            let network = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == 4;
+            let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+            let network = kind == 4;
+            // 空き容量は固定ディスクだけを対象にする。未接続の共有先や光学ドライブを起こさない。
+            let (mut free, mut total) = (0, 0);
+            let capacity = if kind == 3
+                && unsafe {
+                    windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                        PCWSTR(root.as_ptr()),
+                        Some(&mut free),
+                        Some(&mut total),
+                        None,
+                    )
+                }
+                .is_ok()
+                && total > 0
+            {
+                Some((free, total))
+            } else {
+                None
+            };
             Place {
+                capacity,
+                cloud: false,
                 label,
                 path,
                 network,
