@@ -60,6 +60,11 @@ impl Explorer {
         use TabCommand::*;
         let tab = &self.tabs[index];
         match action {
+            Tag(command) => {
+                if let Some(path) = tab.history.current() {
+                    self.tag_command(command, crate::tags::Targets::Single(path.to_owned()));
+                }
+            }
             OtherPane => self.pane_action = Some(PaneAction::Move(tab.id)),
             Vertical(vertical) => self.vertical = vertical,
             NewWindow | MoveWindow => {

@@ -11,7 +11,7 @@ pub struct Dialog {
 
 impl Dialog {
     pub fn help(draft: Preferences) -> Self {
-        Self { draft, section: 5 }
+        Self { draft, section: 6 }
     }
     pub fn new(draft: Preferences) -> Self {
         Self { draft, section: 0 }
@@ -30,6 +30,7 @@ impl Dialog {
                 "一覧とタブ",
                 "ホーム",
                 "右クリックメニュー",
+                "タグ",
                 "操作ガイド",
                 "Fast Explorer について",
             ];
@@ -80,7 +81,13 @@ impl Dialog {
                                 );
                             }
                             4 => menu_settings(ui, &mut self.draft),
-                            5 => guide(ui),
+                            5 => {
+                                ui.label("タグ名や色を変更し、タグ付きの項目を検索できます。");
+                                if ui.button("タグの管理…").clicked() {
+                                    out.push(Message::ShowTags);
+                                }
+                            }
+                            6 => guide(ui),
                             _ => {
                                 ui.label(concat!("Fast Explorer  ", env!("CARGO_PKG_VERSION")));
                                 ui.label("Rust 版  /  Windows 11");

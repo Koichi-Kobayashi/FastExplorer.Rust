@@ -1,0 +1,329 @@
+//! タグはファイル本体に書き込まず、Rust版の設定フォルダーだけに記録する。
+//! 表示名を変更しても関連付けが切れないよう、作成時に連番のキーを割り当てる。
+use crate::{
+    app::SelectedPaths,
+    library::{decode, encode},
+};
+use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tag {
+    pub name: String,
+    pub color: [u8; 3],
+}
+
+impl Default for Tag {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            color: [59, 130, 246],
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum Targets {
+    Single(PathBuf),
+    Selection(SelectedPaths),
+}
+
+impl Targets {
+    fn paths(self) -> Vec<PathBuf> {
+        match self {
+            Self::Single(path) => vec![path],
+            Self::Selection(paths) => paths.collect(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum Edit {
+    Add(Tag, Option<Targets>),
+    Update(u64, Tag),
+    Remove(u64),
+    Assign(u64, Targets, bool),
+    Rename(PathBuf, PathBuf),
+}
+
+#[derive(Default)]
+pub struct Tags {
+    last: u64,
+    pub definitions: BTreeMap<u64, Tag>,
+    // 比較用のキーとは別に、ユーザーに見せる元の大文字・小文字を保持する。
+    paths: BTreeMap<PathBuf, (Arc<Path>, BTreeSet<u64>)>,
+}
+
+fn key(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(s) => PathBuf::from(s.to_lowercase()),
+        None => path.to_owned(),
+    }
+}
+fn invalid() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "タグの名前、番号、関連付けを確認してください",
+    )
+}
+
+impl Tags {
+    pub fn badges(&self, path: &Path) -> impl Iterator<Item = &Tag> {
+        self.paths
+            .get(&key(path))
+            .into_iter()
+            .flat_map(|(_, ids)| ids.iter())
+            .filter_map(|id| self.definitions.get(id))
+    }
+
+    pub fn has(&self, path: &Path, id: u64) -> bool {
+        self.paths
+            .get(&key(path))
+            .is_some_and(|(_, ids)| ids.contains(&id))
+    }
+
+    pub fn empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    pub fn search(&self, filter: Option<u64>, query: &str) -> Vec<Arc<Path>> {
+        let q = query.trim().to_lowercase();
+        self.paths
+            .values()
+            .filter(|(path, ids)| {
+                filter.is_none_or(|id| ids.contains(&id))
+                    && (q.is_empty()
+                        || path.to_string_lossy().to_lowercase().contains(&q)
+                        || ids
+                            .iter()
+                            .any(|id| self.definitions[id].name.to_lowercase().contains(&q)))
+            })
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
+    fn define(&mut self, id: u64, mut tag: Tag) -> io::Result<()> {
+        tag.name = tag.name.trim().to_owned();
+        if id == 0
+            || id > self.last
+            || tag.name.is_empty()
+            || tag.name.contains(char::is_control)
+            || tag.name.chars().count() > 80
+        {
+            return Err(invalid());
+        }
+        if self
+            .definitions
+            .iter()
+            .any(|(&k, t)| k != id && t.name.to_lowercase() == tag.name.to_lowercase())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "同じ名前のタグがあります",
+            ));
+        }
+        self.definitions.insert(id, tag);
+        Ok(())
+    }
+
+    fn assign(&mut self, id: u64, path: PathBuf, add: bool) -> io::Result<()> {
+        if !self.definitions.contains_key(&id) || !path.is_absolute() {
+            return Err(invalid());
+        }
+        let k = key(&path);
+        if add {
+            self.paths
+                .entry(k)
+                .or_insert_with(|| (path.into(), BTreeSet::new()))
+                .1
+                .insert(id);
+        } else if let Some((_, ids)) = self.paths.get_mut(&k) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.paths.remove(&k);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, edit: Edit) -> io::Result<()> {
+        match edit {
+            Edit::Add(tag, targets) => {
+                self.last = self.last.checked_add(1).ok_or_else(invalid)?;
+                self.define(self.last, tag)?;
+                if let Some(targets) = targets {
+                    self.apply(Edit::Assign(self.last, targets, true))?
+                }
+            }
+            Edit::Update(id, tag) => {
+                if !self.definitions.contains_key(&id) {
+                    return Err(invalid());
+                }
+                self.define(id, tag)?;
+            }
+            Edit::Remove(id) => {
+                self.definitions.remove(&id);
+                self.paths.retain(|_, (_, ids)| {
+                    ids.remove(&id);
+                    !ids.is_empty()
+                });
+            }
+            Edit::Assign(id, targets, add) => {
+                // 全選択の場合も、パスの展開は設定用スレッドで行う。
+                for path in targets.paths() {
+                    self.assign(id, path, add)?;
+                }
+            }
+            Edit::Rename(old, new) => {
+                let prefix = key(&old);
+                let moved: Vec<_> = self
+                    .paths
+                    .keys()
+                    .filter(|k| k.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                for k in moved {
+                    if let Some((path, ids)) = self.paths.remove(&k) {
+                        // 親フォルダーの名前を変えた場合は子の相対位置も引き継ぐ。
+                        let mut to = new.clone();
+                        to.extend(path.components().skip(old.components().count()));
+                        self.paths
+                            .entry(key(&to))
+                            .or_insert_with(|| (to.into(), BTreeSet::new()))
+                            .1
+                            .extend(ids);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read(file: &Path) -> io::Result<Self> {
+        let text = match fs::read_to_string(file) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        let mut lines = text.lines();
+        let number = |n: &str| n.parse::<u64>().map_err(|_| invalid());
+        let mut tags = Self {
+            last: number(lines.next().ok_or_else(invalid)?)?,
+            ..Self::default()
+        };
+        for line in lines {
+            let fields: Vec<_> = line.split('\t').collect();
+            match fields.as_slice() {
+                ["T", id, rgb, name] => {
+                    let id = number(id)?;
+                    if tags.definitions.contains_key(&id) || rgb.len() != 6 {
+                        return Err(invalid());
+                    }
+                    let [_, r, g, b] = u32::from_str_radix(rgb, 16)
+                        .map_err(|_| invalid())?
+                        .to_be_bytes();
+                    tags.define(
+                        id,
+                        Tag {
+                            name: name.to_string(),
+                            color: [r, g, b],
+                        },
+                    )?;
+                }
+                ["P", id, path] => tags.assign(number(id)?, decode(path)?, true)?,
+                _ => return Err(invalid()),
+            }
+        }
+        Ok(tags)
+    }
+
+    pub fn save(file: &Path, edit: Edit) -> io::Result<Self> {
+        let _lock = crate::settings::lock(file)?;
+        let mut tags = Self::read(file)?;
+        if matches!(edit, Edit::Rename(..)) && tags.empty() {
+            return Ok(tags);
+        }
+        tags.apply(edit)?;
+        let tmp = file.with_extension("tmp");
+        let mut out = io::BufWriter::new(fs::File::create(&tmp)?);
+        writeln!(out, "{}", tags.last)?;
+        for (id, tag) in &tags.definitions {
+            let [r, g, b] = tag.color;
+            writeln!(out, "T\t{id}\t{r:02x}{g:02x}{b:02x}\t{}", tag.name)?;
+        }
+        for (path, ids) in tags.paths.values() {
+            let path = encode(path);
+            for id in ids {
+                writeln!(out, "P\t{id}\t{path}")?;
+            }
+        }
+        out.flush()?;
+        drop(out);
+        fs::rename(tmp, file)?;
+        Ok(tags)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn tag(name: &str) -> Tag {
+        Tag {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn tags_follow_renamed_parent_and_search_by_name_or_path() -> io::Result<()> {
+        let mut tags = Tags::default();
+        let path = PathBuf::from(r"C:\work\見積😀.txt");
+        tags.apply(Edit::Add(
+            tag("要確認"),
+            Some(Targets::Single(path.clone())),
+        ))?;
+        tags.apply(Edit::Add(tag("保留"), None))?;
+        tags.apply(Edit::Assign(2, Targets::Single(path.clone()), true))?;
+        tags.apply(Edit::Update(1, tag("確認中")))?;
+        assert!(tags.apply(Edit::Update(2, tag("確認中"))).is_err());
+        tags.apply(Edit::Rename(r"C:\WORK".into(), r"C:\資料".into()))?;
+        let new = Path::new(r"c:\資料\見積😀.txt");
+        assert!(!tags.has(&path, 1));
+        assert_eq!(tags.badges(new).count(), 2);
+        assert_eq!(tags.search(Some(1), "確認").len(), 1);
+        assert_eq!(tags.search(None, "見積").len(), 1);
+        tags.apply(Edit::Remove(1))?;
+        tags.apply(Edit::Assign(2, Targets::Single(new.into()), false))?;
+        assert!(tags.empty());
+        Ok(())
+    }
+
+    #[test]
+    fn tags_preserve_other_window_edits_and_invalid_data() -> io::Result<()> {
+        let file = std::env::temp_dir().join(format!(
+            "FastExplorer-tags-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = Path::new(r"C:\データ\TEST");
+        Tags::save(
+            &file,
+            Edit::Add(tag("赤"), Some(Targets::Single(path.into()))),
+        )?;
+        Tags::save(&file, Edit::Add(tag("青"), None))?;
+        let tags = Tags::read(&file)?;
+        assert!(tags.has(path, 1));
+        assert_eq!(tags.definitions.len(), 2);
+        fs::write(&file, "broken")?;
+        assert!(Tags::save(&file, Edit::Remove(2)).is_err());
+        assert_eq!(fs::read_to_string(file)?, "broken");
+        Ok(())
+    }
+}

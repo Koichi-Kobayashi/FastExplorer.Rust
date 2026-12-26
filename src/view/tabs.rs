@@ -352,9 +352,15 @@ impl Strip {
             if idx == app.active { p.accent } else { p.muted },
             15.0,
         );
+        let mut text_area = body.with_min_x(body.left() + 33.0);
+        if !app.tags.empty()
+            && let Some(path) = path
+        {
+            text_area = tags::badges(ui, &app.tags, path, text_area);
+        }
         label(
             ui,
-            body.with_min_x(body.left() + 33.0),
+            text_area,
             &title,
             p.text,
             if app.vertical { 13.0 } else { 14.0 },

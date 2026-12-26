@@ -29,6 +29,7 @@ impl Explorer {
     }
 
     pub fn sync_library(&mut self, left: &Self) {
+        self.tags.clone_from(&left.tags);
         if !Arc::ptr_eq(&self.library, &left.library) {
             self.library = left.library.clone();
             self.library_ready = left.library_ready;

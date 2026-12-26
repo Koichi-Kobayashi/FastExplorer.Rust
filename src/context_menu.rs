@@ -29,6 +29,7 @@ pub fn cursor_position() -> Option<POINT> {
 
 #[derive(Clone, Copy)]
 pub enum RowCommand {
+    Tag(TagCommand),
     Terminal,
     Pin,
     Classic,
@@ -36,6 +37,46 @@ pub enum RowCommand {
     NewWindow,
     Shell(Command),
     Action(Action),
+}
+
+#[derive(Clone, Copy)]
+pub enum TagCommand {
+    Add,
+    Manage,
+    Assign(u64, bool),
+}
+
+// 複数選択のときは状態が混在しうる。全件を調べず、付与と解除を明示的に選ぶ。
+fn tag_menu<T: Copy>(
+    menu: &mut PopupMenu<T>,
+    tags: &crate::tags::Tags,
+    path: Option<&Path>,
+    wrap: fn(TagCommand) -> T,
+) -> Result<()> {
+    menu.submenu("タグ", |child| {
+        for (&id, tag) in &tags.definitions {
+            let label = tag.name.replace('&', "&&");
+            if let Some(path) = path {
+                let checked = tags.has(path, id);
+                child.option(
+                    &label,
+                    wrap(TagCommand::Assign(id, !checked)),
+                    true,
+                    checked,
+                )?;
+            } else {
+                child.submenu(&label, |choice| {
+                    choice.add("選択項目に付ける", wrap(TagCommand::Assign(id, true)))?;
+                    choice.add("選択項目から外す", wrap(TagCommand::Assign(id, false)))
+                })?;
+            }
+        }
+        if !tags.definitions.is_empty() {
+            child.separator()?;
+        }
+        child.add("新しいタグを作成…", wrap(TagCommand::Add))?;
+        child.add("タグの管理…", wrap(TagCommand::Manage))
+    })
 }
 
 // 実行可能な操作を一度だけ組み立て、「よく使う操作」と通常の項目で共有する。
@@ -90,6 +131,8 @@ pub fn choose(
     directory: bool,
     single: bool,
     prefs: Preferences,
+    tags: &crate::tags::Tags,
+    path: Option<&Path>,
 ) -> Result<Option<RowCommand>> {
     let mut menu = PopupMenu::new()?;
     let items = entries(directory, single);
@@ -97,6 +140,9 @@ pub fn choose(
     for (item, cmd) in items {
         if matches!(item, Item::Cut | Item::Delete | Item::Properties) {
             menu.separator()?;
+        }
+        if matches!(item, Item::Delete) {
+            tag_menu(&mut menu, tags, path, RowCommand::Tag)?;
         }
         menu.add(item.title(), cmd)?;
     }
@@ -114,6 +160,7 @@ pub enum HistoryCommand {
 
 #[derive(Clone, Copy)]
 pub enum TabCommand {
+    Tag(TagCommand),
     CreateGroup,
     Assign(Option<u64>),
     ToggleLock,
@@ -207,6 +254,9 @@ pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Opt
     )?;
     menu.option("タブを閉じる", Close, count > 1, false)?;
     menu.separator()?;
+    if let Some(path) = tab.history.current().filter(|_| !tab.loading) {
+        tag_menu(&mut menu, &app.tags, Some(path), Tag)?;
+    }
     menu.submenu("タブ表示方式", |child| {
         child.option("横タブ", Vertical(false), true, !vertical)?;
         child.option("縦タブ", Vertical(true), true, vertical)

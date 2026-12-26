@@ -42,12 +42,14 @@ pub enum Save {
     Preferences(crate::preferences::Preferences),
     Columns(Change),
     Library(Edit),
+    Tags(crate::tags::Edit),
     Session(crate::session::Session),
 }
 pub enum ResultMessage {
     Preferences(io::Result<crate::preferences::Preferences>),
     Columns(io::Result<Settings>),
     Library(io::Result<Library>),
+    Tags(io::Result<crate::tags::Tags>),
     Session(io::Result<Option<crate::session::Session>>),
 }
 
@@ -70,6 +72,7 @@ impl Store {
         let path = dir.join("columns-v1.txt");
         let preferences = dir.join("preferences-v1.txt");
         let library = dir.join("library-v1.txt");
+        let tags = dir.join("tags-v1.txt");
         let session = dir.join("session-v1.txt");
         let (sender, edits) = mpsc::channel();
         let (tx, results) = mpsc::channel();
@@ -87,6 +90,7 @@ impl Store {
                 }
                 ctx.request_repaint();
                 let _ = tx.send(ResultMessage::Library(Library::read(&library)));
+                let _ = tx.send(ResultMessage::Tags(crate::tags::Tags::read(&tags)));
                 ctx.request_repaint();
                 for edit in edits {
                     match edit {
@@ -103,6 +107,11 @@ impl Store {
                         }
                         Save::Library(edit) => {
                             let _ = tx.send(ResultMessage::Library(Library::save(&library, edit)));
+                            ctx.request_repaint();
+                        }
+                        Save::Tags(edit) => {
+                            let _ =
+                                tx.send(ResultMessage::Tags(crate::tags::Tags::save(&tags, edit)));
                             ctx.request_repaint();
                         }
                         Save::Columns(change) => {

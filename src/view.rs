@@ -6,6 +6,7 @@ mod home;
 mod marquee;
 pub mod preferences;
 mod tabs;
+pub mod tags;
 
 use crate::{
     app::{Action, Edit, EditKind, Explorer, IconCache, Message, RowClick, Tab},
@@ -290,6 +291,16 @@ impl Screen {
 
     pub fn draw(&mut self, ui: &mut Ui, app: &mut Explorer) -> Vec<Message> {
         let mut out = self.draw_main(ui, app);
+        if let Some(mut dialog) = app.tag_dialog.take() {
+            out.clear();
+            if !dialog.show(ui, &app.tags, &mut out) {
+                app.tag_dialog = Some(dialog);
+            } else {
+                ui.ctx().request_repaint();
+            }
+            // 設定経由の場合は編集中の設定を保持したまま、タグ画面だけを描画する。
+            return out;
+        }
         if let Some(mut editor) = app.group_editor.take() {
             out.clear();
             if !editor.show(ui, &mut out) {
@@ -531,6 +542,7 @@ impl Screen {
             self.file_drag.scroll(ui, tab, list, self.external_pointer);
         }
         let range = ListView {
+            tags: &app.tags,
             preferences: app.preferences,
             preview,
             body: columns.body(ui, list, tab.order.visible.len() as f32 * tab.row_height()),
@@ -1234,6 +1246,9 @@ fn navigation(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Me
             if row('\u{e734}', "お気に入り", false).clicked() && app.library_ready {
                 out.push(Message::Favorites(None));
             }
+            if row('\u{e8ec}', "タグ", false).clicked() {
+                out.push(Message::ShowTags);
+            }
             for f in app.library.favorites.iter().filter(|f| f.pinned) {
                 let b = row('\u{e718}', &f.name, current.current() == Some(&f.path));
                 if b.clicked() {
@@ -1368,6 +1383,28 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
             );
             if response.clicked() && app.library_ready {
                 out.push(Message::Favorites(None));
+            }
+            let (_, line) = ui.allocate_space(vec2(ui.available_width(), 39.0));
+            let response = hit(ui, line, ui.scope_id().with("tags"), "タグ");
+            if response.hovered() {
+                ui.painter().rect_filled(line, 5, p.hover);
+            }
+            glyph(
+                ui,
+                rect(line.left() + 4.0, line.top(), 34.0, 39.0),
+                '\u{e8ec}',
+                p.text,
+                18.0,
+            );
+            label(
+                ui,
+                line.with_min_x(line.left() + 43.0),
+                "タグ",
+                p.text,
+                14.0,
+            );
+            if response.clicked() {
+                out.push(Message::ShowTags);
             }
             for f in app.library.favorites.iter().filter(|f| f.pinned) {
                 let (_, line) = ui.allocate_space(vec2(ui.available_width(), 35.0));
@@ -1866,6 +1903,7 @@ fn reveal_offset(offset: f32, height: f32, position: usize, row: f32) -> f32 {
 }
 
 struct ListView<'a> {
+    tags: &'a crate::tags::Tags,
     preferences: crate::preferences::Preferences,
     preview: Option<marquee::Preview>,
     body: Rect,
@@ -2064,6 +2102,11 @@ impl ListView<'_> {
                 out,
             );
         } else {
+            if !self.tags.empty()
+                && let Some(parent) = tab.history.current()
+            {
+                first = tags::badges(ui, self.tags, &parent.join(&entry.name), first);
+            }
             label(ui, first, &name, p.text, tab.font_size);
         }
         let size = self.columns.cell(line, Column::Size);

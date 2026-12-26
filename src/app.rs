@@ -17,6 +17,7 @@ use crate::{
     library::{self, Library},
     preferences::{Density, Preferences},
     settings::{ResultMessage, Save, Store},
+    tags::{self, Tags},
     type_ahead::{Input, TypeAhead},
     view,
     worker::{Task, Workers},
@@ -69,7 +70,7 @@ enum Destination {
 pub enum ItemChange {
     Opened(PathBuf),
     Created(OsString),
-    Renamed(OsString),
+    Renamed(PathBuf, OsString),
 }
 
 type OperationResult = Result<Option<ItemChange>, String>;
@@ -109,6 +110,8 @@ pub enum Message {
     OpenInTab(PathBuf),
     Favorites(Option<PathBuf>),
     FavoriteEdit(library::Edit),
+    ShowTags,
+    TagEdit(tags::Edit),
     Home,
     OpenRecent(PathBuf),
     RecentFiles(u64, Arc<Vec<PathBuf>>),
@@ -267,6 +270,8 @@ pub struct Explorer {
     waiting_session: bool,
     save_session_on_close: bool,
     pub library: Arc<Library>,
+    pub tags: Arc<Tags>,
+    pub tag_dialog: Option<view::tags::Dialog>,
     pub favorites: Option<view::favorites::Dialog>,
     pub preferences: Preferences,
     pub options: Option<view::preferences::Dialog>,
@@ -616,7 +621,7 @@ impl Tab {
         let previous = self.history.current();
         let reveal = matches!(target, Destination::Reveal(_));
         let reselect = match &target {
-            Destination::Reveal(ItemChange::Created(name) | ItemChange::Renamed(name)) => {
+            Destination::Reveal(ItemChange::Created(name) | ItemChange::Renamed(_, name)) => {
                 Some(name.clone())
             }
             _ => previous
@@ -961,6 +966,26 @@ impl Tab {
 }
 
 impl Explorer {
+    fn save_tags(&mut self, edit: tags::Edit) {
+        if !self
+            .store
+            .as_ref()
+            .is_some_and(|s| s.save(Save::Tags(edit)))
+        {
+            self.note = "タグを保存できません".into();
+        }
+    }
+
+    fn tag_command(&mut self, command: context_menu::TagCommand, targets: tags::Targets) {
+        use context_menu::TagCommand::*;
+        self.cancel_edit();
+        match command {
+            Add => self.tag_dialog = Some(view::tags::Dialog::create(targets)),
+            Manage => self.tag_dialog = Some(Default::default()),
+            Assign(id, add) => self.save_tags(tags::Edit::Assign(id, targets, add)),
+        }
+    }
+
     pub fn create(initial: Option<PathBuf>) -> Self {
         Self {
             completion: Default::default(),
@@ -997,6 +1022,8 @@ impl Explorer {
             columns: Settings::default(),
             store: None,
             library: Arc::default(),
+            tags: Arc::default(),
+            tag_dialog: None,
             favorites: None,
             preferences: Preferences::default(),
             options: None,
@@ -1010,7 +1037,10 @@ impl Explorer {
     }
 
     pub fn modal_open(&self) -> bool {
-        self.favorites.is_some() || self.options.is_some() || self.group_editor.is_some()
+        self.favorites.is_some()
+            || self.options.is_some()
+            || self.group_editor.is_some()
+            || self.tag_dialog.is_some()
     }
 
     fn apply_preferences(&mut self, prefs: Preferences, context: &Workers) {
@@ -1052,6 +1082,10 @@ impl Explorer {
                         Ok(settings) => self.columns = settings,
                         Err(e) => self.note = format!("列設定を読み書きできません（{e}）"),
                     }
+                }
+                ResultMessage::Tags(Ok(tags)) => self.tags = Arc::new(tags),
+                ResultMessage::Tags(Err(e)) => {
+                    self.note = format!("タグを読み書きできません（{e}）")
                 }
                 ResultMessage::Library(Ok(list)) => {
                     if list.files != self.library.files || !self.library_ready {
@@ -1243,6 +1277,11 @@ impl Explorer {
             }
             Message::Navigate(path) => self.navigate(path, context),
             Message::OpenInTab(path) => self.add_tab(Some(path), context),
+            Message::ShowTags => {
+                self.cancel_edit();
+                self.tag_dialog = Some(Default::default());
+            }
+            Message::TagEdit(edit) => self.save_tags(edit),
             Message::Favorites(path) => {
                 self.cancel_edit();
                 self.favorites = Some(view::favorites::Dialog::new(&self.library, path.as_deref()));
@@ -1719,6 +1758,7 @@ impl Explorer {
             Message::RowMenu(id, revision, index, point) => {
                 self.cancel_edit();
                 let prefs = self.preferences;
+                let tags = self.tags.clone();
                 let tab = self.current();
                 if tab.id != id
                     || tab.order_revision != revision
@@ -1733,7 +1773,22 @@ impl Explorer {
                     tab.select(index, false, false);
                 }
                 let single = tab.selection.count(tab.order.visible.len()) == 1;
-                match context_menu::choose(point, tab.entries[index].directory, single, prefs) {
+                let path = if single { tab.path(index) } else { None };
+                match context_menu::choose(
+                    point,
+                    tab.entries[index].directory,
+                    single,
+                    prefs,
+                    &tags,
+                    path.as_deref(),
+                ) {
+                    Ok(Some(RowCommand::Tag(cmd))) => {
+                        if let Some(parent) = tab.history.current() {
+                            let targets =
+                                tags::Targets::Selection(tab.selected_paths(parent.into()));
+                            self.tag_command(cmd, targets);
+                        }
+                    }
                     Ok(Some(RowCommand::Terminal)) => {
                         if let Some(path) = tab.path(index) {
                             self.run(Operation::Terminal(path), false, context);
@@ -1849,6 +1904,9 @@ impl Explorer {
             }
             Message::OperationDone(id, generation, refresh, result) => {
                 self.busy = false;
+                if let Ok(Some(ItemChange::Renamed(old, name))) = result.as_ref() {
+                    self.save_tags(tags::Edit::Rename(old.clone(), old.with_file_name(name)));
+                }
                 if let Ok(Some(ItemChange::Opened(path))) = result.as_ref()
                     && let Some(store) = &self.store
                 {
@@ -2204,8 +2262,8 @@ impl Explorer {
                 self.run_background(
                     move || {
                         let name = OsString::from(&edit.text);
-                        Operation::Rename(path, edit.text).run()?;
-                        Ok(Some(ItemChange::Renamed(name)))
+                        Operation::Rename(path.clone(), edit.text).run()?;
+                        Ok(Some(ItemChange::Renamed(path, name)))
                     },
                     true,
                     context,
@@ -3115,7 +3173,7 @@ mod tests {
         let ticket = tab.request.advance();
         assert_eq!(tab.receive(ticket, &data), Some(root.join(&name)));
         assert!(tab.selection.contains(index));
-        tab.pending = Some(Destination::Reveal(ItemChange::Renamed(name)));
+        tab.pending = Some(Destination::Reveal(ItemChange::Renamed("old".into(), name)));
         let ticket = tab.request.advance();
         assert_eq!(tab.receive(ticket, &data), None);
         assert!(tab.selection.contains(index));

@@ -13,6 +13,7 @@ mod preferences;
 mod session;
 mod settings;
 mod tab_history;
+mod tags;
 mod type_ahead;
 mod view;
 mod window_transfer;
