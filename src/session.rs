@@ -73,6 +73,7 @@ impl Window {
 
 #[derive(Debug, PartialEq)]
 pub struct SavedTab {
+    pub locked: bool,
     pub path: PathBuf,
     pub sort: Sort,
     pub font: f32,
@@ -109,6 +110,7 @@ impl Session {
                     .unwrap_or(Path::new(""))
                     .to_owned();
                 SavedTab {
+                    locked: t.locked,
                     path,
                     sort: t.sort,
                     font: t.font_size,
@@ -143,7 +145,8 @@ impl Session {
             // 最後のフィールドだけはタブを含む入力を許す。改行は単一行の検索欄では使わない。
             writeln!(
                 out,
-                "{}\t{}\t{}\t{}\t{}",
+                "{}{}\t{}\t{}\t{}\t{}",
+                if t.locked { "L" } else { "" },
                 t.sort.column as u8,
                 t.sort.descending,
                 t.font,
@@ -195,7 +198,11 @@ impl Session {
             let [id, desc, font, path, filter] = fields.as_slice() else {
                 return Err(invalid());
             };
-            let id: u8 = parse(id)?;
+            let locked = id.starts_with('L');
+            if locked && tabs.last().is_some_and(|t: &SavedTab| !t.locked) {
+                return Err(invalid());
+            }
+            let id: u8 = parse(id.strip_prefix('L').unwrap_or(id))?;
             let column = COLUMNS
                 .into_iter()
                 .find(|c| *c as u8 == id)
@@ -205,6 +212,7 @@ impl Session {
                 return Err(invalid());
             }
             tabs.push(SavedTab {
+                locked,
                 path: if path.is_empty() {
                     PathBuf::new()
                 } else {
@@ -249,12 +257,14 @@ mod tests {
         let state = Session {
             tabs: vec![
                 SavedTab {
+                    locked: true,
                     path: PathBuf::new(),
                     sort: Sort::default(),
                     font: 13.0,
                     filter: String::new(),
                 },
                 SavedTab {
+                    locked: false,
                     path: r"C:\写真😀\旅行".into(),
                     sort: Sort {
                         column: fast_explorer::entries::Column::Size,

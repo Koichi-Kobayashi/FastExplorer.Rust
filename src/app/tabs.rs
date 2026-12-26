@@ -1,0 +1,171 @@
+//! タブの右クリック操作と、ロック中のフォルダー移動。
+use super::*;
+use crate::context_menu::TabCommand;
+
+impl Explorer {
+    pub(super) fn move_tab(&mut self, from: usize, to: usize) {
+        let active = self.tabs[self.active].id;
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        if let Some(index) = self.tabs.iter().position(|t| t.id == active) {
+            self.active = index;
+        }
+    }
+
+    pub(super) fn tab_command(&mut self, index: usize, action: TabCommand, context: &Workers) {
+        use TabCommand::*;
+        let tab = &self.tabs[index];
+        match action {
+            ToggleLock => {
+                let id = tab.id;
+                let lock = !tab.locked;
+                self.cancel_redirect(id);
+                // ロック済みのタブを手前にまとめる。選択中のタブはIDで追いかける。
+                let boundary = self.tabs.partition_point(|t| t.locked);
+                self.tabs[index].locked = lock;
+                self.move_tab(
+                    index,
+                    if lock {
+                        boundary
+                    } else {
+                        boundary.saturating_sub(1)
+                    },
+                );
+            }
+            Duplicate => {
+                let Some(path) = tab.history.location().or(tab.pending_path.as_deref()) else {
+                    return;
+                };
+                let mut copy = Tab::new(self.next_tab);
+                self.next_tab = self.next_tab.wrapping_add(1);
+                copy.history.visit(path.into());
+                copy.sort = tab.sort;
+                copy.filter = tab.filter.clone();
+                copy.font_size = tab.font_size;
+                copy.deferred = !copy.history.is_home();
+                self.insert_tab(index + 1, copy);
+            }
+            Restore => self.update(Message::Keyboard(Key::ReopenTab), context),
+            Close => self.update(Message::CloseTab(tab.id), context),
+            CloseBefore | CloseAfter | CloseOthers => {
+                // 位置が変わる前に対象のIDを確定する。まとめて閉じる場合はロック済みを保護。
+                let ids: Vec<_> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| {
+                        !t.locked
+                            && match action {
+                                CloseBefore => *i < index,
+                                CloseAfter => *i > index,
+                                _ => *i != index,
+                            }
+                    })
+                    .map(|(_, t)| t.id)
+                    .collect();
+                for id in ids.into_iter().rev() {
+                    self.update(Message::CloseTab(id), context);
+                }
+            }
+        }
+    }
+
+    pub(super) fn cancel_redirect(&mut self, source: u64) {
+        if let Some(mut pending) = self.redirects.remove(&source) {
+            pending.cancel_tasks();
+        }
+    }
+
+    /// ロックしたタブの履歴を守るため、移動先の読み込みに成功してから新しいタブを挿入する。
+    pub(super) fn finish_redirect(
+        &mut self,
+        id: u64,
+        ticket: u64,
+        result: &io::Result<Loaded>,
+    ) -> bool {
+        let Some(source) = self
+            .redirects
+            .iter()
+            .find_map(|(&source, t)| (t.id == id && t.request.accepts(ticket)).then_some(source))
+        else {
+            return false;
+        };
+        let Some(mut tab) = self.redirects.remove(&source) else {
+            return true;
+        };
+        let Some(index) = self.tabs.iter().position(|t| t.id == source && t.locked) else {
+            return true;
+        };
+        if let Err(error) = result {
+            self.tabs[index].error = Some(error.to_string());
+            return true;
+        }
+        tab.receive(ticket, result);
+        self.tabs[index].error = None;
+        if let Some(store) = &self.store
+            && let Some(path) = tab.history.current()
+        {
+            store.save(Save::Library(library::Edit::Folder(path.into())));
+        }
+        self.insert_tab(index + 1, tab);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lock_reorder_duplicate_and_close_keep_selected_id() {
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(PathBuf::new());
+        app.update(Message::AddTab, &workers);
+        app.update(Message::AddTab, &workers);
+        app.tab_command(1, TabCommand::ToggleLock, &workers);
+        assert_eq!(app.tabs[0].id, 1);
+        assert_eq!(app.current().id, 2);
+        app.update(Message::MoveTab(2, 1), &workers);
+        assert_eq!(app.active, 2);
+        app.update(Message::MoveTab(2, 0), &workers);
+        assert_eq!(app.active, 1);
+        assert_eq!(app.current().id, 2);
+        app.tab_command(0, TabCommand::Duplicate, &workers);
+        assert_eq!(app.active, 1);
+        assert!(!app.current().locked);
+        app.tab_command(1, TabCommand::CloseOthers, &workers);
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.tabs[0].locked);
+        app.tab_command(0, TabCommand::Close, &workers);
+        app.tab_command(0, TabCommand::Restore, &workers);
+        assert!(app.current().locked);
+    }
+
+    #[test]
+    fn locked_navigation_preserves_history_on_failure_and_success() {
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(PathBuf::new());
+        let old = std::env::temp_dir();
+        app.current().history.visit(old.clone());
+        app.tab_command(0, TabCommand::ToggleLock, &workers);
+        app.navigate(old.join("missing"), &workers);
+        let pending = &app.redirects[&0];
+        let id = pending.id;
+        app.update(
+            Message::Loaded(
+                id,
+                1,
+                Arc::new(Err(io::Error::from(io::ErrorKind::NotFound))),
+            ),
+            &workers,
+        );
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.redirects.is_empty());
+        app.update(Message::History(Direction::Back), &workers);
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.current().history.is_home());
+        assert_eq!(app.tabs[0].history.current(), Some(old.as_path()));
+        assert_eq!(app.tabs[0].history.back(), Some(Path::new("")));
+    }
+}

@@ -53,6 +53,69 @@ pub enum HistoryCommand {
     Clear,
 }
 
+#[derive(Clone, Copy)]
+pub enum TabCommand {
+    ToggleLock,
+    Duplicate,
+    Close,
+    CloseBefore,
+    CloseAfter,
+    CloseOthers,
+    Restore,
+}
+
+pub fn tab(
+    point: POINT,
+    locked: bool,
+    index: usize,
+    count: usize,
+    vertical: bool,
+    restore: bool,
+) -> Result<Option<TabCommand>> {
+    use TabCommand::*;
+    let mut menu = PopupMenu::new()?;
+    menu.add(
+        if locked {
+            "タブのロックを解除"
+        } else {
+            "タブをロック"
+        },
+        ToggleLock,
+    )?;
+    menu.add("タブを複製", Duplicate)?;
+    if restore {
+        menu.add("閉じたタブを開く\tCtrl+Shift+T", Restore)?;
+    }
+    if count > 1 {
+        unsafe {
+            AppendMenuW(menu.handle, MF_SEPARATOR, 0, None)?;
+        }
+        if index > 0 {
+            menu.add(
+                if vertical {
+                    "上のタブを閉じる"
+                } else {
+                    "左側のタブを閉じる"
+                },
+                CloseBefore,
+            )?;
+        }
+        if index + 1 < count {
+            menu.add(
+                if vertical {
+                    "下のタブを閉じる"
+                } else {
+                    "右側のタブを閉じる"
+                },
+                CloseAfter,
+            )?;
+        }
+        menu.add("ほかのタブを閉じる", CloseOthers)?;
+        menu.add("タブを閉じる", Close)?;
+    }
+    Ok(menu.show(point, TPM_LEFTALIGN))
+}
+
 pub fn columns(point: POINT, layout: Layout, key: u64) -> Result<Option<Change>> {
     let mut menu = PopupMenu::new()?;
     for column in layout.order {

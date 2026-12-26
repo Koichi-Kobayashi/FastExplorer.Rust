@@ -6,6 +6,7 @@ pub struct Strip {
     pub(super) areas: Vec<(usize, Rect)>,
     active: Option<(u64, bool)>,
     focused: bool,
+    drag: Option<(u64, egui::Pos2)>,
 }
 
 impl Strip {
@@ -158,6 +159,91 @@ impl Strip {
         if tool(ui, p, add, '\u{e710}', "新しいタブ（Ctrl+T）", true) {
             out.push(Message::AddTab);
         }
+        self.reorder(ui, app, p, out);
+    }
+
+    // 押した位置がタブのときだけ並べ替えを開始し、ファイルのドロップとは区別する。
+    fn reorder(&mut self, ui: &Ui, app: &Explorer, p: Palette, out: &mut Vec<Message>) {
+        if app.edit.is_some() || app.favorites.is_some() {
+            self.drag = None;
+            return;
+        }
+        let hit = |pos| self.areas.iter().find(|(_, area)| area.contains(pos));
+        let mut guide = None;
+        ui.input(|i| {
+            let mut release = None;
+            for event in &i.events {
+                match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        ..
+                    } => {
+                        if *pressed {
+                            self.drag = hit(*pos).map(|(index, _)| (app.tabs[*index].id, *pos));
+                        } else {
+                            release = Some(*pos);
+                        }
+                    }
+                    egui::Event::WindowFocused(false)
+                    | egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    } => self.drag = None,
+                    _ => {}
+                }
+            }
+            let Some((id, start)) = self.drag else { return };
+            if release.is_some() || !i.pointer.primary_down() {
+                self.drag = None;
+            }
+            let Some(pos) = release.or_else(|| i.pointer.interact_pos()) else {
+                return;
+            };
+            if start.distance(pos) < 6.0 {
+                return;
+            }
+            let Some((to, area)) = hit(pos) else { return };
+            let Some(from) = app.tabs.iter().position(|t| t.id == id) else {
+                return;
+            };
+            if from == *to || app.tabs[from].locked != app.tabs[*to].locked {
+                return;
+            }
+            if release.is_some() {
+                out.push(Message::MoveTab(id, app.tabs[*to].id));
+            } else {
+                let line = if app.vertical {
+                    rect(
+                        area.left(),
+                        if from < *to {
+                            area.bottom() - 2.0
+                        } else {
+                            area.top()
+                        },
+                        area.width(),
+                        2.0,
+                    )
+                } else {
+                    rect(
+                        if from < *to {
+                            area.right() - 2.0
+                        } else {
+                            area.left()
+                        },
+                        area.top(),
+                        2.0,
+                        area.height(),
+                    )
+                };
+                guide = Some(line);
+            }
+        });
+        if let Some(line) = guide {
+            ui.painter().rect_filled(line, 1, p.accent);
+        }
     }
 
     fn item(
@@ -197,6 +283,7 @@ impl Strip {
         }
         let path = t.pending_path.as_deref().or_else(|| t.history.current());
         let icon = match path {
+            _ if t.locked => '\u{e72e}',
             None => '\u{e80f}',
             Some(path) if path.parent().is_none() => '\u{eda2}',
             Some(path) if app.library.find(path).is_some() => '\u{e735}',
@@ -233,6 +320,11 @@ impl Strip {
         }
         if resp.middle_clicked() {
             out.push(Message::CloseTab(t.id));
+        }
+        if resp.secondary_clicked()
+            && let Some(point) = context_menu::cursor_position()
+        {
+            out.push(Message::TabMenu(t.id, point));
         }
         if let Some(path) = path {
             resp.on_hover_text(path.to_string_lossy());

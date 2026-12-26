@@ -3,6 +3,8 @@
 //! 操作や読み込み結果は `Message` として届く。`update` で状態を更新し、
 //! `view.rs` がその状態から画面を組み立てる。
 
+mod tabs;
+
 use crate::{
     columns::{self, Change, Settings},
     context_menu::{self, HistoryCommand, RowCommand},
@@ -105,6 +107,8 @@ pub enum Message {
     Switch(Option<usize>),
     TabHistory(Direction),
     Vertical(bool),
+    TabMenu(u64, POINT),
+    MoveTab(u64, u64),
     AdjacentTab(isize),
     Loaded(u64, u64, Arc<io::Result<Loaded>>),
     Sorted(u64, u64, Option<Arc<ListOrder>>),
@@ -206,6 +210,7 @@ pub struct Explorer {
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub tab_history: crate::tab_history::TabHistory,
+    redirects: HashMap<u64, Tab>,
     pub vertical: bool,
     next_tab: u64,
     closed: ClosedTabs,
@@ -298,6 +303,7 @@ pub struct Edit {
 /// タブごとに現在のフォルダー、ファイル一覧、並び順、選択状態を保持する。
 pub struct Tab {
     pub id: u64,
+    pub locked: bool,
     pub history: History,
     pub entries: Arc<Vec<Entry>>,
     // ファイルの情報はそのままに、表示順だけを entries 内の位置の並びで表す。
@@ -332,6 +338,7 @@ pub struct Tab {
 // 閉じた後に必要なのは場所と表示条件だけ。大量のファイル情報や画面部品は残さない。
 struct ClosedTab {
     id: u64,
+    locked: bool,
     index: usize,
     history: History,
     sort: Sort,
@@ -359,6 +366,7 @@ impl ClosedTabs {
             0,
             ClosedTab {
                 id: tab.id,
+                locked: tab.locked,
                 index,
                 history: tab.history,
                 sort: tab.sort,
@@ -383,6 +391,7 @@ impl ClosedTabs {
         let entry = self.recent.iter().find(|entry| entry.id == closed_id)?;
         // 古いタブへの読み込み結果が届いても混ざらないよう、新しいIDを割り当てる。
         let mut tab = Tab::new(new_id);
+        tab.locked = entry.locked;
         tab.history.visit(entry.history.location()?.to_owned());
         tab.sort = entry.sort;
         tab.filter.clone_from(&entry.filter);
@@ -510,6 +519,7 @@ impl SelectedPaths {
 impl Tab {
     fn new(id: u64) -> Self {
         Self {
+            locked: false,
             id,
             history: History::default(),
             entries: Arc::default(),
@@ -897,6 +907,7 @@ impl Explorer {
             tabs: vec![Tab::new(0)],
             active: 0,
             tab_history: crate::tab_history::TabHistory::new(0),
+            redirects: HashMap::new(),
             vertical: false,
             next_tab: 1,
             closed: ClosedTabs::default(),
@@ -977,6 +988,7 @@ impl Explorer {
             let mut tab = Tab::new(self.next_tab);
             self.next_tab = self.next_tab.wrapping_add(1);
             tab.history.visit(saved.path);
+            tab.locked = saved.locked;
             tab.deferred = !tab.history.is_home();
             tab.sort = saved.sort;
             tab.font_size = saved.font;
@@ -1140,6 +1152,17 @@ impl Explorer {
             Message::OpenRecent(path) => self.run(Operation::Open(path), false, context),
             Message::History(direction) => {
                 self.cancel_edit();
+                if self.current().locked {
+                    let history = &self.tabs[self.active].history;
+                    let target = match direction {
+                        Direction::Back => history.back(),
+                        Direction::Forward => history.forward(),
+                    };
+                    if let Some(path) = target {
+                        self.navigate(path.to_owned(), context);
+                    }
+                    return;
+                }
                 self.current().load(Destination::Step(direction), context)
             }
             Message::Up => {
@@ -1192,6 +1215,7 @@ impl Explorer {
                     if self.tabs.len() == 1 {
                         return;
                     }
+                    self.cancel_redirect(id);
                     self.closed.record(self.tabs.remove(index), index);
                     let next = if index < self.active {
                         self.active - 1
@@ -1203,6 +1227,30 @@ impl Explorer {
                 }
             }
             Message::Vertical(vertical) => self.vertical = vertical,
+            Message::MoveTab(id, target) => {
+                if let Some(index) = self.tabs.iter().position(|t| t.id == id)
+                    && let Some(to) = self.tabs.iter().position(|t| t.id == target)
+                    && self.tabs[index].locked == self.tabs[to].locked
+                {
+                    self.move_tab(index, to);
+                }
+            }
+            Message::TabMenu(id, point) => {
+                if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
+                    match context_menu::tab(
+                        point,
+                        self.tabs[index].locked,
+                        index,
+                        self.tabs.len(),
+                        self.vertical,
+                        self.can_restore(),
+                    ) {
+                        Ok(Some(action)) => self.tab_command(index, action, context),
+                        Ok(None) => {}
+                        Err(e) => self.note = e.to_string(),
+                    }
+                }
+            }
             Message::AdjacentTab(delta) => {
                 let next = self
                     .active
@@ -1225,6 +1273,9 @@ impl Explorer {
             }
             Message::Switch(_) => {}
             Message::Loaded(id, ticket, result) => {
+                if self.finish_redirect(id, ticket, &result) {
+                    return;
+                }
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                     let visit = tab.request.accepts(ticket)
                         && result.is_ok()
@@ -1680,6 +1731,26 @@ impl Explorer {
     fn navigate(&mut self, path: PathBuf, context: &Workers) {
         self.cancel_edit();
         self.note.clear();
+        if self.current().locked && self.current().history.location() != Some(&path) {
+            let source = self.current().id;
+            if self
+                .redirects
+                .get(&source)
+                .is_some_and(|t| t.pending_path.as_ref() == Some(&path))
+            {
+                return;
+            }
+            self.cancel_redirect(source);
+            let mut tab = Tab::new(self.next_tab);
+            self.next_tab = self.next_tab.wrapping_add(1);
+            tab.load(Destination::Visit(path), context);
+            if tab.loading {
+                self.redirects.insert(source, tab);
+            } else {
+                self.insert_tab(self.active + 1, tab);
+            }
+            return;
+        }
         self.current().load(Destination::Visit(path), context);
     }
 
@@ -1693,7 +1764,12 @@ impl Explorer {
     }
 
     fn insert_tab(&mut self, index: usize, tab: Tab) {
-        let index = index.min(self.tabs.len());
+        let boundary = self.tabs.partition_point(|t| t.locked);
+        let index = if tab.locked {
+            index.min(boundary)
+        } else {
+            index.clamp(boundary, self.tabs.len())
+        };
         self.tabs.insert(index, tab);
         self.switch(index);
     }
@@ -1719,6 +1795,7 @@ impl Explorer {
             let mut tab = Tab::new(self.next_tab);
             self.next_tab = self.next_tab.wrapping_add(1);
             tab.history = entry.history;
+            tab.locked = entry.locked;
             tab.sort = entry.sort;
             self.insert_tab(entry.index, tab);
             return;
@@ -2260,6 +2337,30 @@ mod tests {
         frame.textures_delta.clear();
         assert!(matches!(messages.as_slice(), [Message::DropFiles(t)]
             if t.effect == file_drop::Effect::Copy && t.destination == Path::new(r"C:\一覧\受取")));
+    }
+
+    #[test]
+    fn tab_drag_uses_tab_ids_in_both_layouts() {
+        for vertical in [false, true] {
+            let (mut app, mut screen) = list_screen(4);
+            app.vertical = vertical;
+            app.tabs.push(Tab::new(7));
+            screen.draw(&mut app, vec![]);
+            let (x, y, tx, ty) = if vertical {
+                (85.0, 56.0, 85.0, 92.0)
+            } else {
+                (280.0, 20.0, 510.0, 20.0)
+            };
+            screen.draw(
+                &mut app,
+                vec![
+                    pointer(x, y, true, false),
+                    egui::Event::PointerMoved(egui::pos2(tx, ty)),
+                ],
+            );
+            let messages = screen.draw(&mut app, vec![pointer(tx, ty, false, false)]);
+            assert!(matches!(messages.as_slice(), [Message::MoveTab(0, 7)]));
+        }
     }
 
     #[test]
