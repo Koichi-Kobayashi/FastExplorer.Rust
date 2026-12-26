@@ -103,6 +103,7 @@ impl Explorer {
             self.next_tab = self.next_tab.wrapping_add(1);
             home.history.visit(PathBuf::new());
             home.set_density(self.preferences.density);
+            home.explorer_order = self.preferences.explorer_order;
             self.tabs.push(home);
         }
         let next = if self.active >= range.end {

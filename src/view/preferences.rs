@@ -90,6 +90,7 @@ impl Dialog {
             ('\u{e712}', "右クリックメニュー"),
             ('\u{e8ec}', "タグ"),
             ('\u{e8a5}', "操作ガイド"),
+            ('\u{e81c}', "更新履歴"),
             ('\u{e946}', "Fast Explorer について"),
         ];
         let w = (size.x * 0.225).clamp(186., 248.);
@@ -184,31 +185,12 @@ impl Dialog {
         page.spacing_mut().item_spacing = vec2(9., 9.);
         page.spacing_mut().interact_size.y = 28.;
         page.spacing_mut().button_padding = vec2(10., 5.);
-        ScrollArea::vertical().id_salt(("settings-page",section)).auto_shrink([false,false]).show(&mut page,|ui|{
-                ui.set_width((ui.available_width()-5.).max(1.));
-                ui.push_id(section,|ui|match section {
-                    0=>{
-                        heading(ui,"高速な再起動");
-                        toggle(ui,p,&mut self.draft.resident,"閉じた後もバックグラウンドで待機する");
-                        ui.colored_label(p.muted,"タブとウィンドウを保持して次回の起動を速くします。待機中もメモリを使用します。通知領域から完全に終了できます。");
-                        rule(ui);
-                        heading(ui,"サイドバー");
-                        toggle(ui,p,&mut self.draft.toggle_blank,"余白をクリックしてサイドバーを開閉する");
-                        rule(ui);
-                        heading(ui,"タッチパッド");
-                        toggle(ui,p,&mut self.draft.swipe,"2本指スワイプで戻る・進む");
-                        ui.colored_label(p.muted,"Windows 11 24H2以降の高精度タッチパッドで、右にスワイプすると戻り、左にスワイプすると進みます。");
-                    }
-                    1=> {appearance(ui,&mut self.draft,p);
-                    toggle(ui,p,&mut self.design.border,"複数のウィンドウを開いたときに識別枠を表示");
-                    self.design.edit(ui,&mut self.picker);}
-                    2=>list_settings(ui,&mut self.draft),
-                    3=>{heading(ui,"最近使用したファイル");toggle(ui,p,&mut self.draft.hide_windows_history,"アプリ内の履歴に限定する");}
-                    4=>menu_settings(ui,&mut self.draft),
-                    5=>{self.tags.content(ui,tags,out,true);}
-                    6=>guide(ui),
-                    _=>{ui.heading(concat!("Fast Explorer  ", env!("CARGO_PKG_VERSION")));ui.label("Rust 版  /  Windows 11");}
-                });
+        ScrollArea::vertical()
+            .id_salt(("settings-page", section))
+            .auto_shrink([false, false])
+            .show(&mut page, |ui| {
+                ui.set_width((ui.available_width() - 5.).max(1.));
+                ui.push_id(section, |ui| self.render_section(ui, tags, out, p));
             });
         ui.painter()
             .hline(footer.x_range(), footer.top(), (1., p.stroke));
@@ -246,6 +228,69 @@ impl Dialog {
             )
             .clicked();
         close
+    }
+
+    fn render_section(
+        &mut self,
+        ui: &mut Ui,
+        tags: &std::sync::Arc<crate::tags::Tags>,
+        out: &mut Vec<Message>,
+        p: Palette,
+    ) {
+        match self.section {
+            0 => {
+                heading(ui, "高速な再起動");
+                toggle(
+                    ui,
+                    p,
+                    &mut self.draft.resident,
+                    "閉じた後もバックグラウンドで待機する",
+                );
+                ui.colored_label(p.muted,"タブとウィンドウを保持して次回の起動を速くします。待機中もメモリを使用します。通知領域から完全に終了できます。");
+                rule(ui);
+                heading(ui, "サイドバー");
+                toggle(
+                    ui,
+                    p,
+                    &mut self.draft.toggle_blank,
+                    "余白をクリックしてサイドバーを開閉する",
+                );
+                rule(ui);
+                heading(ui, "タッチパッド");
+                toggle(ui, p, &mut self.draft.swipe, "2本指スワイプで戻る・進む");
+                ui.colored_label(p.muted,"Windows 11 24H2以降の高精度タッチパッドで、右にスワイプすると戻り、左にスワイプすると進みます。");
+            }
+            1 => {
+                appearance(ui, &mut self.draft, p);
+                toggle(
+                    ui,
+                    p,
+                    &mut self.design.border,
+                    "複数のウィンドウを開いたときに識別枠を表示",
+                );
+                self.design.edit(ui, &mut self.picker);
+            }
+            2 => list_settings(ui, &mut self.draft),
+            3 => {
+                heading(ui, "最近使用したファイル");
+                toggle(
+                    ui,
+                    p,
+                    &mut self.draft.hide_windows_history,
+                    "アプリ内の履歴に限定する",
+                );
+            }
+            4 => menu_settings(ui, &mut self.draft),
+            5 => {
+                self.tags.content(ui, tags, out, true);
+            }
+            6 => guide(ui),
+            7 => history(ui, p),
+            _ => {
+                ui.heading(concat!("Fast Explorer  ", env!("CARGO_PKG_VERSION")));
+                ui.label("Rust 版  /  Windows 11");
+            }
+        }
     }
 }
 
@@ -390,6 +435,24 @@ fn list_settings(ui: &mut Ui, draft: &mut Preferences) {
         ui.checkbox(&mut draft.vertical_lines, "縦罫線を表示");
     });
 
+    rule(ui);
+    heading(ui, "フォルダーの並び順");
+    ui.radio_value(
+        &mut draft.explorer_order,
+        false,
+        "常にフォルダーを先頭に表示（既定）",
+    );
+    ui.radio_value(
+        &mut draft.explorer_order,
+        true,
+        "エクスプローラーと同じ順序にする",
+    );
+    ui.weak(if draft.explorer_order {
+        "昇順ではフォルダーを先頭、降順ではファイルを先頭に表示します。"
+    } else {
+        "昇順・降順に関係なく、フォルダーを先頭に表示します。"
+    });
+    rule(ui);
     ui.strong("選択する列");
     ui.horizontal(|ui| {
         ui.radio_value(&mut draft.full_row, false, "先頭列のみ");
@@ -461,6 +524,51 @@ fn menu_settings(ui: &mut Ui, draft: &mut Preferences) {
                 draft.menu.remove(index);
             }
         });
+    }
+}
+
+// Rust版で利用できるようになった機能を、追加した日ごとにまとめる。
+fn history(ui: &mut Ui, p: Palette) {
+    ui.colored_label(p.muted, "Fast Explorer  /  Rust 版の主な変更");
+    for (date, title, notes) in [
+        (
+            "2026年12月27日",
+            "タブと設定",
+            &[
+                "タイトルバーの矢印で、左右のペインごとにタブの選択履歴を移動できます。時計ボタンから閉じたタブを復元できます。",
+                "縦タブと横タブ、タブグループ、左右分割、前回のタブの復元に対応しました。",
+                "設定と右クリックメニューにテーマを反映しました。設定の「タグ」でタグを直接管理できます。",
+                "一覧の表示形式、フォルダーの並び順、背景画像を選べます。ZIPの圧縮・展開に対応しました。",
+            ][..],
+        ),
+        (
+            "2026年12月26日",
+            "ファイル一覧の操作",
+            &[
+                "矩形選択、名前の先頭一致検索、拡大・縮小、フォルダーごとの列幅の保存に対応しました。",
+            ][..],
+        ),
+        (
+            "2026年12月23日",
+            "一覧内での名前変更",
+            &[
+                "F2を押すと名前の位置で編集できます。タブごとの絞り込みと、閉じたタブの復元を追加しました。",
+            ][..],
+        ),
+        (
+            "2026年11月29日",
+            "Rust版の試作開始",
+            &[
+                "パンくずでの移動、一覧の余白のダブルクリックによる親フォルダーへの移動を追加しました。",
+            ][..],
+        ),
+    ] {
+        rule(ui);
+        ui.colored_label(p.muted, date);
+        heading(ui, title);
+        for note in notes {
+            ui.label(*note);
+        }
     }
 }
 

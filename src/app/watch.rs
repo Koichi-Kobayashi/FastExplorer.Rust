@@ -148,7 +148,16 @@ impl Snapshot {
         }
         let sort = self.order.sort;
         let sorted = Arc::new(entries::sort_indices(&entries, sort));
-        let order = ListOrder::new(&entries, sorted, sort, self.order.filter.clone(), || {
+        let mut order = ListOrder::build(
+            &entries,
+            sorted,
+            sort,
+            self.order.filter.clone(),
+            self.order.files_first,
+            || task.is_cancelled(),
+        );
+        // 自動更新でもグループと折りたたみを維持し、見えている行だけを再選択する。
+        order.group(&entries, self.order.grouping.clone(), None, || {
             task.is_cancelled()
         });
         if task.is_cancelled() {
@@ -309,6 +318,45 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn folder_changes_keep_groups_and_descending_files_first() {
+        let dir = windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY.0;
+        let entries = || {
+            vec![
+                Entry::new("A".into(), dir, 0, 0),
+                Entry::new("a.txt".into(), 0, 0, 0),
+            ]
+        };
+        let mut tab = Tab::new(3);
+        tab.entries = Arc::new(entries());
+        let mut order = ListOrder::build(
+            &tab.entries,
+            Arc::new(vec![0, 1]),
+            Sort {
+                descending: true,
+                ..Default::default()
+            },
+            String::new(),
+            true,
+            || false,
+        );
+        order.group(
+            &tab.entries,
+            sections::Settings {
+                by: sections::By::Name,
+                ..Default::default()
+            },
+            None,
+            || false,
+        );
+        tab.order = Arc::new(order);
+        let next = Snapshot::capture(&tab)
+            .rebuild(entries(), &Task::default())
+            .unwrap();
+        assert_eq!(next.order.sections.len(), 1);
+        assert_eq!(*next.order.visible, [1, 0]);
+        assert_eq!(next.order.grouping, tab.order.grouping);
+    }
     #[test]
     fn selection_follows_unchanged_names_and_never_includes_new_entries() {
         let mut tab = Tab::new(4);

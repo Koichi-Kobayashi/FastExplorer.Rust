@@ -206,10 +206,12 @@ pub struct ListOrder {
     pub visible: Arc<Vec<usize>>,
     totals: SelectionTotals,
     sort: Sort,
+    files_first: bool,
     filter: String,
 }
 
 impl ListOrder {
+    #[cfg(test)]
     fn new(
         entries: &[Entry],
         sorted: Arc<Vec<usize>>,
@@ -217,6 +219,26 @@ impl ListOrder {
         filter: String,
         cancelled: impl Fn() -> bool,
     ) -> Self {
+        Self::build(entries, sorted, sort, filter, false, cancelled)
+    }
+
+    fn build(
+        entries: &[Entry],
+        mut sorted: Arc<Vec<usize>>,
+        sort: Sort,
+        filter: String,
+        files_first: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Self {
+        // フォルダーとファイルはそれぞれ整列済み。設定だけを変えた場合は
+        // 2つの区間を入れ替えればよく、再列挙や全件の名前比較は不要。
+        if let (Some(&first), Some(&last)) = (sorted.first(), sorted.last()) {
+            let dirs_first = entries[first].directory;
+            if dirs_first == files_first && dirs_first != entries[last].directory && !cancelled() {
+                let boundary = sorted.partition_point(|&i| entries[i].directory == dirs_first);
+                Arc::make_mut(&mut sorted).rotate_left(boundary);
+            }
+        }
         let visible = entries::filter_indices(entries, &sorted, &filter, &cancelled);
         // Ctrl+A の瞬間に全件を走査しないよう、表示対象の集計もワーカーで済ませる。
         let totals = SelectionTotals::from_rows(entries, &visible, cancelled);
@@ -227,6 +249,7 @@ impl ListOrder {
             visible,
             totals,
             sort,
+            files_first,
             filter,
         }
     }
@@ -414,6 +437,7 @@ pub struct Tab {
     pub folder_key: u64,
     pub font_size: f32,
     density: Density,
+    explorer_order: bool,
     pub reveal_position: Option<usize>,
     pub cursor: Option<usize>,
     pub selection: Arc<Selection>,
@@ -655,6 +679,7 @@ impl Tab {
             folder_key: 0,
             font_size: Density::default().sizes().1,
             density: Density::default(),
+            explorer_order: false,
             reveal_position: None,
             cursor: None,
             selection: Arc::default(),
@@ -720,6 +745,7 @@ impl Tab {
         }
         let id = self.id;
         let sort = self.sort;
+        let files_first = self.files_first();
         self.load_task = Some(context.submit(
             move |token| {
                 let start = Instant::now();
@@ -733,10 +759,14 @@ impl Tab {
                             entries::sort_indices(&entries, sort)
                         };
                         let sort_time = start.elapsed();
-                        let mut order =
-                            ListOrder::new(&entries, Arc::new(order), sort, filter, || {
-                                token.is_cancelled()
-                            });
+                        let mut order = ListOrder::build(
+                            &entries,
+                            Arc::new(order),
+                            sort,
+                            filter,
+                            files_first,
+                            || token.is_cancelled(),
+                        );
                         let reselect =
                             reselect.and_then(|name| order.find_item(&entries, &name, reveal));
                         let grouping = grouping.unwrap_or_else(|| {
@@ -886,6 +916,10 @@ impl Tab {
         self.order_revision = self.order_revision.wrapping_add(1);
     }
 
+    fn files_first(&self) -> bool {
+        self.explorer_order && self.sort.descending
+    }
+
     fn request_order(&mut self, context: &Workers) {
         if let Some(task) = self.sort_task.take() {
             task.cancel();
@@ -898,12 +932,15 @@ impl Tab {
         let entries = Arc::clone(&self.entries);
         // 文字入力だけならソート済みの配列を使い回す。
         let cached = (self.order.sort == sort).then(|| Arc::clone(&self.order.sorted));
+        let files_first = self.files_first();
         self.sort_task = Some(context.submit(
             move |token| {
                 let sorted =
                     cached.unwrap_or_else(|| Arc::new(entries::sort_indices(&entries, sort)));
                 let mut order =
-                    ListOrder::new(&entries, sorted, sort, filter, || token.is_cancelled());
+                    ListOrder::build(&entries, sorted, sort, filter, files_first, || {
+                        token.is_cancelled()
+                    });
                 order.group(&entries, grouping, None, || token.is_cancelled());
                 Message::Sorted(id, ticket, Some(Arc::new(order)))
             },
@@ -915,6 +952,12 @@ impl Tab {
     fn ensure_visible_sort(&mut self, layout: columns::Layout, context: &Workers) {
         if !self.loading && !layout.visible(self.sort.column) {
             self.sort = Sort::default();
+            self.request_order(context);
+        } else if !self.loading
+            && self.sort_task.is_none()
+            && self.order.files_first != self.files_first()
+        {
+            // 列挙中に設定を切り替えた場合は、新しい一覧が届いてから反映する。
             self.request_order(context);
         }
     }
@@ -1178,6 +1221,12 @@ impl Explorer {
         self.preferences = prefs;
         for tab in &mut self.tabs {
             tab.set_density(prefs.density);
+            if tab.explorer_order != prefs.explorer_order {
+                tab.explorer_order = prefs.explorer_order;
+                if !tab.loading && tab.sort.descending && !tab.deferred && !tab.history.is_home() {
+                    tab.request_order(context);
+                }
+            }
         }
     }
 
@@ -1253,6 +1302,7 @@ impl Explorer {
             tab.sort = saved.sort;
             tab.mode = saved.mode;
             tab.density = self.preferences.density;
+            tab.explorer_order = self.preferences.explorer_order;
             tab.font_size = saved.font;
             tab.filter = saved.filter;
             self.tabs.push(tab);
@@ -1655,6 +1705,7 @@ impl Explorer {
                 } else {
                     match self.closed.finish(id, ticket, &result) {
                         Ok(Some((index, mut tab))) => {
+                            tab.explorer_order = self.preferences.explorer_order;
                             tab.ensure_visible_sort(self.columns.layout, context);
                             self.insert_tab(index, tab);
                         }
@@ -2387,6 +2438,7 @@ impl Explorer {
 
     fn insert_tab(&mut self, index: usize, mut tab: Tab) {
         tab.set_density(self.preferences.density);
+        tab.explorer_order = self.preferences.explorer_order;
         let index = index.min(self.tabs.len());
         self.tabs.insert(index, tab);
         self.switch(index);
@@ -2422,6 +2474,7 @@ impl Explorer {
             return;
         }
         if let Some(tab) = self.closed.prepare(id, self.next_tab) {
+            tab.explorer_order = self.preferences.explorer_order;
             self.next_tab = self.next_tab.wrapping_add(1);
             self.note.clear();
             tab.load(Destination::Refresh, context);
@@ -3709,6 +3762,55 @@ mod tests {
         assert_eq!(tab.selection.file_bytes(), None);
         tab.select_all();
         assert_eq!(tab.selection.file_bytes(), Some(1333));
+    }
+
+    #[test]
+    fn switching_folder_order_reuses_the_sorted_groups() {
+        let dir = windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY.0;
+        let entries = [
+            Entry::new("資料2".into(), dir, 0, 0),
+            Entry::new("資料10".into(), dir, 0, 0),
+            Entry::new("資料2.txt".into(), 0, 2, 0),
+            Entry::new("資料10.txt".into(), 0, 10, 0),
+        ];
+        let sort = Sort {
+            column: Column::Name,
+            descending: true,
+        };
+        let original = Arc::new(entries::sort_indices(&entries, sort));
+        let files = ListOrder::build(
+            &entries,
+            original.clone(),
+            sort,
+            String::new(),
+            true,
+            || false,
+        );
+        assert_eq!(*files.visible, [3, 2, 1, 0]);
+        assert_eq!(*original, [1, 0, 3, 2]);
+        let filtered = ListOrder::build(
+            &entries,
+            files.sorted.clone(),
+            sort,
+            "資料".into(),
+            true,
+            || false,
+        );
+        assert!(Arc::ptr_eq(&files.sorted, &filtered.sorted));
+        let dirs = ListOrder::build(
+            &entries,
+            filtered.sorted,
+            sort,
+            String::new(),
+            false,
+            || false,
+        );
+        assert_eq!(dirs.visible, original);
+        let mut tab = Tab::new(3);
+        tab.explorer_order = true;
+        assert!(!tab.files_first());
+        tab.sort = sort;
+        assert!(tab.files_first());
     }
 
     #[test]

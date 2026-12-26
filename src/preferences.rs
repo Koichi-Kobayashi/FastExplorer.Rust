@@ -33,6 +33,7 @@ pub struct Preferences {
     pub toolbar: toolbar::Toolbar,
     pub dates: crate::dates::Format,
     pub full_row: bool,
+    pub explorer_order: bool,
     pub toggle_blank: bool,
     pub menu: menu::Favorites,
     pub hide_legacy: bool,
@@ -65,6 +66,7 @@ impl Preferences {
                     }
                 }
                 "full_row" => value.full_row = v == "true",
+                "explorer_order" => value.explorer_order = v == "true",
                 "toggle_blank" => value.toggle_blank = v == "true",
                 "menu" => value.menu = menu::Favorites::parse(v),
                 "hide_legacy" => value.hide_legacy = v == "true",
@@ -107,13 +109,14 @@ impl Preferences {
 
     fn encode(self) -> String {
         format!(
-            "toolbar={}\nhide_command={}\nswipe={}\nresident={}\ndates={:?}\nfull_row={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            "toolbar={}\nhide_command={}\nswipe={}\nresident={}\ndates={:?}\nfull_row={}\nexplorer_order={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
             self.toolbar.encode(),
             self.hide_command,
             self.swipe,
             self.resident,
             self.dates,
             self.full_row,
+            self.explorer_order,
             self.toggle_blank,
             self.menu.encode(),
             self.hide_legacy,
@@ -170,6 +173,8 @@ mod tests {
         pref.hide_command = true;
         pref.toolbar = toolbar::Toolbar::parse("Copy,Cut,-Paste");
         pref.full_row = true;
+        assert!(!pref.explorer_order);
+        pref.explorer_order = true;
         pref.dates = crate::dates::Format::Universal;
         assert_eq!(Preferences::parse(&pref.encode()), pref);
     }
