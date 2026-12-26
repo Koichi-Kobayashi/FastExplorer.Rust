@@ -115,7 +115,7 @@ impl Layout {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Settings {
     pub layout: Layout,
     widths: HashMap<u64, (u64, Widths)>,

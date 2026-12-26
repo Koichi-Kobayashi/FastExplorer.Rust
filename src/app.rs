@@ -4,6 +4,7 @@
 //! `view.rs` がその状態から画面を組み立てる。
 
 pub mod groups;
+mod panes;
 mod tabs;
 
 use crate::{
@@ -91,6 +92,7 @@ fn double_click_delay() -> Duration {
 /// 画面の操作や、バックグラウンド処理から返ってきた結果。
 #[derive(Clone)]
 pub enum Message {
+    ToggleSplit,
     Start,
     Places(Arc<(Vec<Place>, Vec<Place>)>),
     Navigate(PathBuf),
@@ -218,8 +220,16 @@ pub struct Loaded {
     sort: Duration,
 }
 
-/// ウィンドウ全体の状態。各タブの中身と、タブ間で共通の設定を持つ。
+pub enum PaneAction {
+    Toggle,
+    Move(u64),
+}
+
+/// 1ペインの状態。タブの履歴と一覧は独立させ、保存先は左右で共有する。
 pub struct Explorer {
+    pub pane_action: Option<PaneAction>,
+    pub restored_split: Option<crate::session::Split>,
+    column_version: u64,
     typing: TypeAhead,
     pub tabs: Vec<Tab>,
     pub active: usize,
@@ -241,10 +251,10 @@ pub struct Explorer {
     pub probe: Probe,
     pub icons: IconCache,
     pub columns: Settings,
-    store: Option<Store>,
+    store: Option<std::rc::Rc<Store>>,
     waiting_session: bool,
     save_session_on_close: bool,
-    pub library: Library,
+    pub library: Arc<Library>,
     pub favorites: Option<view::favorites::Dialog>,
     pub preferences: Preferences,
     pub options: Option<view::preferences::Dialog>,
@@ -941,6 +951,9 @@ impl Explorer {
     pub fn create(initial: Option<PathBuf>) -> Self {
         Self {
             waiting_session: initial.is_none(),
+            pane_action: None,
+            restored_split: None,
+            column_version: 0,
             save_session_on_close: false,
             typing: TypeAhead::default(),
             tabs: vec![Tab::new(0)],
@@ -968,7 +981,7 @@ impl Explorer {
             icons: IconCache::default(),
             columns: Settings::default(),
             store: None,
-            library: Library::default(),
+            library: Arc::default(),
             favorites: None,
             preferences: Preferences::default(),
             options: None,
@@ -999,7 +1012,7 @@ impl Explorer {
 
     pub fn poll_settings(&mut self, context: &Workers) -> Option<crate::session::Window> {
         let mut window = None;
-        while let Some(result) = self.store.as_ref().and_then(Store::poll) {
+        while let Some(result) = self.store.as_deref().and_then(Store::poll) {
             match result {
                 ResultMessage::Preferences(Ok(prefs)) => self.apply_preferences(prefs, context),
                 ResultMessage::Preferences(Err(e)) => {
@@ -1018,6 +1031,7 @@ impl Explorer {
                     self.waiting_session = false;
                 }
                 ResultMessage::Columns(result) => {
+                    self.column_version += 1;
                     self.columns_loading = false;
                     match result {
                         Ok(settings) => self.columns = settings,
@@ -1028,7 +1042,7 @@ impl Explorer {
                     if list.files != self.library.files || !self.library_ready {
                         self.invalidate_recent();
                     }
-                    self.library = list;
+                    self.library = Arc::new(list);
                     self.library_ready = true;
                 }
                 ResultMessage::Library(Err(e)) => {
@@ -1039,10 +1053,11 @@ impl Explorer {
         window
     }
 
-    fn restore_session(&mut self, session: crate::session::Session) {
+    pub fn restore_session(&mut self, session: crate::session::Session) {
         if session.active >= session.tabs.len() {
             return;
         }
+        self.restored_split = session.split;
         self.tabs.clear();
         self.active = session.active;
         self.pane = session.pane;
@@ -1072,13 +1087,17 @@ impl Explorer {
         }
     }
 
-    pub fn save_session(&self, window: Option<crate::session::Window>) {
+    pub fn save_session(
+        &self,
+        window: Option<crate::session::Window>,
+        split: Option<crate::session::Split>,
+    ) {
         if self.save_session_on_close
             && let Some(store) = &self.store
         {
-            store.save(Save::Session(crate::session::Session::capture(
-                self, window,
-            )));
+            let mut session = crate::session::Session::capture(self, window);
+            session.split = split;
+            store.save(Save::Session(session));
         }
     }
 
@@ -1185,7 +1204,7 @@ impl Explorer {
                 }
                 match Store::start(context.ctx.clone(), self.waiting_session) {
                     Ok(store) => {
-                        self.store = Some(store);
+                        self.store = Some(std::rc::Rc::new(store));
                         self.columns_loading = true;
                     }
                     Err(e) => self.note = format!("設定を保存できません（{e}）"),
@@ -1511,7 +1530,8 @@ impl Explorer {
                 if self.columns_loading {
                     return;
                 }
-                self.columns.edit(change, self.store.as_ref());
+                self.column_version += 1;
+                self.columns.edit(change, self.store.as_deref());
                 if !matches!(change, Change::Width(..)) {
                     self.current().horizontal_offset = 0.0;
                 }
@@ -1621,6 +1641,7 @@ impl Explorer {
                 }
             }
             Message::Pane(open) => self.pane = open,
+            Message::ToggleSplit => self.pane_action = Some(PaneAction::Toggle),
             Message::Keyboard(key) => self.keyboard(key, context),
             Message::EditAddress => {
                 let tab = &self.tabs[self.active];

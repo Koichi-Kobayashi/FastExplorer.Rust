@@ -29,6 +29,17 @@ pub struct Workers {
 }
 
 impl Workers {
+    // 仕事を実行するスレッドは共用し、結果の受信箱だけを左右に分ける。
+    pub fn for_pane(&self) -> Self {
+        let (sender, results) = mpsc::channel();
+        Self {
+            queue: self.queue.clone(),
+            sender,
+            results,
+            ctx: self.ctx.clone(),
+        }
+    }
+
     pub fn new(ctx: egui::Context) -> Self {
         let (sender, results) = mpsc::channel();
         // フォルダー移動やキー入力ごとに新しいスレッドを作らない。

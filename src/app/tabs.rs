@@ -24,6 +24,7 @@ impl Explorer {
         let original = index.and_then(|i| self.tabs.get(i));
         let source = original.filter(|_| moving).map(|t| (t.id, t.request));
         let session = crate::session::Session {
+            split: None,
             tabs: vec![crate::session::SavedTab {
                 path,
                 filter: original.map(|t| t.filter.clone()).unwrap_or_default(),
@@ -59,6 +60,7 @@ impl Explorer {
         use TabCommand::*;
         let tab = &self.tabs[index];
         match action {
+            OtherPane => self.pane_action = Some(PaneAction::Move(tab.id)),
             Vertical(vertical) => self.vertical = vertical,
             NewWindow | MoveWindow => {
                 if let Some(path) = tab.history.location() {

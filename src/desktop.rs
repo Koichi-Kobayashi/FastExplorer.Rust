@@ -1,0 +1,376 @@
+//! ウィンドウが左右のペインにイベントを振り分ける。通常起動では右側を作らない。
+use crate::{
+    app::{Explorer, Message, PaneAction},
+    file_drop, keyboard, session, view, window_transfer,
+    worker::Workers,
+};
+use eframe::egui::{self, Rect, Ui};
+use std::path::PathBuf;
+
+struct Pane {
+    explorer: Explorer,
+    workers: Workers,
+    view: view::Screen,
+}
+
+impl Pane {
+    fn process(&mut self) {
+        while let Some(message) = self.workers.next() {
+            self.explorer.update(message, &self.workers);
+        }
+    }
+
+    fn render(&mut self, ui: &mut Ui) {
+        let app = &mut self.explorer;
+        app.activate_deferred(&self.workers);
+        app.sync_home(&self.workers);
+        let messages = self.view.draw(ui, app);
+        app.icons.overlays.sync(
+            &app.tabs[app.active],
+            self.view.visible_rows.clone(),
+            &self.workers,
+        );
+        if !messages.is_empty() {
+            for message in messages {
+                app.update(message, &self.workers);
+            }
+            ui.ctx().request_repaint();
+        }
+        app.load_icons(&self.workers);
+    }
+
+    fn draw_in(&mut self, ui: &mut Ui, bounds: Rect, name: &str, active: bool) {
+        let mut sub = ui.new_child(egui::UiBuilder::new().id_salt(name).max_rect(bounds));
+        sub.set_clip_rect(bounds.intersect(ui.clip_rect()));
+        self.view.split = true;
+        self.view.inactive = !active;
+        self.render(&mut sub);
+    }
+
+    fn input(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::WindowFocused(false)
+                    | egui::Event::PointerButton { pressed: true, .. }
+                    | egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+            )
+        }) {
+            self.explorer.stop_typing();
+        }
+        if self.explorer.edit.is_some() || self.explorer.modal_open() {
+            keyboard::text_shortcuts(input);
+        } else {
+            self.view.shortcuts(input, ctx.input(|i| i.modifiers));
+        }
+    }
+}
+
+pub struct Desktop {
+    left: Pane,
+    right: Option<Pane>,
+    incoming: Option<PathBuf>,
+    split: bool,
+    right_active: bool,
+    ratio: f32,
+    resizing: bool,
+    bounds: Option<[Rect; 2]>,
+}
+
+impl Desktop {
+    pub fn new(explorer: Explorer, workers: Workers, incoming: Option<PathBuf>) -> Self {
+        Self {
+            left: Pane {
+                explorer,
+                workers,
+                view: Default::default(),
+            },
+            right: None,
+            incoming,
+            split: false,
+            right_active: false,
+            ratio: 0.5,
+            resizing: false,
+            bounds: None,
+        }
+    }
+
+    fn enable_right(&mut self) {
+        if self.right.is_none() {
+            let workers = self.left.workers.for_pane();
+            let explorer = self.left.explorer.other_pane(&workers);
+            self.right = Some(Pane {
+                explorer,
+                workers,
+                view: Default::default(),
+            });
+        }
+        self.split = true;
+    }
+
+    fn active(&mut self) -> &mut Pane {
+        if self.right_active
+            && self.split
+            && let Some(right) = self.right.as_mut()
+        {
+            return right;
+        }
+        &mut self.left
+    }
+
+    fn action(&mut self, from_right: bool, action: PaneAction) {
+        match action {
+            PaneAction::Toggle if self.split => {
+                // 右側は非表示の間も状態を保持。隠れた入力欄にキーが入らないようにする。
+                if let Some(right) = &mut self.right {
+                    right.explorer.update(Message::Cancel, &right.workers);
+                }
+                self.split = false;
+                self.right_active = false;
+                self.bounds = None;
+            }
+            PaneAction::Toggle => self.enable_right(),
+            PaneAction::Move(id) => {
+                self.enable_right();
+                if let Some(right) = &mut self.right {
+                    let (from, to) = if from_right {
+                        (right, &mut self.left)
+                    } else {
+                        (&mut self.left, right)
+                    };
+                    if from.explorer.move_to(id, &mut to.explorer) {
+                        self.right_active = !from_right;
+                    }
+                }
+            }
+        }
+    }
+
+    fn panes(&mut self, ui: &mut Ui) {
+        let area = ui.max_rect();
+        let active = self.active();
+        let (nav, events) = view::shared_nav(ui, &active.explorer);
+        for message in events {
+            active.explorer.update(message, &active.workers);
+            ui.ctx().request_repaint();
+        }
+        let Some(right) = &mut self.right else {
+            return;
+        };
+        let workspace = area.with_min_x(nav.right());
+        let (panes, bar) = layout(workspace, self.ratio);
+        self.bounds = Some(panes);
+        let drag = ui
+            .interact(
+                bar,
+                ui.scope_id().with("splitter"),
+                egui::Sense::click_and_drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        let old = self.ratio;
+        // 高速なドラッグでは、押す・移動・離すが同じフレームに到着する場合がある。
+        if !self.left.explorer.modal_open() && !right.explorer.modal_open() {
+            ui.input(|input| {
+                resize(
+                    &mut self.resizing,
+                    &mut self.ratio,
+                    workspace,
+                    bar,
+                    &input.events,
+                )
+            });
+        } else {
+            self.resizing = false;
+        }
+        if drag.double_clicked() {
+            self.ratio = 0.5;
+        }
+        if self.ratio != old {
+            ui.ctx().request_repaint();
+        }
+        let color = if drag.hovered() || drag.dragged() {
+            ui.visuals().selection.bg_fill
+        } else {
+            ui.visuals().widgets.noninteractive.bg_stroke.color
+        };
+        ui.painter().rect_filled(bar, 0, ui.visuals().panel_fill);
+        ui.painter()
+            .vline(bar.center().x, bar.y_range(), (2.0, color));
+        self.left.draw_in(ui, panes[0], "left", !self.right_active);
+        right.draw_in(ui, panes[1], "right", self.right_active);
+        if self.right_active {
+            self.left
+                .explorer
+                .sync_settings(&right.explorer, &self.left.workers);
+        } else {
+            right
+                .explorer
+                .sync_settings(&self.left.explorer, &right.workers);
+        }
+    }
+}
+
+// 最小幅は狭いウィンドウでも左右の移動ボタンとパス欄を確保できる範囲に制限する。
+fn layout(r: Rect, ratio: f32) -> ([Rect; 2], Rect) {
+    let min = (r.width() * 0.5).min(340.0);
+    let x = r.left() + (r.width() * ratio).clamp(min, (r.width() - min).max(min));
+    let bar = r.with_min_x(x - 3.0).with_max_x(x + 3.0);
+    ([r.with_max_x(bar.left()), r.with_min_x(bar.right())], bar)
+}
+
+fn resize(started: &mut bool, ratio: &mut f32, area: Rect, bar: Rect, events: &[egui::Event]) {
+    for event in events {
+        match event {
+            egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                pos,
+                ..
+            } => *started = bar.contains(*pos),
+            egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                pos,
+                ..
+            }
+            | egui::Event::PointerMoved(pos)
+                if *started =>
+            {
+                *ratio = ((pos.x - area.left()) / area.width().max(1.0)).clamp(0.1, 0.9);
+                if matches!(event, egui::Event::PointerButton { .. }) {
+                    *started = false;
+                }
+            }
+            egui::Event::WindowFocused(false) | egui::Event::PointerGone => *started = false,
+            _ => {}
+        }
+    }
+}
+
+impl eframe::App for Desktop {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if let Some(bounds) = self.bounds
+            && !self.active().explorer.modal_open()
+        {
+            for event in &input.events {
+                if let egui::Event::PointerButton {
+                    pos, pressed: true, ..
+                } = event
+                    && let Some(index) = bounds.iter().position(|r| r.contains(*pos))
+                    && self.right_active != (index == 1)
+                {
+                    let active = self.active();
+                    active.explorer.update(Message::Cancel, &active.workers);
+                    self.right_active = index == 1;
+                }
+            }
+        }
+        self.active().input(ctx, input);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        if let Some(window) = self.left.explorer.poll_settings(&self.left.workers) {
+            window.restore(frame);
+        }
+        if let Some(state) = self.left.explorer.restored_split.take() {
+            self.enable_right();
+            if let Some(right) = &mut self.right {
+                right.explorer.restore_session(*state.right);
+            }
+            self.split = state.visible;
+            self.right_active = state.visible && state.right_active;
+            self.ratio = state.ratio as f32 / 1000.0;
+        }
+        let pointer = file_drop::external_pointer(ui, frame);
+        self.left.view.external_pointer = pointer;
+        self.left.process();
+        if let Some(right) = &mut self.right {
+            right.explorer.sync_library(&self.left.explorer);
+            right
+                .explorer
+                .sync_settings(&self.left.explorer, &right.workers);
+            right.view.external_pointer = pointer;
+            right.process();
+        }
+        if self.split {
+            self.panes(ui);
+        } else {
+            self.left.view.split = false;
+            self.left.view.inactive = false;
+            self.left.render(ui);
+        }
+        if self
+            .incoming
+            .as_ref()
+            .is_some_and(|path| window_transfer::acknowledge(&self.left.explorer, path))
+        {
+            self.incoming = None;
+        }
+        if let Some(action) = self.left.explorer.pane_action.take() {
+            self.action(false, action);
+        }
+        if let Some(action) = self
+            .right
+            .as_mut()
+            .and_then(|p| p.explorer.pane_action.take())
+        {
+            self.action(true, action);
+        }
+        if ui.ctx().input(|i| i.viewport().close_requested()) {
+            let split = self.right.as_ref().map(|pane| session::Split {
+                visible: self.split,
+                right_active: self.right_active,
+                ratio: (self.ratio * 1000.0).round() as u16,
+                right: Box::new(session::Session::capture(&pane.explorer, None)),
+            });
+            self.left
+                .explorer
+                .save_session(session::Window::capture(frame), split);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn splitter_tracks_press_and_release_in_one_frame() {
+        let area = Rect::from_min_size(egui::pos2(50.0, 0.0), egui::vec2(1000.0, 600.0));
+        let mut ratio = 0.5;
+        let (_, bar) = layout(area, ratio);
+        let mut pressed = false;
+        let event = |x, pressed| egui::Event::PointerButton {
+            pos: egui::pos2(x, 250.0),
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        resize(
+            &mut pressed,
+            &mut ratio,
+            area,
+            bar,
+            &[event(550.0, true), event(650.0, false)],
+        );
+        assert!(!pressed);
+        assert_eq!(ratio, 0.6);
+    }
+
+    #[test]
+    fn resizing_never_overlaps_panes_or_divider() {
+        for width in [570.0, 920.0, 1800.0] {
+            for ratio in [0.1, 0.5, 0.9] {
+                let area = Rect::from_min_size(egui::pos2(200.0, 0.0), egui::vec2(width, 600.0));
+                let ([left, right], bar) = layout(area, ratio);
+                assert!(left.width() >= 282.0 && right.width() >= 282.0);
+                assert_eq!(left.right(), bar.left());
+                assert_eq!(right.left(), bar.right());
+                assert_eq!(right.right(), area.right());
+            }
+        }
+    }
+}

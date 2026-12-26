@@ -75,6 +75,7 @@ pub enum TabCommand {
     Duplicate,
     NewWindow,
     MoveWindow,
+    OtherPane,
     Vertical(bool),
     Close,
     CloseBefore,
@@ -118,6 +119,12 @@ pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Opt
         "新しいウィンドウにタブを複製",
         NewWindow,
         !tab.loading && !app.busy,
+        false,
+    )?;
+    menu.option(
+        "反対側のペインへ移動",
+        OtherPane,
+        !locked && !tab.loading && !tab.filtering() && !app.busy,
         false,
     )?;
     menu.option(

@@ -82,7 +82,16 @@ pub struct SavedTab {
 }
 
 #[derive(Debug, PartialEq)]
+pub struct Split {
+    pub visible: bool,
+    pub right_active: bool,
+    pub ratio: u16,
+    pub right: Box<Session>,
+}
+
+#[derive(Debug, PartialEq)]
 pub struct Session {
+    pub split: Option<Split>,
     pub groups: crate::app::groups::Groups,
     pub tabs: Vec<SavedTab>,
     pub active: usize,
@@ -123,6 +132,7 @@ impl Session {
             .collect();
         Self {
             tabs,
+            split: None,
             groups: app
                 .groups
                 .iter()
@@ -181,6 +191,14 @@ impl Session {
                 t.filter.replace(['\r', '\n'], "")
             )?;
         }
+        if let Some(split) = &self.split {
+            writeln!(
+                out,
+                "S\t{}\t{}\t{}",
+                split.visible, split.right_active, split.ratio
+            )?;
+            split.right.write_to(out)?;
+        }
         Ok(())
     }
 
@@ -194,6 +212,26 @@ impl Session {
     }
 
     pub fn parse(text: &str) -> io::Result<Self> {
+        // 旧形式は左だけ。右の状態を別ブロックにして、入れ子の読み込みを防ぐ。
+        let Some((left, tail)) = text.split_once("\nS\t") else {
+            return Self::parse_pane(text);
+        };
+        let (header, right) = tail.split_once('\n').ok_or_else(invalid)?;
+        let fields = header.split_whitespace().collect::<Vec<_>>();
+        let [visible, active, ratio] = fields.as_slice() else {
+            return Err(invalid());
+        };
+        let mut state = Self::parse_pane(left)?;
+        state.split = Some(Split {
+            visible: parse(visible)?,
+            right_active: parse(active)?,
+            ratio: parse::<u16>(ratio)?.clamp(100, 900),
+            right: Box::new(Self::parse_pane(right)?),
+        });
+        Ok(state)
+    }
+
+    fn parse_pane(text: &str) -> io::Result<Self> {
         let mut lines = text.lines();
         let (index, pane) = lines
             .next()
@@ -281,6 +319,7 @@ impl Session {
             return Err(invalid());
         }
         Ok(Self {
+            split: None,
             groups,
             tabs,
             active,
@@ -307,6 +346,12 @@ mod tests {
         fs::create_dir(&folder)?;
         let file = folder.join("test.txt");
         let state = Session {
+            split: Some(Split {
+                visible: true,
+                right_active: true,
+                ratio: 530,
+                right: Box::new(Session::parse("0 false true\n-\n0\tfalse\t13\t\t\n")?),
+            }),
             groups: [(
                 7,
                 crate::app::groups::Group {

@@ -17,7 +17,8 @@ pub fn decode(input: impl Read) -> io::Result<Session> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let session = Session::parse(&text)?;
-    if session.tabs.len() != 1
+    if session.split.is_some()
+        || session.tabs.len() != 1
         || session.active != 0
         || session.window.is_some()
         || !session.groups.is_empty()

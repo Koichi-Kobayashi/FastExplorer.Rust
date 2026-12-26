@@ -135,7 +135,7 @@ pub(super) fn header(
     out: &mut Vec<Message>,
 ) {
     let (_, r) = ui.allocate_space(size);
-    let response = hit(ui, r, Id::unique(("group", id)), &g.name);
+    let response = hit(ui, r, ui.scope_id().with(("group", id)), &g.name);
     if response.hovered() {
         ui.painter().rect_filled(r.shrink(2.0), 5, p.hover);
     }

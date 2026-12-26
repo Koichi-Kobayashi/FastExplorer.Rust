@@ -3,6 +3,7 @@ use super::*;
 
 #[derive(Default)]
 pub struct Strip {
+    pub(super) split: bool,
     pub(super) areas: Vec<(usize, Rect)>,
     active: Option<(u64, bool)>,
     focused: bool,
@@ -98,6 +99,20 @@ impl Strip {
         ) {
             out.push(Message::Vertical(!app.vertical));
         }
+        if tool(
+            ui,
+            p,
+            button(bar.right() - 143.0),
+            '\u{e89f}',
+            if self.split {
+                "分割を解除"
+            } else {
+                "左右に分割"
+            },
+            true,
+        ) {
+            out.push(Message::ToggleSplit);
+        }
         let left = bar.left() + 6.0;
         if let Some(side) = side {
             label(
@@ -129,7 +144,7 @@ impl Strip {
                         self.item(ui, app, p, idx, (r, reveal), out);
                     }
                     let (_, bounds) = ui.allocate_space(vec2(width, 35.0));
-                    let add = hit(ui, bounds, Id::unique("add-vertical"), "新しいタブ");
+                    let add = hit(ui, bounds, ui.scope_id().with("add-vertical"), "新しいタブ");
                     if add.hovered() {
                         ui.painter().rect_filled(bounds.shrink(2.0), 6, p.hover);
                     }
@@ -152,7 +167,7 @@ impl Strip {
                     }
                 });
         } else {
-            let available = (bar.width() - 162.0).max(0.0);
+            let available = (bar.width() - 197.0).max(0.0);
             let width =
                 (available / (app.tabs.len() + app.groups.len()) as f32).clamp(110.0, 226.0);
             let mut sub = child(ui, rect(left, bar.top(), available, bar.height()), "tabs");
@@ -172,7 +187,7 @@ impl Strip {
                 });
             let add = button(
                 (left + width * (app.tabs.len() + app.groups.len()) as f32 + 3.0)
-                    .min(bar.right() - 151.0),
+                    .min(bar.right() - 186.0),
             );
             if tool(ui, p, add, '\u{e710}', "新しいタブ（Ctrl+T）", true) {
                 out.push(Message::AddTab);
@@ -295,7 +310,7 @@ impl Strip {
             r
         };
         let title = title(t);
-        let resp = hit(ui, body, Id::unique(("tab", t.id)), &title);
+        let resp = hit(ui, body, ui.scope_id().with(("tab", t.id)), &title);
         self.areas.push((idx, body.intersect(ui.clip_rect())));
         if idx == app.active {
             ui.painter()
@@ -364,7 +379,12 @@ impl Strip {
         if t.locked && (!hover || app.tabs.len() == 1) {
             glyph(ui, close, '\u{e72e}', p.muted, 12.0);
         } else if app.tabs.len() > 1 {
-            let b = hit(ui, close, Id::unique(("close", t.id)), "タブを閉じる");
+            let b = hit(
+                ui,
+                close,
+                ui.scope_id().with(("close", t.id)),
+                "タブを閉じる",
+            );
             if b.hovered() {
                 ui.painter().rect_filled(close, 4, p.hover);
             }

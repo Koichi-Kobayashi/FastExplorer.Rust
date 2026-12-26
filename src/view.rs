@@ -204,6 +204,8 @@ fn child(ui: &mut Ui, r: Rect, id: &str) -> Ui {
 
 #[derive(Default)]
 pub struct Screen {
+    pub split: bool,
+    pub inactive: bool,
     pub external_pointer: Option<egui::Pos2>,
     file_drag: file_drag::FileDrag,
     tabs: tabs::Strip,
@@ -320,10 +322,19 @@ impl Screen {
         let side = rect(
             area.left(),
             area.top(),
-            if app.pane { PANE } else { 52.0 },
+            if self.split {
+                0.0
+            } else if app.pane {
+                PANE
+            } else {
+                52.0
+            },
             area.height(),
         );
-        navigation(ui, app, p, side, &mut out);
+        if !self.split {
+            navigation(ui, app, p, side, &mut out);
+        }
+        self.tabs.split = self.split;
         let mut main = area.with_min_x(side.right());
         let tabs = strip(main, area.top(), TABS);
         let address = strip(main, tabs.bottom(), ADDRESS);
@@ -405,6 +416,9 @@ impl Screen {
             .as_ref()
             .is_some_and(|e| self.focused_edit != Some(e.id));
         self.focused_edit = app.edit.as_ref().map(|e| e.id);
+        if self.inactive {
+            ui.painter().rect_filled(tabs, 0, p.header);
+        }
         self.tabs.draw(ui, app, p, tabs, vertical, &mut out);
         address_bar(ui, app, p, address, focus, &mut out);
         command_bar(ui, app, p, commands, focus, &mut out);
@@ -562,7 +576,7 @@ fn editor(
     font_size: f32,
     out: &mut Vec<Message>,
 ) {
-    let id = Id::unique("active-editor");
+    let id = ui.scope_id().with("active-editor");
     let rename = matches!(edit.kind, EditKind::Rename(_));
     if focus {
         ui.ctx().memory_mut(|m| m.request_focus(id));
@@ -709,7 +723,7 @@ fn address_bar(
         .as_deref()
         .or_else(|| tab.history.current())
     else {
-        if hit(ui, field, Id::unique("address"), "パスを入力").clicked() {
+        if hit(ui, field, ui.scope_id().with("address"), "パスを入力").clicked() {
             out.push(Message::EditAddress);
         }
         label(
@@ -747,7 +761,7 @@ fn address_bar(
         && let Some(parent) = first.path.parent()
     {
         let b = rect(x, y, 22.0, 32.0);
-        if hit(ui, b, Id::unique("ancestor"), "上位フォルダー").clicked() {
+        if hit(ui, b, ui.scope_id().with("ancestor"), "上位フォルダー").clicked() {
             out.push(Message::Navigate(parent.to_path_buf()));
         }
         label(ui, b, "…", p.muted, 14.0);
@@ -755,7 +769,12 @@ fn address_bar(
     }
     for (crumb, w) in items.into_iter().rev() {
         let b = rect(x, y, w, 32.0);
-        let resp = hit(ui, b, Id::unique(("crumb", &crumb.path)), &crumb.label);
+        let resp = hit(
+            ui,
+            b,
+            ui.scope_id().with(("crumb", &crumb.path)),
+            &crumb.label,
+        );
         if resp.hovered() {
             ui.painter().rect_filled(b, 4, p.hover);
         }
@@ -773,7 +792,7 @@ fn address_bar(
         && hit(
             ui,
             rect(x, y, field.right() - x, 32.0),
-            Id::unique("address"),
+            ui.scope_id().with("address"),
             "パスを入力",
         )
         .clicked()
@@ -914,6 +933,10 @@ fn command_bar(
         ('\u{e8ac}', "名前変更（F2）", count == 1, Action::Rename),
         ('\u{e74d}', "ごみ箱へ（Delete）", count > 0, Action::Recycle),
     ] {
+        // 分割で狭くなったペインでも、絞り込み欄と重ねない。
+        if x + 150.0 > r.right() {
+            break;
+        }
         if tool(ui, p, rect(x, y, 32.0, 32.0), icon, name, ready && enabled) {
             out.push(Message::Action(action));
         }
@@ -948,13 +971,28 @@ fn command_bar(
             &t.filter
         };
         label(ui, text, value, p.muted, 13.0);
-        if hit(ui, text, Id::unique("filter"), value)
+        if hit(ui, text, ui.scope_id().with("filter"), value)
             .on_hover_text("絞り込み（Ctrl+F）")
             .clicked()
         {
             out.push(Message::Filter);
         }
     }
+}
+
+pub fn shared_nav(ui: &mut Ui, app: &Explorer) -> (Rect, Vec<Message>) {
+    let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
+    let area = ui.max_rect();
+    let side = rect(
+        area.left(),
+        area.top(),
+        if app.pane { PANE } else { 52.0 },
+        area.height(),
+    );
+    ui.painter().rect_filled(side, 0, p.window);
+    let mut out = Vec::new();
+    navigation(ui, app, p, side, &mut out);
+    (side, out)
 }
 
 fn navigation(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {
@@ -976,7 +1014,7 @@ fn navigation(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Me
             .hline(r.left() + 8.0..=r.right() - 8.0, y, (1.0, p.stroke));
     }
     let settings = r.with_min_y(bottom + 4.0).shrink2(vec2(6.0, 2.0));
-    let response = hit(ui, settings, Id::unique("nav-settings"), "設定");
+    let response = hit(ui, settings, ui.scope_id().with("nav-settings"), "設定");
     if response.hovered() {
         ui.painter().rect_filled(settings, 5, p.hover);
     }
@@ -1065,7 +1103,7 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
         .id_salt("navigation")
         .show(&mut sub, |ui| {
             let (_, line) = ui.allocate_space(vec2(ui.available_width(), 39.0));
-            let response = hit(ui, line, Id::unique("nav-home"), "ホーム");
+            let response = hit(ui, line, ui.scope_id().with("nav-home"), "ホーム");
             if app.tabs[app.active].history.is_home() {
                 ui.painter().rect_filled(line, 5, p.selection);
             } else if response.hovered() {
@@ -1105,7 +1143,7 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
                     _ => '\u{e8b7}',
                 };
                 let (_, line) = ui.allocate_space(vec2(ui.available_width(), 39.0));
-                let resp = hit(ui, line, Id::unique(("place", i)), &place.label);
+                let resp = hit(ui, line, ui.scope_id().with(("place", i)), &place.label);
                 if app.tabs[app.active].history.current() == Some(&place.path) {
                     ui.painter().rect_filled(line, 5, p.selection);
                     ui.painter().rect_filled(
@@ -1140,7 +1178,7 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
                 }
             }
             let (_, line) = ui.allocate_space(vec2(ui.available_width(), 39.0));
-            let response = hit(ui, line, Id::unique("show-favorites"), "お気に入り");
+            let response = hit(ui, line, ui.scope_id().with("show-favorites"), "お気に入り");
             if response.hovered() {
                 ui.painter().rect_filled(line, 5, p.hover);
             }
@@ -1163,7 +1201,7 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
             }
             for f in app.library.favorites.iter().filter(|f| f.pinned) {
                 let (_, line) = ui.allocate_space(vec2(ui.available_width(), 35.0));
-                let response = hit(ui, line, Id::unique(("pin", &f.path)), &f.name)
+                let response = hit(ui, line, ui.scope_id().with(("pin", &f.path)), &f.name)
                     .on_hover_text(f.path.display().to_string());
                 if app.tabs[app.active].history.current() == Some(&f.path) {
                     ui.painter().rect_filled(line, 5, p.selection);
@@ -1217,7 +1255,14 @@ fn tree(
     if ui.is_rect_visible(line) {
         line.min.x += (depth as f32 * 14.0).min(92.0);
         let arrow = rect(line.left(), line.top(), 22.0, line.height());
-        if hit(ui, arrow, Id::unique(("expand", path)), "展開・折りたたみ").clicked() {
+        if hit(
+            ui,
+            arrow,
+            ui.scope_id().with(("expand", path)),
+            "展開・折りたたみ",
+        )
+        .clicked()
+        {
             out.push(Message::TreeExpand(path.to_owned(), !open));
         }
         glyph(
@@ -1232,7 +1277,7 @@ fn tree(
             .file_name()
             .unwrap_or(path.as_os_str())
             .to_string_lossy();
-        let resp = hit(ui, line, Id::unique(("tree", path)), &name);
+        let resp = hit(ui, line, ui.scope_id().with(("tree", path)), &name);
         if resp.hovered() || app.tabs[app.active].history.current() == Some(path) {
             ui.painter().rect_filled(line, 4, p.hover);
         }
@@ -1490,7 +1535,7 @@ impl Columns {
             }
             let cell = self.cell(r, column);
             let title = columns::title(column);
-            let id = Id::unique(("column", tab.id, tab.dataset, column));
+            let id = ui.scope_id().with(("column", tab.id, tab.dataset, column));
             let sense = if column == Column::Name {
                 Sense::click()
             } else {
@@ -1701,7 +1746,7 @@ impl ListView<'_> {
         // eguiは前フレームの領域を使ってクリックを判定するため、選択中も余白を登録する。
         if y < self.body.bottom() {
             let blank = rect(list.left(), y, self.body.width(), self.body.bottom() - y);
-            let resp = ui.interact(blank, Id::unique(("blank", tab.id)), Sense::click());
+            let resp = ui.interact(blank, ui.scope_id().with(("blank", tab.id)), Sense::click());
             if resp.secondary_clicked()
                 && let Some(point) = context_menu::cursor_position()
             {
@@ -1750,7 +1795,8 @@ impl ListView<'_> {
         if editing.is_none() {
             let response = ui.interact(
                 line.intersect(self.body),
-                Id::unique(("row", tab.id, tab.dataset, &entry.name)),
+                ui.scope_id()
+                    .with(("row", tab.id, tab.dataset, &entry.name)),
                 Sense::click(),
             );
             response.widget_info(|| {
@@ -1961,7 +2007,7 @@ fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messag
                 area.right() - galley.size().x,
                 area.center().y - galley.size().y / 2.0,
             );
-            let response = ui.interact(area, Id::unique("status-path"), Sense::click());
+            let response = ui.interact(area, ui.scope_id().with("status-path"), Sense::click());
             if galley.size().x > width {
                 label(ui, area, "…", p.muted, 13.0);
                 area.min.x += 14.0;
