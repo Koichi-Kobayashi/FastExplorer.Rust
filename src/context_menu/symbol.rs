@@ -126,9 +126,11 @@ impl Bitmap {
             }
             let _ = GdiFlush();
             drop(dc);
-            // 白文字の濃淡をアルファとして使い、色はOSのメニュー文字色に合わせる。
+            // 白文字の濃淡をアルファとして使い、テーマの文字色を重ねる。
             // 32ビットDIBはBGRAの順で、RGBにあらかじめアルファを掛けておく。
-            let [r, g, b, _] = GetSysColor(COLOR_MENUTEXT).to_le_bytes();
+            let [r, g, b, _] = super::theme::ink()
+                .map_or_else(|| GetSysColor(COLOR_MENUTEXT), |color| color.0)
+                .to_le_bytes();
             for pixel in std::slice::from_raw_parts_mut(data.cast::<u8>(), len)
                 .as_chunks_mut::<4>()
                 .0

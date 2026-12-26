@@ -1,6 +1,7 @@
 //! 一覧の右クリックと閉じたタブの履歴で使うWindowsのポップアップメニュー。
 
 mod symbol;
+pub(crate) mod theme;
 use crate::app::Action;
 use crate::columns::{Change, Layout, title};
 use crate::preferences::{Preferences, menu::Item};
@@ -17,8 +18,8 @@ use windows::{
             Input::KeyboardAndMouse::GetActiveWindow,
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, MF_CHECKED,
-                MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-                TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx,
+                MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN,
+                TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx,
             },
         },
     },
@@ -625,8 +626,10 @@ impl<T> PopupMenu<T> {
         };
         // trackが親と子をまとめて解放する。Dropで二度解放しないようにハンドルを渡す。
         let root = std::mem::take(&mut self.handle);
+        let associations = apps.as_ref().map(|a| a.0);
+        let decorate = |owner| theme::Skin::apply(owner, root, Some(child), associations);
         Ok(
-            match unsafe { extensions::track(root, child, apps, point, prepare)? } {
+            match unsafe { extensions::track(root, child, apps, point, prepare, decorate)? } {
                 extensions::Choice::Application(key) => application.map(|wrap| wrap(key)),
                 extensions::Choice::Invoked => Some(refresh),
                 extensions::Choice::BuiltIn(i) if i < self.commands.len() => {
@@ -643,7 +646,8 @@ impl<T> PopupMenu<T> {
         if owner.is_invalid() {
             return None;
         }
-        let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | alignment;
+        let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | alignment;
+        let _skin = theme::Skin::apply(owner, self.handle, None, None);
         // RETURNCMDを指定すると、結果は選んだ項目の番号（キャンセル時は0）になる。
         let selected =
             unsafe { TrackPopupMenuEx(self.handle, flags.0, point.x, point.y, owner, None) };

@@ -179,12 +179,13 @@ unsafe extern "system" fn notify(
 /// # Safety
 /// 呼び出し側は有効なrootの所有権を渡し、childとappsのメニューはその子でなければならない。
 /// 成功・失敗ともにメニューはこの関数で破棄する。
-pub unsafe fn track(
+pub unsafe fn track<S>(
     root: HMENU,
     child: HMENU,
     apps: Option<(HMENU, OsString)>,
     point: POINT,
     prepare: impl FnOnce() -> Result<Prepared> + Send + 'static,
+    decorate: impl FnOnce(HWND) -> S,
 ) -> Result<Choice> {
     let parent = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
     let com = ComApartment::initialize();
@@ -206,7 +207,7 @@ pub unsafe fn track(
         session.prepare.set(None);
     }
     let owner = owner_window(point, parent)?;
-    let selected = unsafe {
+    unsafe {
         SetWindowSubclass(
             owner.0,
             Some(notify),
@@ -214,6 +215,10 @@ pub unsafe fn track(
             std::ptr::from_ref(&session) as usize,
         )
         .ok()?;
+    }
+    // 後から登録した描画処理が、関連付け候補の追加後にも配色を適用する。
+    let skin = decorate(owner.0);
+    let selected = unsafe {
         TrackPopupMenuEx(
             menu.0,
             (TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
@@ -224,6 +229,7 @@ pub unsafe fn track(
         )
         .0 as u32
     };
+    drop(skin);
     match selected {
         0 => Ok(Choice::Cancelled),
         n if n < FIRST => Ok(Choice::BuiltIn(n as usize - 1)),

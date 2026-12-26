@@ -136,6 +136,7 @@ fn menu(hwnd: HWND, position: WPARAM) -> i32 {
         let _ = AppendMenuW(menu, MF_STRING, OPEN as usize, w!("再表示"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, EXIT as usize, w!("このウィンドウを終了"));
+        let _skin = crate::context_menu::theme::Skin::apply(hwnd, menu, None, None);
         let result = TrackPopupMenu(
             menu,
             TPM_RETURNCMD | TPM_RIGHTBUTTON,

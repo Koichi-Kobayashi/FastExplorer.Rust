@@ -172,7 +172,13 @@ impl Palette {
 }
 
 pub fn apply_theme(ui: &Ui, app: &Explorer) {
-    let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
+    let dark = ui.visuals().dark_mode;
+    let p = Palette::themed(dark, app.preferences.scheme);
+    let selected = if dark { Color::from_gray(73) } else { p.window };
+    crate::context_menu::theme::update(
+        ui.pixels_per_point(),
+        [p.bar, selected, p.stroke, p.text, p.muted, p.accent],
+    );
     if ui.ctx().global_style().visuals.window_fill != p.list
         || ui.ctx().global_style().visuals.panel_fill != p.bar
     {
