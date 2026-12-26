@@ -60,6 +60,7 @@ fn main() {
             ..Default::default()
         },
         viewport: egui::ViewportBuilder::default()
+            .with_decorations(false)
             .with_inner_size([1160.0, 760.0])
             .with_min_inner_size([770.0, 440.0])
             .with_drag_and_drop(true),

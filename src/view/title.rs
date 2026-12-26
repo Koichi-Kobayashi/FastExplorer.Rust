@@ -1,0 +1,307 @@
+//! 1ウィンドウに1本のタイトルバー。履歴とコマンドは操作中のペインに送る。
+use super::*;
+use egui::ViewportCommand as Window;
+use std::cell::Cell;
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Graphics::Gdi::ScreenToClient,
+    UI::{
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::*,
+    },
+};
+
+pub const HEIGHT: f32 = 48.;
+const SUBCLASS: usize = 0x46455442;
+
+#[derive(Clone, Copy)]
+struct Layout {
+    bar: Rect,
+    field: Option<Rect>,
+    dpi: f32,
+    modal: bool,
+}
+impl Layout {
+    fn new(bar: Rect, app: &Explorer, dpi: f32) -> Self {
+        let w = (bar.width() - 484.).clamp(100., 448.);
+        let field = (!app.preferences.hide_command)
+            .then(|| Rect::from_center_size(bar.center(), vec2(w, 31.)));
+        Self {
+            bar,
+            field,
+            dpi,
+            modal: app.modal_open(),
+        }
+    }
+    fn hit_test(self, pos: egui::Pos2, height: f32, maximized: bool) -> u32 {
+        let x = pos.x;
+        let y = pos.y;
+        let width = self.bar.width();
+        if !maximized {
+            let side = if x < 5. {
+                -1
+            } else if x >= width - 5. {
+                1
+            } else {
+                0
+            };
+            let end = if y < 5. {
+                -1
+            } else if y >= height - 5. {
+                1
+            } else {
+                0
+            };
+            match (side, end) {
+                (-1, -1) => return HTTOPLEFT,
+                (1, -1) => return HTTOPRIGHT,
+                (-1, 1) => return HTBOTTOMLEFT,
+                (1, 1) => return HTBOTTOMRIGHT,
+                (-1, _) => return HTLEFT,
+                (1, _) => return HTRIGHT,
+                (_, -1) => return HTTOP,
+                (_, 1) => return HTBOTTOM,
+                _ => {}
+            }
+        }
+        if self.modal
+            || !self.bar.contains(pos)
+            || (118.0..217.).contains(&x)
+            || self.field.is_some_and(|r| r.contains(pos))
+            || x >= width - 183.
+        {
+            HTCLIENT
+        } else {
+            HTCAPTION
+        }
+    }
+}
+
+thread_local! {
+    // WindowsにRustのポインターを渡さず、このUIスレッドの直近の座標だけを使う。
+    static LAYOUT:Cell<Option<Layout>>=const {Cell::new(None)};
+}
+
+#[derive(Default)]
+pub struct Caption(Option<HWND>);
+
+impl Drop for Caption {
+    fn drop(&mut self) {
+        if let Some(hwnd) = self.0 {
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, Some(callback), SUBCLASS);
+            }
+        }
+    }
+}
+
+// ドラッグ、ダブルクリック、画面端へのスナップ、四辺のリサイズはWindowsが処理する。
+unsafe extern "system" fn callback(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_NCHITTEST
+            && let Some(layout) = LAYOUT.get()
+        {
+            let mut point = POINT {
+                x: l.0 as i16 as i32,
+                y: (l.0 >> 16) as i16 as i32,
+            };
+            let mut client = Default::default();
+            if ScreenToClient(hwnd, &mut point).as_bool()
+                && GetClientRect(hwnd, &mut client).is_ok()
+            {
+                let pos = pos2(point.x as f32 / layout.dpi, point.y as f32 / layout.dpi);
+                let hit = layout.hit_test(
+                    pos,
+                    client.bottom as f32 / layout.dpi,
+                    IsZoomed(hwnd).as_bool(),
+                );
+                return LRESULT(hit as isize);
+            }
+        }
+        DefSubclassProc(hwnd, msg, w, l)
+    }
+}
+
+impl Caption {
+    pub fn attach(&mut self, frame: &eframe::Frame) {
+        if self.0.is_none()
+            && let Some(hwnd) = crate::session::hwnd(frame)
+            && unsafe { SetWindowSubclass(hwnd, Some(callback), SUBCLASS, 0) }.as_bool()
+        {
+            self.0 = Some(hwnd);
+        }
+    }
+}
+
+impl Screen {
+    pub fn title(&mut self, ui: &mut Ui, app: &Explorer) -> Vec<Message> {
+        let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
+        let r = strip(ui.max_rect(), ui.max_rect().top(), HEIGHT);
+        let layout = Layout::new(r, app, ui.pixels_per_point());
+        LAYOUT.set(Some(layout));
+        let mut out = Vec::new();
+        ui.painter().rect_filled(r, 0, p.window);
+        app.background.paint(ui, r);
+        ui.painter()
+            .hline(r.x_range(), r.bottom() - 1., (1., p.stroke));
+        glyph(ui, rect(10., r.top(), 28., HEIGHT), '\u{e8b7}', p.text, 15.);
+        label(
+            ui,
+            rect(47., r.top(), 74., HEIGHT),
+            "Fast Explorer",
+            p.text,
+            12.,
+        );
+        for (x, icon, name, direction) in [
+            (119., '\u{e72b}', "前に選択したタブ", Direction::Back),
+            (150., '\u{e72a}', "次に選択したタブ", Direction::Forward),
+        ] {
+            if tool(
+                ui,
+                p,
+                rect(x, r.top() + 9., 30., 30.),
+                icon,
+                name,
+                app.tab_history.peek(direction).is_some(),
+            ) {
+                out.push(Message::TabHistory(direction));
+            }
+        }
+        if tool(
+            ui,
+            p,
+            rect(181., r.top() + 9., 30., 30.),
+            '\u{e823}',
+            "閉じたタブの履歴（Ctrl+Shift+T）",
+            app.can_restore(),
+        ) {
+            out.push(Message::ClosedTabMenu);
+        }
+        if let Some(field) = layout.field {
+            if let Some(edit) = app
+                .edit
+                .as_ref()
+                .filter(|e| matches!(e.kind, EditKind::Command))
+            {
+                editor(
+                    ui,
+                    field,
+                    edit,
+                    self.focused_command != Some(edit.id),
+                    edit.text.chars().count(),
+                    14.,
+                    &mut out,
+                );
+                self.focused_command = Some(edit.id);
+                suggestions(ui, app, p, field, &mut out);
+            } else {
+                ui.painter().rect_filled(field, 5, p.bar);
+                ui.painter()
+                    .rect_stroke(field, 5, (1., p.stroke), egui::StrokeKind::Inside);
+                glyph(
+                    ui,
+                    field.with_max_x(field.left() + 24.),
+                    '\u{e76c}',
+                    p.accent,
+                    10.,
+                );
+                label(
+                    ui,
+                    field.with_min_x(field.left() + 24.),
+                    "コマンドを入力",
+                    p.muted,
+                    13.,
+                );
+                if hit(
+                    ui,
+                    field,
+                    ui.scope_id().with("command"),
+                    "コマンドを入力（/）",
+                )
+                .on_hover_text("コマンドを入力（/）")
+                .clicked()
+                {
+                    out.push(Message::Command);
+                }
+            }
+        }
+        if tool(
+            ui,
+            p,
+            rect(r.right() - 178., r.top() + 8., 32., 32.),
+            if app.vertical { '\u{e8a1}' } else { '\u{e89f}' },
+            if app.vertical {
+                "横タブに切り替え"
+            } else {
+                "縦タブに切り替え"
+            },
+            true,
+        ) {
+            out.push(Message::Vertical(!app.vertical));
+        }
+        let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        for (i, (icon, name, cmd)) in [
+            ('\u{e921}', "最小化", Window::Minimized(true)),
+            (
+                if max { '\u{e923}' } else { '\u{e922}' },
+                if max {
+                    "元のサイズに戻す"
+                } else {
+                    "最大化"
+                },
+                Window::Maximized(!max),
+            ),
+            ('\u{e8bb}', "閉じる", Window::Close),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let b = rect(r.right() - 138. + i as f32 * 46., r.top(), 46., 32.);
+            let resp = hit(ui, b, ui.scope_id().with(("title", i)), name);
+            let mut fg = p.text;
+            if resp.hovered() {
+                let fill = if i == 2 {
+                    fg = Color::WHITE;
+                    Color::from_rgb(196, 43, 28)
+                } else {
+                    p.hover
+                };
+                ui.painter().rect_filled(b, 0, fill);
+            }
+            glyph(ui, b, icon, fg, 11.);
+            if resp.on_hover_text(name).clicked() {
+                ui.ctx().send_viewport_cmd(cmd);
+            }
+        }
+        if app.modal_open() {
+            out.clear();
+        }
+        out
+    }
+}
+
+#[test]
+fn title_controls_do_not_drag_and_maximized_edges_are_not_resize_handles() {
+    let layout = Layout {
+        bar: rect(0., 0., 1024., HEIGHT),
+        field: Some(rect(320., 8., 384., 32.)),
+        dpi: 1.5,
+        modal: false,
+    };
+    for x in [130., 160., 199., 450., 900., 998.] {
+        assert_eq!(layout.hit_test(pos2(x, 21.), 740., false), HTCLIENT);
+    }
+    assert_eq!(layout.hit_test(pos2(265., 21.), 740., false), HTCAPTION);
+    assert_eq!(
+        layout.hit_test(pos2(1022., 739.), 740., false),
+        HTBOTTOMRIGHT
+    );
+    assert_eq!(layout.hit_test(pos2(1022., 739.), 740., true), HTCLIENT);
+}

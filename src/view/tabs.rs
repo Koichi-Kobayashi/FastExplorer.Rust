@@ -227,7 +227,7 @@ impl Strip {
         self.outside = None;
         self.zone = Some(
             side.map_or_else(
-                || bar.with_max_x(bar.right() - 125.0),
+                || bar.with_max_x(bar.right() - 44.0),
                 |r| r.with_min_y(r.top() + TABS),
             )
             .intersect(ui.clip_rect()),
@@ -243,64 +243,12 @@ impl Strip {
             }
         }
         let button = |x| rect(x, bar.top() + 4.0, 32.0, 32.0);
-        for (x, icon, title, direction) in [
-            (
-                bar.right() - 108.0,
-                '\u{e76b}',
-                "前に選択したタブ",
-                Direction::Back,
-            ),
-            (
-                bar.right() - 73.0,
-                '\u{e76c}',
-                "次に選択したタブ",
-                Direction::Forward,
-            ),
-        ] {
-            if tool(
-                ui,
-                p,
-                button(x),
-                icon,
-                title,
-                app.tab_history.peek(direction).is_some(),
-            ) {
-                out.push(Message::TabHistory(direction));
-            }
-        }
-        if tool(
-            ui,
-            p,
-            button(bar.right() - 38.0),
-            if app.vertical { '\u{e8a1}' } else { '\u{e89f}' },
-            if app.vertical {
-                "横タブに切り替え"
-            } else {
-                "縦タブに切り替え"
-            },
-            true,
-        ) {
-            out.push(Message::Vertical(!app.vertical));
-        }
         let left = bar.left() + 6.0;
         if let Some(side) = side {
             label(
                 ui,
                 side.shrink2(vec2(16.0, 0.0)).with_max_y(side.top() + TABS),
                 "タブ",
-                p.text,
-                14.0,
-            );
-            let current = &app.tabs[app.active];
-            label(
-                ui,
-                rect(
-                    left,
-                    bar.top(),
-                    command_field(bar).map_or(bar.width() - 130.0, |f| f.left() - left - 8.0),
-                    TABS,
-                ),
-                &title(current),
                 p.text,
                 14.0,
             );
@@ -347,7 +295,7 @@ impl Strip {
                 });
             app.tab_scroll = scroll.state.clamped_offset().y;
         } else {
-            let available = (bar.width() - 162.0).max(0.0);
+            let available = (bar.width() - 54.0).max(0.0);
             let width =
                 (available / (app.tabs.len() + app.groups.len()) as f32).clamp(110.0, 226.0);
             let mut sub = child(ui, rect(left, bar.top(), available, bar.height()), "tabs");
@@ -375,7 +323,7 @@ impl Strip {
                 });
             let add = button(
                 (left + width * (app.tabs.len() + app.groups.len()) as f32 + 3.0)
-                    .min(bar.right() - 151.0),
+                    .min(bar.right() - 42.0),
             );
             if tool(ui, p, add, '\u{e710}', "新しいタブ（Ctrl+T）", true) {
                 out.push(Message::AddTab);

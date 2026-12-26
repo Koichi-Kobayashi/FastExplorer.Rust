@@ -83,6 +83,7 @@ impl Pane {
 }
 
 pub struct Desktop {
+    caption: view::title::Caption,
     identity: identity::Identity,
     cut: crate::app::cut::Monitor,
     swipe: swipe::Swipe,
@@ -101,6 +102,7 @@ pub struct Desktop {
 impl Desktop {
     pub fn new(explorer: Explorer, workers: Workers, incoming: Option<PathBuf>) -> Self {
         Self {
+            caption: Default::default(),
             identity: Default::default(),
             cut: Default::default(),
             interaction: interaction::Run::enabled(&explorer).then(interaction::Run::default),
@@ -355,15 +357,29 @@ impl eframe::App for Desktop {
             right.view.external_pointer = pointer;
             right.process();
         }
+        self.caption.attach(frame);
+        let active = self.active();
+        for message in active.view.title(ui, &active.explorer) {
+            active.explorer.update(message, &active.workers);
+            ui.ctx().request_repaint();
+        }
+        let area = ui.max_rect();
+        let content = area.with_min_y(area.top() + view::title::HEIGHT);
+        let mut workspace = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(content)
+                .id_salt("workspace"),
+        );
+        workspace.set_clip_rect(content);
         if self.split {
-            self.panes(ui);
+            self.panes(&mut workspace);
         } else {
             self.left.view.split = false;
             self.left.view.inactive = false;
             if let Some(run) = &mut self.interaction {
                 run.before(&mut self.left, ui);
             }
-            self.left.render(ui);
+            self.left.render(&mut workspace);
             if let Some(run) = &mut self.interaction {
                 run.after(&self.left, ui);
             }

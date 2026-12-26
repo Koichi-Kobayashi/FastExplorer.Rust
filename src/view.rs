@@ -10,6 +10,7 @@ pub mod recycle;
 pub mod sort_file;
 mod tabs;
 pub mod tags;
+pub mod title;
 mod toolbar;
 
 use crate::{
@@ -268,6 +269,7 @@ pub struct Screen {
     column_drag: Option<ColumnDrag>,
     marquee: marquee::Marquee,
     focused_edit: Option<u64>,
+    focused_command: Option<u64>,
     published: Option<(u64, u64)>,
     composing: bool,
     preedit: String,
@@ -499,7 +501,7 @@ impl Screen {
         }
         self.tabs.split = self.split;
         let mut main = area.with_min_x(side.right());
-        let tabs = strip(main, area.top(), TABS);
+        let tabs = strip(main, area.top(), if app.vertical { 0. } else { TABS });
         let address = strip(main, tabs.bottom(), ADDRESS);
         let commands = strip(main, address.bottom(), COMMANDS);
         // 縦タブは一覧と並べる。アドレスバーとツールバーは幅いっぱいに使える。
@@ -622,42 +624,6 @@ impl Screen {
             ui.painter().rect_filled(tabs, 0, p.header);
         }
         self.tabs.draw(ui, app, p, tabs, vertical, &mut out);
-        if app.vertical
-            && !app.preferences.hide_command
-            && let Some(field) = command_field(tabs)
-        {
-            if let Some(edit) = app
-                .edit
-                .as_ref()
-                .filter(|e| matches!(e.kind, EditKind::Command))
-            {
-                editor(
-                    ui,
-                    field,
-                    edit,
-                    focus,
-                    edit.text.chars().count(),
-                    14.0,
-                    &mut out,
-                );
-                suggestions(ui, app, p, field, &mut out);
-            } else {
-                ui.painter().rect_filled(field, 6, p.list);
-                ui.painter()
-                    .rect_stroke(field, 6, (1.0, p.stroke), egui::StrokeKind::Inside);
-                label(
-                    ui,
-                    field.shrink2(vec2(12.0, 0.0)),
-                    "コマンドを入力（/）",
-                    p.muted,
-                    13.0,
-                );
-                if hit(ui, field, ui.scope_id().with("command"), "コマンドを入力").clicked()
-                {
-                    out.push(Message::Command);
-                }
-            }
-        }
         address_bar(ui, app, p, address, focus, &mut out);
         command_bar(ui, app, p, commands, focus, self.split, &mut out);
         self.swipe_area = Some(list);
@@ -952,19 +918,6 @@ fn suggestions(ui: &mut Ui, app: &Explorer, p: Palette, field: Rect, out: &mut V
     }
 }
 
-fn command_field(bar: Rect) -> Option<Rect> {
-    if bar.width() < 470.0 {
-        return None;
-    }
-    let width = (bar.width() * 0.40).min(540.0);
-    Some(rect(
-        bar.center().x - width * 0.5,
-        bar.top() + 5.0,
-        width,
-        30.0,
-    ))
-}
-
 fn address_bar(
     ui: &mut Ui,
     app: &Explorer,
@@ -985,28 +938,17 @@ fn address_bar(
     ) {
         out.push(Message::Home);
     }
-    if tool(
-        ui,
-        p,
-        rect(r.right() - 39.0, y, 32.0, 32.0),
-        '\u{e823}',
-        "閉じたタブの履歴（Ctrl+Shift+T）",
-        app.can_restore(),
-    ) {
-        out.push(Message::ClosedTabMenu);
-    }
-    let field = rect(r.left() + 44.0, y, r.width() - 130.0, 32.0);
+    let field = rect(r.left() + 44.0, y, r.width() - 90.0, 32.0);
     if let Some(edit) = &app.edit
         && (matches!(edit.kind, EditKind::Address)
-            || (matches!(edit.kind, EditKind::Command)
-                && (!app.vertical || app.preferences.hide_command || command_field(r).is_none())))
+            || (matches!(edit.kind, EditKind::Command) && app.preferences.hide_command))
     {
         editor(ui, field, edit, focus, edit.text.chars().count(), 14.0, out);
         suggestions(ui, app, p, field, out);
         if tool(
             ui,
             p,
-            rect(r.right() - 79.0, y, 32.0, 32.0),
+            rect(r.right() - 39.0, y, 32.0, 32.0),
             '\u{e72a}',
             "移動",
             true,
@@ -1018,7 +960,7 @@ fn address_bar(
     if tool(
         ui,
         p,
-        rect(r.right() - 79.0, y, 32.0, 32.0),
+        rect(r.right() - 39.0, y, 32.0, 32.0),
         '\u{e70f}',
         "パスを編集（Ctrl+L）",
         true,
