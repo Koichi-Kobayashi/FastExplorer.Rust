@@ -5,6 +5,7 @@ mod app;
 mod columns;
 mod context_menu;
 mod keyboard;
+mod type_ahead;
 mod view;
 mod worker;
 
@@ -19,11 +20,26 @@ struct Desktop {
 }
 
 impl eframe::App for Desktop {
-    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        // 結果の受け取りより先に、別の操作に移ったことを検索側へ知らせる。
+        if input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::WindowFocused(false)
+                    | egui::Event::PointerButton { pressed: true, .. }
+                    | egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+            )
+        }) {
+            self.explorer.stop_typing();
+        }
         if self.explorer.edit.is_some() {
             keyboard::text_shortcuts(input);
         } else {
-            self.view.shortcuts(input);
+            self.view.shortcuts(input, ctx.input(|i| i.modifiers));
         }
     }
 

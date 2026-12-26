@@ -37,6 +37,21 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// 一覧の先頭一致検索。末尾の0を除き、比較する分だけUTF-16の先頭を借りる。
+    /// ファイルごとの文字列変換や大文字化は行わない。
+    pub fn starts_with_name(&self, prefix: &[u16]) -> bool {
+        prefix.len() < self.wide_name.len()
+            && (prefix.is_empty()
+                || unsafe {
+                    FindStringOrdinal(
+                        FIND_FROMSTART,
+                        &self.wide_name[..prefix.len()],
+                        prefix,
+                        true,
+                    ) == 0
+                })
+    }
+
     pub fn extension(&self) -> &str {
         &self.extension
     }

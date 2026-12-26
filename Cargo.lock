@@ -901,6 +901,7 @@ dependencies = [
  "arboard",
  "eframe",
  "image",
+ "unicode-segmentation",
  "windows 0.61.3",
 ]
 

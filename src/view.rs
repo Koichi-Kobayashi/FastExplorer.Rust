@@ -5,6 +5,7 @@ use crate::{
     app::{Action, Edit, EditKind, Explorer, IconCache, Message, RowClick, Tab},
     columns::{self, Change, Layout, Widths},
     context_menu, keyboard,
+    type_ahead::Input,
 };
 use eframe::egui::{
     self, Align2, Color32 as Color, FontFamily, FontId, Id, Rect, Response, ScrollArea, Sense,
@@ -195,21 +196,70 @@ pub struct Screen {
     focused_edit: Option<u64>,
     published: Option<(u64, u64)>,
     composing: bool,
-    shortcuts: Vec<keyboard::Key>,
+    preedit: String,
+    shortcuts: Vec<Message>,
     page: isize,
     pub visible_rows: std::ops::Range<usize>,
 }
 
 impl Screen {
-    pub fn shortcuts(&mut self, input: &mut egui::RawInput) {
-        // 一覧のEnterなどを、以前クリックしたボタンでも二重に処理しないようにする。
+    pub fn shortcuts(&mut self, input: &mut egui::RawInput, mut modifiers: egui::Modifiers) {
+        use egui::{Event, ImeEvent, Key};
+        let when = Instant::now();
+        let ime =
+            !self.preedit.is_empty() || input.events.iter().any(|e| matches!(e, Event::Ime(_)));
+        // 変換中のEnterやBackspaceは一覧に渡さない。確定文字だけを通常入力と同じ順で渡す。
         input.events.retain(|event| {
-            if let Some(key) = keyboard::command(event, self.page.max(1)) {
-                self.shortcuts.push(key);
-                false
-            } else {
-                true
+            if let Event::ModifiersChanged(m) | Event::Key { modifiers: m, .. } = event {
+                modifiers = *m;
             }
+            let text = match event {
+                Event::WindowFocused(false) => {
+                    self.preedit.clear();
+                    self.shortcuts.push(Message::TypeAhead(Input::Reset, when));
+                    return true;
+                }
+                Event::Ime(ImeEvent::Preedit { text, .. }) => {
+                    self.preedit.clone_from(text);
+                    return false;
+                }
+                Event::Ime(ImeEvent::Commit(text)) => {
+                    self.preedit.clear();
+                    text
+                }
+                Event::Text(text) if !ime && !modifiers.ctrl && !modifiers.alt => text,
+                Event::Key { pressed: true, .. } if ime => return false,
+                Event::Key {
+                    key: Key::Backspace,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.is_none() => {
+                    self.shortcuts
+                        .push(Message::TypeAhead(Input::Backspace, when));
+                    return false;
+                }
+                Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    ..
+                } => {
+                    self.shortcuts.push(Message::TypeAhead(Input::Reset, when));
+                    return true;
+                }
+                _ => {
+                    if let Some(key) = keyboard::command(event, self.page.max(1)) {
+                        self.shortcuts.push(Message::Keyboard(key));
+                        return false;
+                    }
+                    return true;
+                }
+            };
+            if !text.is_empty() && !text.chars().any(char::is_control) {
+                self.shortcuts
+                    .push(Message::TypeAhead(Input::Text(text.clone()), when));
+            }
+            false
         });
     }
 
@@ -254,7 +304,7 @@ impl Screen {
         let editing = app.edit.is_some();
         self.page =
             ((list.height() / app.tabs[app.active].row_height()).floor() as isize - 1).max(1);
-        out.extend(self.shortcuts.drain(..).map(Message::Keyboard));
+        out.append(&mut self.shortcuts);
         let mut finish = None;
         ui.ctx().input(|i| {
             let mut ime = self.composing;
@@ -385,7 +435,36 @@ impl Screen {
                 ));
             }
         }
-        status_bar(ui, app, p, status, &mut out);
+        // 入力欄がない一覧でもIMEを有効にし、候補の表示位置をステータスバーに固定する。
+        let typing = !editing && !app.busy && !tab.loading && !tab.order.visible.is_empty();
+        if typing {
+            ui.ctx().output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Normal,
+                    rect: status,
+                    cursor_rect: rect(
+                        status.left() + 12.0,
+                        status.top() + 4.0,
+                        1.0,
+                        status.height() - 8.0,
+                    ),
+                    should_interrupt_composition: false,
+                });
+            });
+        } else {
+            self.preedit.clear();
+        }
+        if self.preedit.is_empty() {
+            status_bar(ui, app, p, status, &mut out);
+        } else {
+            label(
+                ui,
+                status.shrink2(vec2(12.0, 0.0)),
+                &self.preedit,
+                p.accent,
+                13.0,
+            );
+        }
         if let Some(message) = finish {
             out.push(message);
         }
@@ -1364,9 +1443,7 @@ impl ListView<'_> {
         } else {
             list.height()
         };
-        if let Some(index) = tab.reveal.take()
-            && let Some(pos) = rows.iter().position(|&i| i == index)
-        {
+        if let Some(pos) = tab.reveal_position.take() {
             tab.offset = reveal_offset(tab.offset, viewport_height, pos, row);
         }
         // 一覧内の行高を統一すると、画面に必要な範囲だけがクロージャに渡される。
@@ -1657,6 +1734,57 @@ fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn type_ahead_waits_for_ime_commit_and_ignores_confirmation_keys() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        let mut screen = Screen::default();
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut send = |events| {
+            let mut input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            screen.shortcuts(&mut input, Modifiers::NONE);
+            std::mem::take(&mut screen.shortcuts)
+        };
+        assert!(
+            send(vec![Event::Ime(ImeEvent::Preedit {
+                text: "しりょう".to_owned(),
+                active_range_chars: None,
+            })])
+            .is_empty()
+        );
+        assert!(send(vec![key(Key::Backspace)]).is_empty());
+        let commit = send(vec![
+            key(Key::Enter),
+            Event::Ime(ImeEvent::Commit("資料".into())),
+        ]);
+        assert!(
+            matches!(commit.as_slice(), [Message::TypeAhead(Input::Text(s), _)] if s == "資料")
+        );
+        assert!(matches!(
+            send(vec![key(Key::Backspace)]).as_slice(),
+            [Message::TypeAhead(Input::Backspace, _)]
+        ));
+        assert!(matches!(
+            send(vec![Event::WindowFocused(false)]).as_slice(),
+            [Message::TypeAhead(Input::Reset, _)]
+        ));
+        assert!(
+            send(vec![
+                Event::ModifiersChanged(Modifiers::CTRL),
+                Event::Text("c".into())
+            ])
+            .is_empty()
+        );
+    }
 
     #[test]
     fn quick_header_drag_changes_only_the_requested_column() {

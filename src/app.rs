@@ -7,6 +7,7 @@ use crate::{
     columns::{self, Change, Settings, Store},
     context_menu::{self, HistoryCommand, RowCommand},
     keyboard::Key,
+    type_ahead::{Input, TypeAhead},
     view,
     worker::{Task, Workers},
 };
@@ -115,6 +116,8 @@ pub enum Message {
     TreeLoaded(PathBuf, Arc<io::Result<Vec<OsString>>>),
     Pane(bool),
     Keyboard(Key),
+    TypeAhead(Input, Instant),
+    PrefixResult(u64, Option<usize>),
     EditAddress,
     AddressAncestor(u64, PathBuf),
     EditText(String),
@@ -185,6 +188,7 @@ pub struct Loaded {
 
 /// ウィンドウ全体の状態。各タブの中身と、タブ間で共通の設定を持つ。
 pub struct Explorer {
+    typing: TypeAhead,
     pub tabs: Vec<Tab>,
     pub active: usize,
     next_tab: u64,
@@ -282,7 +286,7 @@ pub struct Tab {
     pub horizontal_offset: f32,
     pub folder_key: u64,
     pub font_size: f32,
-    pub reveal: Option<usize>,
+    pub reveal_position: Option<usize>,
     pub cursor: Option<usize>,
     pub selection: Arc<Selection>,
     pub loading: bool,
@@ -496,7 +500,7 @@ impl Tab {
             horizontal_offset: 0.0,
             folder_key: 0,
             font_size: Self::DEFAULT_FONT,
-            reveal: None,
+            reveal_position: None,
             cursor: None,
             selection: Arc::default(),
             anchor: None,
@@ -641,11 +645,11 @@ impl Tab {
                 self.selection = Arc::default();
                 self.anchor = None;
                 self.cursor = None;
-                self.reveal = None;
+                self.reveal_position = None;
                 self.last_click = None;
                 if let Some(index) = data.reselect {
                     self.select(index, false, false);
-                    self.reveal = Some(index);
+                    self.reveal_position = self.order.visible.iter().position(|&i| i == index);
                     if created {
                         return self.path(index);
                     }
@@ -661,11 +665,11 @@ impl Tab {
     }
 
     fn set_order(&mut self, order: &Arc<ListOrder>) {
+        self.reveal_position = None;
         if self.order.filter != order.filter {
             self.selection = Arc::default();
             self.anchor = None;
             self.offset = 0.0;
-            self.reveal = None;
             self.cursor = None;
             self.last_click = None;
             self.last_blank_click = None;
@@ -683,7 +687,7 @@ impl Tab {
     fn select_top(&mut self) {
         if let Some(&first) = self.order.visible.first() {
             self.select(first, false, false);
-            self.reveal = Some(first);
+            self.reveal_position = Some(0);
         }
     }
 
@@ -787,7 +791,7 @@ impl Tab {
         let slice = &self.order.visible[rows.clone()];
         self.cursor = if upwards { slice.first() } else { slice.last() }.copied();
         self.anchor = self.cursor;
-        self.reveal = None;
+        self.reveal_position = None;
         if !rows.is_empty() {
             self.add_rows(rows);
         }
@@ -830,7 +834,7 @@ impl Tab {
         };
         let index = rows[to];
         self.select(index, false, extend);
-        self.reveal = Some(index);
+        self.reveal_position = Some(to);
         self.last_click = None;
     }
 
@@ -851,6 +855,7 @@ impl Tab {
 impl Explorer {
     pub fn create(initial: Option<PathBuf>) -> Self {
         Self {
+            typing: TypeAhead::default(),
             tabs: vec![Tab::new(0)],
             active: 0,
             next_tab: 1,
@@ -885,8 +890,60 @@ impl Explorer {
         }
     }
 
+    pub fn stop_typing(&mut self) {
+        self.typing.reset();
+    }
+
     pub fn update(&mut self, message: Message, context: &Workers) {
+        // 一覧の別操作で検索を終了する。アイコンなどの到着で入力は途切れさせない。
+        if !matches!(
+            message,
+            Message::TypeAhead(..)
+                | Message::PrefixResult(..)
+                | Message::Icons(_)
+                | Message::TreeLoaded(..)
+                | Message::Places(_)
+                | Message::Loaded(..)
+                | Message::Sorted(..)
+                | Message::OperationDone(..)
+        ) {
+            if let Message::Keyboard(key) = message
+                && self.typing.defer(key)
+            {
+                return;
+            }
+            self.typing.reset();
+        }
         match message {
+            Message::TypeAhead(input, when) => {
+                let tab = &self.tabs[self.active];
+                if self.edit.is_some()
+                    || self.busy
+                    || tab.loading
+                    || tab.filtering()
+                    || tab.order.visible.is_empty()
+                {
+                    self.typing.reset();
+                    return;
+                }
+                self.typing.input(input, when, tab, context);
+            }
+            Message::PrefixResult(ticket, pos) => {
+                let tab = &mut self.tabs[self.active];
+                if let Some((pos, key)) = self.typing.finish(ticket, pos, tab)
+                    && let Some(&index) = tab.order.visible.get(pos)
+                {
+                    tab.select(index, false, false);
+                    tab.last_click = None;
+                    tab.last_blank_click = None;
+                    tab.reveal_position = Some(pos);
+                    tab.horizontal_offset = 0.0;
+                    self.note.clear();
+                    if let Some(key) = key {
+                        self.update(Message::Keyboard(key), context);
+                    }
+                }
+            }
             Message::Start => {
                 if let Some(path) = self.initial.take() {
                     self.current().load(Destination::Visit(path), context);
@@ -1421,6 +1478,7 @@ impl Explorer {
     }
 
     fn switch(&mut self, index: usize) {
+        self.typing.reset();
         self.cancel_edit();
         self.active = index;
         self.current().last_blank_click = None;
@@ -1493,12 +1551,15 @@ impl Explorer {
             .into_owned();
         self.note.clear();
         let tab = self.current();
-        tab.reveal = tab.single_index();
+        tab.reveal_position = tab
+            .single_index()
+            .and_then(|index| tab.order.visible.iter().position(|&i| i == index));
         tab.horizontal_offset = 0.0;
         self.begin_edit(EditKind::Rename(path), name);
     }
 
     fn begin_edit(&mut self, kind: EditKind, text: String) {
+        self.typing.reset();
         self.edit_id = self.edit_id.wrapping_add(1);
         self.edit = Some(Edit {
             id: self.edit_id,
@@ -1791,6 +1852,61 @@ mod tests {
             frame.textures_delta.clear();
             messages
         }
+    }
+
+    #[test]
+    fn type_ahead_commits_only_the_latest_result_and_reveals_the_visible_row() {
+        let (mut app, mut screen) = list_screen(100_000);
+        let workers = Workers::new(egui::Context::default());
+        let now = Instant::now();
+        let typed = |text: &str| Message::TypeAhead(Input::Text(text.into()), now);
+        let wait = |app: &mut Explorer| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.typing.pending() {
+                assert!(Instant::now() < deadline);
+                if let Some(result) = workers.next() {
+                    app.update(result, &workers);
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        app.update(typed("資"), &workers);
+        app.update(typed("料99999"), &workers);
+        wait(&mut app);
+        assert_eq!(app.current().single_index(), Some(99_999));
+        screen.draw(&mut app, vec![]);
+        assert_eq!(screen.screen.visible_rows.end, 100_000);
+        assert!(screen.screen.visible_rows.len() < 32);
+        app.update(typed("該当なし"), &workers);
+        wait(&mut app);
+        assert_eq!(app.current().single_index(), Some(99_999));
+        app.update(Message::TypeAhead(Input::Reset, now), &workers);
+        app.update(typed("資料0"), &workers);
+        app.current().invalidate_order();
+        wait(&mut app);
+        assert_eq!(app.current().single_index(), Some(99_999));
+        assert!(app.current().filter.is_empty());
+
+        // 連打した時点では、最初のワーカーからの結果もまだ適用していない。
+        for _ in 0..3 {
+            app.update(typed("資"), &workers);
+        }
+        wait(&mut app);
+        assert_eq!(app.current().single_index(), Some(2));
+        app.update(typed("資"), &workers);
+        wait(&mut app);
+        assert_eq!(app.current().single_index(), Some(3));
+        app.update(typed("資"), &workers);
+        app.insert_tab(1, Tab::new(1));
+        app.switch(0);
+        assert!(!app.typing.pending());
+        assert_eq!(app.current().single_index(), Some(3));
+        app.update(typed("資料12"), &workers);
+        app.update(Message::Keyboard(Key::Rename), &workers);
+        assert!(app.edit.is_none());
+        wait(&mut app);
+        assert_eq!(app.edit.as_ref().unwrap().text, "資料12.txt");
     }
 
     #[test]
