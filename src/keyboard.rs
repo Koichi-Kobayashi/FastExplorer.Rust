@@ -31,6 +31,7 @@ pub enum Key {
     Up,
     Recycle,
     Move(Movement, bool),
+    Zoom(i8),
 }
 
 // ファイルの貼り付けではテキストがなくてもCtrl+Vを受け取る必要がある。
@@ -80,6 +81,9 @@ pub fn command(event: &Event, page: isize) -> Option<Key> {
         return None;
     };
     let command = match (m.ctrl, m.alt, m.shift, key) {
+        (true, false, _, K::Plus | K::Equals) => Key::Zoom(1),
+        (true, false, false, K::Minus) => Key::Zoom(-1),
+        (true, false, false, K::Num0) => Key::Zoom(0),
         (true, false, false, K::T) => Key::NewTab,
         (true, false, true, K::T) => Key::ReopenTab,
         (true, false, false, K::N) => Key::NewFolder,

@@ -17,7 +17,6 @@ use std::{
     time::Instant,
 };
 
-const ROW: f32 = 24.0;
 const PANE: f32 = 200.0;
 const TABS: f32 = 40.0;
 const ADDRESS: f32 = 42.0;
@@ -31,21 +30,26 @@ pub fn install_fonts(ctx: &egui::Context) {
     let dir = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into()))
         .join("Fonts");
     let mut fonts = egui::FontDefinitions::default();
+    // TTCには複数の書体が入っている。各ファイルのUI用の書体を番号で選ぶ。
+    // 先頭に追加するため、欧文はSegoe UI、日本語はYu Gothic UIの順に探す。
     for (name, files) in [
-        ("Emoji", &["seguiemj.ttf"][..]),
+        ("Emoji", &[("seguiemj.ttf", 0)][..]),
         (
             "Japanese",
-            &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"][..],
+            &[("YuGothM.ttc", 1), ("meiryo.ttc", 2), ("msgothic.ttc", 1)][..],
         ),
-        ("UI", &["segoeui.ttf"][..]),
-        (ICON_FONT, &["SegoeIcons.ttf", "segmdl2.ttf"][..]),
+        ("UI", &[("segoeui.ttf", 0)][..]),
+        (ICON_FONT, &[("SegoeIcons.ttf", 0), ("segmdl2.ttf", 0)][..]),
     ] {
-        let Some(bytes) = files.iter().find_map(|f| std::fs::read(dir.join(f)).ok()) else {
+        let Some((bytes, index)) = files
+            .iter()
+            .find_map(|&(f, index)| Some((std::fs::read(dir.join(f)).ok()?, index)))
+        else {
             continue;
         };
-        fonts
-            .font_data
-            .insert(name.into(), egui::FontData::from_owned(bytes).into());
+        let mut data = egui::FontData::from_owned(bytes);
+        data.index = index;
+        fonts.font_data.insert(name.into(), data.into());
         let family = if name == ICON_FONT {
             FontFamily::Name(ICON_FONT.into())
         } else {
@@ -58,6 +62,7 @@ pub fn install_fonts(ctx: &egui::Context) {
             .insert(0, name.into());
     }
     ctx.set_fonts(fonts);
+    ctx.options_mut(|options| options.zoom_with_keyboard = false);
     ctx.all_styles_mut(|style| {
         style.animation_time = 0.08;
         style.override_font_id = Some(FontId::proportional(14.0));
@@ -242,12 +247,29 @@ impl Screen {
 
         // 編集中のキーはTextEditに任せ、変換中のEnterやEscでファイル操作を実行しない。
         let editing = app.edit.is_some();
-        self.page = ((list.height() / ROW).floor() as isize - 1).max(1);
+        self.page =
+            ((list.height() / app.tabs[app.active].row_height()).floor() as isize - 1).max(1);
         out.extend(self.shortcuts.drain(..).map(Message::Keyboard));
         let mut finish = None;
         ui.ctx().input(|i| {
             let mut ime = self.composing;
             for event in &i.events {
+                if !editing
+                    && let egui::Event::MouseWheel {
+                        delta, modifiers, ..
+                    } = event
+                    && modifiers.ctrl
+                    && !modifiers.shift
+                    && !modifiers.alt
+                    && delta.y != 0.0
+                    && i.pointer.hover_pos().is_some_and(|pos| list.contains(pos))
+                {
+                    out.push(Message::Keyboard(keyboard::Key::Zoom(if delta.y > 0.0 {
+                        1
+                    } else {
+                        -1
+                    })));
+                }
                 if let egui::Event::Ime(e) = event {
                     ime = true;
                     self.composing =
@@ -283,7 +305,7 @@ impl Screen {
         address_bar(ui, app, p, address, focus, &mut out);
         command_bar(ui, app, p, commands, focus, &mut out);
         let tab = &mut app.tabs[app.active];
-        let columns = Columns::new(list);
+        let columns = Columns::new(list, tab.font_size);
         columns.header(ui, tab, p, header, &mut out);
         let range = ListView {
             colors: p,
@@ -315,7 +337,7 @@ impl Screen {
                 ));
             }
         }
-        status_bar(ui, app, p, status);
+        status_bar(ui, app, p, status, &mut out);
         if let Some(message) = finish {
             out.push(message);
         }
@@ -324,27 +346,75 @@ impl Screen {
 }
 
 // TextEditは文字数で範囲を受け取る。UTF-8のバイト数を渡すと日本語名でずれる。
-fn editor(ui: &mut Ui, r: Rect, edit: &Edit, focus: bool, select: usize, out: &mut Vec<Message>) {
+fn editor(
+    ui: &mut Ui,
+    r: Rect,
+    edit: &Edit,
+    focus: bool,
+    select: usize,
+    font_size: f32,
+    out: &mut Vec<Message>,
+) {
     let id = Id::unique("active-editor");
+    let rename = matches!(edit.kind, EditKind::Rename(_));
     if focus {
         ui.ctx().memory_mut(|m| m.request_focus(id));
         let mut state = egui::text_edit::TextEditState::default();
         use egui::text::{CCursor, CCursorRange};
+        // 長いファイル名でも、編集開始時に末尾まで横スクロールさせない。
+        let (anchor, cursor) = if rename { (select, 0) } else { (0, select) };
         state.cursor.set_char_range(Some(CCursorRange::two(
-            CCursor::new(0_usize),
-            CCursor::new(select),
+            CCursor::new(anchor),
+            CCursor::new(cursor),
         )));
         state.store(ui.ctx(), id);
     }
     let mut value = edit.text.clone();
-    let response = ui.place(
-        r,
-        TextEdit::singleline(&mut value)
-            .id(id)
-            .font(FontId::proportional(14.0))
-            .margin(egui::Margin::symmetric(4, 1))
-            .desired_width(r.width()),
-    );
+    let font = FontId::proportional(font_size);
+    let response = if rename {
+        // 通常の label と同じ行の左中央を基準にする。枠の余白で文字を押し込まない。
+        let p = Palette::new(ui.visuals().dark_mode);
+        let mut layout = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| {
+            ui.painter()
+                .layout_no_wrap(text.as_str().to_owned(), font.clone(), p.text)
+        };
+        let galley = layout(ui, &value, r.width());
+        let mut inner = r;
+        // 125%や150%でも通常描画と同じ物理ピクセルに揃えてから入力欄を配置する。
+        use egui::emath::GuiRounding as _;
+        inner.min = Align2::LEFT_CENTER
+            .anchor_size(r.left_center(), galley.size())
+            .min
+            .round_to_pixels(ui.pixels_per_point());
+        let mut border = r;
+        border.min.x -= 4.0;
+        ui.painter()
+            .rect_stroke(border, 4, (1.0, p.accent), egui::StrokeKind::Inside);
+        let mut field = ui.new_child(
+            UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        field.set_clip_rect(ui.clip_rect().intersect(border));
+        field.add(
+            TextEdit::singleline(&mut value)
+                .id(id)
+                .frame(egui::Frame::NONE)
+                .align(Align2::LEFT_TOP)
+                .font(font.clone())
+                .layouter(&mut layout)
+                .desired_width(r.width()),
+        )
+    } else {
+        ui.place(
+            r,
+            TextEdit::singleline(&mut value)
+                .id(id)
+                .font(font)
+                .margin(egui::Margin::symmetric(4, 1))
+                .desired_width(r.width()),
+        )
+    };
     if response.changed() {
         if matches!(edit.kind, EditKind::Filter) {
             out.push(Message::FilterText(edit.id, value));
@@ -417,7 +487,7 @@ fn tab_bar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
                     } else if resp.hovered() {
                         ui.painter().rect_filled(box_rect, 6, p.hover);
                     }
-                    label(ui, body.shrink2(vec2(9.0, 0.0)), &title, p.text, 13.5);
+                    label(ui, body.shrink2(vec2(9.0, 0.0)), &title, p.text, 14.0);
                     if resp.clicked() {
                         out.push(Message::Switch(Some(idx)));
                     }
@@ -491,7 +561,7 @@ fn address_bar(
     if let Some(edit) = &app.edit
         && matches!(edit.kind, EditKind::Address)
     {
-        editor(ui, field, edit, focus, edit.text.chars().count(), out);
+        editor(ui, field, edit, focus, edit.text.chars().count(), 14.0, out);
         if tool(
             ui,
             p,
@@ -691,7 +761,7 @@ fn command_bar(
     if let Some(edit) = &app.edit
         && matches!(edit.kind, EditKind::Filter)
     {
-        editor(ui, field, edit, focus, edit.text.chars().count(), out);
+        editor(ui, field, edit, focus, edit.text.chars().count(), 14.0, out);
     } else {
         ui.painter().rect_filled(field, 5, p.list);
         ui.painter()
@@ -857,12 +927,14 @@ fn tree(
 struct Columns([f32; 5]);
 
 impl Columns {
-    fn new(list: Rect) -> Self {
+    fn new(list: Rect, font_size: f32) -> Self {
         let end = list.right() - 15.0;
         let narrow = list.width() < 710.0;
-        let date = end - if narrow { 137.0 } else { 180.0 };
+        // 大きい文字で日時とサイズが重ならないよう、名前列の余白を使う。
+        let scale = (font_size / 13.0).clamp(1.0, ((list.width() - 230.0) / 240.0).max(1.0));
+        let date = end - (137.0 * scale).max(if narrow { 137.0 } else { 180.0 });
         let kind = date - if narrow { 62.0 } else { 90.0 };
-        let size = kind - if narrow { 82.0 } else { 100.0 };
+        let size = kind - (82.0 * scale).max(if narrow { 82.0 } else { 100.0 });
         Self([list.left() + 6.0, size, kind, date, end])
     }
     fn cell(&self, r: Rect, n: usize) -> Rect {
@@ -888,7 +960,7 @@ impl Columns {
             if resp.hovered() {
                 ui.painter().rect_filled(cell, 3, p.hover);
             }
-            label(ui, cell, title, p.text, 13.5);
+            label(ui, cell, title, p.text, 13.0);
             if column == tab.sort.column {
                 glyph(
                     ui,
@@ -927,9 +999,9 @@ fn rename_length(name: &str, directory: bool) -> usize {
 }
 
 // 名前を変更し始めたときとキーで移動したときだけ、見える範囲までスクロールする。
-fn reveal_offset(offset: f32, height: f32, position: usize) -> f32 {
-    let top = position as f32 * ROW;
-    offset.clamp((top + ROW - height).max(0.0).min(top), top)
+fn reveal_offset(offset: f32, height: f32, position: usize, row: f32) -> f32 {
+    let top = position as f32 * row;
+    offset.clamp((top + row - height).max(0.0).min(top), top)
 }
 
 struct ListView<'a> {
@@ -951,26 +1023,27 @@ impl ListView<'_> {
         let list = self.rect;
         let mut sub = child(ui, list, "files");
         let rows = &tab.order.visible;
+        let row = tab.row_height();
         if let Some(index) = tab.reveal.take()
             && let Some(pos) = rows.iter().position(|&i| i == index)
         {
-            tab.offset = reveal_offset(tab.offset, list.height(), pos);
+            tab.offset = reveal_offset(tab.offset, list.height(), pos, row);
         }
-        // 24ポイントの固定行高で画面に必要な範囲だけがクロージャに渡される。
+        // 一覧内の行高を統一すると、画面に必要な範囲だけがクロージャに渡される。
         let scroll = ScrollArea::vertical()
             .id_salt(("files", tab.id))
             .auto_shrink([false, false])
             .vertical_scroll_offset(tab.offset)
             .animated(false)
-            .show_rows(&mut sub, ROW, rows.len(), |ui, range| {
+            .show_rows(&mut sub, row, rows.len(), |ui, range| {
                 for pos in range.clone() {
-                    let (_, line) = ui.allocate_space(vec2(list.width() - 15.0, ROW));
+                    let (_, line) = ui.allocate_space(vec2(list.width() - 15.0, row));
                     self.row(ui, tab, icons, rows[pos], line, out);
                 }
                 range
             });
         tab.offset = scroll.state.clamped_offset().y;
-        let y = list.top() + rows.len() as f32 * ROW - tab.offset;
+        let y = list.top() + rows.len() as f32 * row - tab.offset;
         if y < list.bottom() {
             let blank = rect(list.left(), y, list.width() - 15.0, list.bottom() - y);
             let resp = ui.interact(blank, Id::unique(("blank", tab.id)), Sense::click());
@@ -1025,7 +1098,12 @@ impl ListView<'_> {
             if selected {
                 ui.painter().rect_filled(first, 2, p.selection);
                 ui.painter().rect_filled(
-                    rect(first.left() - 4.0, line.top() + 4.0, 2.5, ROW - 8.0),
+                    rect(
+                        first.left() - 4.0,
+                        line.top() + 4.0,
+                        2.5,
+                        line.height() - 8.0,
+                    ),
                     1,
                     p.accent,
                 );
@@ -1049,7 +1127,8 @@ impl ListView<'_> {
                 response.on_hover_text(name.as_ref());
             }
         }
-        let icon = rect(first.left() + 1.0, line.center().y - 8.0, 16.0, 16.0);
+        let side = (18.0 * tab.font_size / 13.0).round().clamp(12.0, 40.0);
+        let icon = rect(first.left() + 1.0, line.center().y - side / 2.0, side, side);
         if let Some(id) = icons.image(entry) {
             ui.painter()
                 .image(id, icon, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
@@ -1066,7 +1145,7 @@ impl ListView<'_> {
                 14.0,
             );
         }
-        first.min.x += 26.0;
+        first.min.x += side + 8.0;
         if let Some(edit) = editing {
             editor(
                 ui,
@@ -1074,17 +1153,18 @@ impl ListView<'_> {
                 edit,
                 self.focus,
                 rename_length(&edit.text, entry.directory),
+                tab.font_size,
                 out,
             );
         } else {
-            label(ui, first, &name, p.text, 13.5);
+            label(ui, first, &name, p.text, tab.font_size);
         }
         let size = self.columns.cell(line, 1);
         ui.painter_at(size).text(
             size.right_center(),
             Align2::RIGHT_CENTER,
             display_size(entry),
-            FontId::proportional(13.0),
+            FontId::proportional(tab.font_size),
             p.text,
         );
         if !entry.directory
@@ -1095,7 +1175,7 @@ impl ListView<'_> {
                 self.columns.cell(line, 2),
                 &format!(".{}", ext.to_string_lossy()),
                 p.muted,
-                13.0,
+                tab.font_size,
             );
         }
         label(
@@ -1103,13 +1183,35 @@ impl ListView<'_> {
             self.columns.cell(line, 3),
             &display_time(entry.modified),
             p.text,
-            13.0,
+            tab.font_size,
         );
     }
 }
 
-fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect) {
+// 一覧のKB列は切り上げ表示だが、ステータスバーは元のバイト数を合計してから変換する。
+fn status_size(bytes: u128) -> String {
+    let mut size = bytes as f64;
+    let mut unit = "B";
+    for next in ["KB", "MB", "GB", "TB"] {
+        if size < 1024.0 {
+            break;
+        }
+        size /= 1024.0;
+        unit = next;
+    }
+    let digits = if size >= 100.0 {
+        0
+    } else if size >= 10.0 {
+        1
+    } else {
+        2
+    };
+    format!("{size:.digits$} {unit}")
+}
+
+fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {
     let t = &app.tabs[app.active];
+    let mut area = r.shrink2(vec2(12.0, 0.0));
     let status = if let Some(error) = &t.error {
         error.clone()
     } else if t.loading {
@@ -1123,23 +1225,187 @@ fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect) {
     } else if app.restoring_tab() {
         "閉じたタブを読み込み中…".into()
     } else {
-        let mut text = if t.filter.trim().is_empty() {
+        let text = if t.filter.trim().is_empty() {
             format!("{} 項目", t.entries.len())
         } else {
             format!("{} 件 / {} 項目", t.order.visible.len(), t.entries.len())
         };
         let n = t.selection.count(t.order.visible.len());
-        if n > 0 {
-            text.push_str(&format!("      {n} 項目を選択"));
+        let font = FontId::proportional(13.0);
+        let count = ui.painter().text(
+            area.left_center(),
+            Align2::LEFT_CENTER,
+            text,
+            font.clone(),
+            p.text,
+        );
+        area.min.x = count.right() + 16.0;
+        if let Some(bytes) = t.selection.file_bytes() {
+            let size = status_size(bytes);
+            let value = if n > 1 {
+                format!("合計 {size}")
+            } else {
+                size
+            };
+            let bounds = ui.painter().text(
+                area.right_center(),
+                Align2::RIGHT_CENTER,
+                value,
+                font.clone(),
+                p.text,
+            );
+            area.max.x = bounds.left() - 16.0;
         }
-        text
+        if let Some(path) = t.single_path() {
+            let full = path.to_string_lossy();
+            // 末尾のファイル名が見えるように省略し、コピーには表示用文字列を使わない。
+            let galley = ui.painter().layout_no_wrap(full.to_string(), font, p.muted);
+            let width = galley.size().x.min(area.width());
+            area.max.x = area.min.x + width;
+            let pos = pos2(
+                area.right() - galley.size().x,
+                area.center().y - galley.size().y / 2.0,
+            );
+            let response = ui.interact(area, Id::unique("status-path"), Sense::click());
+            if galley.size().x > width {
+                label(ui, area, "…", p.muted, 13.0);
+                area.min.x += 14.0;
+            }
+            ui.painter_at(area).galley(pos, galley, p.muted);
+            if response.on_hover_text(full.as_ref()).secondary_clicked()
+                && let Some(point) = context_menu::cursor_position()
+            {
+                out.push(Message::StatusMenu(point));
+            }
+            return;
+        }
+        if n == 0 {
+            return;
+        }
+        format!("{n} 個の項目を選択")
     };
-    label(ui, r.shrink2(vec2(12.0, 0.0)), &status, p.muted, 12.5);
+    label(ui, area, &status, p.muted, 13.0);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_preserves_filename_pixels() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut out = Vec::new();
+        for dpi in [1.0, 1.25, 1.5, 2.0] {
+            for (size, height) in [(13.0, 24.0), (14.3, 26.0), (8.0, 15.0), (24.0, 44.0)] {
+                let cell = rect(232.0, 179.0, if size > 20.0 { 90.0 } else { 360.0 }, height);
+                let name = "2026_動作確認😀.txt";
+                let edit = Edit {
+                    id: 1,
+                    kind: EditKind::Rename(name.into()),
+                    text: name.into(),
+                };
+                // 枠や選択背景を除き、実際に描画される文字の頂点だけを比べる。
+                let mut positions = |editing| {
+                    let mut input = egui::RawInput::default();
+                    input
+                        .viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(dpi);
+                    let mut frame = ctx.run_ui(input, |ui| {
+                        if editing {
+                            editor(
+                                ui,
+                                cell,
+                                &edit,
+                                true,
+                                rename_length(name, false),
+                                size,
+                                &mut out,
+                            );
+                        } else {
+                            label(ui, cell, name, Color::BLACK, size);
+                        }
+                    });
+                    frame.textures_delta.clear();
+                    frame
+                        .shapes
+                        .retain(|s| matches!(&s.shape, egui::Shape::Text(_)));
+                    let mut points = Vec::new();
+                    for item in ctx.tessellate(frame.shapes, frame.pixels_per_point) {
+                        if let egui::epaint::Primitive::Mesh(mesh) = item.primitive {
+                            for v in mesh.vertices {
+                                if v.uv != egui::epaint::WHITE_UV {
+                                    points.push((v.pos * dpi).round());
+                                }
+                            }
+                        }
+                    }
+                    points
+                };
+                let before = positions(false);
+                let after = positions(true);
+                assert!(!before.is_empty());
+                assert_eq!(before.len(), after.len());
+                for (a, b) in before.iter().zip(after) {
+                    assert_eq!(*a, b, "DPI={dpi}, size={size}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_wheel_only_zooms_inside_file_list() {
+        let mut app = Explorer::create(None);
+        app.probe.path = None;
+        let mut screen = Screen::default();
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut wheel = |x: f32, ctrl: bool, y: f32| {
+            let modifiers = egui::Modifiers {
+                ctrl,
+                ..Default::default()
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(rect(0.0, 0.0, 1160.0, 760.0)),
+                events: vec![
+                    egui::Event::PointerMoved(pos2(x, 230.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: vec2(0.0, y),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers,
+                    },
+                ],
+                ..Default::default()
+            };
+            let mut zoom = None;
+            let mut frame = ctx.run_ui(input, |ui| {
+                for message in screen.draw(ui, &mut app) {
+                    if let Message::Keyboard(keyboard::Key::Zoom(direction)) = message {
+                        zoom = Some(direction);
+                    }
+                }
+            });
+            // 実画面を開かないテストなので、GPUへ送る画像の更新はここで破棄する。
+            frame.textures_delta.clear();
+            zoom
+        };
+        assert_eq!(wheel(80.0, true, 1.0), None);
+        assert_eq!(wheel(350.0, false, 1.0), None);
+        assert_eq!(wheel(350.0, true, 1.0), Some(1));
+        assert_eq!(wheel(350.0, true, -1.0), Some(-1));
+    }
+
+    #[test]
+    fn status_uses_original_bytes() {
+        assert_eq!(status_size(0), "0.00 B");
+        assert_eq!(status_size(100), "100 B");
+        assert_eq!(status_size(1234 * 5), "6.03 KB");
+        assert_eq!(status_size(12 * 1024 * 1024), "12.0 MB");
+    }
     #[test]
     fn selects_stem_in_characters() {
         assert_eq!(rename_length("日本😀.txt", false), 3);
@@ -1149,9 +1415,9 @@ mod tests {
     }
     #[test]
     fn minimal_scroll_to_selection() {
-        assert_eq!(reveal_offset(0.0, 240.0, 9), 0.0);
-        assert_eq!(reveal_offset(0.0, 240.0, 10), 24.0);
-        assert_eq!(reveal_offset(480.0, 240.0, 1), 24.0);
-        assert_eq!(reveal_offset(0.0, 240.0, 99_999), 2_399_760.0);
+        assert_eq!(reveal_offset(0.0, 240.0, 9, 24.0), 0.0);
+        assert_eq!(reveal_offset(0.0, 240.0, 10, 24.0), 24.0);
+        assert_eq!(reveal_offset(480.0, 240.0, 1, 24.0), 24.0);
+        assert_eq!(reveal_offset(0.0, 240.0, 99_999, 24.0), 2_399_760.0);
     }
 }

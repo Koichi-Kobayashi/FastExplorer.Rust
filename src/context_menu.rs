@@ -51,6 +51,12 @@ pub enum HistoryCommand {
     Clear,
 }
 
+pub fn status_path(point: POINT) -> Result<Option<()>> {
+    let mut menu = PopupMenu::new()?;
+    menu.add("フルパスをコピー", ())?;
+    Ok(menu.show(point, TPM_LEFTALIGN))
+}
+
 pub fn background(point: POINT) -> Result<Option<Action>> {
     let mut menu = PopupMenu::new()?;
     menu.add("新しいフォルダー\tCtrl+N", Action::Create(NewItem::Folder))?;

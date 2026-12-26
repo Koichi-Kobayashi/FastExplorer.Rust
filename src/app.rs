@@ -78,6 +78,7 @@ pub enum Message {
     Sort(Column),
     Row(u64, u64, usize, bool, bool, Instant),
     BlankMenu(u64, u64, POINT),
+    StatusMenu(POINT),
     BlankListClick(u64, u64, (f64, f64), Instant),
     TreeExpand(PathBuf, bool),
     TreeLoaded(PathBuf, Arc<io::Result<Vec<OsString>>>),
@@ -101,6 +102,7 @@ pub enum Message {
 pub struct ListOrder {
     sorted: Arc<Vec<usize>>,
     pub visible: Arc<Vec<usize>>,
+    totals: SelectionTotals,
     sort: Sort,
     filter: String,
 }
@@ -113,10 +115,13 @@ impl ListOrder {
         filter: String,
         cancelled: impl Fn() -> bool,
     ) -> Self {
-        let visible = entries::filter_indices(entries, &sorted, &filter, cancelled);
+        let visible = entries::filter_indices(entries, &sorted, &filter, &cancelled);
+        // Ctrl+A の瞬間に全件を走査しないよう、表示対象の集計もワーカーで済ませる。
+        let totals = SelectionTotals::from_rows(entries, &visible, cancelled);
         Self {
             sorted,
             visible,
+            totals,
             sort,
             filter,
         }
@@ -133,6 +138,7 @@ impl ListOrder {
             }
             self.filter.clear();
             self.visible = Arc::clone(&self.sorted);
+            self.totals = SelectionTotals::from_rows(entries, &self.visible, || false);
         }
         Some(index)
     }
@@ -239,6 +245,7 @@ pub struct Tab {
     pub dataset: u64,
     pub order_revision: u64,
     pub offset: f32,
+    pub font_size: f32,
     pub reveal: Option<usize>,
     pub cursor: Option<usize>,
     pub selection: Arc<Selection>,
@@ -345,11 +352,51 @@ impl ClosedTabs {
     }
 }
 
+// 全選択からの部分解除でも、選択中のファイルだけを合計する。
+// フォルダーの中は調べない。合計は単一ファイルの上限を超え得るので u128 を使う。
+#[derive(Clone, Copy, Default)]
+struct SelectionTotals {
+    files: usize,
+    bytes: u128,
+    index_xor: usize,
+}
+
+impl SelectionTotals {
+    fn from_rows(entries: &[Entry], rows: &[usize], cancelled: impl Fn() -> bool) -> Self {
+        let mut totals = Self::default();
+        for chunk in rows.chunks(1024) {
+            if cancelled() {
+                break;
+            }
+            for &index in chunk {
+                totals.change(index, &entries[index], true);
+            }
+        }
+        totals
+    }
+
+    fn change(&mut self, index: usize, entry: &Entry, add: bool) {
+        // 同じ番号を2回 XOR すると打ち消し合う。選択が1件に戻ったとき、
+        // 全件を探し直さず残った1件の番号をそのまま使える。
+        self.index_xor ^= index;
+        if !entry.directory {
+            if add {
+                self.files += 1;
+                self.bytes += u128::from(entry.size);
+            } else {
+                self.files -= 1;
+                self.bytes -= u128::from(entry.size);
+            }
+        }
+    }
+}
+
 /// 通常は選択した行番号だけを保存する。全選択中は除外した行番号だけを保存する。
 #[derive(Clone, Default)]
 pub struct Selection {
     all: bool,
     exceptions: HashSet<usize>,
+    totals: SelectionTotals,
 }
 
 impl Selection {
@@ -363,7 +410,11 @@ impl Selection {
             self.exceptions.len()
         }
     }
-    fn toggle(&mut self, index: usize) {
+    pub fn file_bytes(&self) -> Option<u128> {
+        (self.totals.files != 0).then_some(self.totals.bytes)
+    }
+    fn toggle(&mut self, index: usize, entry: &Entry) {
+        self.totals.change(index, entry, !self.contains(index));
         if !self.exceptions.remove(&index) {
             self.exceptions.insert(index);
         }
@@ -406,6 +457,7 @@ impl Tab {
             load_task: None,
             sort_task: None,
             offset: 0.0,
+            font_size: Self::DEFAULT_FONT,
             reveal: None,
             cursor: None,
             selection: Arc::default(),
@@ -621,6 +673,40 @@ impl Tab {
         ));
     }
 
+    const DEFAULT_FONT: f32 = 13.0;
+
+    pub fn row_height(&self) -> f32 {
+        (24.0 * self.font_size / Self::DEFAULT_FONT).round()
+    }
+
+    fn zoom(&mut self, direction: i8) {
+        let old_height = self.row_height();
+        // WPF版と同じ増減率と上限。拡大後も画面上端の項目を維持する。
+        self.font_size = match direction {
+            0 => Self::DEFAULT_FONT,
+            1.. => (self.font_size * 1.1).min(24.0),
+            _ => (self.font_size * 0.9).max(8.0),
+        };
+        self.offset *= self.row_height() / old_height;
+    }
+
+    fn single_index(&self) -> Option<usize> {
+        (self.selection.count(self.order.visible.len()) == 1)
+            .then_some(self.selection.totals.index_xor)
+    }
+
+    pub fn single_path(&self) -> Option<PathBuf> {
+        self.path(self.single_index()?)
+    }
+
+    fn select_all(&mut self) {
+        self.selection = Arc::new(Selection {
+            all: true,
+            totals: self.order.totals,
+            ..Default::default()
+        });
+    }
+
     fn select(&mut self, index: usize, control: bool, shift: bool) {
         self.cursor = Some(index);
         if !control {
@@ -634,11 +720,11 @@ impl Tab {
         {
             for &i in &self.order.visible[a.min(b)..=a.max(b)] {
                 if !selected.contains(i) {
-                    selected.toggle(i);
+                    selected.toggle(i, &self.entries[i]);
                 }
             }
         } else {
-            selected.toggle(index);
+            selected.toggle(index, &self.entries[index]);
             self.anchor = Some(index);
         }
     }
@@ -851,6 +937,7 @@ impl Explorer {
             }
             Message::Row(id, revision, index, control, shift, when) => {
                 self.cancel_edit();
+                self.note.clear();
                 let tab = self.current();
                 if tab.id != id
                     || tab.order_revision != revision
@@ -875,6 +962,17 @@ impl Explorer {
                     self.open_row(index, context);
                 } else {
                     self.current().select(index, control, shift);
+                }
+            }
+            Message::StatusMenu(point) => {
+                if !self.busy
+                    && let Some(path) = self.current().single_path()
+                {
+                    match context_menu::status_path(point) {
+                        Ok(Some(())) => self.run(Operation::CopyPath(path), false, context),
+                        Ok(None) => {}
+                        Err(error) => self.note = error.to_string(),
+                    }
                 }
             }
             Message::BlankMenu(id, dataset, point) => {
@@ -915,6 +1013,10 @@ impl Explorer {
                     self.update(Message::Up, context);
                 } else {
                     tab.last_blank_click = Some((position, when));
+                    tab.selection = Arc::default();
+                    tab.anchor = None;
+                    tab.cursor = None;
+                    self.note.clear();
                 }
             }
             Message::TreeExpand(path, expanded) => {
@@ -1196,7 +1298,12 @@ impl Explorer {
             Key::Rename => Message::Action(Action::Rename),
             Key::Enter => Message::Action(Action::Open),
             Key::Move(movement, extend) => {
+                self.note.clear();
                 self.current().move_cursor(movement, extend);
+                return;
+            }
+            Key::Zoom(direction) => {
+                self.current().zoom(direction);
                 return;
             }
             Key::Copy => Message::Action(Action::Copy),
@@ -1207,11 +1314,8 @@ impl Explorer {
             Key::Up => Message::Up,
             Key::Recycle => Message::Action(Action::Recycle),
             Key::SelectAll => {
-                let tab = self.current();
-                tab.selection = Arc::new(Selection {
-                    all: true,
-                    exceptions: HashSet::new(),
-                });
+                self.note.clear();
+                self.current().select_all();
                 return;
             }
         };
@@ -1238,12 +1342,7 @@ impl Explorer {
             .into_owned();
         self.note.clear();
         let tab = self.current();
-        tab.reveal = tab
-            .order
-            .visible
-            .iter()
-            .copied()
-            .find(|&i| tab.selection.contains(i));
+        tab.reveal = tab.single_index();
         self.begin_edit(EditKind::Rename(path), name);
     }
 
@@ -1369,19 +1468,11 @@ impl Explorer {
                     self.open_row(i, context);
                 }
             }
-            Action::Rename if tab.selection.count(tab.order.visible.len()) == 1 => {
-                if let Some(path) = tab
-                    .order
-                    .visible
-                    .iter()
-                    .copied()
-                    .find(|&i| tab.selection.contains(i))
-                    .and_then(|i| tab.path(i))
-                {
+            Action::Rename => {
+                if let Some(path) = tab.single_path() {
                     self.start_rename(path);
                 }
             }
-            Action::Rename => {}
             Action::Copy | Action::Cut | Action::Recycle => {
                 if tab.selection.count(tab.order.visible.len()) == 0 {
                     return;
@@ -1450,6 +1541,73 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_status_tracks_filtered_rows_and_ctrl_click() {
+        let mut tab = Tab::new(1);
+        let root = PathBuf::from(r"C:\資料");
+        tab.history.visit(root.clone());
+        tab.entries = Arc::new(vec![
+            Entry::new("非表示.log".into(), 0, 99, 0),
+            Entry::new("表示1".into(), 0x10, 1000, 0),
+            Entry::new("表示2😀.txt".into(), 0, 1234, 0),
+            Entry::new("表示3.txt".into(), 0, 0, 0),
+        ]);
+        let order = Arc::new(ListOrder::new(
+            &tab.entries,
+            Arc::new(vec![1, 2, 3, 0]),
+            Sort::default(),
+            "表示*".into(),
+            || false,
+        ));
+        tab.set_order(&order);
+        tab.select(1, false, false);
+        assert_eq!(tab.selection.file_bytes(), None);
+        assert_eq!(tab.single_path(), Some(root.join("表示1")));
+        tab.select(3, false, true);
+        assert_eq!(tab.selection.file_bytes(), Some(1234));
+        assert_eq!(tab.single_path(), None);
+        tab.select_all();
+        assert_eq!(tab.selection.file_bytes(), Some(1234));
+        tab.select(1, true, false);
+        tab.select(3, true, false);
+        assert_eq!(tab.single_path(), Some(root.join("表示2😀.txt")));
+        tab.select(2, true, false);
+        assert_eq!(tab.selection.file_bytes(), None);
+        tab.select(3, true, false);
+        assert_eq!(tab.selection.file_bytes(), Some(0));
+        let mut expanded = ListOrder::new(
+            &tab.entries,
+            order.sorted.clone(),
+            Sort::default(),
+            order.filter.clone(),
+            || false,
+        );
+        expanded.find_item(&tab.entries, OsStr::new("非表示.log"), true);
+        tab.set_order(&Arc::new(expanded));
+        assert_eq!(tab.selection.file_bytes(), None);
+        tab.select_all();
+        assert_eq!(tab.selection.file_bytes(), Some(1333));
+    }
+
+    #[test]
+    fn zoom_keeps_top_row_and_is_local_to_tab() {
+        let mut tab = Tab::new(1);
+        tab.offset = 2400.0;
+        for _ in 0..20 {
+            tab.zoom(1);
+        }
+        assert_eq!(tab.font_size, 24.0);
+        assert_eq!(Tab::new(2).row_height(), 24.0);
+        assert!((tab.offset / tab.row_height() - 100.0).abs() < 0.001);
+        for _ in 0..20 {
+            tab.zoom(-1);
+        }
+        assert_eq!(tab.font_size, 8.0);
+        tab.zoom(0);
+        assert_eq!(tab.row_height(), 24.0);
+        assert!((tab.offset - 2400.0).abs() < 0.01);
+    }
 
     #[test]
     fn egui_virtualizes_100000_rows_and_restores_scroll() {
@@ -1654,10 +1812,7 @@ mod tests {
             || false,
         );
         tab.set_order(&Arc::new(filtered));
-        tab.selection = Arc::new(Selection {
-            all: true,
-            ..Default::default()
-        });
+        tab.select_all();
         assert_eq!(
             tab.selected_paths(root.clone()).collect(),
             [root.join("app.rs")]
