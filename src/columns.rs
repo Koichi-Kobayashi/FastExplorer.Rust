@@ -1,5 +1,5 @@
 //! 詳細一覧の列設定。表示と順序は全タブで共有し、手動で変えた幅だけを場所別に記録する。
-use eframe::egui;
+use crate::settings::{self, Save, Store};
 use fast_explorer::entries::Column;
 use std::{
     collections::HashMap,
@@ -7,9 +7,7 @@ use std::{
     hash::{DefaultHasher, Hasher},
     io::{self, Write},
     os::windows::ffi::OsStrExt,
-    path::{Path, PathBuf},
-    sync::mpsc,
-    thread,
+    path::Path,
 };
 
 pub const COLUMNS: [Column; 5] = [
@@ -164,7 +162,7 @@ impl Settings {
     }
 
     // 先頭行が表示マスクと列順、以降はフォルダー識別値と各列の幅。
-    fn read(path: &Path) -> io::Result<Self> {
+    pub fn read(path: &Path) -> io::Result<Self> {
         let data = match fs::read_to_string(path) {
             Ok(data) => data,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -208,29 +206,8 @@ impl Settings {
         Ok(settings)
     }
 
-    fn save_change(path: &Path, change: Change) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        // 複数起動時は更新の直前に読み直し、今回触った項目だけを反映する。
-        let lock = fs::File::options()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(path.with_extension("lock"))?;
-        // 他のプロセスがロックを保持していても、終了時の保存待ちを長引かせない。
-        let mut retries = 0;
-        loop {
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(fs::TryLockError::WouldBlock) if retries < 20 => {
-                    retries += 1;
-                    thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(error) => return Err(io::Error::other(error)),
-            }
-        }
+    pub fn save_change(path: &Path, change: Change) -> io::Result<()> {
+        let _lock = settings::lock(path)?;
         let mut next = Self::read(path)?;
         next.apply(change);
         let tmp = path.with_extension("tmp");
@@ -255,62 +232,11 @@ impl Settings {
     }
 }
 
-// 変更の書き込みは1本のスレッドで順番に実行する。終了時も最後の保存を待つ。
-pub struct Store {
-    sender: Option<mpsc::Sender<Change>>,
-    results: mpsc::Receiver<io::Result<Settings>>,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl Store {
-    pub fn start(ctx: egui::Context) -> io::Result<Self> {
-        let dir = std::env::var_os("FAST_EXPLORER_SETTINGS_DIR")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("FastExplorer.Rust"))
-            })
-            .filter(|p| p.is_absolute())
-            .ok_or_else(|| io::Error::other("設定フォルダーが見つかりません"))?;
-        let path = dir.join("columns-v1.txt");
-        let (sender, edits) = mpsc::channel();
-        let (tx, results) = mpsc::channel();
-        let thread = thread::Builder::new()
-            .name("column-settings".into())
-            .spawn(move || {
-                let _ = tx.send(Settings::read(&path));
-                ctx.request_repaint();
-                for change in edits {
-                    if let Err(e) = Settings::save_change(&path, change) {
-                        let _ = tx.send(Err(e));
-                        ctx.request_repaint();
-                    }
-                }
-            })?;
-        Ok(Self {
-            sender: Some(sender),
-            results,
-            thread: Some(thread),
-        })
-    }
-    pub fn poll(&self) -> Option<io::Result<Settings>> {
-        self.results.try_recv().ok()
-    }
-}
-
-impl Drop for Store {
-    fn drop(&mut self) {
-        self.sender.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
 impl Settings {
     pub fn edit(&mut self, change: Change, store: Option<&Store>) {
         self.apply(change);
-        if let Some(sender) = store.and_then(|s| s.sender.as_ref()) {
-            let _ = sender.send(change);
+        if let Some(store) = store {
+            store.save(Save::Columns(change));
         }
     }
 }

@@ -4,10 +4,12 @@
 //! `view.rs` がその状態から画面を組み立てる。
 
 use crate::{
-    columns::{self, Change, Settings, Store},
+    columns::{self, Change, Settings},
     context_menu::{self, HistoryCommand, RowCommand},
     file_drop::{self, Outcome, Transfer},
     keyboard::Key,
+    library::{self, Library},
+    settings::{ResultMessage, Save, Store},
     type_ahead::{Input, TypeAhead},
     view,
     worker::{Task, Workers},
@@ -87,6 +89,9 @@ pub enum Message {
     Start,
     Places(Arc<(Vec<Place>, Vec<Place>)>),
     Navigate(PathBuf),
+    OpenInTab(PathBuf),
+    Favorites(Option<PathBuf>),
+    FavoriteEdit(library::Edit),
     Home,
     History(Direction),
     Up,
@@ -206,7 +211,10 @@ pub struct Explorer {
     pub probe: Probe,
     pub icons: IconCache,
     pub columns: Settings,
-    column_store: Option<Store>,
+    store: Option<Store>,
+    pub library: Library,
+    pub favorites: Option<view::favorites::Dialog>,
+    pub library_ready: bool,
     pub columns_loading: bool,
 }
 
@@ -878,17 +886,31 @@ impl Explorer {
             },
             icons: IconCache::default(),
             columns: Settings::default(),
-            column_store: None,
+            store: None,
+            library: Library::default(),
+            favorites: None,
+            library_ready: false,
             columns_loading: false,
         }
     }
 
-    pub fn poll_columns(&mut self) {
-        while let Some(result) = self.column_store.as_ref().and_then(Store::poll) {
-            self.columns_loading = false;
+    pub fn poll_settings(&mut self) {
+        while let Some(result) = self.store.as_ref().and_then(Store::poll) {
             match result {
-                Ok(settings) => self.columns = settings,
-                Err(e) => self.note = format!("列設定を読み書きできません（{e}）"),
+                ResultMessage::Columns(result) => {
+                    self.columns_loading = false;
+                    match result {
+                        Ok(settings) => self.columns = settings,
+                        Err(e) => self.note = format!("列設定を読み書きできません（{e}）"),
+                    }
+                }
+                ResultMessage::Library(Ok(list)) => {
+                    self.library = list;
+                    self.library_ready = true;
+                }
+                ResultMessage::Library(Err(e)) => {
+                    self.note = format!("お気に入りを読み書きできません（{e}）")
+                }
             }
         }
     }
@@ -953,10 +975,10 @@ impl Explorer {
                 }
                 match Store::start(context.ctx.clone()) {
                     Ok(store) => {
-                        self.column_store = Some(store);
+                        self.store = Some(store);
                         self.columns_loading = true;
                     }
-                    Err(e) => self.note = format!("列設定を保存できません（{e}）"),
+                    Err(e) => self.note = format!("設定を保存できません（{e}）"),
                 }
                 _ = context.submit(
                     |_| Message::Places(Arc::new((shell::places(), shell::drives()))),
@@ -974,6 +996,21 @@ impl Explorer {
                 }
             }
             Message::Navigate(path) => self.navigate(path, context),
+            Message::OpenInTab(path) => self.add_tab(Some(path), context),
+            Message::Favorites(path) => {
+                self.cancel_edit();
+                self.favorites = Some(view::favorites::Dialog::new(&self.library, path.as_deref()));
+            }
+            Message::FavoriteEdit(edit) => {
+                self.note.clear();
+                if !self
+                    .store
+                    .as_ref()
+                    .is_some_and(|s| s.save(Save::Library(edit)))
+                {
+                    self.note = "お気に入りを保存できません".into();
+                }
+            }
             Message::Home => {
                 if let Some(path) = self.home() {
                     self.navigate(path, context);
@@ -1166,7 +1203,7 @@ impl Explorer {
                 if self.columns_loading {
                     return;
                 }
-                self.columns.edit(change, self.column_store.as_ref());
+                self.columns.edit(change, self.store.as_ref());
                 if !matches!(change, Change::Width(..)) {
                     self.current().horizontal_offset = 0.0;
                 }

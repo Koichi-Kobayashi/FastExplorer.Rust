@@ -1,4 +1,5 @@
 //! eguiの座標はDPI補正済み。見出しと各行は同じ列幅を使う。
+pub mod favorites;
 mod file_drag;
 mod marquee;
 
@@ -268,6 +269,20 @@ impl Screen {
     }
 
     pub fn draw(&mut self, ui: &mut Ui, app: &mut Explorer) -> Vec<Message> {
+        let mut out = self.draw_main(ui, app);
+        // ダイアログ内のクリックやキーは、背面にある一覧に渡さない。
+        if let Some(mut dialog) = app.favorites.take() {
+            out.clear();
+            if !dialog.show(ui, app, &mut out) {
+                app.favorites = Some(dialog);
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
+        out
+    }
+
+    fn draw_main(&mut self, ui: &mut Ui, app: &mut Explorer) -> Vec<Message> {
         let mut out = Vec::new();
         let p = Palette::new(ui.visuals().dark_mode);
         let area = ui.max_rect();
@@ -305,7 +320,7 @@ impl Screen {
         }
 
         // 編集中のキーはTextEditに任せ、変換中のEnterやEscでファイル操作を実行しない。
-        let editing = app.edit.is_some();
+        let editing = app.edit.is_some() || app.favorites.is_some();
         self.page =
             ((list.height() / app.tabs[app.active].row_height()).floor() as isize - 1).max(1);
         out.append(&mut self.shortcuts);
@@ -465,6 +480,12 @@ impl Screen {
         }
         if let Some(message) = finish {
             out.push(message);
+        }
+        if app.favorites.is_some() {
+            self.file_drag = Default::default();
+            self.marquee = Default::default();
+            self.column_drag = None;
+            return out;
         }
         self.file_drag.update(
             ui,
@@ -703,7 +724,23 @@ fn address_bar(
     ) {
         out.push(Message::ClosedTabMenu);
     }
-    let field = rect(r.left() + 44.0, y, r.width() - 130.0, 32.0);
+    let current = tab.history.current();
+    let saved = current.is_some_and(|path| app.library.find(path).is_some());
+    if tool(
+        ui,
+        p,
+        rect(r.right() - 117.0, y, 32.0, 32.0),
+        if saved { '\u{e735}' } else { '\u{e734}' },
+        if saved {
+            "お気に入りの編集"
+        } else {
+            "お気に入りに追加"
+        },
+        app.library_ready && !tab.loading && current.is_some() && app.edit.is_none(),
+    ) {
+        out.push(Message::Favorites(current.map(Path::to_owned)));
+    }
+    let field = rect(r.left() + 44.0, y, r.width() - 168.0, 32.0);
     if let Some(edit) = &app.edit
         && matches!(edit.kind, EditKind::Address)
     {
@@ -988,6 +1025,61 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
                 );
                 if resp.clicked() {
                     out.push(Message::Navigate(place.path.clone()));
+                }
+            }
+            let (_, line) = ui.allocate_space(vec2(ui.available_width(), 39.0));
+            let response = hit(ui, line, Id::unique("show-favorites"), "お気に入り");
+            if response.hovered() {
+                ui.painter().rect_filled(line, 5, p.hover);
+            }
+            glyph(
+                ui,
+                rect(line.left() + 4.0, line.top(), 34.0, 39.0),
+                '\u{e734}',
+                p.text,
+                18.0,
+            );
+            label(
+                ui,
+                line.with_min_x(line.left() + 43.0),
+                "お気に入り",
+                p.text,
+                14.0,
+            );
+            if response.clicked() && app.library_ready {
+                out.push(Message::Favorites(None));
+            }
+            for f in app.library.favorites.iter().filter(|f| f.pinned) {
+                let (_, line) = ui.allocate_space(vec2(ui.available_width(), 35.0));
+                let response = hit(ui, line, Id::unique(("pin", &f.path)), &f.name)
+                    .on_hover_text(f.path.display().to_string());
+                if app.tabs[app.active].history.current() == Some(&f.path) {
+                    ui.painter().rect_filled(line, 5, p.selection);
+                } else if response.hovered() {
+                    ui.painter().rect_filled(line, 5, p.hover);
+                }
+                glyph(
+                    ui,
+                    rect(line.left() + 16.0, line.top(), 34.0, 35.0),
+                    '\u{e718}',
+                    p.muted,
+                    15.0,
+                );
+                label(
+                    ui,
+                    line.with_min_x(line.left() + 51.0),
+                    &f.name,
+                    p.text,
+                    14.0,
+                );
+                if response.clicked() {
+                    out.push(Message::Navigate(f.path.clone()));
+                }
+                if response.middle_clicked() {
+                    out.push(Message::OpenInTab(f.path.clone()));
+                }
+                if response.secondary_clicked() {
+                    out.push(Message::Favorites(Some(f.path.clone())));
                 }
             }
             ui.add_space(10.0);

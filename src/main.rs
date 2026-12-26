@@ -6,6 +6,8 @@ mod columns;
 mod context_menu;
 mod file_drop;
 mod keyboard;
+mod library;
+mod settings;
 mod type_ahead;
 mod view;
 mod worker;
@@ -37,7 +39,7 @@ impl eframe::App for Desktop {
         }) {
             self.explorer.stop_typing();
         }
-        if self.explorer.edit.is_some() {
+        if self.explorer.edit.is_some() || self.explorer.favorites.is_some() {
             keyboard::text_shortcuts(input);
         } else {
             self.view.shortcuts(input, ctx.input(|i| i.modifiers));
@@ -46,7 +48,7 @@ impl eframe::App for Desktop {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.view.external_pointer = file_drop::external_pointer(ui, frame);
-        self.explorer.poll_columns();
+        self.explorer.poll_settings();
         // 画面の状態を変えるのはこのスレッドだけ。ワーカーからは結果が届く。
         while let Some(message) = self.workers.next() {
             self.explorer.update(message, &self.workers);

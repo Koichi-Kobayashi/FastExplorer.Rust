@@ -1,0 +1,113 @@
+//! 列設定やお気に入りのファイル操作は共通のバックグラウンドスレッドで行う。
+use crate::{
+    columns::{Change, Settings},
+    library::{Edit, Library},
+};
+use eframe::egui;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+};
+
+/// ロックは戻り値のファイルが破棄されるまで有効。読み直しから置換までを保護する。
+pub fn lock(path: &Path) -> io::Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // 複数起動時は更新の直前に読み直し、今回触った項目だけを反映する。
+    let lock = fs::File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    // 他のプロセスがロックを保持していても、終了時の保存待ちを長引かせない。
+    let mut retries = 0;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if retries < 20 => {
+                retries += 1;
+                thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(error) => return Err(io::Error::other(error)),
+        }
+    }
+    Ok(lock)
+}
+
+pub enum Save {
+    Columns(Change),
+    Library(Edit),
+}
+pub enum ResultMessage {
+    Columns(io::Result<Settings>),
+    Library(io::Result<Library>),
+}
+
+// 変更の書き込みは1本のスレッドで順番に実行する。終了時も最後の保存を待つ。
+pub struct Store {
+    sender: Option<mpsc::Sender<Save>>,
+    results: mpsc::Receiver<ResultMessage>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Store {
+    pub fn start(ctx: egui::Context) -> io::Result<Self> {
+        let dir = std::env::var_os("FAST_EXPLORER_SETTINGS_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("FastExplorer.Rust"))
+            })
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| io::Error::other("設定フォルダーが見つかりません"))?;
+        let path = dir.join("columns-v1.txt");
+        let library = dir.join("library-v1.txt");
+        let (sender, edits) = mpsc::channel();
+        let (tx, results) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("settings".into())
+            .spawn(move || {
+                let _ = tx.send(ResultMessage::Columns(Settings::read(&path)));
+                ctx.request_repaint();
+                let _ = tx.send(ResultMessage::Library(Library::read(&library)));
+                ctx.request_repaint();
+                for edit in edits {
+                    match edit {
+                        Save::Library(edit) => {
+                            let _ = tx.send(ResultMessage::Library(Library::save(&library, edit)));
+                            ctx.request_repaint();
+                        }
+                        Save::Columns(change) => {
+                            if let Err(e) = Settings::save_change(&path, change) {
+                                let _ = tx.send(ResultMessage::Columns(Err(e)));
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            results,
+            thread: Some(thread),
+        })
+    }
+    pub fn save(&self, change: Save) -> bool {
+        self.sender.as_ref().is_some_and(|s| s.send(change).is_ok())
+    }
+    pub fn poll(&self) -> Option<ResultMessage> {
+        self.results.try_recv().ok()
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
