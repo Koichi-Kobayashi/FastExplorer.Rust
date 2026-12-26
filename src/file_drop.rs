@@ -144,7 +144,18 @@ fn prepare_today(source: &Path, path: &Path) -> std::io::Result<()> {
     // 移動を確定する前に元の項目がなくなった場合、空のフォルダーを作らない。
     std::fs::symlink_metadata(source)?;
     match std::fs::create_dir(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            use std::os::windows::fs::MetadataExt;
+            use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            let info = path.symlink_metadata()?;
+            if info.is_dir() && info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(
+                    "今日だけの移動先が通常のフォルダーではありません",
+                ))
+            }
+        }
         other => other,
     }
 }

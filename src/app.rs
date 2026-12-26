@@ -117,6 +117,7 @@ pub enum Message {
     BinRead(bool),
     BinReady(Arc<()>, Arc<Result<view::recycle::Update, String>>),
     SortSpace(Instant),
+    SortFolders(Arc<()>, Arc<Vec<view::sort_file::Candidate>>),
     FolderChanged(u64, Option<Arc<watch::Change>>),
     Command,
     Suggestions(u64, Arc<Vec<commands::Choice>>),
@@ -1610,6 +1611,7 @@ impl Explorer {
                 | Message::WindowReady(..)
                 | Message::DragReady(..)
                 | Message::PropertyReady(..)
+                | Message::SortFolders(..)
                 | Message::ClassicReady(..)
         ) {
             if let Message::Keyboard(key) = message
@@ -1627,6 +1629,11 @@ impl Explorer {
             }
         }
         match message {
+            Message::SortFolders(token, folders) => {
+                if let Some(dialog) = &mut self.sort_dialog {
+                    dialog.accept(&token, &folders);
+                }
+            }
             Message::SortSpace(when) => {
                 let tab = &self.tabs[self.active];
                 if self.busy
@@ -1647,7 +1654,7 @@ impl Explorer {
                         && path == first
                         && when.saturating_duration_since(time) <= Duration::from_millis(500)
                 }) {
-                    self.sort_dialog = Some(view::sort_file::Dialog::new(path, self));
+                    self.sort_dialog = Some(view::sort_file::Dialog::open(path, self, context));
                 } else {
                     self.last_space = Some((tab.id, path, when));
                 }

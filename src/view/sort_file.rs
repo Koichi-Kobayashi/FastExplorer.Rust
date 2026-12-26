@@ -2,7 +2,11 @@
 use super::*;
 use crate::file_drop::{self, Effect, Items, Transfer};
 
-struct Candidate {
+use crate::worker::{Task, Workers};
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct Candidate {
     name: String,
     path: PathBuf,
     group: &'static str,
@@ -13,17 +17,80 @@ pub struct Dialog {
     source: PathBuf,
     choices: Vec<Candidate>,
     selected: Option<usize>,
+    token: Arc<()>,
+    pending: Option<Task>,
+}
+
+impl Drop for Dialog {
+    fn drop(&mut self) {
+        if let Some(task) = self.pending.take() {
+            task.cancel();
+        }
+    }
 }
 
 impl Dialog {
     pub fn new(source: PathBuf, app: &Explorer) -> Self {
+        let choices = Self::collect(&source, &app.library, &app.places.0, |_| true);
+        Self {
+            source,
+            choices,
+            selected: None,
+            token: Arc::new(()),
+            pending: None,
+        }
+    }
+
+    // オフラインの共有を待つ間も「今日だけ」の選択やEscを受け付ける。
+    // 確認前に選択した場合は、候補の順番が変わっても同じパスを選び直す。
+    pub fn open(source: PathBuf, app: &Explorer, workers: &Workers) -> Self {
+        let mut dialog = Self::new(source.clone(), app);
+        let token = dialog.token.clone();
+        let favorites = app.library.clone();
+        let places = app.places.clone();
+        let fallback = dialog.choices.clone();
+        dialog.pending = Some(workers.submit(
+            move |task| {
+                let choices = Self::collect(&source, &favorites, &places.0, |p| {
+                    !task.is_cancelled() && p.is_dir()
+                });
+                Message::SortFolders(token, Arc::new(choices))
+            },
+            Message::SortFolders(dialog.token.clone(), Arc::new(fallback)),
+        ));
+        dialog
+    }
+
+    pub fn accept(&mut self, token: &Arc<()>, choices: &[Candidate]) {
+        if !Arc::ptr_eq(&self.token, token) || self.pending.take().is_none() {
+            return;
+        }
+        let path = self
+            .selected
+            .and_then(|i| self.choices.get(i))
+            .map(|c| &c.path);
+        self.selected = path.and_then(|p| {
+            choices
+                .iter()
+                .position(|c| file_drop::same_folder(&c.path, p))
+        });
+        self.choices = choices.to_vec();
+    }
+
+    fn collect(
+        source: &std::path::Path,
+        library: &crate::library::Library,
+        places: &[fast_explorer::shell::Place],
+        available: impl Fn(&std::path::Path) -> bool,
+    ) -> Vec<Candidate> {
         let mut choices = Vec::<Candidate>::new();
         let mut add = |name: String, path: PathBuf, group, create| {
             if path.is_absolute()
-                && !file_drop::blocked(&source, &path)
+                && !file_drop::blocked(source, &path)
                 && !choices
                     .iter()
                     .any(|c| file_drop::same_folder(&c.path, &path))
+                && (create || available(&path))
             {
                 choices.push(Candidate {
                     name,
@@ -31,13 +98,20 @@ impl Dialog {
                     group,
                     create,
                 });
+                return true;
             }
+            false
         };
-        // 保存済みの候補だけを使う。ネットワーク先の存在確認で画面を止めない。
-        for f in app.library.favorites.iter().take(5) {
-            add(f.name.clone(), f.path.clone(), "よく使うフォルダー", false);
+        let mut count = 0;
+        for f in &library.favorites {
+            if add(f.name.clone(), f.path.clone(), "よく使うフォルダー", false) {
+                count += 1;
+                if count == 5 {
+                    break;
+                }
+            }
         }
-        let find = |name: &str| app.places.0.iter().find(|p| !p.cloud && p.label == name);
+        let find = |name: &str| places.iter().find(|p| !p.cloud && p.label == name);
         if let Some(place) = find("ドキュメント") {
             add(
                 place.label.clone(),
@@ -51,11 +125,7 @@ impl Dialog {
             let path = place.path.join(&name);
             add(name, path, "今日だけ", true);
         }
-        Self {
-            source,
-            choices,
-            selected: None,
-        }
+        choices
     }
 
     fn transfer(&self) -> Option<Transfer> {
@@ -74,11 +144,16 @@ impl Dialog {
             let size = ui.ctx().content_rect().size();
             ui.set_width((size.x - 60.0).clamp(350.0, 540.0));
             ui.spacing_mut().item_spacing = vec2(8.0, 9.0);
-            ui.heading("ファイルの仕分け");
+            ui.horizontal(|ui| {
+                ui.heading("ファイルの仕分け");
+                if self.pending.is_some() {
+                    ui.weak("候補を確認中…");
+                }
+            });
             ui.add(egui::Label::new(self.source.to_string_lossy().as_ref()).truncate())
                 .on_hover_text(self.source.display().to_string());
             ui.separator();
-            if self.choices.is_empty() {
+            if self.pending.is_none() && self.choices.is_empty() {
                 ui.label("移動できる候補がありません");
             }
             let direction = ui.input_mut(|i| {
@@ -109,9 +184,13 @@ impl Dialog {
                         }
                         let selected = self.selected == Some(i);
                         let button = egui::Button::selectable(selected, &choice.name).truncate();
+                        // 押してから離すまでに候補が入れ替わっても別の行を選ばない。
                         let b = ui
-                            .add_sized([ui.available_width() - 16.0, 32.0], button)
-                            .on_hover_text(choice.path.display().to_string());
+                            .push_id(&choice.path, |ui| {
+                                ui.add_sized([ui.available_width() - 16.0, 32.0], button)
+                                    .on_hover_text(choice.path.display().to_string())
+                            })
+                            .inner;
                         if b.clicked() {
                             self.selected = Some(i);
                         }
@@ -124,6 +203,8 @@ impl Dialog {
             if let Some(choice) = self.selected.and_then(|i| self.choices.get(i)) {
                 ui.add(egui::Label::new(choice.path.to_string_lossy().as_ref()).truncate())
                     .on_hover_text(choice.path.display().to_string());
+            } else {
+                ui.weak("移動先を選択してください");
             }
             ui.horizontal(|ui| {
                 submit = ui
@@ -149,6 +230,77 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_favorites_are_replaced_without_changing_the_keyboard_target() -> std::io::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut app = Explorer::create(None);
+        let favorites = &mut Arc::get_mut(&mut app.library).unwrap().favorites;
+        for i in 0..6 {
+            let path = root.join(format!("候補{i}"));
+            if i != 0 {
+                std::fs::create_dir(&path)?;
+            }
+            favorites.push(crate::library::Favorite::new(&path));
+        }
+        let workers = Workers::new(egui::Context::default());
+        let mut dialog = Dialog::open(root.join("項目"), &app, &workers);
+        dialog.selected = Some(2);
+        let expected = dialog.transfer().unwrap().destination;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(Message::SortFolders(token, result)) = workers.next() {
+                dialog.accept(&Arc::new(()), &result);
+                assert!(dialog.pending.is_some());
+                dialog.accept(&token, &result);
+                break;
+            }
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(dialog.choices.len(), 5);
+        assert_eq!(dialog.choices[4].name, "候補5");
+        assert_eq!(dialog.selected, Some(1));
+        assert_eq!(dialog.transfer().unwrap().destination, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_today_move_and_undo_use_only_a_private_desktop() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let desktop = temp.path().join("仮のデスクトップ");
+        std::fs::create_dir(&desktop)?;
+        let source = temp.path().join("メモ.txt");
+        std::fs::write(&source, b"example")?;
+        let mut app = Explorer::create(None);
+        app.places = Arc::new((
+            vec![fast_explorer::shell::Place {
+                label: "デスクトップ".into(),
+                path: desktop.clone(),
+                capacity: None,
+                cloud: false,
+                network: false,
+            }],
+            vec![],
+        ));
+        let mut dialog = Dialog::new(source.clone(), &app);
+        dialog.selected = Some(0);
+        let transfer = dialog.transfer().unwrap();
+        assert_eq!(transfer.destination.parent(), Some(desktop.as_path()));
+        assert!(!transfer.destination.exists());
+        let dest = transfer.destination.join("メモ.txt");
+        let Message::DropDone(outcome) = transfer.run() else {
+            panic!("競合なし")
+        };
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert_eq!(std::fs::read(dest)?, b"example");
+        let undo = crate::journal::replay(&outcome.history, false);
+        assert_eq!(undo.done.len(), 1, "{}", undo.note);
+        assert_eq!(std::fs::read(source)?, b"example");
+        Ok(())
+    }
+
     #[test]
     fn sort_choices_skip_self_and_do_not_create_today_folder() {
         let mut app = Explorer::create(None);
