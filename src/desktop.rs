@@ -343,6 +343,17 @@ impl eframe::App for Desktop {
             }
         }
         if ui.ctx().input(|i| i.viewport().close_requested()) {
+            // 一時出力の片付けと最終名への変更が完了するまで強制終了させない。
+            if self.left.explorer.archive.is_some()
+                || self
+                    .right
+                    .as_ref()
+                    .is_some_and(|r| r.explorer.archive.is_some())
+            {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                return;
+            }
             let split = self.right.as_ref().map(|pane| session::Split {
                 visible: self.split,
                 right_active: self.right_active,

@@ -306,6 +306,10 @@ impl Screen {
 
     pub fn draw(&mut self, ui: &mut Ui, app: &mut Explorer) -> Vec<Message> {
         let mut out = self.draw_main(ui, app);
+        if let Some(job) = app.archive.as_ref() {
+            archive_progress(ui, job);
+            return Vec::new();
+        }
         if let Some(mut dialog) = app.sort_dialog.take() {
             out.clear();
             if !dialog.show(ui, &mut out) {
@@ -2266,6 +2270,74 @@ fn status_size(bytes: u128) -> String {
         2
     };
     format!("{size:.digits$} {unit}")
+}
+
+fn archive_progress(ui: &Ui, job: &crate::archive::Job) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let response = egui::Modal::new(Id::unique("archive-progress")).show(ui.ctx(), |ui| {
+        ui.set_width(420.0);
+        ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
+        ui.heading(job.mode.title());
+        ui.separator();
+        let elapsed = job.start.elapsed().as_secs_f64();
+        let size = job.size.load(Relaxed);
+        let bytes = job.bytes.load(Relaxed);
+        let total = job.total.load(Relaxed);
+        let done = job.done.load(Relaxed);
+        let speed = bytes as f64 / elapsed.max(0.01);
+        let pending = job.cancelled.load(Relaxed);
+        if pending {
+            ui.label("中止しています…");
+        } else if job.finishing.load(Relaxed) {
+            ui.label("出力を確定しています…");
+        } else if job.confirm.load(Relaxed) {
+            ui.label(format!(
+                "展開後の容量は {}（{total} 項目）です。続けますか？",
+                status_size(size.into())
+            ));
+            if ui.button("展開を続ける").clicked() {
+                job.approved.store(true, Relaxed);
+            }
+        } else if job.ready.load(Relaxed) {
+            let fraction = if size == 0 {
+                done as f32 / total.max(1) as f32
+            } else {
+                bytes as f32 / size as f32
+            };
+            ui.add(egui::ProgressBar::new(fraction).show_percentage());
+            ui.label(format!(
+                "{done} / {total} 項目　{} / {}",
+                status_size(bytes.into()),
+                status_size(size.into())
+            ));
+            let eta = if speed > 0.0 {
+                format!("残り約 {:.0} 秒", size.saturating_sub(bytes) as f64 / speed)
+            } else {
+                String::new()
+            };
+            ui.label(format!(
+                "平均 {}/秒　経過 {:.0} 秒　{eta}",
+                status_size(speed as u128),
+                elapsed
+            ));
+        } else {
+            ui.label(format!("項目を確認しています…　{total} 件"));
+        }
+        if ui
+            .add_enabled(
+                !pending && !job.finishing.load(Relaxed),
+                egui::Button::new("キャンセル"),
+            )
+            .clicked()
+        {
+            job.cancelled.store(true, Relaxed);
+        }
+    });
+    if response.should_close() && !job.finishing.load(Relaxed) {
+        job.cancelled.store(true, Relaxed);
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(120));
 }
 
 fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {

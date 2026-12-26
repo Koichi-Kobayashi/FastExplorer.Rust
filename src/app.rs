@@ -68,6 +68,7 @@ enum Destination {
 
 #[derive(Clone)]
 pub enum ItemChange {
+    Archived(OsString),
     Opened(PathBuf),
     Created(OsString),
     Renamed(PathBuf, OsString),
@@ -276,6 +277,7 @@ pub struct Explorer {
     pub tags: Arc<Tags>,
     pub tag_dialog: Option<view::tags::Dialog>,
     pub sort_dialog: Option<view::sort_file::Dialog>,
+    pub archive: Option<Arc<crate::archive::Job>>,
     last_space: Option<(u64, PathBuf, Instant)>,
     pub favorites: Option<view::favorites::Dialog>,
     pub preferences: Preferences,
@@ -628,6 +630,7 @@ impl Tab {
         let previous = self.history.current();
         let reveal = matches!(target, Destination::Reveal(_));
         let reselect = match &target {
+            Destination::Reveal(ItemChange::Archived(name)) => Some(name.clone()),
             Destination::Reveal(ItemChange::Created(name) | ItemChange::Renamed(_, name)) => {
                 Some(name.clone())
             }
@@ -1037,6 +1040,7 @@ impl Explorer {
             tags: Arc::default(),
             tag_dialog: None,
             sort_dialog: None,
+            archive: None,
             last_space: None,
             favorites: None,
             preferences: Preferences::default(),
@@ -1056,6 +1060,7 @@ impl Explorer {
             || self.group_editor.is_some()
             || self.tag_dialog.is_some()
             || self.sort_dialog.is_some()
+            || self.archive.is_some()
     }
 
     pub fn current_layout(&self) -> columns::Layout {
@@ -1844,6 +1849,22 @@ impl Explorer {
                     &tags,
                     path.as_deref(),
                 ) {
+                    Ok(Some(RowCommand::Archive(mode))) => {
+                        let Some(parent) = tab.history.current() else {
+                            return;
+                        };
+                        let paths = tab.selected_paths(parent.into());
+                        if self.busy {
+                            return;
+                        }
+                        let job = Arc::new(crate::archive::Job::new(mode));
+                        self.archive = Some(job.clone());
+                        self.run_background(
+                            move || job.run(paths).map(|name| Some(ItemChange::Archived(name))),
+                            true,
+                            context,
+                        );
+                    }
                     Ok(Some(RowCommand::Tag(cmd))) => {
                         if let Some(parent) = tab.history.current() {
                             let targets =
@@ -1966,6 +1987,7 @@ impl Explorer {
             }
             Message::OperationDone(id, generation, refresh, result) => {
                 self.busy = false;
+                self.archive = None;
                 if let Ok(Some(ItemChange::Renamed(old, name))) = result.as_ref() {
                     self.save_tags(tags::Edit::Rename(old.clone(), old.with_file_name(name)));
                 }

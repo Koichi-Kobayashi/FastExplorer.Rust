@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod archive;
 mod cloud;
 mod columns;
 mod context_menu;

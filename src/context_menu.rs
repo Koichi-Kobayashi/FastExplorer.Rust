@@ -29,6 +29,7 @@ pub fn cursor_position() -> Option<POINT> {
 
 #[derive(Clone, Copy)]
 pub enum RowCommand {
+    Archive(crate::archive::Mode),
     Tag(TagCommand),
     Terminal,
     Pin,
@@ -143,6 +144,25 @@ pub fn choose(
         }
         if matches!(item, Item::Delete) {
             tag_menu(&mut menu, tags, path, RowCommand::Tag)?;
+            use crate::archive::Mode;
+            menu.submenu("圧縮", |sub| {
+                for (label, level) in [
+                    ("ZIP（標準）", 6),
+                    ("ZIP（速度優先）", 1),
+                    ("ZIP（サイズ優先）", 9),
+                ] {
+                    sub.add(label, RowCommand::Archive(Mode::Zip(level)))?;
+                }
+                Ok(())
+            })?;
+            if single
+                && !directory
+                && path
+                    .and_then(Path::extension)
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+            {
+                menu.add("同名のフォルダーに展開", RowCommand::Archive(Mode::Extract))?;
+            }
         }
         menu.add(item.title(), cmd)?;
     }
