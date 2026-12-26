@@ -4,6 +4,7 @@
 mod app;
 mod columns;
 mod context_menu;
+mod dates;
 mod desktop;
 mod file_drop;
 mod keyboard;

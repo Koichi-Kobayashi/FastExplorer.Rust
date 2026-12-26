@@ -75,7 +75,7 @@ pub enum ItemChange {
 
 type OperationResult = Result<Option<ItemChange>, String>;
 
-/// 同じ行でも、名前とその右側ではダブルクリックの意味が異なる。
+/// 行全体を選択する設定では、どの列も名前と同じ操作対象になる。
 #[derive(Clone, Copy)]
 pub struct RowClick {
     pub on_name: bool,
@@ -311,6 +311,8 @@ pub struct Probe {
     pub path: Option<PathBuf>,
     pub start: Instant,
     pub rows: u64,
+    pub benchmark: bool,
+    pub published: Option<Instant>,
 }
 
 impl Probe {
@@ -1017,6 +1019,9 @@ impl Explorer {
                 path: std::env::var_os("FAST_EXPLORER_METRICS").map(PathBuf::from),
                 start: Instant::now(),
                 rows: 0,
+                benchmark: std::env::var("FAST_EXPLORER_BENCHMARK").as_deref() == Ok("startup")
+                    && std::env::var_os("FAST_EXPLORER_SETTINGS_DIR").is_some(),
+                published: None,
             },
             icons: IconCache::default(),
             columns: Settings::default(),
@@ -2921,6 +2926,36 @@ mod tests {
         assert!(!details.follows(name));
         assert!(click(444.0).follows(details));
         assert!(!click(600.0).follows(details));
+    }
+
+    #[test]
+    fn full_row_extends_item_actions_but_keeps_blank_marquee() {
+        let (mut app, mut screen) = list_screen(5);
+        app.preferences.full_row = true;
+        screen.draw(&mut app, vec![]);
+        let mut gesture = |y, to| {
+            screen.draw(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(800.0, y)),
+                    pointer(800.0, y, true, false),
+                    egui::Event::PointerMoved(egui::pos2(800.0, to)),
+                    pointer(800.0, to, false, false),
+                ],
+            )
+        };
+        assert!(matches!(
+            gesture(167.0, 167.0).as_slice(),
+            [Message::Row(_, _, 0, _, _, RowClick { on_name: true, .. })]
+        ));
+        assert!(
+            !gesture(167.0, 220.0)
+                .iter()
+                .any(|m| matches!(m, Message::Marquee { .. }))
+        );
+        assert!(
+            matches!(gesture(310.0,220.0).as_slice(),[Message::Marquee{rows,..}] if *rows==(2..5))
+        );
     }
 
     #[test]

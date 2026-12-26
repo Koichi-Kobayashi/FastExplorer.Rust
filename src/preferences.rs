@@ -25,6 +25,8 @@ impl Density {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Preferences {
+    pub dates: crate::dates::Format,
+    pub full_row: bool,
     pub toggle_blank: bool,
     pub menu: menu::Favorites,
     pub hide_legacy: bool,
@@ -45,6 +47,14 @@ impl Preferences {
                 continue;
             };
             match key {
+                "dates" => {
+                    value.dates = match v {
+                        "System" => crate::dates::Format::System,
+                        "Universal" => crate::dates::Format::Universal,
+                        _ => crate::dates::Format::App,
+                    }
+                }
+                "full_row" => value.full_row = v == "true",
                 "toggle_blank" => value.toggle_blank = v == "true",
                 "menu" => value.menu = menu::Favorites::parse(v),
                 "hide_legacy" => value.hide_legacy = v == "true",
@@ -87,7 +97,9 @@ impl Preferences {
 
     fn encode(self) -> String {
         format!(
-            "toggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            "dates={:?}\nfull_row={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            self.dates,
+            self.full_row,
             self.toggle_blank,
             self.menu.encode(),
             self.hide_legacy,
@@ -137,6 +149,8 @@ mod tests {
                 && pref.hide_windows_history
         );
         pref.density = Density::Compact;
+        pref.full_row = true;
+        pref.dates = crate::dates::Format::Universal;
         assert_eq!(Preferences::parse(&pref.encode()), pref);
     }
 }

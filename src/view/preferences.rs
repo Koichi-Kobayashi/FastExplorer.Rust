@@ -169,6 +169,23 @@ fn list_settings(ui: &mut Ui, draft: &mut Preferences) {
         ui.checkbox(&mut draft.vertical_lines, "縦罫線を表示");
     });
 
+    ui.strong("選択する列");
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut draft.full_row, false, "先頭列のみ");
+        ui.radio_value(&mut draft.full_row, true, "行全体");
+    });
+    ui.label("行全体を選ぶと、サイズや日時の列でも項目を開いたりドラッグしたりできます。");
+    ui.strong("日時の表示形式");
+    ui.horizontal(|ui| {
+        use crate::dates::Format::*;
+        for (mode, label) in [
+            (App, "アプリ"),
+            (System, "システム"),
+            (Universal, "汎用（秒付き）"),
+        ] {
+            ui.radio_value(&mut draft.dates, mode, label);
+        }
+    });
     ui.strong("縦タブ");
     ui.checkbox(
         &mut draft.after_selected,

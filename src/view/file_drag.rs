@@ -1,11 +1,10 @@
-//! 名前列から始めたドラッグと、Explorerから届いたファイルのドロップ先を判定する。
+//! 選択対象の列から始めたドラッグと、Explorerから届いたファイルのドロップ先を判定する。
 use super::{Columns, Palette, label, rect};
 use crate::{
     app::{Explorer, Message, Tab},
     file_drop::{Effect, Items, Transfer, same_folder},
 };
 use eframe::egui::{self, Event, PointerButton, Pos2, Rect, Ui, vec2};
-use fast_explorer::entries::Column;
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -53,7 +52,7 @@ impl Areas<'_> {
     fn name_at(&self, ui: &Ui, tab: &Tab, pos: Pos2) -> Option<(usize, Rect)> {
         let body = self.body(ui, tab);
         let x = pos.x - self.list.left() + tab.horizontal_offset;
-        if !body.contains(pos) || !self.columns.on_name(x) {
+        if !body.contains(pos) || !self.columns.item_at(x) {
             return None;
         }
         let height = tab.row_height();
@@ -65,7 +64,7 @@ impl Areas<'_> {
             self.columns.total,
             height,
         );
-        Some((index, self.columns.cell(line, Column::Name).intersect(body)))
+        Some((index, self.columns.selection_rect(line).intersect(body)))
     }
 
     fn target(&self, ui: &Ui, app: &Explorer, pos: Pos2) -> Option<Target> {

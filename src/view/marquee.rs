@@ -80,7 +80,7 @@ impl Marquee {
                     } => {
                         let start = pos - origin;
                         let allowed = start_area.contains(pos)
-                            && (start.y >= extent || !columns.on_name(start.x))
+                            && (start.y >= extent || !columns.item_at(start.x))
                             && !modifiers.alt
                             && !modifiers.mac_cmd;
                         self.drag = allowed.then_some(Drag {

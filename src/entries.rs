@@ -376,7 +376,7 @@ fn extended(path: &Path) -> PathBuf {
     }
 }
 
-pub fn display_time(modified: u64) -> String {
+pub fn local_time(modified: u64) -> Option<SYSTEMTIME> {
     let mut utc = SYSTEMTIME::default();
     let mut local = SYSTEMTIME::default();
     let time = FILETIME {
@@ -391,8 +391,15 @@ pub fn display_time(modified: u64) -> String {
     }
     .is_err()
     {
-        return String::new();
+        return None;
     }
+    Some(local)
+}
+
+pub fn display_time(modified: u64) -> String {
+    let Some(local) = local_time(modified) else {
+        return String::new();
+    };
     format!(
         "{:04}/{:02}/{:02} {:02}:{:02}",
         local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute

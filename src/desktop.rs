@@ -324,6 +324,20 @@ impl eframe::App for Desktop {
         {
             self.action(true, action);
         }
+        // 測定専用起動では一覧の公開から2秒後に自分だけを閉じる。起動失敗時にも時間制限を設ける。
+        let probe = &self.left.explorer.probe;
+        if probe.benchmark && probe.path.is_some() {
+            use std::time::Duration;
+            let remaining = probe.published.map_or_else(
+                || Duration::from_secs(30).saturating_sub(probe.start.elapsed()),
+                |when| Duration::from_secs(2).saturating_sub(when.elapsed()),
+            );
+            if remaining.is_zero() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ui.ctx().request_repaint_after(remaining);
+            }
+        }
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             let split = self.right.as_ref().map(|pane| session::Split {
                 visible: self.split,

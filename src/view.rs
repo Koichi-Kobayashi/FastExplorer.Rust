@@ -19,7 +19,7 @@ use eframe::egui::{
     TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 use fast_explorer::{
-    entries::{Column, Entry, display_size, display_time},
+    entries::{Column, Entry, display_size},
     navigation::{Direction, breadcrumbs},
     shell::NewItem,
 };
@@ -515,6 +515,7 @@ impl Screen {
             tab.font_size,
             app.columns.layout,
             app.columns.widths(tab.folder_key),
+            app.preferences.full_row,
         );
         let can_resize =
             !editing && !tab.loading && !app.columns_loading && tab.history.current().is_some();
@@ -541,7 +542,9 @@ impl Screen {
         if !editing && !app.busy && !tab.loading && !tab.filtering() {
             self.file_drag.scroll(ui, tab, list, self.external_pointer);
         }
+        let clock = crate::dates::Clock::new(app.preferences.dates);
         let range = ListView {
+            clock: &clock,
             tags: &app.tags,
             preferences: app.preferences,
             preview,
@@ -561,7 +564,7 @@ impl Screen {
             let first = (tab.offset / row).floor() as usize;
             let end = ((tab.offset + list.height()) / row).ceil() as usize;
             let visible = range.start.max(first)..range.end.min(end);
-            let width = fit_width(ui, tab, column, visible);
+            let width = fit_width(ui, tab, column, visible, &clock);
             out.push(Message::Columns(Change::Width(
                 tab.folder_key,
                 column,
@@ -576,6 +579,7 @@ impl Screen {
                 && self.published != Some(key)
             {
                 self.published = Some(key);
+                app.probe.published.get_or_insert_with(Instant::now);
                 app.probe.write(&format!(
                     "list_published,{},{},{},{:.3},{:.3},{:.3},{},{},{}",
                     tab.id,
@@ -1538,6 +1542,7 @@ struct ColumnDrag {
 
 // 列の位置は一覧の左端からの距離で持つ。横スクロール時も見出しと行で共用する。
 struct Columns {
+    full_row: bool,
     layout: Layout,
     left: [f32; 5],
     width: [f32; 5],
@@ -1545,7 +1550,7 @@ struct Columns {
 }
 
 impl Columns {
-    fn new(list: Rect, font: f32, layout: Layout, saved: Widths) -> Self {
+    fn new(list: Rect, font: f32, layout: Layout, saved: Widths, full_row: bool) -> Self {
         let narrow = list.width() < 710.0;
         let scale = (font / 13.0).max(1.0);
         let mut width = [0.0_f32; 5];
@@ -1581,6 +1586,7 @@ impl Columns {
             total += width[i];
         }
         Self {
+            full_row,
             layout,
             left,
             width,
@@ -1599,9 +1605,18 @@ impl Columns {
     }
 
     // xはスクロール前の一覧左端からの距離。区切り線の中央で操作を切り替える。
-    fn on_name(&self, x: f32) -> bool {
+    fn item_at(&self, x: f32) -> bool {
         let i = Column::Name as usize;
-        x < self.left[i] + self.width[i] - 4.0
+        self.full_row || x < self.left[i] + self.width[i] - 4.0
+    }
+
+    // 選択色とドロップ先の枠には同じ範囲を使う。名前の編集欄は常に先頭列内に収める。
+    fn selection_rect(&self, line: Rect) -> Rect {
+        if self.full_row {
+            line
+        } else {
+            self.cell(line, Column::Name)
+        }
     }
 
     // 一覧に重なるスクロールバーを操作しても、背後の行や余白はクリックさせない。
@@ -1834,7 +1849,13 @@ fn kind_text(entry: &Entry) -> Option<String> {
 }
 
 // 文字数では日本語や絵文字の横幅を求められないので、描画時と同じフォントで測る。
-fn fit_width(ui: &Ui, tab: &Tab, column: Column, visible: std::ops::Range<usize>) -> u16 {
+fn fit_width(
+    ui: &Ui,
+    tab: &Tab,
+    column: Column,
+    visible: std::ops::Range<usize>,
+    clock: &crate::dates::Clock,
+) -> u16 {
     let measure = |text: String, size| {
         ui.painter()
             .layout_no_wrap(text, FontId::proportional(size), Color::WHITE)
@@ -1852,8 +1873,8 @@ fn fit_width(ui: &Ui, tab: &Tab, column: Column, visible: std::ops::Range<usize>
             }
             Column::Size => measure(display_size(entry), size),
             Column::Kind => kind_text(entry).map_or(0.0, |s| measure(s, size)),
-            Column::Modified if entry.modified != 0 => measure(display_time(entry.modified), size),
-            Column::Created if entry.created != 0 => measure(display_time(entry.created), size),
+            Column::Modified if entry.modified != 0 => measure(clock.text(entry.modified), size),
+            Column::Created if entry.created != 0 => measure(clock.text(entry.created), size),
             _ => 0.0,
         };
         width = width.max(content);
@@ -1903,6 +1924,7 @@ fn reveal_offset(offset: f32, height: f32, position: usize, row: f32) -> f32 {
 }
 
 struct ListView<'a> {
+    clock: &'a crate::dates::Clock,
     tags: &'a crate::tags::Tags,
     preferences: crate::preferences::Preferences,
     preview: Option<marquee::Preview>,
@@ -2015,7 +2037,8 @@ impl ListView<'_> {
                 ui.painter().rect_filled(line, 3, p.hover);
             }
             if selected {
-                ui.painter().rect_filled(first, 2, p.selection);
+                ui.painter()
+                    .rect_filled(self.columns.selection_rect(line), 2, p.selection);
                 ui.painter().rect_filled(
                     rect(
                         first.left() - 4.0,
@@ -2028,7 +2051,7 @@ impl ListView<'_> {
                 );
             }
             let pos = response.interact_pointer_pos().unwrap_or(first.center());
-            let on_name = self.columns.on_name(pos.x - line.left());
+            let on_name = self.columns.item_at(pos.x - line.left());
             if response.secondary_clicked()
                 && let Some(point) = context_menu::cursor_position()
             {
@@ -2137,7 +2160,10 @@ impl ListView<'_> {
         ] {
             let cell = self.columns.cell(line, column);
             if cell.is_positive() && ui.is_rect_visible(cell) && time != 0 {
-                label(ui, cell, &display_time(time), p.text, tab.font_size);
+                label(ui, cell, &self.clock.text(time), p.text, tab.font_size);
+                if let Some(delay) = self.clock.refresh_after(time) {
+                    ui.ctx().request_repaint_after(delay);
+                }
             }
         }
     }
@@ -2304,7 +2330,7 @@ mod tests {
         let tab = &mut app.tabs[0];
         tab.folder_key = 42;
         let area = rect(200.0, 126.0, 960.0, HEADER);
-        let mut columns = Columns::new(area, 13.0, Layout::default(), Widths::default());
+        let mut columns = Columns::new(area, 13.0, Layout::default(), Widths::default(), false);
         let name = columns.cell(area, Column::Name);
         let width = columns.width[Column::Name as usize];
         let start = name.right_center() + vec2(4.0, 0.0);
