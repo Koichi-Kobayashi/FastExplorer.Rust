@@ -17,12 +17,46 @@ pub struct Dialog {
     request: Arc<()>,
     confirm: Option<Command>,
     running: bool,
+    // 再取得できない間は最後に見た一覧を残すが、そのまま再操作はさせない。
+    stale: bool,
+    reveal: Option<usize>,
     notice: String,
 }
 pub struct Update {
     data: Arc<Snapshot>,
     selection: Arc<BTreeSet<usize>>,
     notice: String,
+    reveal: bool,
+}
+
+fn outcome_notice(
+    command: Option<Command>,
+    selected: usize,
+    remaining: usize,
+    skipped: usize,
+    error: Option<String>,
+) -> String {
+    let Some(command) = command else {
+        return String::new();
+    };
+    let label = match command {
+        Command::Restore => "復元",
+        Command::PermanentDelete => "完全削除",
+    };
+    // スキップや別のアプリによる操作もあるので、消えた件数を成功数と断定しない。
+    let mut message = format!(
+        "{label}の対象 {selected} 件のうち、ごみ箱に残っていることを確認した {remaining} 件を選択しました。"
+    );
+    if remaining == 0 {
+        message = format!("{label}の対象 {selected} 件は、再取得した一覧にありません。");
+    }
+    if skipped != 0 {
+        message.push_str("一部の項目を読み取れなかったため、結果を確認できない場合があります。");
+    }
+    if let Some(reason) = error {
+        return format!("{label}を完了できませんでした。{message} {reason}");
+    }
+    message
 }
 
 impl Drop for Dialog {
@@ -37,8 +71,15 @@ impl Dialog {
     pub fn running(&self) -> bool {
         self.running
     }
+    fn can_act(&self) -> bool {
+        !self.stale && self.pending.is_none() && !self.selection.is_empty()
+    }
+
     pub fn start(&mut self, ctx: &Workers, confirmed: bool) {
-        if self.pending.is_some() || confirmed != self.confirm.is_some() {
+        if self.pending.is_some()
+            || confirmed != self.confirm.is_some()
+            || (confirmed && !self.can_act())
+        {
             return;
         }
         let command = self.confirm.take();
@@ -71,20 +112,17 @@ impl Dialog {
                         format!("ごみ箱を取得できませんでした。更新して確認してください。{e}")
                     })?;
                     let remaining = next.remaining(&targets);
-                    let notice = if let Some(e) = error {
-                        format!("操作を完了できませんでした。ごみ箱に残った項目は選択中です。{e}")
-                    } else if command.is_some() {
-                        format!(
-                            "選択した{}件のうち、再確認時に残っていた項目は{}件です。",
-                            selected.len(),
-                            remaining.len()
-                        )
-                    } else {
-                        String::new()
-                    };
+                    let notice = outcome_notice(
+                        command,
+                        selected.len(),
+                        remaining.len(),
+                        next.skipped,
+                        error.map(|e| e.to_string()),
+                    );
                     Ok(Update {
                         data: Arc::new(next),
                         selection: Arc::new(remaining),
+                        reveal: command.is_some(),
                         notice,
                     })
                 };
@@ -106,13 +144,21 @@ impl Dialog {
         self.pending = None;
         self.running = false;
         self.anchor = None;
+        self.stale = result.is_err();
+        self.reveal = None;
         match result {
             Ok(done) => {
                 self.data = done.data.clone();
                 self.selection = done.selection.clone();
+                self.anchor = self.selection.first().copied();
+                if done.reveal {
+                    self.reveal = self.anchor;
+                }
                 self.notice.clone_from(&done.notice);
             }
-            Err(reason) => self.notice.clone_from(reason),
+            Err(reason) => {
+                self.notice = format!("{reason} 復元・完全削除を行う前に一覧を更新してください。");
+            }
         }
     }
 
@@ -149,7 +195,7 @@ impl Dialog {
         }
         let response = egui::Modal::new(Id::unique("recycle-bin")).show(ui.ctx(), |ui| {
             let size = ui.ctx().content_rect().size();
-            ui.set_width((size.x - 66.).clamp(580., 960.));
+            ui.set_width((size.x - 66.).clamp(280., 960.));
             ui.heading("ごみ箱");
             ui.separator();
             if let Some(command) = self.confirm {
@@ -165,7 +211,9 @@ impl Dialog {
                     .max_height((size.y * 0.5).min(400.))
                     .show(ui, |ui| {
                         for &index in self.selection.iter().take(100) {
-                            let row = &self.data.rows[index];
+                            let Some(row) = self.data.rows.get(index) else {
+                                continue;
+                            };
                             ui.label(format!(
                                 "{}　（{}、削除日時 {}）",
                                 row.display_name().to_string_lossy(),
@@ -203,7 +251,7 @@ impl Dialog {
         let idle = self.pending.is_none() && self.confirm.is_none();
         ui.spacing_mut().item_spacing = vec2(6., 5.);
         ui.spacing_mut().interact_size.y = 26.;
-        let active = idle && !self.selection.is_empty();
+        let active = idle && self.can_act();
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(active, egui::Button::new("復元…")).clicked() {
                 self.confirm = Some(Command::Restore);
@@ -253,72 +301,75 @@ impl Dialog {
                 }
                 ui.separator();
                 let clock = dates::Clock::new(dates::Format::Universal);
-                ScrollArea::vertical()
+                let mut rows = ScrollArea::vertical()
                     .id_salt("bin-list")
                     .max_height((ui.available_height() - 65.).max(64.))
-                    .auto_shrink([false, false])
-                    .show_rows(ui, 24., self.data.rows.len(), |ui, range| {
-                        for i in range {
-                            let (_, line) = ui.allocate_space(vec2(width, 24.));
-                            let hit =
-                                hit(ui, line, ui.scope_id().with(("bin-row", i)), "ごみ箱の項目");
-                            if idle
-                                && (hit.clicked()
-                                    || (hit.secondary_clicked() && !self.selection.contains(&i)))
-                            {
-                                let keys = ui.input(|i| i.modifiers);
-                                self.select(i, keys.ctrl, keys.shift);
-                            }
-                            if self.selection.contains(&i) || hit.hovered() {
-                                ui.painter().rect_filled(
-                                    line,
-                                    3.,
-                                    if self.selection.contains(&i) {
-                                        palette.selection
-                                    } else {
-                                        palette.hover
-                                    },
-                                );
-                            }
-                            let row = &self.data.rows[i];
-                            let [name, path, deleted, bytes] = bounds(line);
+                    .auto_shrink([false, false]);
+                if let Some(index) = self.reveal.take() {
+                    rows = rows
+                        .vertical_scroll_offset(index as f32 * (24. + ui.spacing().item_spacing.y));
+                }
+                rows.show_rows(ui, 24., self.data.rows.len(), |ui, range| {
+                    for i in range {
+                        let (_, line) = ui.allocate_space(vec2(width, 24.));
+                        let hit = hit(ui, line, ui.scope_id().with(("bin-row", i)), "ごみ箱の項目");
+                        if idle
+                            && (hit.clicked()
+                                || (hit.secondary_clicked() && !self.selection.contains(&i)))
+                        {
+                            let keys = ui.input(|i| i.modifiers);
+                            self.select(i, keys.ctrl, keys.shift);
+                        }
+                        if self.selection.contains(&i) || hit.hovered() {
+                            ui.painter().rect_filled(
+                                line,
+                                3.,
+                                if self.selection.contains(&i) {
+                                    palette.selection
+                                } else {
+                                    palette.hover
+                                },
+                            );
+                        }
+                        let row = &self.data.rows[i];
+                        let [name, path, deleted, bytes] = bounds(line);
+                        label(
+                            ui,
+                            name,
+                            &row.display_name().to_string_lossy(),
+                            palette.text,
+                            13.,
+                        );
+                        label(ui, path, &row.origin.to_string_lossy(), palette.text, 13.);
+                        label(ui, deleted, &clock.text(row.deleted), palette.text, 13.);
+                        if let Some(size) = row.size {
                             label(
                                 ui,
-                                name,
-                                &row.display_name().to_string_lossy(),
+                                bytes,
+                                &format!("{} KB", size.div_ceil(1024)),
                                 palette.text,
                                 13.,
                             );
-                            label(ui, path, &row.origin.to_string_lossy(), palette.text, 13.);
-                            label(ui, deleted, &clock.text(row.deleted), palette.text, 13.);
-                            if let Some(size) = row.size {
-                                label(
-                                    ui,
-                                    bytes,
-                                    &format!("{} KB", size.div_ceil(1024)),
-                                    palette.text,
-                                    13.,
-                                );
-                            }
-                            if idle {
-                                hit.context_menu(|ui| {
-                                    if ui.button("復元…").clicked() {
-                                        self.confirm = Some(Command::Restore);
-                                        ui.close();
-                                    }
-                                    if ui.button("完全に削除…").clicked() {
-                                        self.confirm = Some(Command::PermanentDelete);
-                                        ui.close();
-                                    }
-                                });
-                            }
-                            hit.on_hover_text(format!(
-                                "{}\n{}",
-                                row.display_name().to_string_lossy(),
-                                row.origin.to_string_lossy()
-                            ));
                         }
-                    });
+                        if idle && self.can_act() && self.selection.contains(&i) {
+                            hit.context_menu(|ui| {
+                                if ui.button("復元…").clicked() {
+                                    self.confirm = Some(Command::Restore);
+                                    ui.close();
+                                }
+                                if ui.button("完全に削除…").clicked() {
+                                    self.confirm = Some(Command::PermanentDelete);
+                                    ui.close();
+                                }
+                            });
+                        }
+                        hit.on_hover_text(format!(
+                            "{}\n{}",
+                            row.display_name().to_string_lossy(),
+                            row.origin.to_string_lossy()
+                        ));
+                    }
+                });
             });
         if self.data.skipped > 0 {
             ui.label(format!(
@@ -333,6 +384,38 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_results_do_not_claim_that_unreadable_items_succeeded() {
+        let message = outcome_notice(Some(Command::Restore), 5, 2, 1, Some("中断".into()));
+        assert!(message.contains("対象 5 件") && message.contains("2 件を選択"));
+        assert!(message.contains("中断") && message.contains("読み取れなかった"));
+        let empty = outcome_notice(Some(Command::PermanentDelete), 1, 0, 0, None);
+        assert!(empty.contains("完全削除") && !empty.contains("選択しました"));
+        assert!(outcome_notice(None, 3, 1, 0, None).is_empty());
+    }
+
+    #[test]
+    fn failed_refresh_keeps_the_selection_but_prevents_reuse_until_verified() {
+        let mut dialog = Dialog::default();
+        dialog.select(7, false, false);
+        assert!(dialog.can_act());
+        dialog.finish(dialog.request.clone(), &Err("再取得エラー".into()));
+        assert!(!dialog.can_act());
+        assert!(dialog.selection.contains(&7));
+        assert!(dialog.notice.contains("更新"));
+        let next = Update {
+            data: Arc::default(),
+            selection: Arc::new(BTreeSet::from([1, 4])),
+            notice: String::new(),
+            reveal: true,
+        };
+        dialog.finish(dialog.request.clone(), &Ok(next));
+        assert!(dialog.can_act());
+        assert_eq!(dialog.reveal, Some(1));
+        dialog.select(2, false, true);
+        assert_eq!(*dialog.selection, BTreeSet::from([1, 2]));
+    }
+
     #[test]
     fn select_range_toggle_and_discard_stale_result() {
         let mut dialog = Dialog::default();
