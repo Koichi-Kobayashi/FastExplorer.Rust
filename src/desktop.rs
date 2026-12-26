@@ -82,6 +82,7 @@ impl Pane {
 }
 
 pub struct Desktop {
+    cut: crate::app::cut::Monitor,
     swipe: swipe::Swipe,
     tray: Option<tray::Tray>,
     interaction: Option<interaction::Run>,
@@ -98,6 +99,7 @@ pub struct Desktop {
 impl Desktop {
     pub fn new(explorer: Explorer, workers: Workers, incoming: Option<PathBuf>) -> Self {
         Self {
+            cut: Default::default(),
             interaction: interaction::Run::enabled(&explorer).then(interaction::Run::default),
             tray: None,
             swipe: Default::default(),
@@ -335,7 +337,10 @@ impl eframe::App for Desktop {
         let pointer = file_drop::external_pointer(ui, frame);
         self.left.view.external_pointer = pointer;
         self.left.process();
+        let cut = self.cut.poll(ui.ctx());
+        self.left.explorer.icons.cut = cut.clone();
         if let Some(right) = &mut self.right {
+            right.explorer.icons.cut = cut;
             right.explorer.sync_library(&self.left.explorer);
             right
                 .explorer

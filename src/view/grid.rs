@@ -158,13 +158,19 @@ impl ListView<'_> {
         } else {
             rect(line.left() + 6.0, line.center().y - side * 0.5, side, side)
         };
+        let (image_alpha, name_alpha) = icons.cut.opacity(tab.history.current(), entry);
+        let name_color = p.text.gamma_multiply(name_alpha);
         if let Some(id) = icons
             .overlays
             .texture(tab, index)
             .or_else(|| icons.image(entry))
         {
-            ui.painter()
-                .image(id, icon, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+            ui.painter().image(
+                id,
+                icon,
+                rect(0.0, 0.0, 1.0, 1.0),
+                Color::WHITE.gamma_multiply(image_alpha),
+            );
         } else {
             glyph(
                 ui,
@@ -174,7 +180,7 @@ impl ListView<'_> {
                 } else {
                     '\u{e7c3}'
                 },
-                p.muted,
+                p.muted.gamma_multiply(image_alpha),
                 side * 0.8,
             );
         }
@@ -239,7 +245,7 @@ impl ListView<'_> {
             let mut job = egui::text::LayoutJob::simple(
                 name.into_owned(),
                 FontId::proportional(tab.font_size),
-                p.text,
+                name_color,
                 title.width(),
             );
             job.halign = egui::Align::Center;
@@ -247,9 +253,9 @@ impl ListView<'_> {
             job.wrap.break_anywhere = true;
             let galley = ui.painter().layout_job(job);
             ui.painter_at(title)
-                .galley(title.center_top(), galley, p.text);
+                .galley(title.center_top(), galley, name_color);
         } else {
-            label(ui, title, &name, p.text, tab.font_size)
+            label(ui, title, &name, name_color, tab.font_size)
         }
     }
 }

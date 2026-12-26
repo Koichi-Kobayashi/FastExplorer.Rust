@@ -4,6 +4,7 @@
 //! `view.rs` がその状態から画面を組み立てる。
 
 pub mod commands;
+pub mod cut;
 pub mod groups;
 mod panes;
 pub mod sections;
@@ -321,6 +322,7 @@ pub struct Explorer {
 /// 画面に現れた種類だけをまとめて取得し、登録済みのテクスチャを使い回す。
 #[derive(Default)]
 pub struct IconCache {
+    pub cut: cut::Snapshot,
     pub overlays: crate::overlay::Cache,
     entries: HashMap<IconKey, Option<egui::TextureHandle>>,
     pending: Vec<IconKey>,

@@ -29,6 +29,7 @@ use windows::{
 pub struct Entry {
     pub name: OsString,
     pub directory: bool,
+    pub hidden: bool,
     pub size: u64,
     pub modified: u64,
     pub created: u64,
@@ -76,6 +77,7 @@ impl Entry {
         Self {
             name,
             directory,
+            hidden: attributes & FILE_ATTRIBUTE_HIDDEN.0 != 0,
             size,
             modified,
             created,

@@ -567,10 +567,25 @@ pub fn complete_cut(sequence: u32) {
 }
 
 pub fn clipboard_read() -> Result<(Vec<PathBuf>, bool, u32)> {
+    read_file_drop(false)
+}
+
+/// 表示用。コピーされたファイルや文字列の内容は読み取らない。
+pub fn clipboard_cut_paths() -> Result<(Vec<PathBuf>, u32)> {
+    read_file_drop(true).map(|(paths, _, sequence)| (paths, sequence))
+}
+
+fn read_file_drop(cut_only: bool) -> Result<(Vec<PathBuf>, bool, u32)> {
     let effect_format = preferred_effect()?;
     let _clipboard = Clipboard::open(None)?;
     // クリップボードのデータはWindowsが管理している。開いている間に必要な値をコピーする。
     unsafe {
+        if cut_only
+            && (IsClipboardFormatAvailable(u32::from(CF_HDROP.0)).is_err()
+                || IsClipboardFormatAvailable(effect_format).is_err())
+        {
+            return Ok((vec![], false, GetClipboardSequenceNumber()));
+        }
         let cut = GetClipboardData(effect_format).ok().is_some_and(|handle| {
             let handle = HGLOBAL(handle.0);
             if GlobalSize(handle) < 4 {
@@ -584,6 +599,9 @@ pub fn clipboard_read() -> Result<(Vec<PathBuf>, bool, u32)> {
             let _ = GlobalUnlock(handle);
             cut
         });
+        if cut_only && !cut {
+            return Ok((vec![], false, GetClipboardSequenceNumber()));
+        }
         let files = HDROP(GetClipboardData(u32::from(CF_HDROP.0))?.0);
         let mut paths = Vec::new();
         for index in 0..DragQueryFileW(files, u32::MAX, None) {

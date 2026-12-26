@@ -2365,13 +2365,18 @@ impl ListView<'_> {
         }
         let side = tab.icon_side();
         let icon = rect(first.left() + 1.0, line.center().y - side / 2.0, side, side);
+        let (image_alpha, name_alpha) = icons.cut.opacity(tab.history.current(), entry);
         if let Some(id) = icons
             .overlays
             .texture(tab, index)
             .or_else(|| icons.image(entry))
         {
-            ui.painter()
-                .image(id, icon, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+            ui.painter().image(
+                id,
+                icon,
+                rect(0.0, 0.0, 1.0, 1.0),
+                Color::WHITE.gamma_multiply(image_alpha),
+            );
         } else {
             glyph(
                 ui,
@@ -2381,7 +2386,7 @@ impl ListView<'_> {
                 } else {
                     '\u{e7c3}'
                 },
-                p.muted,
+                p.muted.gamma_multiply(image_alpha),
                 14.0,
             );
         }
@@ -2403,7 +2408,13 @@ impl ListView<'_> {
             {
                 first = tags::badges(ui, self.tags, &parent.join(&entry.name), first);
             }
-            label(ui, first, &name, p.text, tab.font_size);
+            label(
+                ui,
+                first,
+                &name,
+                p.text.gamma_multiply(name_alpha),
+                tab.font_size,
+            );
         }
         let tag_cell = self.columns.cell(line, Column::Tags);
         if tag_cell.is_positive()
