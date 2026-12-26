@@ -73,6 +73,7 @@ impl Window {
 
 #[derive(Debug, PartialEq)]
 pub struct SavedTab {
+    pub group: Option<u64>,
     pub locked: bool,
     pub path: PathBuf,
     pub sort: Sort,
@@ -82,6 +83,7 @@ pub struct SavedTab {
 
 #[derive(Debug, PartialEq)]
 pub struct Session {
+    pub groups: crate::app::groups::Groups,
     pub tabs: Vec<SavedTab>,
     pub active: usize,
     pub pane: bool,
@@ -111,6 +113,7 @@ impl Session {
                     .to_owned();
                 SavedTab {
                     locked: t.locked,
+                    group: t.group,
                     path,
                     sort: t.sort,
                     font: t.font_size,
@@ -120,6 +123,12 @@ impl Session {
             .collect();
         Self {
             tabs,
+            groups: app
+                .groups
+                .iter()
+                .filter(|(id, _)| app.group_visible(**id))
+                .map(|(&id, g)| (id, g.clone()))
+                .collect(),
             active: app.active,
             pane: app.pane,
             vertical: app.vertical,
@@ -141,7 +150,18 @@ impl Session {
         } else {
             writeln!(out, "-")?;
         }
+        for (id, group) in &self.groups {
+            let [r, g, b] = group.color;
+            writeln!(
+                out,
+                "G\t{id}\t{r}\t{g}\t{b}\t{}\t{}",
+                group.expanded, group.name
+            )?;
+        }
         for t in &self.tabs {
+            if let Some(id) = t.group {
+                write!(out, "{id}:")?;
+            }
             // 最後のフィールドだけはタブを含む入力を許す。改行は単一行の検索欄では使わない。
             writeln!(
                 out,
@@ -193,15 +213,40 @@ impl Session {
             _ => return Err(invalid()),
         };
         let mut tabs = Vec::new();
+        let mut groups = crate::app::groups::Groups::new();
         for line in lines {
+            if let Some(spec) = line.strip_prefix("G\t") {
+                let fields = spec.split('\t').collect::<Vec<_>>();
+                let [id, r, g, b, expanded, name] = fields.as_slice() else {
+                    return Err(invalid());
+                };
+                if name.trim().is_empty() || name.contains(char::is_control) {
+                    return Err(invalid());
+                }
+                let group = crate::app::groups::Group {
+                    name: (*name).into(),
+                    color: [parse(r)?, parse(g)?, parse(b)?],
+                    expanded: parse(expanded)?,
+                };
+                if groups.insert(parse(id)?, group).is_some() {
+                    return Err(invalid());
+                }
+                continue;
+            }
             let fields = line.splitn(5, '\t').collect::<Vec<_>>();
             let [id, desc, font, path, filter] = fields.as_slice() else {
                 return Err(invalid());
             };
+            let (group, id) = if let Some((key, id)) = id.split_once(':') {
+                let key = parse(key)?;
+                if !groups.contains_key(&key) {
+                    return Err(invalid());
+                }
+                (Some(key), id)
+            } else {
+                (None, *id)
+            };
             let locked = id.starts_with('L');
-            if locked && tabs.last().is_some_and(|t: &SavedTab| !t.locked) {
-                return Err(invalid());
-            }
             let id: u8 = parse(id.strip_prefix('L').unwrap_or(id))?;
             let column = COLUMNS
                 .into_iter()
@@ -212,6 +257,7 @@ impl Session {
                 return Err(invalid());
             }
             tabs.push(SavedTab {
+                group,
                 locked,
                 path: if path.is_empty() {
                     PathBuf::new()
@@ -230,6 +276,7 @@ impl Session {
             return Err(invalid());
         }
         Ok(Self {
+            groups,
             tabs,
             active,
             pane,
@@ -255,9 +302,19 @@ mod tests {
         fs::create_dir(&folder)?;
         let file = folder.join("test.txt");
         let state = Session {
+            groups: [(
+                7,
+                crate::app::groups::Group {
+                    name: "資料😀".into(),
+                    expanded: false,
+                    ..Default::default()
+                },
+            )]
+            .into(),
             tabs: vec![
                 SavedTab {
                     locked: true,
+                    group: Some(7),
                     path: PathBuf::new(),
                     sort: Sort::default(),
                     font: 13.0,
@@ -265,6 +322,7 @@ mod tests {
                 },
                 SavedTab {
                     locked: false,
+                    group: None,
                     path: r"C:\写真😀\旅行".into(),
                     sort: Sort {
                         column: fast_explorer::entries::Column::Size,

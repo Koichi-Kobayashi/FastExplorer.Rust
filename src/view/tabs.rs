@@ -142,6 +142,9 @@ impl Strip {
                 .show(&mut sub, |ui| {
                     let width = ui.available_width();
                     for idx in 0..app.tabs.len() {
+                        if !show_member(ui, app, p, idx, vec2(width, 35.0), out) {
+                            continue;
+                        }
                         let (_, r) = ui.allocate_space(vec2(width, 35.0));
                         self.item(ui, app, p, idx, (r, reveal), out);
                     }
@@ -151,7 +154,8 @@ impl Strip {
             button(side.right() - 38.0)
         } else {
             let available = bar.width() - 225.0;
-            let width = (available / app.tabs.len() as f32).clamp(110.0, 226.0);
+            let width =
+                (available / (app.tabs.len() + app.groups.len()) as f32).clamp(110.0, 226.0);
             let mut sub = child(ui, rect(left, bar.top(), available, bar.height()), "tabs");
             ScrollArea::horizontal()
                 .id_salt("tab-strip")
@@ -159,12 +163,18 @@ impl Strip {
                 .show(&mut sub, |ui| {
                     ui.horizontal(|ui| {
                         for idx in 0..app.tabs.len() {
+                            if !show_member(ui, app, p, idx, vec2(width, TABS - 3.0), out) {
+                                continue;
+                            }
                             let (_, r) = ui.allocate_space(vec2(width, TABS - 3.0));
                             self.item(ui, app, p, idx, (r, reveal), out);
                         }
                     });
                 });
-            button((left + width * app.tabs.len() as f32 + 3.0).min(bar.right() - 181.0))
+            button(
+                (left + width * (app.tabs.len() + app.groups.len()) as f32 + 3.0)
+                    .min(bar.right() - 181.0),
+            )
         };
         if tool(ui, p, add, '\u{e710}', "新しいタブ（Ctrl+T）", true) {
             out.push(Message::AddTab);
@@ -266,7 +276,19 @@ impl Strip {
         out: &mut Vec<Message>,
     ) {
         let t = &app.tabs[idx];
-        let r = bounds.shrink(2.0);
+        let mut r = bounds.shrink(2.0);
+        if let Some(group) = t.group.and_then(|id| app.groups.get(&id)) {
+            let [red, green, blue] = group.color;
+            let color = Color::from_rgb(red, green, blue);
+            if app.vertical {
+                ui.painter()
+                    .vline(bounds.left() + 8.0, bounds.y_range(), (2.0, color));
+                r.min.x += 12.0;
+            } else {
+                ui.painter()
+                    .hline(bounds.x_range(), bounds.top() + 1.0, (2.0, color));
+            }
+        }
         let close = rect(r.right() - 28.0, r.center().y - 12.0, 24.0, 24.0);
         let body = if app.tabs.len() > 1 {
             r.with_max_x(close.left())
@@ -293,7 +315,6 @@ impl Strip {
         }
         let path = t.pending_path.as_deref().or_else(|| t.history.current());
         let icon = match path {
-            _ if t.locked => '\u{e72e}',
             None => '\u{e80f}',
             Some(path) if path.parent().is_none() => '\u{eda2}',
             Some(path) if app.library.find(path).is_some() => '\u{e735}',
@@ -336,20 +357,45 @@ impl Strip {
         {
             out.push(Message::TabMenu(t.id, point));
         }
+        let hover = resp.hovered() || ui.rect_contains_pointer(close);
         if let Some(path) = path {
             resp.on_hover_text(path.to_string_lossy());
         }
-        if app.tabs.len() > 1 {
+        if t.locked && (!hover || app.tabs.len() == 1) {
+            glyph(ui, close, '\u{e72e}', p.muted, 12.0);
+        } else if app.tabs.len() > 1 {
             let b = hit(ui, close, Id::unique(("close", t.id)), "タブを閉じる");
             if b.hovered() {
                 ui.painter().rect_filled(close, 4, p.hover);
             }
-            glyph(ui, close, '\u{e711}', p.text, 11.0);
+            if hover || !app.vertical {
+                glyph(ui, close, '\u{e711}', p.text, 11.0);
+            }
             if b.clicked() {
                 out.push(Message::CloseTab(t.id));
             }
         }
     }
+}
+
+fn show_member(
+    ui: &mut Ui,
+    app: &Explorer,
+    p: Palette,
+    idx: usize,
+    size: egui::Vec2,
+    out: &mut Vec<Message>,
+) -> bool {
+    let Some(id) = app.tabs[idx].group else {
+        return true;
+    };
+    let Some(group) = app.groups.get(&id) else {
+        return true;
+    };
+    if idx == 0 || app.tabs[idx - 1].group != Some(id) {
+        groups::header(ui, p, id, group, size, out);
+    }
+    group.expanded
 }
 
 fn title(tab: &Tab) -> std::borrow::Cow<'_, str> {

@@ -16,21 +16,19 @@ impl Explorer {
         use TabCommand::*;
         let tab = &self.tabs[index];
         match action {
+            CreateGroup => {
+                let id = tab.id;
+                self.cancel_edit();
+                self.group_editor = Some(view::groups::Editor::create(id));
+            }
+            Assign(group) => self.assign(index, group),
             ToggleLock => {
                 let id = tab.id;
                 let lock = !tab.locked;
                 self.cancel_redirect(id);
                 // ロック済みのタブを手前にまとめる。選択中のタブはIDで追いかける。
-                let boundary = self.tabs.partition_point(|t| t.locked);
                 self.tabs[index].locked = lock;
-                self.move_tab(
-                    index,
-                    if lock {
-                        boundary
-                    } else {
-                        boundary.saturating_sub(1)
-                    },
-                );
+                self.normalize_tabs();
             }
             Duplicate => {
                 let Some(path) = tab.history.location().or(tab.pending_path.as_deref()) else {
@@ -39,6 +37,7 @@ impl Explorer {
                 let mut copy = Tab::new(self.next_tab);
                 self.next_tab = self.next_tab.wrapping_add(1);
                 copy.history.visit(path.into());
+                copy.group = tab.group;
                 copy.sort = tab.sort;
                 copy.filter = tab.filter.clone();
                 copy.font_size = tab.font_size;
@@ -102,6 +101,7 @@ impl Explorer {
             return true;
         }
         tab.receive(ticket, result);
+        tab.group = self.tabs[index].group;
         self.tabs[index].error = None;
         if let Some(store) = &self.store
             && let Some(path) = tab.history.current()

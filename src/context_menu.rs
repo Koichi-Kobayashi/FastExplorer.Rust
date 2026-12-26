@@ -55,6 +55,8 @@ pub enum HistoryCommand {
 
 #[derive(Clone, Copy)]
 pub enum TabCommand {
+    CreateGroup,
+    Assign(Option<u64>),
     ToggleLock,
     Duplicate,
     Close,
@@ -64,14 +66,19 @@ pub enum TabCommand {
     Restore,
 }
 
-pub fn tab(
-    point: POINT,
-    locked: bool,
-    index: usize,
-    count: usize,
-    vertical: bool,
-    restore: bool,
-) -> Result<Option<TabCommand>> {
+pub fn group(point: POINT, id: u64) -> Result<Option<crate::app::groups::GroupAction>> {
+    use crate::app::groups::GroupAction::*;
+    let mut menu = PopupMenu::new()?;
+    menu.add("グループ名と色を編集…", Edit(id))?;
+    menu.add("グループに新しいタブを追加", AddTab(id))?;
+    menu.add("グループを解除", Ungroup(id))?;
+    Ok(menu.show(point, TPM_LEFTALIGN))
+}
+
+pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Option<TabCommand>> {
+    let tab = &app.tabs[index];
+    let (locked, count, vertical, restore) =
+        (tab.locked, app.tabs.len(), app.vertical, app.can_restore());
     use TabCommand::*;
     let mut menu = PopupMenu::new()?;
     menu.add(
@@ -83,6 +90,18 @@ pub fn tab(
         ToggleLock,
     )?;
     menu.add("タブを複製", Duplicate)?;
+    menu.add("新しいグループを作成…", CreateGroup)?;
+    for (&id, group) in &app.groups {
+        if tab.group != Some(id) && app.group_visible(id) {
+            menu.add(
+                &format!("「{}」に追加", group.name.replace('&', "&&")),
+                Assign(Some(id)),
+            )?;
+        }
+    }
+    if tab.group.is_some() {
+        menu.add("グループから外す", Assign(None))?;
+    }
     if restore {
         menu.add("閉じたタブを開く\tCtrl+Shift+T", Restore)?;
     }

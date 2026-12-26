@@ -3,6 +3,7 @@
 //! 操作や読み込み結果は `Message` として届く。`update` で状態を更新し、
 //! `view.rs` がその状態から画面を組み立てる。
 
+pub mod groups;
 mod tabs;
 
 use crate::{
@@ -112,6 +113,8 @@ pub enum Message {
     Preferences(Preferences),
     TabMenu(u64, POINT),
     MoveTab(u64, u64),
+    Group(groups::GroupAction),
+    GroupMenu(u64, POINT),
     AdjacentTab(isize),
     Loaded(u64, u64, Arc<io::Result<Loaded>>),
     Sorted(u64, u64, Option<Arc<ListOrder>>),
@@ -213,6 +216,8 @@ pub struct Explorer {
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub tab_history: crate::tab_history::TabHistory,
+    pub groups: groups::Groups,
+    pub group_editor: Option<view::groups::Editor>,
     redirects: HashMap<u64, Tab>,
     pub vertical: bool,
     next_tab: u64,
@@ -308,6 +313,7 @@ pub struct Edit {
 /// タブごとに現在のフォルダー、ファイル一覧、並び順、選択状態を保持する。
 pub struct Tab {
     pub id: u64,
+    pub group: Option<u64>,
     pub locked: bool,
     pub history: History,
     pub entries: Arc<Vec<Entry>>,
@@ -344,6 +350,7 @@ pub struct Tab {
 // 閉じた後に必要なのは場所と表示条件だけ。大量のファイル情報や画面部品は残さない。
 struct ClosedTab {
     id: u64,
+    group: Option<u64>,
     locked: bool,
     index: usize,
     history: History,
@@ -373,6 +380,7 @@ impl ClosedTabs {
             ClosedTab {
                 id: tab.id,
                 locked: tab.locked,
+                group: tab.group,
                 index,
                 history: tab.history,
                 sort: tab.sort,
@@ -398,6 +406,7 @@ impl ClosedTabs {
         // 古いタブへの読み込み結果が届いても混ざらないよう、新しいIDを割り当てる。
         let mut tab = Tab::new(new_id);
         tab.locked = entry.locked;
+        tab.group = entry.group;
         tab.history.visit(entry.history.location()?.to_owned());
         tab.sort = entry.sort;
         tab.filter.clone_from(&entry.filter);
@@ -526,6 +535,7 @@ impl Tab {
     fn new(id: u64) -> Self {
         Self {
             locked: false,
+            group: None,
             id,
             history: History::default(),
             entries: Arc::default(),
@@ -927,6 +937,8 @@ impl Explorer {
             tabs: vec![Tab::new(0)],
             active: 0,
             tab_history: crate::tab_history::TabHistory::new(0),
+            groups: Default::default(),
+            group_editor: None,
             redirects: HashMap::new(),
             vertical: false,
             next_tab: 1,
@@ -961,7 +973,7 @@ impl Explorer {
     }
 
     pub fn modal_open(&self) -> bool {
-        self.favorites.is_some() || self.options.is_some()
+        self.favorites.is_some() || self.options.is_some() || self.group_editor.is_some()
     }
 
     fn apply_preferences(&mut self, prefs: Preferences, context: &Workers) {
@@ -1026,11 +1038,13 @@ impl Explorer {
         self.active = session.active;
         self.pane = session.pane;
         self.vertical = session.vertical;
+        self.groups = session.groups;
         for saved in session.tabs {
             let mut tab = Tab::new(self.next_tab);
             self.next_tab = self.next_tab.wrapping_add(1);
             tab.history.visit(saved.path);
             tab.locked = saved.locked;
+            tab.group = saved.group;
             tab.deferred = !tab.history.is_home();
             tab.sort = saved.sort;
             tab.density = self.preferences.density;
@@ -1038,6 +1052,7 @@ impl Explorer {
             tab.filter = saved.filter;
             self.tabs.push(tab);
         }
+        self.normalize_tabs();
         self.tab_history = crate::tab_history::TabHistory::new(self.tabs[self.active].id);
     }
 
@@ -1250,7 +1265,10 @@ impl Explorer {
                     .filter_map(|entry| Some((entry.id, entry.history.location()?)));
                 match context_menu::closed_tabs(items) {
                     Ok(Some(HistoryCommand::Restore(id))) => self.restore_tab(id, context),
-                    Ok(Some(HistoryCommand::Clear)) => self.closed.recent.clear(),
+                    Ok(Some(HistoryCommand::Clear)) => {
+                        self.closed.recent.clear();
+                        self.prune_groups();
+                    }
                     Ok(None) => {}
                     Err(error) => self.note = error.to_string(),
                 }
@@ -1263,6 +1281,7 @@ impl Explorer {
                     }
                     self.cancel_redirect(id);
                     self.closed.record(self.tabs.remove(index), index);
+                    self.prune_groups();
                     let next = if index < self.active {
                         self.active - 1
                     } else {
@@ -1287,24 +1306,26 @@ impl Explorer {
                     self.note = "表示設定を保存できません".into();
                 }
             }
+            Message::Group(action) => self.group_action(action, context),
+            Message::GroupMenu(id, point) => match context_menu::group(point, id) {
+                Ok(Some(action)) => self.group_action(action, context),
+                Ok(None) => {}
+                Err(e) => self.note = e.to_string(),
+            },
             Message::MoveTab(id, target) => {
                 if let Some(index) = self.tabs.iter().position(|t| t.id == id)
                     && let Some(to) = self.tabs.iter().position(|t| t.id == target)
                     && self.tabs[index].locked == self.tabs[to].locked
                 {
+                    self.tabs[index].group = self.tabs[to].group;
                     self.move_tab(index, to);
+                    self.normalize_tabs();
+                    self.prune_groups();
                 }
             }
             Message::TabMenu(id, point) => {
                 if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
-                    match context_menu::tab(
-                        point,
-                        self.tabs[index].locked,
-                        index,
-                        self.tabs.len(),
-                        self.vertical,
-                        self.can_restore(),
-                    ) {
+                    match context_menu::tab(point, self, index) {
                         Ok(Some(action)) => self.tab_command(index, action, context),
                         Ok(None) => {}
                         Err(e) => self.note = e.to_string(),
@@ -1803,6 +1824,7 @@ impl Explorer {
             self.cancel_redirect(source);
             let mut tab = Tab::new(self.next_tab);
             self.next_tab = self.next_tab.wrapping_add(1);
+            tab.group = self.current().group;
             tab.load(Destination::Visit(path), context);
             if tab.loading {
                 self.redirects.insert(source, tab);
@@ -1830,14 +1852,10 @@ impl Explorer {
 
     fn insert_tab(&mut self, index: usize, mut tab: Tab) {
         tab.set_density(self.preferences.density);
-        let boundary = self.tabs.partition_point(|t| t.locked);
-        let index = if tab.locked {
-            index.min(boundary)
-        } else {
-            index.clamp(boundary, self.tabs.len())
-        };
+        let index = index.min(self.tabs.len());
         self.tabs.insert(index, tab);
         self.switch(index);
+        self.normalize_tabs();
     }
 
     pub fn restoring_tab(&self) -> bool {
@@ -1862,6 +1880,7 @@ impl Explorer {
             self.next_tab = self.next_tab.wrapping_add(1);
             tab.history = entry.history;
             tab.locked = entry.locked;
+            tab.group = entry.group;
             tab.sort = entry.sort;
             self.insert_tab(entry.index, tab);
             return;
@@ -1874,6 +1893,11 @@ impl Explorer {
     }
 
     fn switch(&mut self, index: usize) {
+        if let Some(id) = self.tabs[index].group
+            && let Some(group) = self.groups.get_mut(&id)
+        {
+            group.expanded = true;
+        }
         self.tab_history.select(self.tabs[index].id);
         self.typing.reset();
         self.cancel_edit();

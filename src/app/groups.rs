@@ -1,0 +1,180 @@
+//! グループの所属と並び順。描画する方向が変わっても同じ順番を使う。
+use super::*;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub name: String,
+    pub color: [u8; 3],
+    pub expanded: bool,
+}
+
+impl Default for Group {
+    fn default() -> Self {
+        Self {
+            name: "新しいグループ".into(),
+            color: [30, 144, 255],
+            expanded: true,
+        }
+    }
+}
+
+pub type Groups = std::collections::BTreeMap<u64, Group>;
+
+#[derive(Clone)]
+pub enum GroupAction {
+    Create(u64, Group),
+    Change(u64, Group),
+    Toggle(u64),
+    Edit(u64),
+    Ungroup(u64),
+    AddTab(u64),
+}
+
+impl Explorer {
+    /// 同じグループは最初のメンバーの位置にまとめる。グループ内のロック済みタブは先頭へ。
+    pub(super) fn normalize_tabs(&mut self) {
+        let active = self.tabs[self.active].id;
+        let mut first = HashMap::new();
+        let mut ranks = HashMap::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            let rank = match t.group {
+                Some(group) => *first.entry(group).or_insert(i + 1),
+                None if t.locked => 0,
+                None => i + 1,
+            };
+            ranks.insert(t.id, rank);
+        }
+        self.tabs.sort_by_key(|t| (ranks[&t.id], !t.locked));
+        self.active = self
+            .tabs
+            .iter()
+            .position(|t| t.id == active)
+            .unwrap_or_default();
+    }
+
+    pub fn group_visible(&self, id: u64) -> bool {
+        self.tabs.iter().any(|t| t.group == Some(id))
+    }
+
+    pub(super) fn assign(&mut self, index: usize, group: Option<u64>) {
+        if let Some(id) = group {
+            let Some(g) = self.groups.get_mut(&id) else {
+                return;
+            };
+            g.expanded = true;
+        }
+        let old = self.tabs[index].group;
+        if group == old {
+            return;
+        }
+        let destination = self.tabs.iter().rposition(|t| t.group == group.or(old));
+        self.tabs[index].group = group;
+        if let Some(to) = destination {
+            self.move_tab(index, if index > to { to + 1 } else { to });
+        }
+        self.normalize_tabs();
+        self.prune_groups();
+    }
+
+    pub(super) fn prune_groups(&mut self) {
+        // 閉じたタブの復元に必要なグループだけは、最後のメンバーを閉じても一時的に残す。
+        self.groups.retain(|&id, _| {
+            self.tabs.iter().any(|t| t.group == Some(id))
+                || self.closed.recent.iter().any(|t| t.group == Some(id))
+        });
+    }
+
+    pub(super) fn group_action(&mut self, action: GroupAction, ctx: &Workers) {
+        use GroupAction::*;
+        match action {
+            Create(tab, group) => {
+                let Some(index) = self.tabs.iter().position(|t| t.id == tab) else {
+                    return;
+                };
+                let id = (1..)
+                    .find(|id| !self.groups.contains_key(id))
+                    .unwrap_or_default();
+                self.groups.insert(id, group);
+                self.assign(index, Some(id));
+            }
+            Change(id, group) => {
+                if let Some(existing) = self.groups.get_mut(&id) {
+                    *existing = group;
+                }
+            }
+            Toggle(id) => {
+                if let Some(group) = self.groups.get_mut(&id) {
+                    group.expanded = !group.expanded;
+                }
+            }
+            Edit(id) => {
+                self.cancel_edit();
+                if let Some(group) = self.groups.get(&id) {
+                    self.group_editor = Some(view::groups::Editor::edit(id, group.clone()));
+                }
+            }
+            Ungroup(id) => {
+                for t in &mut self.tabs {
+                    if t.group == Some(id) {
+                        t.group = None;
+                    }
+                }
+                for t in &mut self.closed.recent {
+                    if t.group == Some(id) {
+                        t.group = None;
+                    }
+                }
+                if let Some((_, tab)) = &mut self.closed.restoring
+                    && tab.group == Some(id)
+                {
+                    tab.group = None;
+                }
+                self.groups.remove(&id);
+                self.normalize_tabs();
+            }
+            AddTab(id) => {
+                if self.group_visible(id) {
+                    self.update(Message::AddTab, ctx);
+                    self.assign(self.active, Some(id));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context_menu::TabCommand;
+    #[test]
+    fn groups_keep_selection_and_locks_when_moving_closing_and_restoring() {
+        let context = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(PathBuf::new());
+        for _ in 0..3 {
+            app.update(Message::AddTab, &context);
+        }
+        app.group_action(GroupAction::Create(0, Group::default()), &context);
+        app.assign(2, Some(1));
+        assert_eq!(
+            app.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [0, 2, 1, 3]
+        );
+        app.tab_command(1, TabCommand::ToggleLock, &context);
+        assert_eq!(app.tabs[0].id, 2);
+        assert_eq!(app.current().id, 3);
+        app.group_action(GroupAction::Toggle(1), &context);
+        assert!(!app.groups[&1].expanded);
+        app.update(Message::Switch(Some(1)), &context);
+        assert!(app.groups[&1].expanded);
+        app.update(Message::CloseTab(0), &context);
+        app.update(Message::CloseTab(2), &context);
+        assert!(!app.group_visible(1));
+        app.update(Message::Keyboard(Key::ReopenTab), &context);
+        assert_eq!(app.current().group, Some(1));
+        assert!(app.current().locked);
+        app.group_action(GroupAction::Ungroup(1), &context);
+        assert!(app.groups.is_empty());
+        assert!(app.tabs.iter().all(|t| t.group.is_none()));
+    }
+}

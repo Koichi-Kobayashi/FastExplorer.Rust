@@ -1,6 +1,7 @@
 //! eguiの座標はDPI補正済み。見出しと各行は同じ列幅を使う。
 pub mod favorites;
 mod file_drag;
+pub mod groups;
 mod home;
 mod marquee;
 pub mod preferences;
@@ -276,6 +277,14 @@ impl Screen {
 
     pub fn draw(&mut self, ui: &mut Ui, app: &mut Explorer) -> Vec<Message> {
         let mut out = self.draw_main(ui, app);
+        if let Some(mut editor) = app.group_editor.take() {
+            out.clear();
+            if !editor.show(ui, &mut out) {
+                app.group_editor = Some(editor);
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
         if let Some(mut dialog) = app.options.take() {
             out.clear();
             if !dialog.show(ui, &mut out) {
@@ -308,7 +317,7 @@ impl Screen {
         }
         let vertical = app.vertical.then(|| {
             let height = if app.pane {
-                (42.0 + app.tabs.len() as f32 * 35.0).min(side.height() * 0.48)
+                (42.0 + (app.tabs.len() + app.groups.len()) as f32 * 35.0).min(side.height() * 0.48)
             } else {
                 side.height()
             };
