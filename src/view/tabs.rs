@@ -3,6 +3,8 @@ use super::*;
 
 #[derive(Default)]
 pub struct Strip {
+    sizing: Option<f32>,
+    was_vertical: bool,
     pub(super) split: bool,
     pub(super) areas: Vec<(usize, Rect)>,
     active: Option<(u64, bool)>,
@@ -11,6 +13,81 @@ pub struct Strip {
 }
 
 impl Strip {
+    // 右端の5ポイントを幅変更だけに使う。狭いペインでは保存値を変えずに表示幅だけを制限する。
+    pub(super) fn resize(&mut self, ui: &Ui, app: &mut Explorer, area: Rect, p: Palette) -> Rect {
+        let limit = (area.width() - 180.0).clamp(96.0, 320.0);
+        let grip = |width: u16| {
+            rect(
+                area.left() + (width as f32).min(limit) - 5.0,
+                area.top(),
+                5.0,
+                area.height(),
+            )
+        };
+        let bar = grip(app.tab_width);
+        let response = ui
+            .interact(
+                bar,
+                ui.scope_id().with("tab-width"),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        if app.modal_open() || app.edit.is_some() {
+            self.sizing = None;
+        } else {
+            ui.input(|i| {
+                for event in &i.events {
+                    match *event {
+                        egui::Event::PointerButton {
+                            button: egui::PointerButton::Primary,
+                            pos,
+                            pressed: true,
+                            ..
+                        } => {
+                            self.sizing = bar.contains(pos).then_some(bar.right() - pos.x);
+                        }
+                        egui::Event::PointerMoved(pos)
+                        | egui::Event::PointerButton {
+                            button: egui::PointerButton::Primary,
+                            pos,
+                            pressed: false,
+                            ..
+                        } => {
+                            if let Some(offset) = self.sizing {
+                                app.tab_width =
+                                    (pos.x - area.left() + offset).round().clamp(96.0, limit)
+                                        as u16;
+                                if matches!(event, egui::Event::PointerButton { .. }) {
+                                    self.sizing = None;
+                                }
+                            }
+                        }
+                        egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
+                            self.sizing = None
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            if response.double_clicked() {
+                app.tab_width = 180;
+            }
+        }
+        let bar = grip(app.tab_width);
+        ui.painter().rect_filled(bar, 0, p.bar);
+        let highlight = self.sizing.is_some() || response.hovered();
+        ui.painter().vline(
+            bar.center().x,
+            bar.y_range(),
+            if highlight {
+                (2.0, p.accent)
+            } else {
+                (1.0, p.stroke)
+            },
+        );
+        area.with_max_x(bar.left())
+    }
+
     // 縦タブにフォーカスがある間だけ上下キーを使う。一覧を押したら通常の行移動へ戻す。
     pub(super) fn handle(&mut self, event: &egui::Event, out: &mut Vec<Message>) -> bool {
         match event {
@@ -46,7 +123,7 @@ impl Strip {
     pub(super) fn draw(
         &mut self,
         ui: &mut Ui,
-        app: &Explorer,
+        app: &mut Explorer,
         p: Palette,
         bar: Rect,
         side: Option<Rect>,
@@ -58,6 +135,10 @@ impl Strip {
         self.active = Some(selected);
         if !app.vertical || app.edit.is_some() {
             self.focused = false;
+            self.sizing = None;
+            if !app.vertical {
+                self.was_vertical = false;
+            }
         }
         let button = |x| rect(x, bar.top() + 4.0, 32.0, 32.0);
         for (x, icon, title, direction) in [
@@ -136,17 +217,21 @@ impl Strip {
                 14.0,
             );
             let mut sub = child(ui, side.with_min_y(side.top() + TABS), "vertical-tabs");
-            ScrollArea::vertical()
+            let restore = app.tab_scroll > 0.0 && reveal && !self.was_vertical;
+            self.was_vertical = true;
+            let scroll = ScrollArea::vertical()
                 .id_salt("tab-column")
+                .vertical_scroll_offset(app.tab_scroll)
                 .animated(false)
                 .show(&mut sub, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     let width = ui.available_width();
                     for idx in 0..app.tabs.len() {
-                        if !show_member(ui, app, p, idx, vec2(width, 35.0), out) {
+                        if !show_member(ui, app, p, idx, vec2(width, 34.0), out) {
                             continue;
                         }
-                        let (_, r) = ui.allocate_space(vec2(width, 35.0));
-                        self.item(ui, app, p, idx, (r, reveal), out);
+                        let (_, r) = ui.allocate_space(vec2(width, 34.0));
+                        self.item(ui, app, p, idx, (r, reveal && !restore), out);
                     }
                     let (_, bounds) = ui.allocate_space(vec2(width, 35.0));
                     let add = hit(ui, bounds, ui.scope_id().with("add-vertical"), "新しいタブ");
@@ -171,6 +256,7 @@ impl Strip {
                         out.push(Message::AddTab);
                     }
                 });
+            app.tab_scroll = scroll.state.clamped_offset().y;
         } else {
             let available = (bar.width() - 197.0).max(0.0);
             let width =
@@ -309,7 +395,7 @@ impl Strip {
             }
         }
         let close = rect(r.right() - 28.0, r.center().y - 12.0, 24.0, 24.0);
-        let body = if app.tabs.len() > 1 {
+        let body = if app.tabs.len() > 1 || t.locked {
             r.with_max_x(close.left())
         } else {
             r
@@ -321,7 +407,7 @@ impl Strip {
             ui.painter()
                 .rect_filled(r, 6, if app.vertical { p.active_tab } else { p.bar });
             let line = if app.vertical {
-                rect(r.left(), r.top() + 4.0, 3.0, r.height() - 8.0)
+                rect(r.left(), r.center().y - 8.0, 3.0, 16.0)
             } else {
                 rect(r.left() + 12.0, r.bottom() - 2.0, r.width() - 24.0, 2.0)
             };

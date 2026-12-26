@@ -380,16 +380,12 @@ impl Screen {
         let commands = strip(main, address.bottom(), COMMANDS);
         // 縦タブは一覧と並べる。アドレスバーとツールバーは幅いっぱいに使える。
         let vertical = app.vertical.then(|| {
-            let r = rect(
-                main.left(),
-                commands.bottom(),
-                PANE.min(main.width() * 0.36),
-                area.bottom() - commands.bottom(),
-            );
+            let r = self
+                .tabs
+                .resize(ui, app, main.with_min_y(commands.bottom()), p);
             ui.painter().rect_filled(r, 0, p.bar);
             ui.painter().hline(r.x_range(), r.top(), (1.0, p.stroke));
-            ui.painter().vline(r.right(), r.y_range(), (1.0, p.stroke));
-            main.min.x = r.right();
+            main.min.x = r.right() + 5.0;
             r
         });
         let header = strip(main, commands.bottom(), HEADER);

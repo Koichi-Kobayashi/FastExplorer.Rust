@@ -254,6 +254,8 @@ pub struct Explorer {
     pub group_editor: Option<view::groups::Editor>,
     redirects: HashMap<u64, Tab>,
     pub vertical: bool,
+    pub tab_width: u16,
+    pub tab_scroll: f32,
     next_tab: u64,
     closed: ClosedTabs,
     pub places: Arc<(Vec<Place>, Vec<Place>)>,
@@ -1008,6 +1010,8 @@ impl Explorer {
             group_editor: None,
             redirects: HashMap::new(),
             vertical: false,
+            tab_width: 180,
+            tab_scroll: 0.0,
             next_tab: 1,
             closed: ClosedTabs::default(),
             places: Arc::default(),
@@ -1137,6 +1141,8 @@ impl Explorer {
         self.active = session.active;
         self.pane = session.pane;
         self.vertical = session.vertical;
+        self.tab_width = session.tab_width;
+        self.tab_scroll = session.tab_scroll;
         self.groups = session.groups;
         for saved in session.tabs {
             let mut tab = Tab::new(self.next_tab);
@@ -2977,6 +2983,27 @@ mod tests {
         assert!(!details.follows(name));
         assert!(click(444.0).follows(details));
         assert!(!click(600.0).follows(details));
+    }
+
+    #[test]
+    fn resize_vertical_tabs_does_not_select_files() {
+        let (mut app, mut screen) = list_screen(5);
+        app.vertical = true;
+        screen.draw(&mut app, vec![]);
+        let drag = |x, end| {
+            vec![
+                pointer(x, 208.0, true, false),
+                egui::Event::PointerMoved(egui::pos2(end, 208.0)),
+                pointer(end, 208.0, false, false),
+            ]
+        };
+        let messages = screen.draw(&mut app, drag(378.0, 432.0));
+        assert!(messages.is_empty());
+        assert_eq!(app.tab_width, 234);
+        screen.draw(&mut app, drag(432.0, 720.0));
+        assert_eq!(app.tab_width, 320);
+        screen.draw(&mut app, drag(518.0, 210.0));
+        assert_eq!(app.tab_width, 96);
     }
 
     #[test]

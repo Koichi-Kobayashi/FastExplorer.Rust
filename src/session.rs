@@ -97,6 +97,8 @@ pub struct Session {
     pub active: usize,
     pub pane: bool,
     pub vertical: bool,
+    pub tab_width: u16,
+    pub tab_scroll: f32,
     pub window: Option<Window>,
 }
 
@@ -142,6 +144,8 @@ impl Session {
             active: app.active,
             pane: app.pane,
             vertical: app.vertical,
+            tab_width: app.tab_width,
+            tab_scroll: app.tab_scroll,
             window,
         }
     }
@@ -157,7 +161,11 @@ impl Session {
     }
 
     pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
-        writeln!(out, "{} {} {}", self.active, self.pane, self.vertical)?;
+        writeln!(
+            out,
+            "{} {} {} {} {}",
+            self.active, self.pane, self.vertical, self.tab_width, self.tab_scroll
+        )?;
         if let Some(Window {
             bounds: [a, b, c, d],
             maximized,
@@ -240,7 +248,14 @@ impl Session {
         let active = parse(index)?;
         let (pane, vertical) = pane.split_once(' ').unwrap_or((pane, "false"));
         let pane = parse(pane)?;
-        let vertical = parse(vertical)?;
+        // 旧セッションは表示方式の後に幅・位置を持たない。
+        let mut fields = vertical.split_whitespace();
+        let vertical = parse(fields.next().ok_or_else(invalid)?)?;
+        let tab_width = parse::<u16>(fields.next().unwrap_or("180"))?.clamp(96, 320);
+        let tab_scroll = parse::<f32>(fields.next().unwrap_or("0"))?;
+        if !tab_scroll.is_finite() || tab_scroll < 0.0 || fields.next().is_some() {
+            return Err(invalid());
+        }
         let window = match lines
             .next()
             .ok_or_else(invalid)?
@@ -325,6 +340,8 @@ impl Session {
             active,
             pane,
             vertical,
+            tab_width,
+            tab_scroll,
             window,
         })
     }
@@ -385,6 +402,8 @@ mod tests {
             active: 1,
             pane: false,
             vertical: true,
+            tab_width: 234,
+            tab_scroll: 90.5,
             window: Some(Window {
                 bounds: [-1000, 50, 0, 850],
                 maximized: true,
@@ -398,6 +417,7 @@ mod tests {
     #[test]
     fn invalid_session_is_rejected() {
         for data in [
+            "0 false true 180 NaN\n-\n0\tfalse\t13\t\t\n",
             "",
             "0 true\n-\n",
             "1 false\n-\n0\ttrue\t13\t\t",

@@ -37,6 +37,8 @@ impl Explorer {
             groups: Default::default(),
             pane: self.pane,
             vertical: self.vertical,
+            tab_width: self.tab_width,
+            tab_scroll: 0.0,
             window: None,
         };
         self.busy = true;
