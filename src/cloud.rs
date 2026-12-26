@@ -1,5 +1,6 @@
 //! OneDriveの状態はアイコン用の子プロセスでWindows Shellに問い合わせる。
 //! ファイル本体の読み込みやダウンロード要求は行わない。
+mod native;
 use std::path::Path;
 use windows::{
     Win32::{
@@ -21,9 +22,30 @@ impl Status {
         let Ok(item) = result else {
             return Self::default();
         };
-        let state = unsafe { item.GetUInt32(&PKEY_StorageProviderState) }.ok();
+        let state = unsafe { item.GetProperty(&PKEY_StorageProviderState) }
+            .ok()
+            .and_then(|raw| native::number(&raw));
         let shared = unsafe { item.GetBool(&PKEY_IsShared) }.is_ok_and(|b| b.as_bool());
-        Self::from_shell(state, shared)
+        // 通常の状態が未提供のときのみ、検証できたUIStatusから表示値を補う。
+        let display = state.or_else(|| native::presentation(&item));
+        let facts = if matches!(display, Some(2 | 3)) {
+            native::facts(path)
+        } else {
+            None
+        };
+        Self::from_shell(display, shared).checked(facts)
+    }
+
+    fn checked(self, facts: Option<(bool, bool)>) -> Self {
+        let Some((pinned, synced)) = facts else {
+            return self;
+        };
+        let state = self.0 & 127;
+        if (state == 3 && !pinned) || (matches!(state, 2 | 3) && !synced) {
+            // 矛盾する状態を緑色のチェックにしない。共有の情報は独立に残す。
+            return Self((self.0 & 128) | 126);
+        }
+        self
     }
 
     fn from_shell(state: Option<u32>, shared: bool) -> Self {
@@ -53,6 +75,7 @@ impl Status {
             8 => ('\u{e7ba}', "警告"),
             9 => ('\u{e711}', "同期対象外"),
             10 => ('\u{e823}', "同期待ち"),
+            126 => ('\u{e7ba}', "同期状態とローカルの情報が一致しません"),
             _ => ('\u{e9ce}', "同期状態は不明です"),
         })
     }
@@ -61,6 +84,16 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn placeholder_facts_can_refute_but_never_invent_a_sync_status() {
+        assert_eq!(Status(3).checked(Some((true, true))).0, 3);
+        assert_eq!(Status(3).checked(Some((false, true))).0, 126);
+        assert_eq!(Status(2).checked(Some((false, false))).0, 126);
+        assert!(Status(130).checked(Some((true, false))).shared());
+        assert!(Status(0).checked(Some((true, true))).detail().is_none());
+        assert_eq!(Status(7).checked(None).0, 7);
+    }
+
     #[test]
     fn sharing_does_not_imply_a_successful_sync() {
         assert!(Status::from_shell(None, true).detail().is_none());
