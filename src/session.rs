@@ -84,6 +84,7 @@ pub struct Session {
     pub tabs: Vec<SavedTab>,
     pub active: usize,
     pub pane: bool,
+    pub vertical: bool,
     pub window: Option<Window>,
 }
 
@@ -119,6 +120,7 @@ impl Session {
             tabs,
             active: app.active,
             pane: app.pane,
+            vertical: app.vertical,
             window,
         }
     }
@@ -127,7 +129,7 @@ impl Session {
         let _lock = settings::lock(file)?;
         let tmp = file.with_extension("tmp");
         let mut out = io::BufWriter::new(fs::File::create(&tmp)?);
-        writeln!(out, "{} {}", self.active, self.pane)?;
+        writeln!(out, "{} {} {}", self.active, self.pane, self.vertical)?;
         if let Some(Window {
             bounds: [a, b, c, d],
             maximized,
@@ -170,7 +172,9 @@ impl Session {
             .and_then(|s| s.split_once(' '))
             .ok_or_else(invalid)?;
         let active = parse(index)?;
+        let (pane, vertical) = pane.split_once(' ').unwrap_or((pane, "false"));
         let pane = parse(pane)?;
+        let vertical = parse(vertical)?;
         let window = match lines
             .next()
             .ok_or_else(invalid)?
@@ -221,6 +225,7 @@ impl Session {
             tabs,
             active,
             pane,
+            vertical,
             window,
         })
     }
@@ -261,6 +266,7 @@ mod tests {
             ],
             active: 1,
             pane: false,
+            vertical: true,
             window: Some(Window {
                 bounds: [-1000, 50, 0, 850],
                 maximized: true,

@@ -103,6 +103,9 @@ pub enum Message {
     ClosedTabMenu,
     CloseTab(u64),
     Switch(Option<usize>),
+    TabHistory(Direction),
+    Vertical(bool),
+    AdjacentTab(isize),
     Loaded(u64, u64, Arc<io::Result<Loaded>>),
     Sorted(u64, u64, Option<Arc<ListOrder>>),
     Filter,
@@ -202,6 +205,8 @@ pub struct Explorer {
     typing: TypeAhead,
     pub tabs: Vec<Tab>,
     pub active: usize,
+    pub tab_history: crate::tab_history::TabHistory,
+    pub vertical: bool,
     next_tab: u64,
     closed: ClosedTabs,
     pub places: Arc<(Vec<Place>, Vec<Place>)>,
@@ -891,6 +896,8 @@ impl Explorer {
             typing: TypeAhead::default(),
             tabs: vec![Tab::new(0)],
             active: 0,
+            tab_history: crate::tab_history::TabHistory::new(0),
+            vertical: false,
             next_tab: 1,
             closed: ClosedTabs::default(),
             places: Arc::default(),
@@ -965,6 +972,7 @@ impl Explorer {
         self.tabs.clear();
         self.active = session.active;
         self.pane = session.pane;
+        self.vertical = session.vertical;
         for saved in session.tabs {
             let mut tab = Tab::new(self.next_tab);
             self.next_tab = self.next_tab.wrapping_add(1);
@@ -975,6 +983,7 @@ impl Explorer {
             tab.filter = saved.filter;
             self.tabs.push(tab);
         }
+        self.tab_history = crate::tab_history::TabHistory::new(self.tabs[self.active].id);
     }
 
     pub fn activate_deferred(&mut self, context: &Workers) {
@@ -1184,11 +1193,31 @@ impl Explorer {
                         return;
                     }
                     self.closed.record(self.tabs.remove(index), index);
-                    self.switch(if index < self.active {
+                    let next = if index < self.active {
                         self.active - 1
                     } else {
                         self.active.min(self.tabs.len() - 1)
-                    });
+                    };
+                    self.tab_history.close(id, self.tabs[next].id);
+                    self.switch(next);
+                }
+            }
+            Message::Vertical(vertical) => self.vertical = vertical,
+            Message::AdjacentTab(delta) => {
+                let next = self
+                    .active
+                    .saturating_add_signed(delta)
+                    .min(self.tabs.len() - 1);
+                if self.vertical && next != self.active {
+                    self.switch(next);
+                }
+            }
+            Message::TabHistory(direction) => {
+                if let Some(id) = self.tab_history.peek(direction)
+                    && let Some(index) = self.tabs.iter().position(|t| t.id == id)
+                {
+                    self.tab_history.step(direction);
+                    self.switch(index);
                 }
             }
             Message::Switch(Some(index)) if index < self.tabs.len() && self.active != index => {
@@ -1702,6 +1731,7 @@ impl Explorer {
     }
 
     fn switch(&mut self, index: usize) {
+        self.tab_history.select(self.tabs[index].id);
         self.typing.reset();
         self.cancel_edit();
         self.active = index;

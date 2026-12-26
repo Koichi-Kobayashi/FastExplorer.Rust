@@ -3,6 +3,7 @@ pub mod favorites;
 mod file_drag;
 mod home;
 mod marquee;
+mod tabs;
 
 use crate::{
     app::{Action, Edit, EditKind, Explorer, IconCache, Message, RowClick, Tab},
@@ -196,7 +197,7 @@ fn child(ui: &mut Ui, r: Rect, id: &str) -> Ui {
 pub struct Screen {
     pub external_pointer: Option<egui::Pos2>,
     file_drag: file_drag::FileDrag,
-    tab_areas: Vec<(usize, Rect)>,
+    tabs: tabs::Strip,
     column_drag: Option<ColumnDrag>,
     marquee: marquee::Marquee,
     focused_edit: Option<u64>,
@@ -216,6 +217,9 @@ impl Screen {
             !self.preedit.is_empty() || input.events.iter().any(|e| matches!(e, Event::Ime(_)));
         // 変換中のEnterやBackspaceは一覧に渡さない。確定文字だけを通常入力と同じ順で渡す。
         input.events.retain(|event| {
+            if self.tabs.handle(event, &mut self.shortcuts) {
+                return false;
+            }
             if let Event::ModifiersChanged(m) | Event::Key { modifiers: m, .. } = event {
                 modifiers = *m;
             }
@@ -289,15 +293,21 @@ impl Screen {
         let area = ui.max_rect();
         ui.painter().rect_filled(area, 0, p.window);
         let mut main = area;
-        if app.pane {
+        let side = rect(area.left(), area.top(), PANE, area.height());
+        if app.pane || app.vertical {
             main.min.x += PANE;
-            sidebar(
-                ui,
-                app,
-                p,
-                rect(area.left(), area.top(), PANE, area.height()),
-                &mut out,
-            );
+        }
+        let vertical = app.vertical.then(|| {
+            let height = if app.pane {
+                (42.0 + app.tabs.len() as f32 * 35.0).min(side.height() * 0.48)
+            } else {
+                side.height()
+            };
+            side.with_max_y(side.top() + height)
+        });
+        if app.pane {
+            let nav = side.with_min_y(vertical.map_or(side.top(), |r| r.bottom()));
+            sidebar(ui, app, p, nav, &mut out);
         }
         let tabs = strip(main, area.top(), TABS);
         let address = strip(main, tabs.bottom(), ADDRESS);
@@ -315,7 +325,7 @@ impl Screen {
             ui.painter().rect_filled(r, 0, fill);
             ui.painter().hline(r.x_range(), r.top(), (1.0, p.stroke));
         }
-        if app.pane {
+        if app.pane || app.vertical {
             ui.painter()
                 .vline(main.left(), main.y_range(), (1.0, p.stroke));
         }
@@ -367,7 +377,7 @@ impl Screen {
             .as_ref()
             .is_some_and(|e| self.focused_edit != Some(e.id));
         self.focused_edit = app.edit.as_ref().map(|e| e.id);
-        tab_bar(ui, app, p, tabs, &mut self.tab_areas, &mut out);
+        self.tabs.draw(ui, app, p, tabs, vertical, &mut out);
         address_bar(ui, app, p, address, focus, &mut out);
         command_bar(ui, app, p, commands, focus, &mut out);
         if app.tabs[app.active].history.is_home() {
@@ -501,7 +511,7 @@ impl Screen {
             ui,
             app,
             file_drag::Areas {
-                tabs: &self.tab_areas,
+                tabs: &self.tabs.areas,
                 list,
                 columns: &columns,
                 external: self.external_pointer,
@@ -589,118 +599,6 @@ fn editor(
         } else {
             out.push(Message::EditText(value));
         }
-    }
-}
-
-fn tab_bar(
-    ui: &mut Ui,
-    app: &Explorer,
-    p: Palette,
-    r: Rect,
-    areas: &mut Vec<(usize, Rect)>,
-    out: &mut Vec<Message>,
-) {
-    areas.clear();
-    if tool(
-        ui,
-        p,
-        rect(r.left() + 4.0, r.top() + 4.0, 32.0, 32.0),
-        '\u{e700}',
-        "ナビゲーションペイン",
-        true,
-    ) {
-        out.push(Message::Pane(!app.pane));
-    }
-    let left = r.left() + 40.0;
-    let width = ((r.width() - 80.0) / app.tabs.len() as f32).clamp(110.0, 226.0);
-    let mut sub = child(
-        ui,
-        rect(left, r.top(), r.width() - 80.0, r.height()),
-        "tabs",
-    );
-    ScrollArea::horizontal()
-        .id_salt("tab-strip")
-        .animated(false)
-        .show(&mut sub, |ui| {
-            ui.horizontal(|ui| {
-                for (idx, t) in app.tabs.iter().enumerate() {
-                    let (_, box_rect) = ui.allocate_space(vec2(width, TABS - 3.0));
-                    let box_rect = box_rect.shrink2(vec2(2.0, 2.0));
-                    let path = t.pending_path.as_deref().or_else(|| t.history.current());
-                    let title = path
-                        .map(|path| {
-                            path.file_name()
-                                .unwrap_or(path.as_os_str())
-                                .to_string_lossy()
-                        })
-                        .unwrap_or_else(|| "ホーム".into());
-                    let close = rect(
-                        box_rect.right() - 28.0,
-                        box_rect.center().y - 12.0,
-                        24.0,
-                        24.0,
-                    );
-                    let mut body = box_rect;
-                    if app.tabs.len() > 1 {
-                        body.max.x = close.left();
-                    }
-                    let resp = hit(ui, body, Id::unique(("tab", t.id)), &title);
-                    areas.push((idx, body.intersect(ui.clip_rect())));
-                    if idx == app.active {
-                        ui.painter().rect_filled(box_rect, 6, p.bar);
-                        ui.painter().rect_filled(
-                            rect(
-                                box_rect.left() + 12.0,
-                                box_rect.bottom() - 2.0,
-                                box_rect.width() - 24.0,
-                                2.0,
-                            ),
-                            1,
-                            p.accent,
-                        );
-                        if !ui.clip_rect().contains_rect(box_rect) {
-                            resp.scroll_to_me(Some(egui::Align::Center));
-                        }
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(box_rect, 6, p.hover);
-                    }
-                    label(ui, body.shrink2(vec2(9.0, 0.0)), &title, p.text, 14.0);
-                    if resp.clicked() {
-                        out.push(Message::Switch(Some(idx)));
-                    }
-                    if resp.middle_clicked() {
-                        out.push(Message::CloseTab(t.id));
-                    }
-                    if let Some(path) = path {
-                        resp.on_hover_text(path.to_string_lossy());
-                    }
-                    if app.tabs.len() > 1 {
-                        let b = hit(ui, close, Id::unique(("close", t.id)), "タブを閉じる");
-                        if b.hovered() {
-                            ui.painter().rect_filled(close, 4, p.hover);
-                        }
-                        glyph(ui, close, '\u{e711}', p.text, 11.0);
-                        if b.clicked() {
-                            out.push(Message::CloseTab(t.id));
-                        }
-                    }
-                }
-            });
-        });
-    if tool(
-        ui,
-        p,
-        rect(
-            (left + width * app.tabs.len() as f32 + 3.0).min(r.right() - 36.0),
-            r.top() + 4.0,
-            32.0,
-            32.0,
-        ),
-        '\u{e710}',
-        "新しいタブ（Ctrl+T）",
-        true,
-    ) {
-        out.push(Message::AddTab);
     }
 }
 

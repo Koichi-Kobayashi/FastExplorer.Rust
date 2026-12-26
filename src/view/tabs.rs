@@ -1,0 +1,263 @@
+//! 横タブと縦タブは同じタブID、選択履歴、ファイルのドロップ先を使う。
+use super::*;
+
+#[derive(Default)]
+pub struct Strip {
+    pub(super) areas: Vec<(usize, Rect)>,
+    active: Option<(u64, bool)>,
+    focused: bool,
+}
+
+impl Strip {
+    // 縦タブにフォーカスがある間だけ上下キーを使う。一覧を押したら通常の行移動へ戻す。
+    pub(super) fn handle(&mut self, event: &egui::Event, out: &mut Vec<Message>) -> bool {
+        match event {
+            egui::Event::PointerButton {
+                pos, pressed: true, ..
+            } => {
+                self.focused = self.active.is_some_and(|(_, vertical)| vertical)
+                    && self.areas.iter().any(|(_, r)| r.contains(*pos));
+            }
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if self.focused && modifiers.is_none() => {
+                let direction = match key {
+                    egui::Key::ArrowUp => -1,
+                    egui::Key::ArrowDown => 1,
+                    egui::Key::Enter | egui::Key::Escape => {
+                        self.focused = false;
+                        return true;
+                    }
+                    _ => return false,
+                };
+                out.push(Message::AdjacentTab(direction));
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        ui: &mut Ui,
+        app: &Explorer,
+        p: Palette,
+        bar: Rect,
+        side: Option<Rect>,
+        out: &mut Vec<Message>,
+    ) {
+        self.areas.clear();
+        let selected = (app.tabs[app.active].id, app.vertical);
+        let reveal = self.active != Some(selected);
+        self.active = Some(selected);
+        if !app.vertical || app.edit.is_some() {
+            self.focused = false;
+        }
+        let button = |x| rect(x, bar.top() + 4.0, 32.0, 32.0);
+        if tool(
+            ui,
+            p,
+            button(bar.left() + 4.0),
+            '\u{e700}',
+            "ナビゲーションペイン",
+            true,
+        ) {
+            out.push(Message::Pane(!app.pane));
+        }
+        for (x, icon, title, direction) in [
+            (
+                bar.right() - 108.0,
+                '\u{e76b}',
+                "前に選択したタブ",
+                Direction::Back,
+            ),
+            (
+                bar.right() - 73.0,
+                '\u{e76c}',
+                "次に選択したタブ",
+                Direction::Forward,
+            ),
+        ] {
+            if tool(
+                ui,
+                p,
+                button(x),
+                icon,
+                title,
+                app.tab_history.peek(direction).is_some(),
+            ) {
+                out.push(Message::TabHistory(direction));
+            }
+        }
+        if tool(
+            ui,
+            p,
+            button(bar.right() - 38.0),
+            if app.vertical { '\u{e8a1}' } else { '\u{e89f}' },
+            if app.vertical {
+                "横タブに切り替え"
+            } else {
+                "縦タブに切り替え"
+            },
+            true,
+        ) {
+            out.push(Message::Vertical(!app.vertical));
+        }
+        let left = bar.left() + 40.0;
+        let add = if let Some(side) = side {
+            label(
+                ui,
+                side.shrink2(vec2(16.0, 0.0)).with_max_y(side.top() + TABS),
+                "タブ",
+                p.text,
+                14.0,
+            );
+            let current = &app.tabs[app.active];
+            label(
+                ui,
+                rect(left, bar.top(), bar.width() - 155.0, TABS),
+                &title(current),
+                p.text,
+                14.0,
+            );
+            let mut sub = child(ui, side.with_min_y(side.top() + TABS), "vertical-tabs");
+            ScrollArea::vertical()
+                .id_salt("tab-column")
+                .animated(false)
+                .show(&mut sub, |ui| {
+                    let width = ui.available_width();
+                    for idx in 0..app.tabs.len() {
+                        let (_, r) = ui.allocate_space(vec2(width, 35.0));
+                        self.item(ui, app, p, idx, (r, reveal), out);
+                    }
+                });
+            ui.painter()
+                .hline(side.x_range(), side.bottom(), (1.0, p.stroke));
+            button(side.right() - 38.0)
+        } else {
+            let available = bar.width() - 190.0;
+            let width = (available / app.tabs.len() as f32).clamp(110.0, 226.0);
+            let mut sub = child(ui, rect(left, bar.top(), available, bar.height()), "tabs");
+            ScrollArea::horizontal()
+                .id_salt("tab-strip")
+                .animated(false)
+                .show(&mut sub, |ui| {
+                    ui.horizontal(|ui| {
+                        for idx in 0..app.tabs.len() {
+                            let (_, r) = ui.allocate_space(vec2(width, TABS - 3.0));
+                            self.item(ui, app, p, idx, (r, reveal), out);
+                        }
+                    });
+                });
+            button((left + width * app.tabs.len() as f32 + 3.0).min(bar.right() - 146.0))
+        };
+        if tool(ui, p, add, '\u{e710}', "新しいタブ（Ctrl+T）", true) {
+            out.push(Message::AddTab);
+        }
+    }
+
+    fn item(
+        &mut self,
+        ui: &mut Ui,
+        app: &Explorer,
+        p: Palette,
+        idx: usize,
+        (bounds, reveal): (Rect, bool),
+        out: &mut Vec<Message>,
+    ) {
+        let t = &app.tabs[idx];
+        let r = bounds.shrink(2.0);
+        let close = rect(r.right() - 28.0, r.center().y - 12.0, 24.0, 24.0);
+        let body = if app.tabs.len() > 1 {
+            r.with_max_x(close.left())
+        } else {
+            r
+        };
+        let title = title(t);
+        let resp = hit(ui, body, Id::unique(("tab", t.id)), &title);
+        self.areas.push((idx, body.intersect(ui.clip_rect())));
+        if idx == app.active {
+            ui.painter().rect_filled(r, 6, p.bar);
+            let line = if app.vertical {
+                rect(r.left(), r.top() + 4.0, 3.0, r.height() - 8.0)
+            } else {
+                rect(r.left() + 12.0, r.bottom() - 2.0, r.width() - 24.0, 2.0)
+            };
+            ui.painter().rect_filled(line, 1, p.accent);
+            // 手動スクロール中は追いかけない。別のタブを選び、隠れたときだけ最短距離を移動する。
+            if reveal && !ui.clip_rect().contains_rect(r) {
+                ui.scroll_to_rect(r, None);
+            }
+        } else if resp.hovered() {
+            ui.painter().rect_filled(r, 6, p.hover);
+        }
+        let path = t.pending_path.as_deref().or_else(|| t.history.current());
+        let icon = match path {
+            None => '\u{e80f}',
+            Some(path) if path.parent().is_none() => '\u{eda2}',
+            Some(path) if app.library.find(path).is_some() => '\u{e735}',
+            Some(path) => match app
+                .places
+                .0
+                .iter()
+                .find(|place| place.path == path)
+                .map(|place| place.label.as_str())
+            {
+                Some("デスクトップ") => '\u{e7f4}',
+                Some("ダウンロード") => '\u{e896}',
+                Some("ドキュメント") => '\u{e8a5}',
+                Some("ピクチャ") => '\u{e8b9}',
+                _ => '\u{e8b7}',
+            },
+        };
+        glyph(
+            ui,
+            rect(body.left() + 5.0, body.top(), 24.0, body.height()),
+            icon,
+            if idx == app.active { p.accent } else { p.muted },
+            15.0,
+        );
+        label(
+            ui,
+            body.with_min_x(body.left() + 33.0),
+            &title,
+            p.text,
+            14.0,
+        );
+        if resp.clicked() {
+            out.push(Message::Switch(Some(idx)));
+        }
+        if resp.middle_clicked() {
+            out.push(Message::CloseTab(t.id));
+        }
+        if let Some(path) = path {
+            resp.on_hover_text(path.to_string_lossy());
+        }
+        if app.tabs.len() > 1 {
+            let b = hit(ui, close, Id::unique(("close", t.id)), "タブを閉じる");
+            if b.hovered() {
+                ui.painter().rect_filled(close, 4, p.hover);
+            }
+            glyph(ui, close, '\u{e711}', p.text, 11.0);
+            if b.clicked() {
+                out.push(Message::CloseTab(t.id));
+            }
+        }
+    }
+}
+
+fn title(tab: &Tab) -> std::borrow::Cow<'_, str> {
+    tab.pending_path
+        .as_deref()
+        .or_else(|| tab.history.current())
+        .map(|path| {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+        })
+        .unwrap_or_else(|| "ホーム".into())
+}

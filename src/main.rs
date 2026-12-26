@@ -9,6 +9,7 @@ mod keyboard;
 mod library;
 mod session;
 mod settings;
+mod tab_history;
 mod type_ahead;
 mod view;
 mod worker;
