@@ -74,6 +74,9 @@ impl Pane {
             self.explorer.stop_typing();
         }
         if self.explorer.edit.is_some() || self.explorer.modal_open() {
+            if self.explorer.edit.is_some() {
+                self.view.edit_input(input);
+            }
             keyboard::text_shortcuts(input);
         } else {
             self.view.shortcuts(input, ctx.input(|i| i.modifiers));

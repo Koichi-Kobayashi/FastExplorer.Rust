@@ -288,6 +288,24 @@ pub struct Screen {
 }
 
 impl Screen {
+    // eguiは画面を描く前にEscでフォーカスを外す。IMEの変換中だけは先に
+    // EnterとEscを取り除き、変換候補や確定文字はそのまま入力欄に渡す。
+    pub fn edit_input(&self, input: &mut egui::RawInput) {
+        use egui::{Event, Key};
+        if self.composing || input.events.iter().any(|e| matches!(e, Event::Ime(_))) {
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    Event::Key {
+                        key: Key::Enter | Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+        }
+    }
+
     pub fn shortcuts(&mut self, input: &mut egui::RawInput, mut modifiers: egui::Modifiers) {
         use egui::{Event, ImeEvent, Key};
         let when = Instant::now();

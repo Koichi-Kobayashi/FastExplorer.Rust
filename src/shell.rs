@@ -192,9 +192,8 @@ impl Operation {
             Self::CopyTo(paths, destination, cut) => transfer(&paths, &destination, cut, false),
             Self::Rename(path, name) => {
                 validate_name(&name).map_err(|e| e.to_string())?;
-                with_file_operation(FOFX_ADDUNDORECORD, |operation| unsafe {
-                    operation.RenameItem(&item(&path)?, PCWSTR(wide(name.as_ref()).as_ptr()), None)
-                })
+                let target = path.with_file_name(name);
+                move_without_replace(&path, &target).map_err(|e| rename_error(&path, e))
             }
             Self::NewFolder(parent, name) => {
                 validate_name(&name).map_err(|e| e.to_string())?;
@@ -213,6 +212,47 @@ impl Operation {
     }
 }
 
+// 先に存在を調べても、実際の変更までに他のアプリが同じ名前で作成することがある。
+// Windowsに一度で処理を依頼し、上書きも衝突時の自動採番も許可しない。
+fn move_without_replace(source: &Path, target: &Path) -> Result<()> {
+    use windows::{
+        Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW},
+        core::HSTRING,
+    };
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(source.as_os_str()),
+            &HSTRING::from(target.as_os_str()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+}
+
+fn rename_error(path: &Path, error: windows::core::Error) -> String {
+    // MoveFileExW の失敗は HRESULT に格納された Win32 エラーとして返る。
+    let code = error.code().0 as u32;
+    if code >> 16 != 0x8007 {
+        return format!("名前を変更できませんでした。{error}");
+    }
+    match code & 0xffff {
+        32 => "ほかのアプリで使用中です。閉じてから再試行してください。".into(),
+        33 => "ロックされています。解除後に再試行してください。".into(),
+        5 if path.is_dir() => {
+            "フォルダーへのアクセスが拒否されました。中のファイルが使用中でないか確認してください。"
+                .into()
+        }
+        5 => "名前を変更する権限がありません。".into(),
+        80 | 183 => "同じ名前のファイルまたはフォルダーが既に存在します。".into(),
+        2 | 3 => "名前を変更する項目が見つかりません。".into(),
+        206 => "パスまたはファイル名が長すぎます。".into(),
+        123 | 161 | 267 => "パスが無効です。".into(),
+        51 | 53 | 54 | 58 | 59 | 64 | 67 | 1201 | 1222 | 1231 | 1232 => {
+            format!("ネットワーク接続を確認してください。{error}")
+        }
+        _ => format!("名前を変更できませんでした。{error}"),
+    }
+}
+
 /// 一時フォルダーに作ったファイルやディレクトリを、空いている名前で公開する。
 pub fn publish_unique(
     source: &Path,
@@ -220,10 +260,6 @@ pub fn publish_unique(
     stem: OsString,
     suffix: &str,
 ) -> io::Result<OsString> {
-    use windows::{
-        Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW},
-        core::HSTRING,
-    };
     for n in 0..10_000 {
         let mut name = stem.clone();
         if n > 0 {
@@ -235,14 +271,7 @@ pub fn publish_unique(
                 .ok_or_else(|| io::Error::other("出力名を変換できません"))?,
         )?;
         let target = parent.join(&name);
-        // 置換フラグを付けない。別プロセスが同時に同名の項目を作成しても上書きしない。
-        match unsafe {
-            MoveFileExW(
-                &HSTRING::from(source.as_os_str()),
-                &HSTRING::from(target.as_os_str()),
-                MOVE_FILE_FLAGS(0),
-            )
-        } {
+        match move_without_replace(source, &target) {
             Ok(()) => return Ok(name),
             Err(_) if target.try_exists()? => continue,
             Err(e) => return Err(io::Error::other(e)),
@@ -252,6 +281,17 @@ pub fn publish_unique(
 }
 
 pub fn validate_name(name: &str) -> io::Result<()> {
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    if name.trim().is_empty() {
+        return Err(invalid("名前を入力してください"));
+    }
+    if name.ends_with(['.', ' ']) {
+        return Err(invalid("名前の末尾にピリオドや空白は使えません"));
+    }
+    // NTFSの上限はUTF-16で255単位。絵文字の中には2単位使うものがある。
+    if name.encode_utf16().count() > 255 {
+        return Err(invalid("名前が長すぎます。短い名前に変更してください"));
+    }
     // 拡張子を付けてもWindowsの予約名は使えない。例として CON.txt や LPT1 がある。
     let stem = name
         .split('.')
@@ -275,10 +315,8 @@ pub fn validate_name(name: &str) -> io::Result<()> {
         ));
     }
     let mut parts = Path::new(name).components();
-    if !name.trim().is_empty()
-        && matches!(parts.next(), Some(Component::Normal(_)))
+    if matches!(parts.next(), Some(Component::Normal(_)))
         && parts.next().is_none()
-        && !name.ends_with(['.', ' '])
         && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
         && !name.chars().any(char::is_control)
     {

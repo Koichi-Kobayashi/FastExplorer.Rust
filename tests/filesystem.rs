@@ -184,9 +184,40 @@ fn rename_rejects_reserved_names_and_invalid_characters() {
     ] {
         assert!(validate_name(name).is_err(), "{name}");
     }
+    assert!(validate_name(&format!("{}😀", "あ".repeat(253))).is_ok());
+    assert!(validate_name(&format!("{}😀", "あ".repeat(254))).is_err());
     for name in ["資料😀.txt", "COM10.txt", ".gitignore", "CON用"] {
         assert!(validate_name(name).is_ok(), "{name}");
     }
+}
+
+#[test]
+fn rename_reports_lock_and_conflict_without_overwriting() -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let folder = Folder::new();
+    let source = folder.path().join("renaming.txt");
+    let target = folder.path().join("existing.txt");
+    fs::write(&source, b"first")?;
+    fs::write(&target, b"second")?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&source)?;
+    let attempt = |name: &str| Operation::Rename(source.clone(), name.into()).run();
+    let error = attempt("new.txt").unwrap_err();
+    assert!(error.contains("使用中"), "{error}");
+    drop(lock);
+    let error = attempt("existing.txt").unwrap_err();
+    assert!(error.contains("同じ名前"), "{error}");
+    assert_eq!(fs::read(&source)?, b"first");
+    assert_eq!(fs::read(&target)?, b"second");
+    attempt("RENAMING.txt").unwrap();
+    assert!(
+        fs::read_dir(folder.path())?
+            .flatten()
+            .any(|e| e.file_name() == "RENAMING.txt")
+    );
+    Ok(())
 }
 
 #[test]

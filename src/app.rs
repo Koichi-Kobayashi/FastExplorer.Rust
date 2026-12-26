@@ -185,6 +185,7 @@ pub enum Message {
     Action(Action),
     RowMenu(u64, u64, usize, POINT),
     OperationDone(u64, Generation, bool, Arc<OperationResult>),
+    RenameRejected(u64, Generation, PathBuf, String, String),
     WindowReady(Option<(u64, Generation)>, Result<(), String>),
     ClassicReady(
         u64,
@@ -1579,6 +1580,7 @@ impl Explorer {
                 | Message::Loaded(..)
                 | Message::Sorted(..)
                 | Message::OperationDone(..)
+                | Message::RenameRejected(..)
                 | Message::Replayed(..)
                 | Message::WindowReady(..)
                 | Message::ClassicReady(..)
@@ -2418,6 +2420,22 @@ impl Explorer {
                     }
                 }
             }
+            Message::RenameRejected(id, generation, path, attempted, error) => {
+                self.busy = false;
+                // 待っている間に移動・選択変更・別の編集があればフォーカスを奪わない。
+                let tab = &self.tabs[self.active];
+                if tab.accepts_operation(id, generation)
+                    && tab.single_path().as_ref() == Some(&path)
+                    && self.edit.is_none()
+                    && !self.modal_open()
+                {
+                    self.start_rename(path);
+                    if let Some(edit) = &mut self.edit {
+                        edit.text = attempted;
+                    }
+                }
+                self.note = error;
+            }
             Message::OperationDone(id, generation, refresh, result) => {
                 self.busy = false;
                 // 出力前の中止や保存先ダイアログのEscでは、選択をそのまま残す。
@@ -2893,25 +2911,7 @@ impl Explorer {
                 if path.file_name() == Some(edit.text.as_ref()) {
                     return;
                 }
-                self.run_background(
-                    move || {
-                        let name = OsString::from(&edit.text);
-                        let before = crate::journal::Version::read(&path).ok();
-                        Operation::Rename(path.clone(), edit.text).run()?;
-                        let step = crate::journal::Step::recorded(
-                            path.clone(),
-                            path.with_file_name(&name),
-                            before,
-                        );
-                        Ok(Some(ItemChange::Renamed(
-                            path,
-                            name,
-                            Arc::new(step.into_iter().collect()),
-                        )))
-                    },
-                    true,
-                    context,
-                );
+                self.rename(path, edit.text, context);
             }
             EditKind::Recycle(paths) => self.run_background(
                 move || Operation::Recycle(paths.collect()).run().map(|()| None),
@@ -2919,6 +2919,40 @@ impl Explorer {
                 context,
             ),
         }
+    }
+
+    fn rename(&mut self, path: PathBuf, text: String, context: &Workers) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let tab = &self.tabs[self.active];
+        let (id, generation) = (tab.id, tab.request);
+        let done = move |result| Message::OperationDone(id, generation, true, Arc::new(result));
+        _ = context.submit(
+            move |_| {
+                use crate::journal::{Step, Version};
+                let before = Version::read(&path).ok();
+                if let Err(error) = Operation::Rename(path.clone(), text.clone()).run() {
+                    // 対象の消失や差し替えが判明したら一覧から読み直す。
+                    let unchanged = match before {
+                        Some(version) => Version::read(&path).ok() == Some(version),
+                        None => path.symlink_metadata().is_ok(),
+                    };
+                    if unchanged {
+                        return Message::RenameRejected(id, generation, path, text, error);
+                    }
+                    return done(Err(error));
+                }
+                let step = Step::recorded(path.clone(), path.with_file_name(&text), before);
+                done(Ok(Some(ItemChange::Renamed(
+                    path,
+                    text.into(),
+                    Arc::new(step.into_iter().collect()),
+                ))))
+            },
+            done(Err("名前変更の結果を受信できませんでした".into())),
+        );
     }
 
     fn pin_folder(&mut self, path: PathBuf, context: &Workers) {
@@ -3400,7 +3434,7 @@ mod tests {
 
     impl TestScreen {
         fn draw(&mut self, app: &mut Explorer, events: Vec<egui::Event>) -> Vec<Message> {
-            let input = egui::RawInput {
+            let mut input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(1160.0, 760.0),
@@ -3408,6 +3442,9 @@ mod tests {
                 events,
                 ..Default::default()
             };
+            if app.edit.is_some() {
+                self.screen.edit_input(&mut input);
+            }
             let mut messages = Vec::new();
             let mut frame = self
                 .ctx
@@ -3416,6 +3453,96 @@ mod tests {
             frame.textures_delta.clear();
             messages
         }
+    }
+
+    #[test]
+    fn rename_keeps_input_on_conflict_then_reselects_and_opens_the_new_folder()
+    -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("資料0.txt");
+        let other = root.path().join("資料1.txt");
+        std::fs::create_dir(&source)?;
+        std::fs::create_dir(&other)?;
+        std::fs::write(other.join("目印"), b"keep")?;
+        let (mut app, screen) = list_screen(2);
+        let workers = Workers::new(screen.ctx);
+        let wait = |app: &mut Explorer| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.busy || app.current().loading {
+                assert!(Instant::now() < deadline);
+                if let Some(message) = workers.next() {
+                    app.update(message, &workers);
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        app.current().history.visit(root.path().to_owned());
+        app.update(Message::Refresh, &workers);
+        wait(&mut app);
+        app.current().select(0, false, false);
+        app.update(Message::Keyboard(Key::Rename), &workers);
+        app.update(Message::EditText("資料1.txt".into()), &workers);
+        app.update(Message::Submit, &workers);
+        wait(&mut app);
+        assert_eq!(app.current().single_path(), Some(source));
+        assert_eq!(app.edit.as_ref().unwrap().text, "資料1.txt");
+        assert!(app.note.contains("同じ名前"), "{}", app.note);
+        assert_eq!(std::fs::read(other.join("目印"))?, b"keep");
+        app.update(Message::EditText("新しい名前😀".into()), &workers);
+        app.update(Message::Submit, &workers);
+        wait(&mut app);
+        let renamed = root.path().join("新しい名前😀");
+        assert!(app.edit.is_none());
+        assert_eq!(app.current().single_path(), Some(renamed.clone()));
+        app.update(Message::Keyboard(Key::Enter), &workers);
+        wait(&mut app);
+        assert_eq!(app.current().history.current(), Some(renamed.as_path()));
+        Ok(())
+    }
+
+    #[test]
+    fn rename_ime_consumes_confirmation_and_preserves_focus_until_escape() {
+        use egui::{Event, ImeEvent};
+        let (mut app, mut screen) = list_screen(2);
+        let workers = Workers::new(screen.ctx.clone());
+        app.current().select(0, false, false);
+        app.update(Message::Keyboard(Key::Rename), &workers);
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let preedit = |text: &str| {
+            Event::Ime(ImeEvent::Preedit {
+                text: text.into(),
+                active_range_chars: None,
+            })
+        };
+        for events in [
+            vec![],
+            vec![preedit("にほん")],
+            vec![key(egui::Key::Escape), preedit("")],
+            vec![preedit("にほん")],
+            vec![
+                key(egui::Key::Enter),
+                Event::Ime(ImeEvent::Commit("日本".into())),
+            ],
+        ] {
+            for message in screen.draw(&mut app, events) {
+                assert!(!matches!(message, Message::Cancel | Message::Submit));
+                app.update(message, &workers);
+            }
+            assert!(screen.ctx.memory(|m| m.focused().is_some()));
+        }
+        assert!(app.edit.as_ref().unwrap().text.contains("日本"));
+        let messages = screen.draw(&mut app, vec![key(egui::Key::Escape)]);
+        assert!(matches!(messages.as_slice(), [Message::Cancel]));
+        app.update(Message::Cancel, &workers);
+        assert!(app.edit.is_none());
+        assert_eq!(app.current().single_index(), Some(0));
     }
 
     #[test]
