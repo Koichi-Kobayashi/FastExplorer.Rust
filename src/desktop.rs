@@ -1,5 +1,6 @@
 //! ウィンドウが左右のペインにイベントを振り分ける。通常起動では右側を作らない。
 mod interaction;
+mod swipe;
 mod tray;
 use crate::{
     app::{Explorer, Message, PaneAction},
@@ -81,6 +82,7 @@ impl Pane {
 }
 
 pub struct Desktop {
+    swipe: swipe::Swipe,
     tray: Option<tray::Tray>,
     interaction: Option<interaction::Run>,
     left: Pane,
@@ -98,6 +100,7 @@ impl Desktop {
         Self {
             interaction: interaction::Run::enabled(&explorer).then(interaction::Run::default),
             tray: None,
+            swipe: Default::default(),
             left: Pane {
                 explorer,
                 workers,
@@ -370,6 +373,7 @@ impl eframe::App for Desktop {
         {
             self.action(true, action);
         }
+        self.touchpad(ui, frame);
         // 測定専用起動では一覧の公開から2秒後に自分だけを閉じる。起動失敗時にも時間制限を設ける。
         let probe = &self.left.explorer.probe;
         if probe.benchmark && probe.path.is_some() {

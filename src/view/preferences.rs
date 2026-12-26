@@ -75,6 +75,11 @@ impl Dialog {
                                 ui.separator();
                                 ui.strong("ナビゲーション");
                                 ui.checkbox(
+                                    &mut self.draft.swipe,
+                                    "タッチパッドの2本指スワイプで戻る・進む",
+                                );
+                                ui.weak("Windows 11 24H2以降の高精度タッチパッドで、右にスワイプすると戻ります。");
+                                ui.checkbox(
                                     &mut self.draft.toggle_blank,
                                     "サイドバーの余白をクリックして開閉する",
                                 );

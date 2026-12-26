@@ -26,6 +26,7 @@ impl Density {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Preferences {
     pub resident: bool,
+    pub swipe: bool,
     pub dates: crate::dates::Format,
     pub full_row: bool,
     pub toggle_blank: bool,
@@ -49,6 +50,7 @@ impl Preferences {
             };
             match key {
                 "resident" => value.resident = v == "true",
+                "swipe" => value.swipe = v == "true",
                 "dates" => {
                     value.dates = match v {
                         "System" => crate::dates::Format::System,
@@ -99,7 +101,8 @@ impl Preferences {
 
     fn encode(self) -> String {
         format!(
-            "resident={}\ndates={:?}\nfull_row={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            "swipe={}\nresident={}\ndates={:?}\nfull_row={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            self.swipe,
             self.resident,
             self.dates,
             self.full_row,
@@ -154,6 +157,8 @@ mod tests {
         pref.density = Density::Compact;
         assert!(!pref.resident);
         pref.resident = true;
+        assert!(!pref.swipe);
+        pref.swipe = true;
         pref.full_row = true;
         pref.dates = crate::dates::Format::Universal;
         assert_eq!(Preferences::parse(&pref.encode()), pref);

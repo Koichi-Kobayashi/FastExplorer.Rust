@@ -207,6 +207,7 @@ fn child(ui: &mut Ui, r: Rect, id: &str) -> Ui {
 
 #[derive(Default)]
 pub struct Screen {
+    pub swipe_area: Option<Rect>,
     pub split: bool,
     pub inactive: bool,
     pub external_pointer: Option<egui::Pos2>,
@@ -539,6 +540,7 @@ impl Screen {
         }
         address_bar(ui, app, p, address, focus, &mut out);
         command_bar(ui, app, p, commands, focus, &mut out);
+        self.swipe_area = Some(list);
         if app.tabs[app.active].history.is_home() {
             self.visible_rows = 0..0;
             self.column_drag = None;
