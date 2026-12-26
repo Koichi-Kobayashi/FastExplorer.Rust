@@ -10,14 +10,16 @@ use std::{
     path::Path,
 };
 
-pub const COLUMNS: [Column; 5] = [
+pub const COLUMNS: [Column; 7] = [
     Column::Name,
     Column::Size,
     Column::Kind,
     Column::Modified,
     Column::Created,
+    Column::Cloud,
+    Column::Tags,
 ];
-pub type Widths = [u16; 5]; // 0 はウィンドウ幅に合わせて自動調整する。
+pub type Widths = [u16; COLUMNS.len()]; // 0 はウィンドウ幅に合わせて自動調整する。
 const LIMIT: usize = 10_000;
 
 pub fn title(column: Column) -> &'static str {
@@ -27,6 +29,8 @@ pub fn title(column: Column) -> &'static str {
         Column::Kind => "種類",
         Column::Modified => "更新日時",
         Column::Created => "作成日時",
+        Column::Cloud => "状態",
+        Column::Tags => "タグ",
     }
 }
 
@@ -35,6 +39,7 @@ pub fn minimum(column: Column) -> u16 {
         Column::Name => 120,
         Column::Size => 76,
         Column::Kind => 60,
+        Column::Cloud | Column::Tags => 64,
         Column::Modified | Column::Created => 92,
     }
 }
@@ -67,7 +72,7 @@ pub enum Change {
 
 #[derive(Clone, Copy)]
 pub struct Layout {
-    pub order: [Column; 5],
+    pub order: [Column; COLUMNS.len()],
     visible: u8,
 }
 
@@ -81,6 +86,13 @@ impl Default for Layout {
 }
 
 impl Layout {
+    // 上位ビットは状態列を手動で切り替えた印。未設定時だけOneDrive配下で自動表示する。
+    pub fn for_cloud(mut self, cloud: bool) -> Self {
+        if cloud && self.visible & 128 == 0 {
+            self.visible |= 1 << Column::Cloud as u8;
+        }
+        self
+    }
     pub fn visible(self, column: Column) -> bool {
         self.visible & (1 << column as u8) != 0
     }
@@ -140,6 +152,9 @@ impl Settings {
     fn apply(&mut self, change: Change) {
         match change {
             Change::Show(c, show) if c != Column::Name => {
+                if c == Column::Cloud {
+                    self.layout.visible |= 128;
+                }
                 let bit = 1 << c as u8;
                 if show {
                     self.layout.visible |= bit;
@@ -148,7 +163,14 @@ impl Settings {
                 }
             }
             Change::Show(..) => {}
-            Change::Move(from, to) => self.layout.move_column(from, to),
+            Change::Move(from, to) => {
+                // OneDrive内で自動表示された状態列も移動できる。ほかの場所での表示設定は維持する。
+                let mut layout = self
+                    .layout
+                    .for_cloud(from == Column::Cloud || to == Column::Cloud);
+                layout.move_column(from, to);
+                self.layout.order = layout.order;
+            }
             Change::ResetLayout => self.layout = Layout::default(),
             Change::ResetWidths(key) => {
                 self.widths.remove(&key);
@@ -179,11 +201,13 @@ impl Settings {
                     COLUMNS.into_iter().find(|c| *c as u8 == id)
                 })
                 .collect::<Option<Vec<_>>>();
-            if let (Some(visible @ 0..=31), Some(order)) = (mask, order)
-                && order.len() == 5
+            if let (Some(visible), Some(mut order)) = (mask, order)
+                && (order.len() == 5 || order.len() == COLUMNS.len())
                 && order[0] == Column::Name
-                && COLUMNS.iter().all(|c| order.contains(c))
+                && COLUMNS[..order.len()].iter().all(|c| order.contains(c))
             {
+                // 以前の5列の配置と幅をそのまま引き継ぎ、追加列を末尾に置く。
+                order.extend_from_slice(&COLUMNS[order.len()..]);
                 settings.layout.order.copy_from_slice(&order);
                 settings.layout.visible = visible | 1;
             }
@@ -255,7 +279,10 @@ mod tests {
         assert_eq!(s.layout.order, COLUMNS);
         s.apply(Change::Show(Kind, false));
         s.apply(Change::Move(Modified, Size));
-        assert_eq!(s.layout.order, [Name, Modified, Kind, Size, Created]);
+        assert_eq!(
+            s.layout.order,
+            [Name, Modified, Kind, Size, Created, Cloud, Tags]
+        );
         s.apply(Change::ResetLayout);
         assert_eq!(s.layout.order, COLUMNS);
         assert!(!s.layout.visible(Created));
@@ -290,16 +317,32 @@ mod tests {
         assert_eq!(stored.widths(a)[Name as usize], 340);
         assert_eq!(stored.widths(a)[Kind as usize], minimum(Kind));
         assert_eq!(stored.widths(b)[Name as usize], 412);
-        assert_eq!(stored.layout.order, [Name, Kind, Size, Modified, Created]);
+        assert_eq!(
+            stored.layout.order,
+            [Name, Kind, Size, Modified, Created, Cloud, Tags]
+        );
         assert!(stored.layout.visible(Created));
         Settings::save_change(&file, Change::ResetWidths(a))?;
         let reset = Settings::read(&file)?;
-        assert_eq!(reset.widths(a), [0; 5]);
+        assert_eq!(reset.widths(a), Widths::default());
         assert_eq!(reset.widths(b), stored.widths(b));
         fs::write(&file, "999 0 0 0 0 0\n42 -1 0 50000 0 0\n")?;
         let invalid = Settings::read(&file)?;
         assert_eq!(invalid.layout.order, COLUMNS);
-        assert_eq!(invalid.widths(42), [0; 5]);
+        assert_eq!(invalid.widths(42), Widths::default());
+        fs::write(&file, "15 0 1 2 3 4\n42 300 100 90 140 180\n")?;
+        let mut old = Settings::read(&file)?;
+        assert_eq!(old.widths(42)[Name as usize], 300);
+        assert_eq!(
+            old.layout.order,
+            [Name, Modified, Kind, Size, Created, Cloud, Tags]
+        );
+        assert!(old.layout.for_cloud(true).visible(Cloud));
+        old.apply(Change::Move(Cloud, Modified));
+        assert_eq!(old.layout.order[1], Cloud);
+        assert!(!old.layout.for_cloud(false).visible(Cloud));
+        old.apply(Change::Show(Cloud, false));
+        assert!(!old.layout.for_cloud(true).visible(Cloud));
         fs::remove_file(file.with_extension("lock"))?;
         fs::remove_file(file)?;
         fs::remove_dir(dir)

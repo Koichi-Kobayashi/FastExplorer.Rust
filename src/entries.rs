@@ -181,6 +181,8 @@ pub enum Column {
     Kind = 2,
     Size = 3,
     Created = 4,
+    Cloud = 5,
+    Tags = 6,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -197,7 +199,8 @@ pub fn sort_indices(entries: &[Entry], sort: Sort) -> Vec<usize> {
         let b = &entries[b];
         b.directory.cmp(&a.directory).then_with(|| {
             let order = match sort.column {
-                Column::Name => Ordering::Equal,
+                // 表示行だけ取得する付加情報列には全件分のソートキーがない。
+                Column::Name | Column::Cloud | Column::Tags => Ordering::Equal,
                 Column::Modified => a.modified.cmp(&b.modified),
                 Column::Created => a.created.cmp(&b.created),
                 Column::Kind => a.extension.cmp(&b.extension),

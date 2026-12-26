@@ -8,6 +8,30 @@ fn color(tag: &Tag) -> Color {
     Color::from_rgb(r, g, b)
 }
 
+pub fn column(ui: &Ui, tags: &Tags, path: &Path, mut area: Rect, text: Color, size: f32) {
+    for tag in tags.badges(path) {
+        if area.width() < 20.0 {
+            break;
+        }
+        glyph(
+            ui,
+            area.with_max_x(area.left() + 16.0),
+            '\u{e8ec}',
+            color(tag),
+            size,
+        );
+        area.min.x += 19.0;
+        let bounds = ui.painter_at(area).text(
+            area.left_center(),
+            Align2::LEFT_CENTER,
+            &tag.name,
+            FontId::proportional(size),
+            text,
+        );
+        area.min.x = bounds.right() + 10.0;
+    }
+}
+
 // 表示中の行だけ呼び出す。名前が長くてもバッジ用の幅は残す。
 pub fn badges(ui: &Ui, tags: &Tags, path: &Path, mut area: Rect) -> Rect {
     for tag in tags.badges(path).take(3) {

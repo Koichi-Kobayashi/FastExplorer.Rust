@@ -31,9 +31,18 @@ fn shell_worker_returns_images_and_survives_invalid_requests() -> io::Result<()>
             .encode_wide()
             .flat_map(u16::to_le_bytes)
             .collect();
+        // 状態列が有効な行と通常のアイコン要求を同じプロセスで交互に扱う。
+        let cloud = matches!(name, "relative" | "src");
+        input.write_all(&[u8::from(cloud)])?;
         input.write_all(&(bytes.len() as u32).to_le_bytes())?;
         input.write_all(&bytes)?;
         input.flush()?;
+        let mut state = [0];
+        output.read_exact(&mut state)?;
+        if !cloud || !valid {
+            assert_eq!(state, [0]);
+        }
+        assert!(matches!(state[0] & 127, 0..=10 | 127));
         let mut flag = [0];
         output.read_exact(&mut flag)?;
         let mut badge = false;

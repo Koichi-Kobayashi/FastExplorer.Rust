@@ -28,9 +28,13 @@ impl Pane {
             .poll(app.tabs[app.active].history.current(), &self.workers);
         app.sync_home(&self.workers);
         let messages = self.view.draw(ui, app);
+        let cloud = app
+            .current_layout()
+            .visible(fast_explorer::entries::Column::Cloud);
         app.icons.overlays.sync(
             &app.tabs[app.active],
             self.view.visible_rows.clone(),
+            cloud,
             &self.workers,
         );
         if !messages.is_empty() {

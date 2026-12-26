@@ -2,6 +2,7 @@
 //! 拡張機能を読み込むのは子プロセスだけ。応答不能時にも通常アイコンで操作を続けられる。
 use crate::{
     app::{Message, Tab},
+    cloud::Status,
     worker::{Task, Workers},
 };
 use eframe::egui;
@@ -61,6 +62,8 @@ pub fn serve() -> io::Result<()> {
     let mut output = io::stdout().lock();
     loop {
         let _ = sender.send(30);
+        let mut flags = [0u8];
+        input.read_exact(&mut flags)?;
         let bytes = receive_blob(&mut input, 65536)?;
         if !bytes.len().is_multiple_of(2) {
             return Err(io::ErrorKind::InvalidData.into());
@@ -76,6 +79,12 @@ pub fn serve() -> io::Result<()> {
         }
         let path = PathBuf::from(OsString::from_wide(&name));
         let _ = sender.send(4);
+        let status = if flags[0] == 1 && path.is_absolute() {
+            Status::read(&path)
+        } else {
+            Status::default()
+        };
+        output.write_all(&[status.0])?;
         if let Some(picture) = reader.get(&path) {
             output.write_all(&[u8::from(picture.shell_overlay)])?;
             send_blob(&mut output, &picture.base)?;
@@ -119,19 +128,24 @@ impl Process {
         })
     }
 
-    fn fetch(&mut self, path: &Path) -> io::Result<Option<egui::ColorImage>> {
+    fn fetch(
+        &mut self,
+        path: &Path,
+        cloud: bool,
+    ) -> io::Result<(Option<egui::ColorImage>, Status)> {
         let bytes = path
             .as_os_str()
             .encode_wide()
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>();
+        self.input.write_all(&[u8::from(cloud)])?;
         send_blob(&mut self.input, &bytes)?;
         self.input.flush()?;
-        let mut flags = [0];
+        let mut flags = [0; 2];
         self.output.read_exact(&mut flags)?;
         let base = receive_blob(&mut self.output, 65536)?;
         let badge = receive_blob(&mut self.output, 65536)?;
-        Ok(composite(&base, &badge))
+        Ok((composite(&base, &badge), Status(flags[0])))
     }
 }
 
@@ -158,11 +172,11 @@ fn composite(base: &[u8], badge: &[u8]) -> Option<egui::ColorImage> {
     ))
 }
 
-pub type Pictures = Vec<(usize, Option<egui::ColorImage>)>;
+pub type Pictures = Vec<(usize, Option<egui::ColorImage>, Status)>;
 #[derive(Default)]
 pub struct Cache {
-    source: Option<(u64, Generation)>,
-    items: HashMap<usize, Option<egui::TextureHandle>>,
+    source: Option<(u64, Generation, bool)>,
+    items: HashMap<usize, (Option<egui::TextureHandle>, Status)>,
     process: Arc<Mutex<Option<Process>>>,
     task: Option<Task>,
     ticket: Generation,
@@ -173,14 +187,31 @@ pub struct Cache {
 
 impl Cache {
     pub fn texture(&self, tab: &Tab, index: usize) -> Option<egui::TextureId> {
-        if self.source != Some((tab.id, tab.request)) {
+        if !matches!(self.source,Some((id,request,_)) if id==tab.id && request==tab.request) {
             return None;
         }
-        self.items.get(&index)?.as_ref().map(|image| image.id())
+        self.items.get(&index)?.0.as_ref().map(|image| image.id())
     }
 
-    pub fn sync(&mut self, tab: &Tab, rows: std::ops::Range<usize>, workers: &Workers) {
-        let source = Some((tab.id, tab.request));
+    pub fn status(&self, tab: &Tab, index: usize) -> Status {
+        if self.source == Some((tab.id, tab.request, true)) {
+            return self
+                .items
+                .get(&index)
+                .map(|item| item.1)
+                .unwrap_or_default();
+        }
+        Status::default()
+    }
+
+    pub fn sync(
+        &mut self,
+        tab: &Tab,
+        rows: std::ops::Range<usize>,
+        cloud: bool,
+        workers: &Workers,
+    ) {
+        let source = Some((tab.id, tab.request, cloud));
         if self.source != source {
             self.source = source;
             self.items.clear();
@@ -253,8 +284,8 @@ impl Cache {
                             if token.is_cancelled() {
                                 break;
                             }
-                            match client.fetch(&path) {
-                                Ok(bitmap) => pictures.push((idx, bitmap)),
+                            match client.fetch(&path, cloud) {
+                                Ok((bitmap, status)) => pictures.push((idx, bitmap, status)),
                                 Err(_) => {
                                     ok = false;
                                     break;
@@ -278,11 +309,11 @@ impl Cache {
         }
         self.task = None;
         self.retry = (!ok).then(|| Instant::now() + Duration::from_secs(30));
-        for (idx, image) in pictures {
+        for (idx, image, status) in pictures {
             let texture = image.as_ref().map(|img| {
                 ctx.load_texture("shell-item", img.clone(), egui::TextureOptions::LINEAR)
             });
-            self.items.insert(*idx, texture);
+            self.items.insert(*idx, (texture, *status));
         }
     }
 }
@@ -295,9 +326,20 @@ mod tests {
         assert!(receive_blob(&mut [255u8; 4].as_slice(), 65536).is_err());
         let mut cache = Cache::default();
         cache.ticket.advance();
-        cache.receive(0, &vec![(7, None)], true, &egui::Context::default());
+        cache.receive(
+            0,
+            &vec![(7, None, Status(7))],
+            true,
+            &egui::Context::default(),
+        );
         assert!(cache.items.is_empty());
-        cache.receive(1, &vec![(7, None)], true, &egui::Context::default());
+        cache.receive(
+            1,
+            &vec![(7, None, Status(1))],
+            true,
+            &egui::Context::default(),
+        );
+        assert_eq!(cache.items[&7].1.0, 1);
         assert!(cache.items.contains_key(&7));
     }
 }

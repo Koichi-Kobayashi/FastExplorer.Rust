@@ -1054,6 +1054,21 @@ impl Explorer {
             || self.sort_dialog.is_some()
     }
 
+    pub fn current_layout(&self) -> columns::Layout {
+        let cloud = self.tabs[self.active]
+            .history
+            .current()
+            .is_some_and(|path| {
+                self.places.0.iter().any(|place| {
+                    place.cloud
+                        && path
+                            .ancestors()
+                            .any(|p| file_drop::same_folder(p, &place.path))
+                })
+            });
+        self.columns.layout.for_cloud(cloud)
+    }
+
     fn apply_preferences(&mut self, prefs: Preferences, context: &Workers) {
         if self.preferences.hide_windows_history != prefs.hide_windows_history {
             self.invalidate_recent();
@@ -1617,7 +1632,7 @@ impl Explorer {
                     return;
                 }
                 let key = self.tabs[self.active].folder_key;
-                match context_menu::columns(point, self.columns.layout, key) {
+                match context_menu::columns(point, self.current_layout(), key) {
                     Ok(Some(change)) => self.update(Message::Columns(change), context),
                     Ok(None) => {}
                     Err(e) => self.note = e.to_string(),

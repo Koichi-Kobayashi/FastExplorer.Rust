@@ -533,11 +533,12 @@ impl Screen {
             out.extend(finish);
             return out;
         }
+        let layout = app.current_layout();
         let tab = &mut app.tabs[app.active];
         let mut columns = Columns::new(
             list,
             tab.font_size,
-            app.columns.layout,
+            layout,
             app.columns.widths(tab.folder_key),
             app.preferences.full_row,
         );
@@ -588,7 +589,7 @@ impl Screen {
             let first = (tab.offset / row).floor() as usize;
             let end = ((tab.offset + list.height()) / row).ceil() as usize;
             let visible = range.start.max(first)..range.end.min(end);
-            let width = fit_width(ui, tab, column, visible, &clock);
+            let width = fit_width(ui, tab, column, visible, &clock, &app.tags);
             out.push(Message::Columns(Change::Width(
                 tab.folder_key,
                 column,
@@ -1568,8 +1569,8 @@ struct ColumnDrag {
 struct Columns {
     full_row: bool,
     layout: Layout,
-    left: [f32; 5],
-    width: [f32; 5],
+    left: [f32; columns::COLUMNS.len()],
+    width: [f32; columns::COLUMNS.len()],
     total: f32,
 }
 
@@ -1577,11 +1578,13 @@ impl Columns {
     fn new(list: Rect, font: f32, layout: Layout, saved: Widths, full_row: bool) -> Self {
         let narrow = list.width() < 710.0;
         let scale = (font / 13.0).max(1.0);
-        let mut width = [0.0_f32; 5];
+        let mut width = [0.0_f32; columns::COLUMNS.len()];
         for c in layout.order {
             if layout.visible(c) {
                 width[c as usize] = match c {
                     Column::Name => 0.0,
+                    Column::Cloud => 76.0,
+                    Column::Tags => 134.0,
                     Column::Size => (82.0 * scale).max(if narrow { 82.0 } else { 100.0 }),
                     Column::Kind => {
                         if narrow {
@@ -1599,7 +1602,7 @@ impl Columns {
         }
         // 自動幅は標準の他列幅から計算する。サイズ列を広げた分だけ名前列が縮むのを防ぐ。
         width[Column::Name as usize] = (list.width() - 21.0 - width.iter().sum::<f32>()).max(160.0);
-        let mut left = [0.0; 5];
+        let mut left = [0.0; columns::COLUMNS.len()];
         let mut total = 6.0;
         for c in layout.order {
             let i = c as usize;
@@ -1794,6 +1797,10 @@ impl Columns {
                 ui.painter().rect_filled(cell, 3, p.hover);
             }
             label(ui, cell, title, p.text, 13.0);
+            let extra = matches!(column, Column::Cloud | Column::Tags);
+            if extra && resp.hovered() {
+                resp.clone().on_hover_text("表示専用の列です");
+            }
             if column == tab.sort.column {
                 glyph(
                     ui,
@@ -1808,6 +1815,7 @@ impl Columns {
                 );
             }
             if resp.clicked()
+                && !extra
                 && resp
                     .interact_pointer_pos()
                     .is_none_or(|pos| cell.contains(pos))
@@ -1879,6 +1887,7 @@ fn fit_width(
     column: Column,
     visible: std::ops::Range<usize>,
     clock: &crate::dates::Clock,
+    tags: &crate::tags::Tags,
 ) -> u16 {
     let measure = |text: String, size| {
         ui.painter()
@@ -1897,6 +1906,11 @@ fn fit_width(
             }
             Column::Size => measure(display_size(entry), size),
             Column::Kind => kind_text(entry).map_or(0.0, |s| measure(s, size)),
+            Column::Tags => tab.history.current().map_or(0.0, |parent| {
+                tags.badges(&parent.join(&entry.name))
+                    .map(|tag| measure(tag.name.clone(), size) + 29.0)
+                    .sum()
+            }),
             Column::Modified if entry.modified != 0 => measure(clock.text(entry.modified), size),
             Column::Created if entry.created != 0 => measure(clock.text(entry.created), size),
             _ => 0.0,
@@ -2149,12 +2163,56 @@ impl ListView<'_> {
                 out,
             );
         } else {
-            if !self.tags.empty()
+            if !self.columns.layout.visible(Column::Tags)
+                && !self.tags.empty()
                 && let Some(parent) = tab.history.current()
             {
                 first = tags::badges(ui, self.tags, &parent.join(&entry.name), first);
             }
             label(ui, first, &name, p.text, tab.font_size);
+        }
+        let tag_cell = self.columns.cell(line, Column::Tags);
+        if tag_cell.is_positive()
+            && ui.is_rect_visible(tag_cell)
+            && !self.tags.empty()
+            && let Some(parent) = tab.history.current()
+        {
+            tags::column(
+                ui,
+                self.tags,
+                &parent.join(&entry.name),
+                tag_cell,
+                p.text,
+                tab.font_size,
+            );
+        }
+        let status = self.columns.cell(line, Column::Cloud);
+        if status.is_positive() && ui.is_rect_visible(status) {
+            let state = icons.overlays.status(tab, index);
+            let badge = |x: f32, ch: char, color: Color, tip: &str| {
+                let area = rect(status.left() + x, status.top(), 20.0, status.height());
+                glyph(ui, area, ch, color, 15.0);
+                if ui.rect_contains_pointer(area) {
+                    ui.interact(
+                        area,
+                        ui.scope_id().with(("status", index, ch)),
+                        Sense::hover(),
+                    )
+                    .on_hover_text(tip);
+                }
+            };
+            if let Some((ch, tip)) = state.detail() {
+                let color = match state.0 & 127 {
+                    2 | 3 => Color::from_rgb(32, 155, 79),
+                    7 => Color::from_rgb(218, 64, 52),
+                    8 => Color::from_rgb(208, 134, 14),
+                    _ => p.accent,
+                };
+                badge(0.0, ch, color, tip);
+            }
+            if state.shared() {
+                badge(23.0, '\u{e716}', p.muted, "Windowsで共有中");
+            }
         }
         let size = self.columns.cell(line, Column::Size);
         if ui.is_rect_visible(size) && size.is_positive() {
