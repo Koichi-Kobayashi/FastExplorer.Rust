@@ -6,6 +6,7 @@
 use crate::{
     columns::{self, Change, Settings, Store},
     context_menu::{self, HistoryCommand, RowCommand},
+    file_drop::{self, Outcome, Transfer},
     keyboard::Key,
     type_ahead::{Input, TypeAhead},
     view,
@@ -127,7 +128,8 @@ pub enum Message {
     Action(Action),
     RowMenu(u64, u64, usize, POINT),
     OperationDone(u64, Generation, bool, Arc<OperationResult>),
-    DropFiles(Vec<PathBuf>),
+    DropFiles(Transfer),
+    DropDone(Arc<Outcome>),
     Icons(Arc<Vec<(IconKey, Option<egui::ColorImage>)>>),
 }
 
@@ -462,6 +464,7 @@ impl Selection {
 }
 
 /// ファイル操作を始めた時点の選択。フルパスの組み立てはバックグラウンド処理で行う。
+#[derive(Clone)]
 pub struct SelectedPaths {
     parent: PathBuf,
     entries: Arc<Vec<Entry>>,
@@ -470,7 +473,7 @@ pub struct SelectedPaths {
 }
 
 impl SelectedPaths {
-    fn collect(self) -> Vec<PathBuf> {
+    pub fn collect(self) -> Vec<PathBuf> {
         // 全選択でも絞り込みで隠れた項目にはファイル操作を行わない。
         self.order
             .iter()
@@ -842,7 +845,7 @@ impl Tab {
         Some(self.history.current()?.join(&self.entries.get(index)?.name))
     }
 
-    fn selected_paths(&self, parent: PathBuf) -> SelectedPaths {
+    pub fn selected_paths(&self, parent: PathBuf) -> SelectedPaths {
         SelectedPaths {
             parent,
             entries: Arc::clone(&self.entries),
@@ -1375,12 +1378,44 @@ impl Explorer {
                     self.tabs[index].load(target, context);
                 }
             }
-            Message::DropFiles(paths) => {
-                if !paths.is_empty()
-                    && !self.current().loading
-                    && let Some(path) = self.current().history.current().map(Path::to_path_buf)
-                {
-                    self.run(Operation::CopyTo(paths, path, false), true, context);
+            Message::DropFiles(transfer) => {
+                if self.busy || self.edit.is_some() {
+                    return;
+                }
+                self.busy = true;
+                self.note.clear();
+                self.current().last_click = None;
+                self.current().last_blank_click = None;
+                let failed = Outcome {
+                    source: None,
+                    destination: transfer.destination.clone(),
+                    result: Err("ファイル転送を完了できませんでした".into()),
+                };
+                _ = context.submit(
+                    move |_| Message::DropDone(Arc::new(transfer.run())),
+                    Message::DropDone(Arc::new(failed)),
+                );
+            }
+            Message::DropDone(outcome) => {
+                self.busy = false;
+                self.note = match &outcome.result {
+                    Ok(()) if outcome.source.is_some() => "移動しました".into(),
+                    Ok(()) => "コピーしました".into(),
+                    Err(error) => error.clone(),
+                };
+                // タブの切り替え後や一部だけ転送された場合も、関係する一覧を更新する。
+                for tab in &mut self.tabs {
+                    if !tab.loading
+                        && tab.history.current().is_some_and(|path| {
+                            file_drop::same_folder(path, &outcome.destination)
+                                || outcome
+                                    .source
+                                    .as_ref()
+                                    .is_some_and(|source| file_drop::same_folder(source, path))
+                        })
+                    {
+                        tab.load(Destination::Refresh, context);
+                    }
                 }
             }
             Message::Icons(batch) => {
@@ -1852,6 +1887,130 @@ mod tests {
             frame.textures_delta.clear();
             messages
         }
+    }
+
+    #[test]
+    fn file_drag_uses_the_pressed_row_or_the_full_selection_and_honors_ctrl() {
+        use crate::file_drop::{Effect, Items};
+        let (mut app, mut screen) = list_screen(4);
+        let root = PathBuf::from(r"C:\テスト");
+        let tab = app.current();
+        tab.history.visit(root.clone());
+        Arc::get_mut(&mut tab.entries).unwrap()[0] = Entry::new("受取".into(), 0x10, 0, 0);
+        tab.select_marquee(1..3, false, false);
+        screen.draw(&mut app, vec![]);
+        let mut drag = |y, x, ctrl| {
+            screen.draw(
+                &mut app,
+                vec![
+                    pointer(290.0, y, true, false),
+                    egui::Event::PointerMoved(egui::pos2(x, 167.0)),
+                    pointer(x, 167.0, false, ctrl),
+                ],
+            )
+        };
+        let messages = drag(191.0, 290.0, true);
+        let [Message::DropFiles(transfer)] = messages.as_slice() else {
+            panic!("転送要求がありません")
+        };
+        assert_eq!(transfer.effect, Effect::Copy);
+        assert_eq!(transfer.destination, root.join("受取"));
+        let Items::Selection(selected) = &transfer.items else {
+            panic!("複数選択を保持していません")
+        };
+        assert_eq!(
+            selected.clone().collect(),
+            [root.join("資料1.txt"), root.join("資料2.txt")]
+        );
+        let messages = drag(239.0, 290.0, false);
+        let [Message::DropFiles(transfer)] = messages.as_slice() else {
+            panic!("転送要求がありません")
+        };
+        assert_eq!(transfer.effect, Effect::Move);
+        assert!(
+            matches!(&transfer.items, Items::Paths(paths) if paths == &vec![root.join("資料3.txt")])
+        );
+        // サイズ列へのドロップは元の場所と同じ。フォルダーそのものへのドロップも無効。
+        assert!(drag(191.0, 820.0, false).is_empty());
+        assert!(drag(167.0, 370.0, false).is_empty());
+    }
+
+    #[test]
+    fn file_drag_scrolls_and_external_drop_copies_to_the_folder_under_the_pointer() {
+        #[derive(Debug)]
+        struct ExternalFile;
+        impl egui::DroppedFile for ExternalFile {
+            fn path(&self) -> &Path {
+                Path::new(r"C:\元\外部.txt")
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                panic!("ドロップ先の判定にファイルの内容は不要です")
+            }
+        }
+        let (mut app, mut test) = list_screen(100_000);
+        let tab = app.current();
+        tab.history.visit(PathBuf::from(r"C:\一覧"));
+        Arc::get_mut(&mut tab.entries).unwrap()[0] = Entry::new("受取".into(), 0x10, 0, 0);
+        test.draw(&mut app, vec![]);
+        test.draw(
+            &mut app,
+            vec![
+                pointer(251.0, 200.0, true, false),
+                egui::Event::PointerMoved(egui::pos2(260.0, 730.0)),
+            ],
+        );
+        test.draw(&mut app, vec![]);
+        assert!(app.current().offset > 0.0);
+        test.draw(&mut app, vec![pointer(260.0, 730.0, false, false)]);
+        app.current().offset = 0.0;
+        test.screen.external_pointer = Some(egui::pos2(251.0, 166.0));
+        let input = egui::RawInput {
+            dropped_files: vec![Arc::new(ExternalFile)],
+            ..Default::default()
+        };
+        let mut messages = Vec::new();
+        let mut frame = test
+            .ctx
+            .run_ui(input, |ui| messages = test.screen.draw(ui, &mut app));
+        frame.textures_delta.clear();
+        assert!(matches!(messages.as_slice(), [Message::DropFiles(t)]
+            if t.effect == file_drop::Effect::Copy && t.destination == Path::new(r"C:\一覧\受取")));
+    }
+
+    #[test]
+    fn file_drag_targets_other_tabs_and_cancels_on_escape_or_new_order() {
+        let (mut app, mut screen) = list_screen(4);
+        app.current().history.visit(PathBuf::from(r"C:\元"));
+        let mut other = Tab::new(2);
+        other.history.visit(PathBuf::from(r"D:\転送先"));
+        app.tabs.push(other);
+        screen.draw(&mut app, vec![]);
+        let press = || {
+            vec![
+                pointer(270.0, 191.0, true, false),
+                egui::Event::PointerMoved(egui::pos2(520.0, 20.0)),
+            ]
+        };
+        let release = || vec![pointer(520.0, 20.0, false, false)];
+        screen.draw(&mut app, press());
+        let messages = screen.draw(&mut app, release());
+        assert!(matches!(messages.as_slice(), [Message::DropFiles(t)]
+            if t.effect == file_drop::Effect::Copy && t.destination == Path::new(r"D:\転送先")));
+        screen.draw(&mut app, press());
+        app.current().invalidate_order();
+        assert!(screen.draw(&mut app, release()).is_empty());
+        screen.draw(&mut app, press());
+        screen.draw(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(screen.draw(&mut app, release()).is_empty());
     }
 
     #[test]

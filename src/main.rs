@@ -4,6 +4,7 @@
 mod app;
 mod columns;
 mod context_menu;
+mod file_drop;
 mod keyboard;
 mod type_ahead;
 mod view;
@@ -43,7 +44,8 @@ impl eframe::App for Desktop {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.view.external_pointer = file_drop::external_pointer(ui, frame);
         self.explorer.poll_columns();
         // 画面の状態を変えるのはこのスレッドだけ。ワーカーからは結果が届く。
         while let Some(message) = self.workers.next() {

@@ -1,0 +1,151 @@
+//! ファイルの転送。ドラッグ中はパスの比較だけを行い、実際のアクセスはワーカーに任せる。
+use crate::app::{SelectedPaths, Tab};
+use eframe::egui::{self, Pos2, Ui};
+use fast_explorer::shell::Operation;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::path::{Path, PathBuf};
+use windows::Win32::{Foundation::HWND, Graphics::Gdi::ScreenToClient};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Copy,
+    Move,
+}
+
+impl Effect {
+    pub fn for_drag(parent: &Path, destination: &Path, ctrl: bool, shift: bool) -> Self {
+        // 同じドライブ（UNCなら同じ共有）のときだけ既定で移動する。
+        let same_drive = parent.components().next() == destination.components().next();
+        if ctrl || (!shift && !same_drive) {
+            Self::Copy
+        } else {
+            Self::Move
+        }
+    }
+}
+
+pub fn same_folder(a: &Path, b: &Path) -> bool {
+    a == b || a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+}
+
+fn blocked(path: &Path, destination: &Path) -> bool {
+    // 元の場所、自分自身、自分の配下への転送は受け付けない。
+    path.parent()
+        .is_none_or(|parent| same_folder(parent, destination))
+        || destination.ancestors().any(|dir| same_folder(dir, path))
+}
+
+#[derive(Clone)]
+pub enum Items {
+    Selection(SelectedPaths),
+    Paths(Vec<PathBuf>),
+}
+
+#[derive(Clone)]
+pub struct Transfer {
+    pub items: Items,
+    pub destination: PathBuf,
+    pub effect: Effect,
+}
+
+#[derive(Clone)]
+pub struct Outcome {
+    pub source: Option<PathBuf>,
+    pub destination: PathBuf,
+    pub result: Result<(), String>,
+}
+
+impl Transfer {
+    pub fn from_row(tab: &Tab, index: usize, destination: PathBuf, effect: Effect) -> Option<Self> {
+        let parent = tab.history.current()?;
+        let path = parent.join(&tab.entries.get(index)?.name);
+        if blocked(&path, &destination) {
+            return None;
+        }
+        let items = if tab.selection.contains(index) {
+            Items::Selection(tab.selected_paths(parent.to_owned()))
+        } else {
+            Items::Paths(vec![path])
+        };
+        Some(Self {
+            items,
+            destination,
+            effect,
+        })
+    }
+
+    pub fn run(self) -> Outcome {
+        let paths = match self.items {
+            Items::Selection(selection) => selection.collect(),
+            Items::Paths(paths) => paths,
+        };
+        let moving = self.effect == Effect::Move;
+        let source = if moving {
+            paths
+                .first()
+                .and_then(|path| path.parent())
+                .map(Path::to_owned)
+        } else {
+            None
+        };
+        let destination = self.destination;
+        // 選択された別のフォルダーがドロップ先の場合も、Shellに依頼する前に全体を止める。
+        let result = if paths.is_empty()
+            || !destination.is_absolute()
+            || paths
+                .iter()
+                .any(|path| !path.is_absolute() || blocked(path, &destination))
+        {
+            Err("元の場所や選択したフォルダーの中にはドロップできません".into())
+        } else {
+            Operation::CopyTo(paths, destination.clone(), moving).run()
+        };
+        Outcome {
+            source,
+            destination,
+            result,
+        }
+    }
+}
+
+// WindowsのOLEドラッグ中、eguiの通常のポインター座標は更新されない。
+// 外部からのファイルがあるときだけクライアント座標を取得し、DPI補正する。
+pub fn external_pointer(ui: &Ui, frame: &eframe::Frame) -> Option<Pos2> {
+    if !ui.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty()) {
+        return None;
+    }
+    let RawWindowHandle::Win32(handle) = frame.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    let mut point = crate::context_menu::cursor_position()?;
+    let hwnd = HWND(handle.hwnd.get() as *mut _);
+    // このフレームのウィンドウと、書き込み可能なPOINTを渡す。
+    unsafe { ScreenToClient(hwnd, &mut point) }.ok().ok()?;
+    Some(egui::pos2(point.x as f32, point.y as f32) / ui.ctx().pixels_per_point())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_effect_respects_drive_and_forced_operation() {
+        let source = Path::new(r"C:\A");
+        let local = Path::new(r"C:\B");
+        let remote = Path::new(r"D:\B");
+        assert_eq!(Effect::for_drag(source, local, false, false), Effect::Move);
+        assert_eq!(Effect::for_drag(source, remote, false, false), Effect::Copy);
+        assert_eq!(Effect::for_drag(source, local, true, false), Effect::Copy);
+        assert_eq!(Effect::for_drag(source, remote, false, true), Effect::Move);
+        assert_eq!(Effect::for_drag(source, local, true, true), Effect::Copy);
+    }
+
+    #[test]
+    fn reject_target_inside_source_and_same_directory() {
+        let source = Path::new(r"C:\元\資料");
+        assert!(blocked(source, source));
+        assert!(blocked(source, Path::new(r"c:\元")));
+        assert!(blocked(source, Path::new(r"C:\元\資料\子")));
+        assert!(!blocked(source, Path::new(r"C:\元\資料2")));
+    }
+}

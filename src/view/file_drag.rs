@@ -1,0 +1,326 @@
+//! 名前列から始めたドラッグと、Explorerから届いたファイルのドロップ先を判定する。
+use super::{Columns, Palette, label, rect};
+use crate::{
+    app::{Explorer, Message, Tab},
+    file_drop::{Effect, Items, Transfer, same_folder},
+};
+use eframe::egui::{self, Event, PointerButton, Pos2, Rect, Ui, vec2};
+use fast_explorer::entries::Column;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+pub(super) struct FileDrag {
+    press: Option<Press>,
+    hover: Option<(usize, Instant)>,
+}
+
+#[derive(Clone, Copy)]
+struct Press {
+    tab: u64,
+    revision: u64,
+    index: usize,
+    origin: Pos2,
+    moved: bool,
+}
+
+pub(super) struct Areas<'a> {
+    pub tabs: &'a [(usize, Rect)],
+    pub list: Rect,
+    pub columns: &'a Columns,
+    pub external: Option<Pos2>,
+    pub colors: Palette,
+}
+
+struct Target {
+    folder: PathBuf,
+    outline: Rect,
+    tab: Option<usize>,
+    row: Option<usize>,
+}
+
+impl Areas<'_> {
+    fn body(&self, ui: &Ui, tab: &Tab) -> Rect {
+        self.columns.body(
+            ui,
+            self.list,
+            tab.order.visible.len() as f32 * tab.row_height(),
+        )
+    }
+
+    fn name_at(&self, ui: &Ui, tab: &Tab, pos: Pos2) -> Option<(usize, Rect)> {
+        let body = self.body(ui, tab);
+        let x = pos.x - self.list.left() + tab.horizontal_offset;
+        if !body.contains(pos) || !self.columns.on_name(x) {
+            return None;
+        }
+        let height = tab.row_height();
+        let row = ((pos.y - self.list.top() + tab.offset) / height).floor() as usize;
+        let index = *tab.order.visible.get(row)?;
+        let line = rect(
+            self.list.left() - tab.horizontal_offset,
+            self.list.top() + row as f32 * height - tab.offset,
+            self.columns.total,
+            height,
+        );
+        Some((index, self.columns.cell(line, Column::Name).intersect(body)))
+    }
+
+    fn target(&self, ui: &Ui, app: &Explorer, pos: Pos2) -> Option<Target> {
+        if let Some(&(idx, outline)) = self.tabs.iter().find(|(_, r)| r.contains(pos)) {
+            let tab = &app.tabs[idx];
+            if tab.loading {
+                return None;
+            }
+            return Some(Target {
+                folder: tab.history.current()?.to_owned(),
+                outline,
+                tab: Some(idx),
+                row: None,
+            });
+        }
+        let tab = &app.tabs[app.active];
+        if tab.loading || tab.filtering() || !self.body(ui, tab).contains(pos) {
+            return None;
+        }
+        let parent = tab.history.current()?;
+        if let Some((index, outline)) = self.name_at(ui, tab, pos)
+            && tab.entries[index].directory
+        {
+            return Some(Target {
+                folder: parent.join(&tab.entries[index].name),
+                outline,
+                tab: None,
+                row: Some(index),
+            });
+        }
+        Some(Target {
+            folder: parent.to_owned(),
+            outline: self.list,
+            tab: None,
+            row: None,
+        })
+    }
+}
+
+impl FileDrag {
+    pub fn scroll(&self, ui: &Ui, tab: &mut Tab, list: Rect, external: Option<Pos2>) {
+        let pos = if self.press.is_some_and(|press| press.moved) {
+            ui.input(|i| i.pointer.latest_pos().filter(|_| i.pointer.primary_down()))
+        } else {
+            external.filter(|_| ui.input(|i| i.raw.dropped_files.is_empty()))
+        };
+        if let Some(pos) = pos.filter(|pos| list.contains(*pos)) {
+            super::scroll_at_edge(ui, tab, list, pos.y);
+        }
+    }
+
+    // 押下と解放が同じフレームに来る場合もある。開始した行を保存し、移動先の行と区別する。
+    fn pointer(
+        &mut self,
+        ui: &Ui,
+        tab: &Tab,
+        areas: &Areas<'_>,
+    ) -> Option<(Press, Pos2, egui::Modifiers, bool)> {
+        let (pos, modifiers, released) = ui.input(|i| {
+            let mut release = None;
+            for event in &i.events {
+                match *event {
+                    Event::PointerButton {
+                        button: PointerButton::Primary,
+                        pos,
+                        pressed: true,
+                        ..
+                    } => {
+                        release = None;
+                        self.press = areas.name_at(ui, tab, pos).map(|(index, _)| Press {
+                            tab: tab.id,
+                            revision: tab.order_revision,
+                            index,
+                            origin: pos,
+                            moved: false,
+                        });
+                    }
+                    Event::PointerMoved(pos) => {
+                        if let Some(press) = &mut self.press {
+                            press.moved |= (pos - press.origin).abs().max_elem() >= 4.0;
+                        }
+                    }
+                    Event::PointerButton {
+                        button: PointerButton::Primary,
+                        pos,
+                        pressed: false,
+                        modifiers,
+                    } => {
+                        release = Some((pos, modifiers));
+                    }
+                    Event::WindowFocused(false) | Event::PointerButton { pressed: true, .. } => {
+                        self.press = None
+                    }
+                    _ => {}
+                }
+            }
+            if i.key_pressed(egui::Key::Escape) || (release.is_none() && !i.pointer.primary_down())
+            {
+                self.press = None;
+            }
+            match release {
+                Some((pos, modifiers)) => (Some(pos), modifiers, true),
+                None => (i.pointer.latest_pos(), i.modifiers, false),
+            }
+        });
+        let mut press = self.press.take()?;
+        let pos = pos?;
+        press.moved |= (pos - press.origin).abs().max_elem() >= 4.0;
+        if !released {
+            self.press = Some(press);
+        }
+        press.moved.then_some((press, pos, modifiers, released))
+    }
+
+    pub fn update(&mut self, ui: &Ui, app: &Explorer, areas: Areas<'_>, out: &mut Vec<Message>) {
+        let old_hover = self.hover.take();
+        let tab = &app.tabs[app.active];
+        if app.busy
+            || app.edit.is_some()
+            || tab.loading
+            || tab.filtering()
+            || out
+                .iter()
+                .any(|m| matches!(m, Message::Keyboard(_) | Message::TypeAhead(..)))
+        {
+            self.press = None;
+            return;
+        }
+        let (source, pos, modifiers, released) = if let Some(pos) = areas.external {
+            self.press = None;
+            let dropped = ui.input(|i| !i.raw.dropped_files.is_empty());
+            if !dropped {
+                ui.ctx().request_repaint_after(Duration::from_millis(30));
+            }
+            (None, pos, egui::Modifiers::NONE, dropped)
+        } else {
+            let Some((press, pos, modifiers, released)) = self.pointer(ui, tab, &areas) else {
+                return;
+            };
+            out.retain(|m| !matches!(m, Message::Row(..) | Message::BlankListClick(..)));
+            let Some(source) = app.tabs.iter().find(|t| {
+                t.id == press.tab
+                    && t.order_revision == press.revision
+                    && !t.loading
+                    && !t.filtering()
+            }) else {
+                self.press = None;
+                return;
+            };
+            (Some((source, press.index)), pos, modifiers, released)
+        };
+        // 現在のフォルダーへの転送が無効でも、端に近づけば別の行を探せる。
+        if !released
+            && areas.list.contains(pos)
+            && ((pos.y < areas.list.top() + 18.0 && tab.offset > 0.0)
+                || (pos.y >= areas.list.bottom() - 18.0
+                    && tab.offset + areas.list.height()
+                        < tab.order.visible.len() as f32 * tab.row_height()))
+        {
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
+        }
+        let Some(target) = areas.target(ui, app, pos) else {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+            return;
+        };
+
+        // 短く通過しただけではタブを切り替えず、直接離したときはそのタブに転送する。
+        if let Some(idx) = target.tab
+            && idx != app.active
+            && !released
+        {
+            let since = old_hover
+                .filter(|(i, _)| *i == idx)
+                .map_or_else(Instant::now, |(_, t)| t);
+            let delay = Duration::from_millis(600);
+            if since.elapsed() >= delay {
+                out.push(Message::Switch(Some(idx)));
+            } else {
+                self.hover = Some((idx, since));
+                ui.ctx()
+                    .request_repaint_after(delay.saturating_sub(since.elapsed()));
+            }
+        }
+
+        let effect = if let Some((source, index)) = source {
+            let Some(parent) = source.history.current() else {
+                return;
+            };
+            let selected_target = source.id == tab.id
+                && source.selection.contains(index)
+                && target.row.is_some_and(|i| source.selection.contains(i));
+            if same_folder(parent, &target.folder)
+                || selected_target
+                || (tab.id == source.id && target.row == Some(index))
+            {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                return;
+            }
+            Effect::for_drag(parent, &target.folder, modifiers.ctrl, modifiers.shift)
+        } else {
+            // winitが外部の送信元に通知する効果はコピーのみ。
+            Effect::Copy
+        };
+        if released {
+            let transfer = if let Some((tab, index)) = source {
+                Transfer::from_row(tab, index, target.folder, effect)
+            } else {
+                let paths = ui.input(|i| {
+                    i.raw
+                        .dropped_files
+                        .iter()
+                        .map(|f| f.path().to_owned())
+                        .collect()
+                });
+                Some(Transfer {
+                    items: Items::Paths(paths),
+                    destination: target.folder,
+                    effect,
+                })
+            };
+            if let Some(transfer) = transfer {
+                out.push(Message::DropFiles(transfer));
+            }
+        } else {
+            let p = areas.colors;
+            ui.painter()
+                .rect_stroke(target.outline, 3, (2.0, p.accent), egui::StrokeKind::Inside);
+            let (verb, cursor) = match effect {
+                Effect::Copy => ("コピー", egui::CursorIcon::Copy),
+                Effect::Move => ("移動", egui::CursorIcon::Move),
+            };
+            ui.ctx().set_cursor_icon(cursor);
+            let name = target
+                .folder
+                .file_name()
+                .unwrap_or(target.folder.as_os_str())
+                .to_string_lossy();
+            let text = format!("{verb} → {name}");
+            let width = (ui
+                .painter()
+                .layout_no_wrap(text.clone(), egui::FontId::proportional(13.0), p.text)
+                .size()
+                .x
+                + 20.0)
+                .min(ui.max_rect().width() - 4.0);
+            let tip = rect(
+                (pos.x + 16.0).min(ui.max_rect().right() - width - 2.0),
+                (pos.y + 17.0).min(ui.max_rect().bottom() - 30.0),
+                width,
+                28.0,
+            );
+            ui.painter().rect_filled(tip, 5, p.bar);
+            ui.painter()
+                .rect_stroke(tip, 5, (1.0, p.accent), egui::StrokeKind::Inside);
+            label(ui, tip.shrink2(vec2(10.0, 0.0)), &text, p.text, 13.0);
+        }
+    }
+}

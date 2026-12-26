@@ -1,4 +1,5 @@
 //! eguiの座標はDPI補正済み。見出しと各行は同じ列幅を使う。
+mod file_drag;
 mod marquee;
 
 use crate::{
@@ -191,6 +192,9 @@ fn child(ui: &mut Ui, r: Rect, id: &str) -> Ui {
 
 #[derive(Default)]
 pub struct Screen {
+    pub external_pointer: Option<egui::Pos2>,
+    file_drag: file_drag::FileDrag,
+    tab_areas: Vec<(usize, Rect)>,
     column_drag: Option<ColumnDrag>,
     marquee: marquee::Marquee,
     focused_edit: Option<u64>,
@@ -338,15 +342,6 @@ impl Screen {
                     finish = Some(Message::Submit);
                 }
             }
-            if !editing && !app.busy && !i.raw.dropped_files.is_empty() {
-                out.push(Message::DropFiles(
-                    i.raw
-                        .dropped_files
-                        .iter()
-                        .map(|f| f.path().to_owned())
-                        .collect(),
-                ));
-            }
         });
         if !editing {
             self.composing = false;
@@ -356,7 +351,7 @@ impl Screen {
             .as_ref()
             .is_some_and(|e| self.focused_edit != Some(e.id));
         self.focused_edit = app.edit.as_ref().map(|e| e.id);
-        tab_bar(ui, app, p, tabs, &mut out);
+        tab_bar(ui, app, p, tabs, &mut self.tab_areas, &mut out);
         address_bar(ui, app, p, address, focus, &mut out);
         command_bar(ui, app, p, commands, focus, &mut out);
         let tab = &mut app.tabs[app.active];
@@ -388,6 +383,9 @@ impl Screen {
             self.marquee = marquee::Marquee::default();
             None
         };
+        if !editing && !app.busy && !tab.loading && !tab.filtering() {
+            self.file_drag.scroll(ui, tab, list, self.external_pointer);
+        }
         let range = ListView {
             preview,
             body: columns.body(ui, list, tab.order.visible.len() as f32 * tab.row_height()),
@@ -468,6 +466,18 @@ impl Screen {
         if let Some(message) = finish {
             out.push(message);
         }
+        self.file_drag.update(
+            ui,
+            app,
+            file_drag::Areas {
+                tabs: &self.tab_areas,
+                list,
+                columns: &columns,
+                external: self.external_pointer,
+                colors: p,
+            },
+            &mut out,
+        );
         out
     }
 }
@@ -551,7 +561,15 @@ fn editor(
     }
 }
 
-fn tab_bar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {
+fn tab_bar(
+    ui: &mut Ui,
+    app: &Explorer,
+    p: Palette,
+    r: Rect,
+    areas: &mut Vec<(usize, Rect)>,
+    out: &mut Vec<Message>,
+) {
+    areas.clear();
     if tool(
         ui,
         p,
@@ -596,6 +614,7 @@ fn tab_bar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
                         body.max.x = close.left();
                     }
                     let resp = hit(ui, body, Id::unique(("tab", t.id)), &title);
+                    areas.push((idx, body.intersect(ui.clip_rect())));
                     if idx == app.active {
                         ui.painter().rect_filled(box_rect, 6, p.bar);
                         ui.painter().rect_filled(
@@ -1410,6 +1429,26 @@ fn rename_length(name: &str, directory: bool) -> usize {
 }
 
 // 名前を変更し始めたときとキーで移動したときだけ、見える範囲までスクロールする。
+// 矩形選択とファイルのドラッグで、端から18ポイント以内では30msに1行分スクロールする。
+fn scroll_at_edge(ui: &Ui, tab: &mut Tab, area: Rect, y: f32) {
+    let margin = 18.0_f32.min(area.height() / 3.0);
+    let direction = if y < area.top() + margin {
+        -1.0
+    } else if y >= area.bottom() - margin {
+        1.0
+    } else {
+        return;
+    };
+    let row = tab.row_height();
+    let max = (tab.order.visible.len() as f32 * row - area.height()).max(0.0);
+    let dt = ui.input(|i| i.stable_dt.min(0.05));
+    let offset = (tab.offset + direction * row * dt / 0.03).clamp(0.0, max);
+    if offset != tab.offset {
+        tab.offset = offset;
+        ui.ctx().request_repaint();
+    }
+}
+
 fn reveal_offset(offset: f32, height: f32, position: usize, row: f32) -> f32 {
     let top = position as f32 * row;
     offset.clamp((top + row - height).max(0.0).min(top), top)

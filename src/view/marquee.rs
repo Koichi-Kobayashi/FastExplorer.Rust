@@ -68,7 +68,7 @@ impl Marquee {
         let start_area = columns.body(ui, area, extent);
         let origin = area.min.to_vec2() - vec2(tab.horizontal_offset, tab.offset);
         let mut release = None;
-        let (pointer, dt) = ui.input(|input| {
+        let pointer = ui.input(|input| {
             // 押下と解放が同じフレームに届いても、開始した列とCtrlの状態を保つ。
             for event in &input.events {
                 match *event {
@@ -118,7 +118,7 @@ impl Marquee {
             {
                 self.drag = None;
             }
-            (input.pointer.latest_pos(), input.stable_dt)
+            input.pointer.latest_pos()
         });
         let mut drag = self.drag.take()?;
         if tab.id != drag.tab_id || tab.order_revision != drag.revision {
@@ -133,22 +133,8 @@ impl Marquee {
             return None;
         }
 
-        // 端から18ポイント以内では、WPF版の30msに1行と同じ速さでスクロール。
         if release.is_none() {
-            let margin = 18.0_f32.min(area.height() / 3.0);
-            let direction = if pos.y < area.top() + margin {
-                -1.0
-            } else if pos.y >= area.bottom() - margin {
-                1.0
-            } else {
-                0.0
-            };
-            let max = (extent - area.height()).max(0.0);
-            let offset = (tab.offset + direction * height * dt.min(0.05) / 0.03).clamp(0.0, max);
-            if offset != tab.offset {
-                tab.offset = offset;
-                ui.ctx().request_repaint();
-            }
+            super::scroll_at_edge(ui, tab, area, pos.y);
         }
         // 開始点を一覧内の座標で記録したので、画面外までスクロールしても範囲がずれない。
         let origin = area.min.to_vec2() - vec2(tab.horizontal_offset, tab.offset);
