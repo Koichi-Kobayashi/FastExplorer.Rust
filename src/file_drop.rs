@@ -36,6 +36,10 @@ pub fn blocked(path: &Path, destination: &Path) -> bool {
         || destination.ancestors().any(|dir| same_folder(dir, path))
 }
 
+// 準備が終わってWindowsに処理を渡した時点で印を付ける。
+// Windows側のマウス解放を再びアプリ内ドロップとして処理しないために使う。
+pub type DragTicket = std::sync::OnceLock<()>;
+
 #[derive(Clone)]
 pub enum Items {
     Clipboard,
@@ -154,8 +158,20 @@ pub fn external_pointer(ui: &Ui, frame: &eframe::Frame) -> Option<Pos2> {
     let RawWindowHandle::Win32(handle) = frame.window_handle().ok()?.as_raw() else {
         return None;
     };
+    client_pointer(ui, HWND(handle.hwnd.get() as *mut _))
+}
+
+// Windowsの領域外へマウスが出た後、eguiから座標が取れない場合に使う。
+pub fn captured_pointer(ui: &Ui) -> Option<Pos2> {
+    let hwnd = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
+    if hwnd.is_invalid() {
+        return None;
+    }
+    client_pointer(ui, hwnd)
+}
+
+fn client_pointer(ui: &Ui, hwnd: HWND) -> Option<Pos2> {
     let mut point = crate::context_menu::cursor_position()?;
-    let hwnd = HWND(handle.hwnd.get() as *mut _);
     // このフレームのウィンドウと、書き込み可能なPOINTを渡す。
     unsafe { ScreenToClient(hwnd, &mut point) }.ok().ok()?;
     Some(egui::pos2(point.x as f32, point.y as f32) / ui.ctx().pixels_per_point())

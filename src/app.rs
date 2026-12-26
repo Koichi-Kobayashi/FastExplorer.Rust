@@ -193,6 +193,13 @@ pub enum Message {
         POINT,
         Arc<Result<shell::menu::Prepared, String>>,
     ),
+    PrepareDrag(std::sync::Weak<file_drop::DragTicket>, u64, u64, usize),
+    DragReady(
+        std::sync::Weak<file_drop::DragTicket>,
+        u64,
+        u64,
+        Arc<Result<shell::menu::Prepared, String>>,
+    ),
     DropFiles(Transfer),
     DropDone(Arc<Outcome>),
     ReviewTransfer(Arc<crate::transfer::Plan>),
@@ -1583,6 +1590,7 @@ impl Explorer {
                 | Message::RenameRejected(..)
                 | Message::Replayed(..)
                 | Message::WindowReady(..)
+                | Message::DragReady(..)
                 | Message::ClassicReady(..)
         ) {
             if let Message::Keyboard(key) = message
@@ -2477,6 +2485,85 @@ impl Explorer {
                         _ => Destination::Refresh,
                     };
                     self.tabs[index].load(target, context);
+                }
+            }
+            Message::PrepareDrag(token, id, revision, index) => {
+                let Some(tab) = self
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == id && tab.order_revision == revision)
+                else {
+                    return;
+                };
+                let Some(path) = tab.path(index) else { return };
+                let Some(parent) = tab.history.current() else {
+                    return;
+                };
+                let selection = tab
+                    .selection
+                    .contains(index)
+                    .then(|| tab.selected_paths(parent.to_owned()));
+                let failed = Message::DragReady(
+                    token.clone(),
+                    id,
+                    revision,
+                    Arc::new(Err("ドラッグを準備できませんでした".into())),
+                );
+                _ = context.submit(
+                    move |_| {
+                        let paths = match selection {
+                            Some(selected) => selected.collect(),
+                            None => vec![path],
+                        };
+                        let result =
+                            shell::menu::Prepared::prepare(&paths, || token.strong_count() == 0);
+                        Message::DragReady(
+                            token,
+                            id,
+                            revision,
+                            Arc::new(result.map_err(|e| e.to_string())),
+                        )
+                    },
+                    failed,
+                );
+            }
+            Message::DragReady(token, id, revision, result) => {
+                // 準備中にEsc、ボタンの解放、タブを閉じる操作があればWindowsに渡さない。
+                let Some(ticket) = token.upgrade() else {
+                    return;
+                };
+                if self.busy
+                    || self.edit.is_some()
+                    || self.modal_open()
+                    || context.ctx().input(|i| {
+                        i.key_pressed(egui::Key::Escape)
+                            || i.pointer.primary_released()
+                            || i.pointer
+                                .latest_pos()
+                                .is_some_and(|p| i.content_rect().contains(p))
+                    })
+                {
+                    return;
+                }
+                let Some(tab) = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == id && t.order_revision == revision && !t.loading)
+                else {
+                    return;
+                };
+                if ticket.set(()).is_err() {
+                    return;
+                }
+                match result
+                    .as_ref()
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|data| data.drag().map_err(|e| e.to_string()))
+                {
+                    Ok(true) => tab.load(Destination::Refresh, context),
+                    Ok(false) => {}
+                    Err(e) => self.note = format!("ドラッグを開始できませんでした。{e}"),
                 }
             }
             Message::DropFiles(transfer) => {
@@ -3692,6 +3779,61 @@ mod tests {
             let messages = screen.draw(&mut app, vec![pointer(tx, ty, false, false)]);
             assert!(matches!(messages.as_slice(), [Message::MoveTab(0, 7)]));
         }
+    }
+
+    #[test]
+    fn hover_switch_keeps_the_original_drag_source() {
+        let (mut app, mut screen) = list_screen(4);
+        let workers = Workers::new(screen.ctx.clone());
+        app.current().history.visit(PathBuf::from(r"C:\元"));
+        let mut other = Tab::new(2);
+        other.history.visit(PathBuf::from(r"D:\転送先"));
+        app.tabs.push(other);
+        screen.draw(&mut app, vec![]);
+        let hover = egui::Event::PointerMoved(egui::pos2(520.0, 20.0));
+        let start = screen.draw(&mut app, vec![pointer(270., 191., true, false), hover]);
+        assert!(start.is_empty());
+        std::thread::sleep(Duration::from_millis(625));
+        let messages = screen.draw(&mut app, vec![]);
+        assert!(matches!(messages.as_slice(), [Message::Switch(Some(1))]));
+        app.update(Message::Switch(Some(1)), &workers);
+        let dropped = screen.draw(&mut app, vec![pointer(295., 286., false, false)]);
+        let [Message::DropFiles(t)] = dropped.as_slice() else {
+            panic!("転送要求がありません")
+        };
+        assert_eq!(t.destination, Path::new(r"D:\転送先"));
+        assert!(
+            matches!(&t.items, file_drop::Items::Paths(paths) if paths == &[PathBuf::from(r"C:\元\資料1.txt")])
+        );
+    }
+
+    #[test]
+    fn outbound_drag_cancels_when_returning_or_releasing_before_shell_is_ready() {
+        let (mut app, mut screen) = list_screen(4);
+        app.current().history.visit(PathBuf::from(r"C:\元"));
+        screen.draw(&mut app, vec![]);
+        let outside = || egui::Event::PointerMoved(egui::pos2(1175., 215.));
+        let start = screen.draw(&mut app, vec![pointer(270., 191., true, false), outside()]);
+        let [Message::PrepareDrag(token, _, _, 1)] = start.as_slice() else {
+            panic!("準備要求がありません")
+        };
+        assert_eq!(token.strong_count(), 1);
+        assert!(screen.draw(&mut app, vec![outside()]).is_empty());
+        screen.draw(
+            &mut app,
+            vec![egui::Event::PointerMoved(egui::pos2(700., 220.))],
+        );
+        assert!(token.upgrade().is_none());
+        let again = screen.draw(&mut app, vec![outside()]);
+        let [Message::PrepareDrag(token, _, _, 1)] = again.as_slice() else {
+            panic!("再準備されていません")
+        };
+        assert!(
+            screen
+                .draw(&mut app, vec![pointer(1175., 215., false, false)])
+                .is_empty()
+        );
+        assert!(token.upgrade().is_none());
     }
 
     #[test]

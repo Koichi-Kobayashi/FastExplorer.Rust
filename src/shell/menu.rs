@@ -90,12 +90,19 @@ impl Drop for Prepared {
 }
 impl Prepared {
     pub fn new(paths: &[PathBuf]) -> Result<Self> {
+        Self::prepare(paths, || false)
+    }
+
+    pub fn prepare(paths: &[PathBuf], cancelled: impl Fn() -> bool) -> Result<Self> {
         if paths.is_empty() {
             return Err(E_INVALIDARG.into());
         }
         let _com = ComApartment::initialize()?;
         let mut ids = Self(Vec::with_capacity(paths.len()), false);
         for path in paths {
+            if cancelled() {
+                return Err(HRESULT::from_win32(ERROR_CANCELLED.0).into());
+            }
             let name = wide(path.as_os_str());
             let mut id = std::ptr::null_mut();
             unsafe { SHParseDisplayName(PCWSTR(name.as_ptr()), None, &mut id, 0, None)? };
@@ -126,6 +133,38 @@ impl Prepared {
 
     fn items(&self) -> Result<IShellItemArray> {
         unsafe { SHCreateShellItemArrayFromIDLists(&self.0) }
+    }
+
+    // パスの解決は既にワーカー側で完了している。Windowsに渡すデータと
+    // マウスの追跡は、ドラッグを開始したウィンドウのスレッドで構築する。
+    pub fn drag(&self) -> Result<bool> {
+        use windows::Win32::{
+            System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE},
+            UI::Input::KeyboardAndMouse::{
+                GetActiveWindow, GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+            },
+        };
+        // winitのドロップ受付がこのUIスレッドでOLEを初期化している。
+        unsafe {
+            let owner = GetActiveWindow();
+            if self.1 || owner.is_invalid() || owner != GetForegroundWindow() {
+                return Ok(false);
+            }
+            let data: IDataObject = self.items()?.BindToHandler(None, &BHID_DataObject)?;
+            let button = if GetSystemMetrics(SM_SWAPBUTTON) == 0 {
+                VK_LBUTTON
+            } else {
+                VK_RBUTTON
+            };
+            if GetAsyncKeyState(i32::from(button.0)) >= 0
+                || GetAsyncKeyState(i32::from(VK_ESCAPE.0)) < 0
+            {
+                return Ok(false);
+            }
+            // 実際の転送はドロップ先に任せる。移動通知から独自に元ファイルを消さない。
+            let effect = SHDoDragDrop(Some(owner), &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE)?;
+            Ok(effect.contains(DROPEFFECT_MOVE))
+        }
     }
 
     pub fn show(&self, point: POINT) -> Result<bool> {
@@ -249,6 +288,16 @@ mod tests {
             "C:\\あ\\📁\r\nC:\\あ\\file 2.txt"
         );
     }
+    #[test]
+    fn cancelled_drag_does_not_resolve_another_path() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let result = Prepared::prepare(&[source], || true);
+        assert_eq!(
+            result.err().unwrap().code(),
+            HRESULT::from_win32(ERROR_CANCELLED.0)
+        );
+    }
+
     #[test]
     fn windows_accepts_multiple_items_for_context_commands() -> Result<()> {
         let _com = ComApartment::initialize()?;

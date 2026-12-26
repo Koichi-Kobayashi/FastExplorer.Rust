@@ -14,6 +14,8 @@ use std::{
 pub(super) struct FileDrag {
     press: Option<Press>,
     hover: Option<(usize, Instant)>,
+    // ボタンを離すかウィンドウ内に戻ったら破棄する。準備中の処理は弱参照だけを持つ。
+    exporting: Option<std::sync::Arc<crate::file_drop::DragTicket>>,
 }
 
 #[derive(Clone, Copy)]
@@ -180,7 +182,7 @@ impl FileDrag {
             }
         });
         let mut press = self.press.take()?;
-        let pos = pos?;
+        let pos = pos.or_else(|| crate::file_drop::captured_pointer(ui))?;
         press.moved |= (pos - press.origin).abs().max_elem() >= 4.0;
         if !released {
             self.press = Some(press);
@@ -190,6 +192,17 @@ impl FileDrag {
 
     pub fn update(&mut self, ui: &Ui, app: &Explorer, areas: Areas<'_>, out: &mut Vec<Message>) {
         let old_hover = self.hover.take();
+        let mut exporting = self.exporting.take();
+        if exporting
+            .as_ref()
+            .is_some_and(|ticket| ticket.get().is_some())
+        {
+            self.press = None;
+            exporting = None;
+        }
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            exporting = None;
+        }
         let tab = &app.tabs[app.active];
         if app.busy
             || app.edit.is_some()
@@ -223,6 +236,20 @@ impl FileDrag {
                 self.press = None;
                 return;
             };
+            if !released && !ui.ctx().content_rect().contains(pos) {
+                if exporting.is_none() {
+                    let token = std::sync::Arc::default();
+                    out.push(Message::PrepareDrag(
+                        std::sync::Arc::downgrade(&token),
+                        press.tab,
+                        press.revision,
+                        press.index,
+                    ));
+                    exporting = Some(token);
+                }
+                self.exporting = exporting;
+                return;
+            }
             (Some((source, press.index)), pos, modifiers, released)
         };
         // 現在のフォルダーへの転送が無効でも、端に近づけば別の行を探せる。
