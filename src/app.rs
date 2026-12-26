@@ -236,9 +236,16 @@ pub struct Loaded {
     sort: Duration,
 }
 
+// タブとグループはそれぞれ番号を持つ。同じ番号でも取り違えないように区別する。
+#[derive(Clone, Copy)]
+pub enum TabUnit {
+    Single(u64),
+    Group(u64),
+}
+
 pub enum PaneAction {
     Toggle,
-    Move(u64),
+    Move(TabUnit),
 }
 
 /// 1ペインの状態。タブの履歴と一覧は独立させ、保存先は左右で共有する。

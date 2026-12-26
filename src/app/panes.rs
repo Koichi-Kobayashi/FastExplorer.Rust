@@ -40,29 +40,63 @@ impl Explorer {
         }
     }
 
-    pub fn move_to(&mut self, id: u64, other: &mut Self) -> bool {
-        let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
+    pub fn move_to(
+        &mut self,
+        unit: TabUnit,
+        other: &mut Self,
+        anchor: Option<(u64, bool)>,
+    ) -> bool {
+        let Some(range) = self.unit_range(unit) else {
             return false;
         };
-        let tab = &self.tabs[index];
+        // 全メンバーと挿入先を先に確認し、途中まで移った状態を作らない。
         if self.busy
             || other.busy
-            || tab.locked
-            || tab.loading
-            || tab.filtering()
             || self.modal_open()
             || other.modal_open()
+            || self.edit.is_some()
+            || other.edit.is_some()
+            || self.tabs[range.clone()].iter().any(|t| {
+                t.loading || t.filtering() || (t.locked && matches!(unit, TabUnit::Single(_)))
+            })
         {
             return false;
         }
-        self.cancel_redirect(id);
-        let mut tab = self.tabs.remove(index);
-        // ファイル一覧そのものを移すため、大きなフォルダーでも再列挙や複製は不要。
-        // 受け側の非同期メッセージと混ざらないようにタブIDを振り直す。
-        tab.id = other.next_tab;
-        other.next_tab = other.next_tab.wrapping_add(1);
-        tab.group = None;
-        tab.last_click = None;
+        let (index, group) = match anchor {
+            None => (other.tabs.len(), None),
+            Some((id, after)) => {
+                let Some(i) = other.tabs.iter().position(|t| t.id == id) else {
+                    return false;
+                };
+                if matches!(unit, TabUnit::Group(_)) {
+                    let Some(boundary) = other.group_boundary(id, after) else {
+                        return false;
+                    };
+                    (boundary, None)
+                } else {
+                    (i + usize::from(after), other.tabs[i].group)
+                }
+            }
+        };
+        let group = if let TabUnit::Group(id) = unit {
+            let Some(info) = self.groups.get(&id) else {
+                return false;
+            };
+            // 別ペインが同じ番号を使っている場合や、閉じたタブの復元用に予約している場合がある。
+            let Some(new_id) = (1..).find(|k| !other.groups.contains_key(k)) else {
+                return false;
+            };
+            other.groups.insert(new_id, info.clone());
+            Some(new_id)
+        } else {
+            group
+        };
+        let selected = if range.contains(&self.active) {
+            self.active - range.start
+        } else {
+            0
+        };
+        let mut moving = self.tabs.drain(range.clone()).collect::<Vec<_>>();
         if self.tabs.is_empty() {
             let mut home = Tab::new(self.next_tab);
             self.next_tab = self.next_tab.wrapping_add(1);
@@ -70,15 +104,27 @@ impl Explorer {
             home.set_density(self.preferences.density);
             self.tabs.push(home);
         }
-        self.prune_groups();
-        let next = if index < self.active {
-            self.active - 1
+        let next = if self.active >= range.end {
+            self.active - range.len()
         } else {
-            self.active.min(self.tabs.len() - 1)
+            self.active.min(range.start).min(self.tabs.len() - 1)
         };
-        self.tab_history.close(id, self.tabs[next].id);
+        // ファイル一覧・スクロール位置・履歴はそのまま移し、受け側のタブIDだけ振り直す。
+        for tab in &mut moving {
+            self.cancel_redirect(tab.id);
+            self.tab_history.close(tab.id, self.tabs[next].id);
+            tab.id = other.next_tab;
+            other.next_tab = other.next_tab.wrapping_add(1);
+            tab.group = group;
+            tab.last_click = None;
+            tab.last_blank_click = None;
+            tab.set_density(other.preferences.density);
+        }
+        self.prune_groups();
         self.switch(next);
-        other.insert_tab(other.tabs.len(), tab);
+        other.tabs.splice(index..index, moving);
+        other.switch(index + selected);
+        other.normalize_tabs();
         true
     }
 }
@@ -86,6 +132,74 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn group_transfer_preflights_all_members_and_keeps_destination_group_distinct() {
+        let ctx = Workers::new(egui::Context::default());
+        let mut left = Explorer::create(None);
+        let mut right = left.other_pane(&ctx);
+        left.tabs.push(Tab::new(1));
+        left.next_tab = 2;
+        left.tabs[0].locked = true;
+        for tab in &mut left.tabs {
+            tab.group = Some(1)
+        }
+        left.groups.insert(
+            1,
+            groups::Group {
+                name: "作業".into(),
+                ..Default::default()
+            },
+        );
+        right.groups.insert(1, groups::Group::default());
+        right.tabs[0].group = Some(1);
+        let files = left.tabs[1].entries.clone();
+        left.switch(1);
+        left.tabs[1].loading = true;
+        let unit = TabUnit::Group(1);
+        assert!(!left.move_to(unit, &mut right, None));
+        assert_eq!(
+            (left.tabs.len(), right.tabs.len(), right.groups.len()),
+            (2, 1, 1)
+        );
+        left.tabs[1].loading = false;
+        assert!(!left.move_to(unit, &mut right, Some((999, false))));
+        assert!(left.move_to(unit, &mut right, Some((0, false))));
+        assert!(left.current().history.is_home());
+        assert_eq!(left.tabs.len(), 1);
+        assert!(left.groups.is_empty());
+        assert!(right.tabs[0].locked);
+        assert_eq!(right.tabs[0].group, Some(2));
+        assert_eq!(right.tabs[2].group, Some(1));
+        assert_eq!(right.groups[&2].name, "作業");
+        assert_eq!(right.current().group, Some(2));
+        assert!(Arc::ptr_eq(&files, &right.current().entries));
+    }
+
+    #[test]
+    fn moving_group_past_another_keeps_both_groups_contiguous() {
+        let ctx = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        app.tabs = (0..5).map(Tab::new).collect();
+        for (i, tab) in app.tabs.iter_mut().enumerate() {
+            tab.group = match i {
+                0 | 1 => Some(1),
+                2 | 3 => Some(2),
+                _ => None,
+            };
+        }
+        app.groups.insert(1, groups::Group::default());
+        app.groups.insert(2, groups::Group::default());
+        app.groups.get_mut(&1).unwrap().expanded = false;
+        app.switch(3);
+        app.group_action(groups::GroupAction::Place(1, 2, true), &ctx);
+        let ids = |app: &Explorer| app.tabs.iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(&app), [2, 3, 0, 1, 4]);
+        assert_eq!(app.current().id, 3);
+        assert!(!app.groups[&1].expanded);
+        app.group_action(groups::GroupAction::Place(1, 3, false), &ctx);
+        assert_eq!(ids(&app), [0, 1, 2, 3, 4]);
+    }
+
     #[test]
     fn move_preserves_history_selection_and_list_without_copying() {
         let ctx = Workers::new(egui::Context::default());
@@ -106,9 +220,9 @@ mod tests {
         t.select(0, false, false);
         t.offset = 48.0;
         t.locked = true;
-        assert!(!left.move_to(0, &mut right));
+        assert!(!left.move_to(TabUnit::Single(0), &mut right, None));
         left.current().locked = false;
-        assert!(left.move_to(0, &mut right));
+        assert!(left.move_to(TabUnit::Single(0), &mut right, None));
         assert!(left.current().history.is_home());
         let moved = right.current();
         assert_eq!(moved.history.back(), Some(Path::new("親")));

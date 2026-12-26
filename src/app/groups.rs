@@ -28,9 +28,30 @@ pub enum GroupAction {
     Edit(u64),
     Ungroup(u64),
     AddTab(u64),
+    OtherPane(u64),
+    Place(u64, u64, bool),
 }
 
 impl Explorer {
+    pub(super) fn unit_range(&self, unit: TabUnit) -> Option<std::ops::Range<usize>> {
+        let member = |t: &Tab| match unit {
+            TabUnit::Single(id) => t.id == id,
+            TabUnit::Group(id) => t.group == Some(id),
+        };
+        let first = self.tabs.iter().position(member)?;
+        let last = self.tabs.iter().rposition(member)?;
+        self.tabs[first..=last]
+            .iter()
+            .all(member)
+            .then_some(first..last + 1)
+    }
+
+    pub(super) fn group_boundary(&self, target: u64, after: bool) -> Option<usize> {
+        let tab = self.tabs.iter().find(|t| t.id == target)?;
+        let range = self.unit_range(tab.group.map_or(TabUnit::Single(target), TabUnit::Group))?;
+        Some(if after { range.end } else { range.start })
+    }
+
     /// 同じグループは最初のメンバーの位置にまとめる。グループ内のロック済みタブは先頭へ。
     pub(super) fn normalize_tabs(&mut self) {
         let active = self.tabs[self.active].id;
@@ -130,6 +151,32 @@ impl Explorer {
                     tab.group = None;
                 }
                 self.groups.remove(&id);
+                self.normalize_tabs();
+            }
+            OtherPane(id) => {
+                if self.group_visible(id) {
+                    self.pane_action = Some(PaneAction::Move(TabUnit::Group(id)));
+                }
+            }
+            Place(id, target, after) => {
+                let (Some(range), Some(dest)) = (
+                    self.unit_range(TabUnit::Group(id)),
+                    self.group_boundary(target, after),
+                ) else {
+                    return;
+                };
+                // 挿入先のグループを分断しない。タブの一覧はその場で回転し、選択はIDで追跡する。
+                let active = self.tabs[self.active].id;
+                if dest < range.start {
+                    self.tabs[dest..range.end].rotate_right(range.len());
+                } else if dest > range.end {
+                    self.tabs[range.start..dest].rotate_left(range.len());
+                }
+                self.active = self
+                    .tabs
+                    .iter()
+                    .position(|t| t.id == active)
+                    .unwrap_or_default();
                 self.normalize_tabs();
             }
             AddTab(id) => {

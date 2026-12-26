@@ -211,6 +211,7 @@ pub fn group(point: POINT, id: u64) -> Result<Option<crate::app::groups::GroupAc
     let mut menu = PopupMenu::new()?;
     menu.add("グループ名と色を編集…", Edit(id))?;
     menu.add("グループに新しいタブを追加", AddTab(id))?;
+    menu.add("グループを反対側のペインへ移動", OtherPane(id))?;
     menu.add("グループを解除", Ungroup(id))?;
     Ok(menu.show(point, TPM_LEFTALIGN))
 }

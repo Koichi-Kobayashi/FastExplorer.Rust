@@ -150,7 +150,7 @@ impl Desktop {
                     } else {
                         (&mut self.left, right)
                     };
-                    if from.explorer.move_to(id, &mut to.explorer) {
+                    if from.explorer.move_to(id, &mut to.explorer, None) {
                         self.right_active = !from_right;
                     }
                 }
@@ -210,6 +210,19 @@ impl Desktop {
             .vline(bar.center().x, bar.y_range(), (2.0, color));
         self.left.draw_in(ui, panes[0], "left", !self.right_active);
         right.draw_in(ui, panes[1], "right", self.right_active);
+        // 両方の描画が終わった時点で、今のフレームの見出し位置を使って判定する。
+        let (from, to) = if self.right_active {
+            (&mut *right, &mut self.left)
+        } else {
+            (&mut self.left, &mut *right)
+        };
+        if from
+            .view
+            .transfer_tabs(ui, &mut from.explorer, &to.view, &mut to.explorer)
+        {
+            self.right_active = !self.right_active;
+            ui.ctx().request_repaint();
+        }
         if self.right_active {
             self.left
                 .explorer

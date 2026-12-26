@@ -133,7 +133,7 @@ pub(super) fn header(
     g: &Group,
     size: egui::Vec2,
     out: &mut Vec<Message>,
-) {
+) -> Rect {
     let (_, r) = ui.allocate_space(size);
     let response = hit(ui, r, ui.scope_id().with(("group", id)), &g.name);
     if response.hovered() {
@@ -163,4 +163,5 @@ pub(super) fn header(
         out.push(Message::GroupMenu(id, point));
     }
     response.on_hover_text(&g.name);
+    r.intersect(ui.clip_rect())
 }

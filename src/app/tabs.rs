@@ -67,7 +67,7 @@ impl Explorer {
                     self.tag_command(command, crate::tags::Targets::Single(path.to_owned()));
                 }
             }
-            OtherPane => self.pane_action = Some(PaneAction::Move(tab.id)),
+            OtherPane => self.pane_action = Some(PaneAction::Move(TabUnit::Single(tab.id))),
             Vertical(vertical) => self.vertical = vertical,
             NewWindow | MoveWindow => {
                 if let Some(path) = tab.history.location() {

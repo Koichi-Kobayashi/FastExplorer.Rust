@@ -1,5 +1,6 @@
 //! 横タブと縦タブは同じタブID、選択履歴、ファイルのドロップ先を使う。
 use super::*;
+use crate::app::{TabUnit, groups::GroupAction};
 
 #[derive(Default)]
 pub struct Strip {
@@ -9,10 +10,102 @@ pub struct Strip {
     pub(super) areas: Vec<(usize, Rect)>,
     active: Option<(u64, bool)>,
     focused: bool,
-    drag: Option<(u64, egui::Pos2)>,
+    headers: Vec<(usize, Rect)>,
+    zone: Option<Rect>,
+    drag: Option<(TabUnit, egui::Pos2)>,
+    outside: Option<(TabUnit, egui::Pos2, bool)>,
+}
+
+impl Screen {
+    pub fn transfer_tabs(
+        &self,
+        ui: &Ui,
+        from: &mut Explorer,
+        target: &Screen,
+        to: &mut Explorer,
+    ) -> bool {
+        let Some((unit, pos, released)) = self.tabs.outside else {
+            return false;
+        };
+        let strip = &target.tabs;
+        let Some(zone) = strip.zone.filter(|r| r.contains(pos)) else {
+            return false;
+        };
+        let hit = strip.target(pos);
+        let anchor = if let Some((idx, area)) = hit {
+            let Some(tab) = to.tabs.get(idx) else {
+                return false;
+            };
+            let after = trailing(area, pos, to.vertical);
+            if !released {
+                indicator(
+                    ui,
+                    area,
+                    after,
+                    to.vertical,
+                    ui.visuals().selection.stroke.color,
+                );
+            }
+            Some((tab.id, after))
+        } else {
+            if !released {
+                ui.painter().rect_stroke(
+                    zone.shrink(1.0),
+                    4,
+                    (2.0, ui.visuals().selection.stroke.color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            None
+        };
+        released && from.move_to(unit, to, anchor)
+    }
+}
+
+fn trailing(area: Rect, pos: egui::Pos2, vertical: bool) -> bool {
+    if vertical {
+        pos.y >= area.center().y
+    } else {
+        pos.x >= area.center().x
+    }
+}
+
+fn indicator(ui: &Ui, area: Rect, after: bool, vertical: bool, color: Color) {
+    let line = if vertical {
+        rect(
+            area.left(),
+            if after {
+                area.bottom() - 2.0
+            } else {
+                area.top()
+            },
+            area.width(),
+            2.0,
+        )
+    } else {
+        rect(
+            if after {
+                area.right() - 2.0
+            } else {
+                area.left()
+            },
+            area.top(),
+            2.0,
+            area.height(),
+        )
+    };
+    ui.painter().rect_filled(line, 1, color);
 }
 
 impl Strip {
+    fn target(&self, pos: egui::Pos2) -> Option<(usize, Rect)> {
+        self.headers
+            .iter()
+            .chain(&self.areas)
+            .copied()
+            .find(|(_, area)| area.contains(pos))
+    }
+
     // 右端の5ポイントを幅変更だけに使う。狭いペインでは保存値を変えずに表示幅だけを制限する。
     pub(super) fn resize(&mut self, ui: &Ui, app: &mut Explorer, area: Rect, p: Palette) -> Rect {
         let limit = (area.width() - 180.0).clamp(96.0, 320.0);
@@ -130,6 +223,15 @@ impl Strip {
         out: &mut Vec<Message>,
     ) {
         self.areas.clear();
+        self.headers.clear();
+        self.outside = None;
+        self.zone = Some(
+            side.map_or_else(
+                || bar.with_max_x(bar.right() - 160.0),
+                |r| r.with_min_y(r.top() + TABS),
+            )
+            .intersect(ui.clip_rect()),
+        );
         let selected = (app.tabs[app.active].id, app.vertical);
         let reveal = self.active != Some(selected);
         self.active = Some(selected);
@@ -227,7 +329,8 @@ impl Strip {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let width = ui.available_width();
                     for idx in 0..app.tabs.len() {
-                        if !show_member(ui, app, p, idx, vec2(width, 34.0), out) {
+                        if !show_member(&mut self.headers, ui, app, p, idx, vec2(width, 34.0), out)
+                        {
                             continue;
                         }
                         let (_, r) = ui.allocate_space(vec2(width, 34.0));
@@ -268,7 +371,15 @@ impl Strip {
                 .show(&mut sub, |ui| {
                     ui.horizontal(|ui| {
                         for idx in 0..app.tabs.len() {
-                            if !show_member(ui, app, p, idx, vec2(width, TABS - 3.0), out) {
+                            if !show_member(
+                                &mut self.headers,
+                                ui,
+                                app,
+                                p,
+                                idx,
+                                vec2(width, TABS - 3.0),
+                                out,
+                            ) {
                                 continue;
                             }
                             let (_, r) = ui.allocate_space(vec2(width, TABS - 3.0));
@@ -293,7 +404,6 @@ impl Strip {
             self.drag = None;
             return;
         }
-        let hit = |pos| self.areas.iter().find(|(_, area)| area.contains(pos));
         let mut guide = None;
         ui.input(|i| {
             let mut release = None;
@@ -306,7 +416,15 @@ impl Strip {
                         ..
                     } => {
                         if *pressed {
-                            self.drag = hit(*pos).map(|(index, _)| (app.tabs[*index].id, *pos));
+                            self.drag = self.target(*pos).and_then(|(idx, _)| {
+                                let tab = &app.tabs[idx];
+                                let unit = if self.headers.iter().any(|(_, r)| r.contains(*pos)) {
+                                    TabUnit::Group(tab.group?)
+                                } else {
+                                    TabUnit::Single(tab.id)
+                                };
+                                Some((unit, *pos))
+                            });
                         } else {
                             release = Some(*pos);
                         }
@@ -320,7 +438,9 @@ impl Strip {
                     _ => {}
                 }
             }
-            let Some((id, start)) = self.drag else { return };
+            let Some((unit, start)) = self.drag else {
+                return;
+            };
             if release.is_some() || !i.pointer.primary_down() {
                 self.drag = None;
             }
@@ -330,44 +450,42 @@ impl Strip {
             if start.distance(pos) < 6.0 {
                 return;
             }
-            let Some((to, area)) = hit(pos) else { return };
-            let Some(from) = app.tabs.iter().position(|t| t.id == id) else {
+            let Some((to, area)) = self.target(pos) else {
+                if self.split {
+                    self.outside = Some((unit, pos, release.is_some()));
+                }
                 return;
             };
-            if from == *to || app.tabs[from].locked != app.tabs[*to].locked {
-                return;
-            }
+            let target = &app.tabs[to];
+            let (message, after) = match unit {
+                TabUnit::Single(id) => {
+                    let Some(from) = app.tabs.iter().position(|t| t.id == id) else {
+                        return;
+                    };
+                    if from == to || app.tabs[from].locked != target.locked {
+                        return;
+                    }
+                    (Message::MoveTab(id, target.id), from < to)
+                }
+                TabUnit::Group(id) => {
+                    if target.group == Some(id) || (target.locked && target.group.is_none()) {
+                        return;
+                    }
+                    let after = trailing(area, pos, app.vertical);
+                    (
+                        Message::Group(GroupAction::Place(id, target.id, after)),
+                        after,
+                    )
+                }
+            };
             if release.is_some() {
-                out.push(Message::MoveTab(id, app.tabs[*to].id));
+                out.push(message)
             } else {
-                let line = if app.vertical {
-                    rect(
-                        area.left(),
-                        if from < *to {
-                            area.bottom() - 2.0
-                        } else {
-                            area.top()
-                        },
-                        area.width(),
-                        2.0,
-                    )
-                } else {
-                    rect(
-                        if from < *to {
-                            area.right() - 2.0
-                        } else {
-                            area.left()
-                        },
-                        area.top(),
-                        2.0,
-                        area.height(),
-                    )
-                };
-                guide = Some(line);
+                guide = Some((area, after))
             }
         });
-        if let Some(line) = guide {
-            ui.painter().rect_filled(line, 1, p.accent);
+        if let Some((area, after)) = guide {
+            indicator(ui, area, after, app.vertical, p.accent);
         }
     }
 
@@ -489,6 +607,7 @@ impl Strip {
 }
 
 fn show_member(
+    headers: &mut Vec<(usize, Rect)>,
     ui: &mut Ui,
     app: &Explorer,
     p: Palette,
@@ -503,7 +622,8 @@ fn show_member(
         return true;
     };
     if idx == 0 || app.tabs[idx - 1].group != Some(id) {
-        groups::header(ui, p, id, group, size, out);
+        let r = groups::header(ui, p, id, group, size, out);
+        headers.push((idx, r));
     }
     group.expanded
 }
