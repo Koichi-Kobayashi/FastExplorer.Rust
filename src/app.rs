@@ -3,6 +3,7 @@
 //! 操作や読み込み結果は `Message` として届く。`update` で状態を更新し、
 //! `view.rs` がその状態から画面を組み立てる。
 
+pub mod commands;
 pub mod groups;
 mod panes;
 mod tabs;
@@ -96,6 +97,9 @@ fn double_click_delay() -> Duration {
 /// 画面の操作や、バックグラウンド処理から返ってきた結果。
 #[derive(Clone)]
 pub enum Message {
+    Command,
+    Suggestions(u64, Arc<Vec<commands::Choice>>),
+    Complete(usize, bool),
     ToggleSplit,
     Start,
     Places(Arc<(Vec<Place>, Vec<Place>)>),
@@ -231,6 +235,7 @@ pub enum PaneAction {
 
 /// 1ペインの状態。タブの履歴と一覧は独立させ、保存先は左右で共有する。
 pub struct Explorer {
+    pub completion: commands::Completion,
     pub pane_action: Option<PaneAction>,
     pub restored_split: Option<crate::session::Split>,
     column_version: u64,
@@ -321,6 +326,7 @@ pub struct TreeState {
 }
 
 pub enum EditKind {
+    Command,
     Filter,
     Address,
     Rename(PathBuf),
@@ -954,6 +960,7 @@ impl Tab {
 impl Explorer {
     pub fn create(initial: Option<PathBuf>) -> Self {
         Self {
+            completion: Default::default(),
             waiting_session: initial.is_none(),
             pane_action: None,
             restored_split: None,
@@ -1147,6 +1154,7 @@ impl Explorer {
         if !matches!(
             message,
             Message::TypeAhead(..)
+                | Message::Suggestions(..)
                 | Message::PrefixResult(..)
                 | Message::Icons(_)
                 | Message::Overlay(..)
@@ -1647,6 +1655,12 @@ impl Explorer {
             Message::Pane(open) => self.pane = open,
             Message::ToggleSplit => self.pane_action = Some(PaneAction::Toggle),
             Message::Keyboard(key) => self.keyboard(key, context),
+            Message::Suggestions(ticket, rows) => self.completion.receive(ticket, rows),
+            Message::Command => {
+                self.begin_edit(EditKind::Command, "/".into());
+                self.completion.change("/", true);
+            }
+            Message::Complete(index, submit) => self.complete(index, submit, context),
             Message::EditAddress => {
                 let tab = &self.tabs[self.active];
                 let path = tab
@@ -1668,6 +1682,10 @@ impl Explorer {
                 if let Some(edit) = &mut self.edit {
                     if matches!(edit.kind, EditKind::Rename(_)) && edit.text != text {
                         self.note.clear();
+                    }
+                    if matches!(edit.kind, EditKind::Address | EditKind::Command) {
+                        self.completion
+                            .change(&text, matches!(edit.kind, EditKind::Command));
                     }
                     edit.text = text;
                 }
@@ -2121,6 +2139,7 @@ impl Explorer {
     }
 
     fn begin_edit(&mut self, kind: EditKind, text: String) {
+        self.completion.clear();
         self.typing.reset();
         self.edit_id = self.edit_id.wrapping_add(1);
         self.edit = Some(Edit {
@@ -2131,6 +2150,7 @@ impl Explorer {
     }
 
     fn cancel_edit(&mut self) {
+        self.completion.clear();
         if self
             .edit
             .as_ref()
@@ -2158,6 +2178,7 @@ impl Explorer {
             return;
         }
         let Some(edit) = self.edit.take() else { return };
+        self.completion.clear();
         match edit.kind {
             EditKind::Filter => {
                 let tab = self.current();
@@ -2167,24 +2188,8 @@ impl Explorer {
                     tab.select_top();
                 }
             }
-            EditKind::Address => {
-                let path = PathBuf::from(edit.text.trim().trim_matches('"'));
-                if path.as_os_str().is_empty() {
-                    return;
-                }
-                let path = if path.is_relative() {
-                    self.current()
-                        .history
-                        .current()
-                        .map_or_else(|| path.clone(), |parent| parent.join(&path))
-                } else {
-                    path
-                };
-                match std::path::absolute(path) {
-                    Ok(path) => self.navigate(path, context),
-                    Err(error) => self.note = error.to_string(),
-                }
-            }
+            EditKind::Address => self.go(&edit.text, false, context),
+            EditKind::Command => self.execute(&edit.text, context),
             EditKind::Rename(path) => {
                 self.note.clear();
                 if path.file_name() == Some(edit.text.as_ref()) {

@@ -248,6 +248,10 @@ impl Screen {
                     self.preedit.clear();
                     text
                 }
+                Event::Text(text) if !ime && !modifiers.ctrl && !modifiers.alt && text == "/" => {
+                    self.shortcuts.push(Message::Command);
+                    return false;
+                }
                 Event::Text(text) if !ime && !modifiers.ctrl && !modifiers.alt => text,
                 Event::Key { pressed: true, .. } if ime => return false,
                 Event::Key {
@@ -374,6 +378,30 @@ impl Screen {
         self.page =
             ((list.height() / app.tabs[app.active].row_height()).floor() as isize - 1).max(1);
         out.append(&mut self.shortcuts);
+        if !app.completion.choices.is_empty() && !self.composing && !app.modal_open() {
+            ui.input_mut(|input| {
+                if input
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Ime(_)))
+                {
+                    return;
+                }
+                let plain = egui::Modifiers::NONE;
+                if input.consume_key(plain, egui::Key::ArrowDown) {
+                    app.completion.step(true);
+                }
+                if input.consume_key(plain, egui::Key::ArrowUp) {
+                    app.completion.step(false);
+                }
+                if input.consume_key(plain, egui::Key::Tab) {
+                    out.push(Message::Complete(
+                        app.completion.selected.unwrap_or(0),
+                        false,
+                    ));
+                }
+            });
+        }
         let mut finish = None;
         ui.ctx().input(|i| {
             let mut ime = self.composing;
@@ -404,7 +432,11 @@ impl Screen {
                 if i.key_pressed(egui::Key::Escape) {
                     finish = Some(Message::Cancel);
                 } else if i.key_pressed(egui::Key::Enter) {
-                    finish = Some(Message::Submit);
+                    finish = Some(
+                        app.completion
+                            .selected
+                            .map_or(Message::Submit, |index| Message::Complete(index, true)),
+                    );
                 }
             }
         });
@@ -420,6 +452,41 @@ impl Screen {
             ui.painter().rect_filled(tabs, 0, p.header);
         }
         self.tabs.draw(ui, app, p, tabs, vertical, &mut out);
+        if app.vertical
+            && let Some(field) = command_field(tabs)
+        {
+            if let Some(edit) = app
+                .edit
+                .as_ref()
+                .filter(|e| matches!(e.kind, EditKind::Command))
+            {
+                editor(
+                    ui,
+                    field,
+                    edit,
+                    focus,
+                    edit.text.chars().count(),
+                    14.0,
+                    &mut out,
+                );
+                suggestions(ui, app, p, field, &mut out);
+            } else {
+                ui.painter().rect_filled(field, 6, p.list);
+                ui.painter()
+                    .rect_stroke(field, 6, (1.0, p.stroke), egui::StrokeKind::Inside);
+                label(
+                    ui,
+                    field.shrink2(vec2(12.0, 0.0)),
+                    "コマンドを入力（/）",
+                    p.muted,
+                    13.0,
+                );
+                if hit(ui, field, ui.scope_id().with("command"), "コマンドを入力").clicked()
+                {
+                    out.push(Message::Command);
+                }
+            }
+        }
         address_bar(ui, app, p, address, focus, &mut out);
         command_bar(ui, app, p, commands, focus, &mut out);
         if app.tabs[app.active].history.is_home() {
@@ -583,7 +650,17 @@ fn editor(
         let mut state = egui::text_edit::TextEditState::default();
         use egui::text::{CCursor, CCursorRange};
         // 長いファイル名でも、編集開始時に末尾まで横スクロールさせない。
-        let (anchor, cursor) = if rename { (select, 0) } else { (0, select) };
+        let (anchor, cursor) = if rename {
+            (select, 0)
+        } else if matches!(edit.kind, EditKind::Command)
+            || (matches!(edit.kind, EditKind::Address)
+                && edit.text.trim_end_matches('"').ends_with('\\'))
+        {
+            let end = select - usize::from(edit.text.ends_with('"'));
+            (end, end)
+        } else {
+            (0, select)
+        };
         state.cursor.set_char_range(Some(CCursorRange::two(
             CCursor::new(anchor),
             CCursor::new(cursor),
@@ -645,6 +722,61 @@ fn editor(
     }
 }
 
+fn suggestions(ui: &mut Ui, app: &Explorer, p: Palette, field: Rect, out: &mut Vec<Message>) {
+    if !app.completion.choices.is_empty() {
+        let width = field.width().clamp(235.0, 520.0);
+        let height = (ui.max_rect().bottom() - field.bottom() - 24.0).clamp(90.0, 305.0);
+        egui::Area::new(ui.scope_id().with("suggestions"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(field.left_bottom() + vec2(0.0, 4.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).fill(p.list).show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.set_height((app.completion.choices.len() as f32 * 29.0).min(height));
+                    ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                        for (index, choice) in app.completion.choices.iter().enumerate() {
+                            let selected = app.completion.selected == Some(index);
+                            let text = if choice.text.starts_with('/') {
+                                format!("{}    {}", choice.text, choice.description)
+                            } else {
+                                choice.description.clone()
+                            };
+                            let (_, line) = ui.allocate_space(vec2(ui.available_width(), 26.0));
+                            let b = hit(ui, line, ui.scope_id().with(index), &text);
+                            if selected || b.hovered() {
+                                ui.painter().rect_filled(
+                                    line,
+                                    4,
+                                    if selected { p.selection } else { p.hover },
+                                );
+                            }
+                            label(ui, line.shrink2(vec2(10.0, 0.0)), &text, p.text, 13.0);
+                            if selected {
+                                b.scroll_to_me(None);
+                            }
+                            if b.on_hover_text(&choice.text).clicked() {
+                                out.push(Message::Complete(index, true));
+                            }
+                        }
+                    });
+                });
+            });
+    }
+}
+
+fn command_field(bar: Rect) -> Option<Rect> {
+    if bar.width() < 470.0 {
+        return None;
+    }
+    let width = (bar.width() * 0.40).min(540.0);
+    Some(rect(
+        bar.center().x - width * 0.5,
+        bar.top() + 5.0,
+        width,
+        30.0,
+    ))
+}
+
 fn address_bar(
     ui: &mut Ui,
     app: &Explorer,
@@ -693,9 +825,12 @@ fn address_bar(
     }
     let field = rect(r.left() + 44.0, y, r.width() - 168.0, 32.0);
     if let Some(edit) = &app.edit
-        && matches!(edit.kind, EditKind::Address)
+        && (matches!(edit.kind, EditKind::Address)
+            || (matches!(edit.kind, EditKind::Command)
+                && (!app.vertical || command_field(r).is_none())))
     {
         editor(ui, field, edit, focus, edit.text.chars().count(), 14.0, out);
+        suggestions(ui, app, p, field, out);
         if tool(
             ui,
             p,

@@ -125,7 +125,12 @@ impl Strip {
             let current = &app.tabs[app.active];
             label(
                 ui,
-                rect(left, bar.top(), bar.width() - 190.0, TABS),
+                rect(
+                    left,
+                    bar.top(),
+                    command_field(bar).map_or(bar.width() - 165.0, |f| f.left() - left - 8.0),
+                    TABS,
+                ),
                 &title(current),
                 p.text,
                 14.0,

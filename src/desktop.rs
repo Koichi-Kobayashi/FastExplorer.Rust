@@ -23,6 +23,8 @@ impl Pane {
     fn render(&mut self, ui: &mut Ui) {
         let app = &mut self.explorer;
         app.activate_deferred(&self.workers);
+        app.completion
+            .poll(app.tabs[app.active].history.current(), &self.workers);
         app.sync_home(&self.workers);
         let messages = self.view.draw(ui, app);
         app.icons.overlays.sync(

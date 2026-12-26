@@ -10,6 +10,9 @@ pub struct Dialog {
 }
 
 impl Dialog {
+    pub fn help(draft: Preferences) -> Self {
+        Self { draft, section: 5 }
+    }
     pub fn new(draft: Preferences) -> Self {
         Self { draft, section: 0 }
     }
@@ -217,6 +220,8 @@ fn menu_settings(ui: &mut Ui, draft: &mut Preferences) {
 }
 
 fn guide(ui: &mut Ui) {
+    crate::app::commands::guide(ui);
+    ui.separator();
     ui.strong("タブと移動");
     ui.label("Ctrl+T  新しいタブ　　Ctrl+W  タブを閉じる");
     ui.label("Ctrl+Shift+T  閉じたタブを復元　　Ctrl+Tab  次のタブ");
