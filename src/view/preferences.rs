@@ -66,6 +66,13 @@ impl Dialog {
                         .max_height(height - 46.0)
                         .show(ui, |ui| match self.section {
                             0 => {
+                                ui.strong("起動と終了");
+                                ui.checkbox(
+                                    &mut self.draft.resident,
+                                    "ウィンドウを閉じたときにタスクトレイに常駐する",
+                                );
+                                ui.weak("トレイのアイコンをクリックして再表示、右クリックで終了できます。");
+                                ui.separator();
                                 ui.strong("ナビゲーション");
                                 ui.checkbox(
                                     &mut self.draft.toggle_blank,

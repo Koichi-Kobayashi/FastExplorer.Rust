@@ -25,6 +25,7 @@ impl Density {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Preferences {
+    pub resident: bool,
     pub dates: crate::dates::Format,
     pub full_row: bool,
     pub toggle_blank: bool,
@@ -47,6 +48,7 @@ impl Preferences {
                 continue;
             };
             match key {
+                "resident" => value.resident = v == "true",
                 "dates" => {
                     value.dates = match v {
                         "System" => crate::dates::Format::System,
@@ -97,7 +99,8 @@ impl Preferences {
 
     fn encode(self) -> String {
         format!(
-            "dates={:?}\nfull_row={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            "resident={}\ndates={:?}\nfull_row={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            self.resident,
             self.dates,
             self.full_row,
             self.toggle_blank,
@@ -149,6 +152,8 @@ mod tests {
                 && pref.hide_windows_history
         );
         pref.density = Density::Compact;
+        assert!(!pref.resident);
+        pref.resident = true;
         pref.full_row = true;
         pref.dates = crate::dates::Format::Universal;
         assert_eq!(Preferences::parse(&pref.encode()), pref);

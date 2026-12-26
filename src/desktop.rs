@@ -1,5 +1,6 @@
 //! ウィンドウが左右のペインにイベントを振り分ける。通常起動では右側を作らない。
 mod interaction;
+mod tray;
 use crate::{
     app::{Explorer, Message, PaneAction},
     file_drop, keyboard, session, view, window_transfer,
@@ -80,6 +81,7 @@ impl Pane {
 }
 
 pub struct Desktop {
+    tray: Option<tray::Tray>,
     interaction: Option<interaction::Run>,
     left: Pane,
     right: Option<Pane>,
@@ -95,6 +97,7 @@ impl Desktop {
     pub fn new(explorer: Explorer, workers: Workers, incoming: Option<PathBuf>) -> Self {
         Self {
             interaction: interaction::Run::enabled(&explorer).then(interaction::Run::default),
+            tray: None,
             left: Pane {
                 explorer,
                 workers,
@@ -298,6 +301,22 @@ impl eframe::App for Desktop {
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let closing = ui.ctx().input(|i| i.viewport().close_requested());
+        let exiting_tray = self.tray.is_some() && closing;
+        if let Some(tray) = &self.tray {
+            if !closing && tray.hidden() {
+                return;
+            }
+            self.tray = None;
+            if !closing {
+                self.left.explorer.resume_folder(&self.left.workers);
+                if self.split
+                    && let Some(right) = &mut self.right
+                {
+                    right.explorer.resume_folder(&right.workers);
+                }
+            }
+        }
         if let Some(window) = self.left.explorer.poll_settings(&self.left.workers) {
             window.restore(frame);
         }
@@ -365,7 +384,7 @@ impl eframe::App for Desktop {
                 ui.ctx().request_repaint_after(remaining);
             }
         }
-        if ui.ctx().input(|i| i.viewport().close_requested()) {
+        if closing {
             // 一時出力の片付けと最終名への変更が完了するまで強制終了させない。
             if self.left.explorer.archive.is_some()
                 || self
@@ -373,6 +392,21 @@ impl eframe::App for Desktop {
                     .as_ref()
                     .is_some_and(|r| r.explorer.archive.is_some())
             {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                return;
+            }
+            if !exiting_tray
+                && self.left.explorer.preferences.resident
+                && self.left.explorer.probe.path.is_none()
+                && let Some(hwnd) = session::hwnd(frame)
+                && let Some(tray) = tray::Tray::hide(hwnd, &self.active().explorer)
+            {
+                self.tray = Some(tray);
+                self.left.explorer.watch_folder(false, &self.left.workers);
+                if let Some(right) = &mut self.right {
+                    right.explorer.watch_folder(false, &right.workers);
+                }
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 return;

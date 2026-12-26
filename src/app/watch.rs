@@ -214,6 +214,14 @@ impl Explorer {
             && !ctx.ctx().input(|i| i.pointer.any_down())
     }
 
+    // 待機中に変わったファイルも、復帰時に選択を保ったまま更新する。
+    pub fn resume_folder(&mut self, ctx: &Workers) {
+        self.watch_folder(true, ctx);
+        if self.watcher.source.is_some() {
+            self.watcher.pending = Some(Instant::now());
+        }
+    }
+
     pub fn watch_folder(&mut self, visible: bool, ctx: &Workers) {
         let tab = &self.tabs[self.active];
         self.watcher.change(visible.then_some(tab), ctx);

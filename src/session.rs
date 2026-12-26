@@ -20,7 +20,7 @@ pub struct Window {
     maximized: bool,
 }
 
-fn hwnd(frame: &eframe::Frame) -> Option<HWND> {
+pub(crate) fn hwnd(frame: &eframe::Frame) -> Option<HWND> {
     let RawWindowHandle::Win32(h) = frame.window_handle().ok()?.as_raw() else {
         return None;
     };
