@@ -13,6 +13,9 @@ fn main() -> io::Result<()> {
         .next()
         .map_or(Ok(9), |n| n.to_string_lossy().parse::<usize>())
         .map_err(io::Error::other)?;
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--reverse")) {
+        return compare_reverse(&path, repeats);
+    }
     let methods = [
         (Method::Std, "std"),
         (Method::Find, "find"),
@@ -38,6 +41,44 @@ fn main() -> io::Result<()> {
                     sorted.as_secs_f64() * 1000.0
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+// 同じデータと同じ降順を使って「再ソート」と「区間反転」だけを比較する。
+// 先に作った昇順の配列は、画面がすでに持っている一覧に相当する。
+fn compare_reverse(path: &std::path::Path, repeats: usize) -> io::Result<()> {
+    let entries = enumerate(path, Method::Basic, || false)?;
+    let ascending = sort_indices(&entries, Sort::default());
+    let descending = Sort {
+        descending: true,
+        ..Default::default()
+    };
+    println!("repeat,method,entries,elapsed_ms");
+    for repeat in 0..=repeats {
+        let mut previous = None;
+        for offset in 0..2 {
+            let reverse = (repeat + offset) % 2 == 0;
+            let start = Instant::now();
+            let result = if reverse {
+                fast_explorer::entries::reverse_sections(&entries, &ascending)
+            } else {
+                sort_indices(&entries, descending)
+            };
+            let elapsed = start.elapsed();
+            if let Some(reference) = previous {
+                assert_eq!(result, reference, "降順の結果が異なります");
+            }
+            if repeat > 0 {
+                let method = if reverse { "reverse" } else { "sort" };
+                println!(
+                    "{repeat},{method},{},{:.4}",
+                    result.len(),
+                    elapsed.as_secs_f64() * 1000.
+                );
+            }
+            previous = Some(result);
         }
     }
     Ok(())

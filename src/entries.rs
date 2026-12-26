@@ -227,6 +227,20 @@ pub fn sort_indices(entries: &[Entry], sort: Sort) -> Vec<usize> {
     order
 }
 
+/// 同じ列の昇順と降順を切り替えるときだけ使う。フォルダー優先の設定は
+/// ListOrder側が扱うので、フォルダーとファイルそれぞれの中だけを反転する。
+pub fn reverse_sections(entries: &[Entry], sorted: &[usize]) -> Vec<usize> {
+    let Some(&first) = sorted.first() else {
+        return Vec::new();
+    };
+    let dirs_first = entries[first].directory;
+    let mid = sorted.partition_point(|&i| entries[i].directory == dirs_first);
+    let mut order = sorted.to_vec();
+    order[..mid].reverse();
+    order[mid..].reverse();
+    order
+}
+
 /// 指定フォルダーの直下だけを読み込む。列挙中は行ごとに中止要求を確認する。
 pub fn enumerate(
     path: &Path,
@@ -479,6 +493,45 @@ fn user_locale_value(kind: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reversing_each_section_matches_sorting_again() {
+        let dir = FILE_ATTRIBUTE_DIRECTORY.0;
+        let data = [
+            Entry::with_times("写真10".into(), dir, 0, 4, 1),
+            Entry::with_times("写真2".into(), dir, 0, 3, 1),
+            Entry::with_times("資料2.txt".into(), 0, 55, 2, 0),
+            Entry::with_times("資料11.txt".into(), 0, 55, 2, 0),
+            Entry::with_times("文書.md".into(), 0, 1, 5, 1),
+        ];
+        for rows in [&data[..], &data[2..], &data[..2], &data[..0]] {
+            for column in [
+                Column::Name,
+                Column::Kind,
+                Column::Size,
+                Column::Created,
+                Column::Modified,
+            ] {
+                let ascending = sort_indices(
+                    rows,
+                    Sort {
+                        column,
+                        descending: false,
+                    },
+                );
+                let descending = sort_indices(
+                    rows,
+                    Sort {
+                        column,
+                        descending: true,
+                    },
+                );
+                assert_eq!(reverse_sections(rows, &ascending), descending);
+                assert_eq!(reverse_sections(rows, &descending), ascending);
+            }
+        }
+        assert_eq!(reverse_sections(&data, &[2, 3, 4, 0, 1]), [4, 3, 2, 1, 0]);
+    }
 
     #[test]
     fn created_sort_uses_creation_time_and_keeps_folders_first() {

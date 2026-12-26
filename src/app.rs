@@ -418,6 +418,15 @@ pub struct Edit {
     pub text: String,
 }
 
+// 実行中の条件を覚えておく。同じ要求が届いたとき、進行中の仕事をやり直さずに済む。
+#[derive(PartialEq)]
+struct OrderRequest {
+    sort: Sort,
+    files_first: bool,
+    filter: String,
+    grouping: sections::Settings,
+}
+
 /// タブごとに現在のフォルダー、ファイル一覧、並び順、選択状態を保持する。
 pub struct Tab {
     pub preview: Option<f32>,
@@ -455,7 +464,7 @@ pub struct Tab {
     sort_request: Generation,
     pending: Option<Destination>,
     load_task: Option<Task>,
-    sort_task: Option<Task>,
+    sort_task: Option<(Task, Arc<OrderRequest>)>,
     anchor: Option<usize>,
     last_click: Option<(usize, RowClick)>,
     last_blank_click: Option<((f64, f64), Instant)>,
@@ -840,7 +849,7 @@ impl Tab {
         if let Some(task) = self.load_task.take() {
             task.cancel();
         }
-        if let Some(task) = self.sort_task.take() {
+        if let Some((task, _)) = self.sort_task.take() {
             task.cancel();
         }
     }
@@ -957,31 +966,70 @@ impl Tab {
     }
 
     fn request_order(&mut self, context: &Workers) {
-        if let Some(task) = self.sort_task.take() {
+        let request = OrderRequest {
+            sort: self.sort,
+            files_first: self.files_first(),
+            filter: self.filter.clone(),
+            grouping: self.grouping.clone(),
+        };
+        if self
+            .sort_task
+            .as_ref()
+            .is_some_and(|(_, pending)| **pending == request)
+        {
+            return;
+        }
+        if let Some((task, _)) = self.sort_task.take() {
             task.cancel();
         }
+        // すぐに元の順序へ戻した場合も、受信待ちの古い結果は必ず無効にする。
         let ticket = self.sort_request.advance();
-        let sort = self.sort;
-        let filter = self.filter.clone();
-        let grouping = self.grouping.clone();
+        if self.order.sort == request.sort
+            && self.order.files_first == request.files_first
+            && self.order.filter == request.filter
+            && self.order.grouping == request.grouping
+            && self.order.sorted.len() == self.entries.len()
+        {
+            if self.select_first {
+                self.select_first = false;
+                self.select_top();
+            }
+            return;
+        }
         let id = self.id;
         let entries = Arc::clone(&self.entries);
-        // 文字入力だけならソート済みの配列を使い回す。
-        let cached = (self.order.sort == sort).then(|| Arc::clone(&self.order.sorted));
-        let files_first = self.files_first();
-        self.sort_task = Some(context.submit(
+        let sort = request.sort;
+        let cached = (self.order.sort.column == sort.column
+            && self.order.sorted.len() == entries.len())
+        .then(|| (Arc::clone(&self.order.sorted), self.order.sort == sort));
+        let pending = Arc::new(request);
+        let request = pending.clone();
+        let task = context.submit(
             move |token| {
-                let sorted =
-                    cached.unwrap_or_else(|| Arc::new(entries::sort_indices(&entries, sort)));
-                let mut order =
-                    ListOrder::build(&entries, sorted, sort, filter, files_first, || {
-                        token.is_cancelled()
-                    });
-                order.group(&entries, grouping, None, || token.is_cancelled());
+                // 絞り込みだけなら共有、向きだけなら区間ごとに反転、別の列なら比較し直す。
+                let sorted = match cached {
+                    Some((indices, true)) => indices,
+                    Some((indices, false)) => {
+                        Arc::new(entries::reverse_sections(&entries, &indices))
+                    }
+                    None => Arc::new(entries::sort_indices(&entries, sort)),
+                };
+                let mut order = ListOrder::build(
+                    &entries,
+                    sorted,
+                    sort,
+                    request.filter.clone(),
+                    request.files_first,
+                    || token.is_cancelled(),
+                );
+                order.group(&entries, request.grouping.clone(), None, || {
+                    token.is_cancelled()
+                });
                 Message::Sorted(id, ticket, Some(Arc::new(order)))
             },
             Message::Sorted(id, ticket, None),
-        ));
+        );
+        self.sort_task = Some((task, pending));
     }
 
     // 読み込み中に別タブから列が非表示になった場合も、完了後に並び順を揃える。
@@ -3942,6 +3990,38 @@ mod tests {
         assert_eq!(tab.selection.file_bytes(), None);
         tab.select_all();
         assert_eq!(tab.selection.file_bytes(), Some(1333));
+    }
+
+    #[test]
+    fn duplicate_sort_and_quick_reversal_do_not_resubmit_the_same_work() {
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        let tab = app.current();
+        tab.entries = Arc::new(vec![Entry::new("a".into(), 0, 0, 0)]);
+        tab.set_order(&Arc::new(ListOrder::new(
+            &tab.entries,
+            Arc::new(vec![0]),
+            Sort::default(),
+            String::new(),
+            || false,
+        )));
+        let original = tab.order.clone();
+        tab.sort.descending = true;
+        tab.request_order(&workers);
+        let task = tab.sort_task.as_ref().unwrap().0.clone();
+        let generation = tab.sort_request;
+        tab.request_order(&workers);
+        assert!(tab.sort_request == generation);
+        assert!(!task.is_cancelled());
+        tab.sort.descending = false;
+        tab.request_order(&workers);
+        assert!(task.is_cancelled());
+        assert!(tab.sort_request != generation);
+        assert!(tab.sort_task.is_none());
+        assert!(Arc::ptr_eq(&tab.order, &original));
+        tab.filter = "a".into();
+        tab.request_order(&workers);
+        assert!(tab.sort_task.is_some());
     }
 
     #[test]
