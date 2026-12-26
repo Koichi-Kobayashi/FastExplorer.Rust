@@ -2249,8 +2249,9 @@ impl Explorer {
                         if let Some(file) = path {
                             self.run_background(
                                 move || {
-                                    shell::menu::associations::open(file.clone(), key)
-                                        .map_err(|e| e.to_string())?;
+                                    shell::menu::associations::open(file.clone(), key).map_err(
+                                        |e| format!("指定したアプリで開けませんでした。{e}"),
+                                    )?;
                                     Ok(Some(ItemChange::Opened(file)))
                                 },
                                 false,

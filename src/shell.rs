@@ -467,13 +467,41 @@ fn open(path: &Path) -> std::result::Result<(), String> {
             SW_SHOWNORMAL,
         )
     };
-    if result.0 as isize > 32 {
-        Ok(())
-    } else {
-        Err(format!(
-            "ファイルを開けませんでした ({})",
-            result.0 as isize
-        ))
+    open_result(result.0 as usize)
+}
+
+fn open_result(code: usize) -> std::result::Result<(), String> {
+    // ShellExecuteWでは32以下の戻り値自体がエラーの理由を表す。
+    if code > 32 {
+        return Ok(());
+    }
+    let reason = match code as u32 {
+        SE_ERR_FNF | SE_ERR_PNF => {
+            "ファイルまたはフォルダーが見つかりません。F5で一覧を更新してください。"
+        }
+        SE_ERR_ACCESSDENIED => "アクセスが拒否されました。",
+        SE_ERR_SHARE => "別のアプリがファイルを使用しています。",
+        SE_ERR_NOASSOC | SE_ERR_ASSOCINCOMPLETE => {
+            "関連付けを確認するか、右クリックで「アプリを指定して開く」を選んでください。"
+        }
+        SE_ERR_DDEBUSY | SE_ERR_DDEFAIL | SE_ERR_DDETIMEOUT => {
+            "アプリから応答がありません。しばらく待って再試行してください。"
+        }
+        _ => "既定のアプリを起動できません。",
+    };
+    Err(format!("ファイルを開けませんでした。{reason}（{code}）"))
+}
+
+#[test]
+fn open_reports_shell_errors_without_starting_an_application() {
+    assert!(open_result(33).is_ok());
+    for (code, message) in [
+        (2, "F5"),
+        (5, "アクセス"),
+        (31, "アプリを指定"),
+        (32, "起動"),
+    ] {
+        assert!(open_result(code).unwrap_err().contains(message));
     }
 }
 
