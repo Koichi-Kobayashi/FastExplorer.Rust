@@ -5,7 +5,7 @@ pub(crate) mod theme;
 use crate::app::Action;
 use crate::columns::{Change, Layout, title};
 use crate::preferences::{Preferences, menu::Item};
-use fast_explorer::entries::Column;
+use fast_explorer::entries::{Column, Sort};
 use fast_explorer::shell::{
     NewItem,
     menu::{Command, Prepared, extensions},
@@ -120,21 +120,90 @@ fn frequent<T: Clone>(
     menu: &mut PopupMenu<T>,
     prefs: Preferences,
     items: &[(Item, T)],
+    submenus: &[Item],
+    submenu: impl Fn(&mut PopupMenu<T>, Item) -> Result<()>,
 ) -> Result<()> {
-    let choices = prefs
+    let find = |item| items.iter().find(|(key, _)| *key == item);
+    if prefs
         .menu
         .items()
-        .filter_map(|item| items.iter().find(|(key, _)| *key == item))
-        .collect::<Vec<_>>();
-    if !choices.is_empty() {
+        .any(|item| submenus.contains(&item) || find(item).is_some())
+    {
         menu.submenu("★ よく使う操作", |child| {
-            for (item, cmd) in choices {
-                child.add(item.title(), cmd.clone())?;
-                child.icon(symbol::glyph(*item));
+            for item in prefs.menu.items() {
+                if submenus.contains(&item) {
+                    submenu(child, item)?;
+                } else if let Some((_, cmd)) = find(item) {
+                    child.add(item.title(), cmd.clone())?;
+                    child.icon(symbol::glyph(item));
+                }
             }
             Ok(())
         })?;
     }
+    Ok(())
+}
+
+// 通常欄と「よく使う操作」で同じ候補・同じ実行条件を使う。各階層は別のHMENUを所有する。
+fn row_submenu(
+    menu: &mut PopupMenu<RowCommand>,
+    item: Item,
+    tags: &crate::tags::Tags,
+    path: Option<&Path>,
+    single: bool,
+) -> Result<()> {
+    use crate::archive::Mode;
+    match item {
+        Item::Tag => return tag_menu(menu, tags, path, RowCommand::Tag),
+        Item::Compress => {
+            menu.submenu("圧縮", |sub| {
+                for (label, level) in [
+                    ("ZIP（標準）", 6),
+                    ("ZIP（速度優先）", 1),
+                    ("ZIP（サイズ優先）", 9),
+                ] {
+                    sub.add(label, RowCommand::Archive(Mode::Zip(level)))?;
+                }
+                sub.add("7z（標準）", RowCommand::Archive(Mode::Seven(5)))?;
+                sub.separator()?;
+                sub.add(
+                    "圧縮の設定・パスワード…",
+                    RowCommand::ArchiveOptions(Mode::Zip(6)),
+                )
+            })?;
+        }
+        Item::Extract => {
+            menu.submenu("展開", |sub| {
+                sub.option(
+                    "ファイルを展開…\tCtrl+E",
+                    RowCommand::Archive(Mode::Choose),
+                    single,
+                    false,
+                )?;
+                sub.add(
+                    "ここに展開（スマート）\tCtrl+Shift+E",
+                    RowCommand::Archive(Mode::Smart),
+                )?;
+                sub.add("ここに展開", RowCommand::Archive(Mode::Here))?;
+                let stem = path
+                    .map(crate::archive::archive_path)
+                    .as_deref()
+                    .and_then(Path::file_stem)
+                    .map(|s| s.to_string_lossy().replace('&', "&&"))
+                    .unwrap_or_else(|| "*".into());
+                sub.add(
+                    &format!("{stem} へ展開"),
+                    RowCommand::Archive(Mode::Extract),
+                )?;
+                sub.add(
+                    "パスワードを指定して展開…",
+                    RowCommand::ArchiveOptions(Mode::Extract),
+                )
+            })?;
+        }
+        _ => return Ok(()),
+    }
+    menu.icon(symbol::glyph(item));
     Ok(())
 }
 
@@ -166,55 +235,16 @@ pub fn choose(
             menu.separator()?;
         }
         if matches!(item, Item::Delete) {
-            tag_menu(&mut menu, tags, path, RowCommand::Tag)?;
-            use crate::archive::Mode;
-            menu.submenu("圧縮", |sub| {
-                for (label, level) in [
-                    ("ZIP（標準）", 6),
-                    ("ZIP（速度優先）", 1),
-                    ("ZIP（サイズ優先）", 9),
-                ] {
-                    sub.add(label, RowCommand::Archive(Mode::Zip(level)))?;
-                }
-                sub.add("7z（標準）", RowCommand::Archive(Mode::Seven(5)))?;
-                sub.separator()?;
-                sub.add(
-                    "圧縮の設定・パスワード…",
-                    RowCommand::ArchiveOptions(Mode::Zip(6)),
-                )
-            })?;
-            menu.icon('\u{f012}');
+            let mut groups = vec![Item::Tag, Item::Compress];
             if !directory && paths.only_archives() {
-                menu.submenu("展開", |sub| {
-                    sub.option(
-                        "ファイルを展開…\tCtrl+E",
-                        RowCommand::Archive(Mode::Choose),
-                        single,
-                        false,
-                    )?;
-                    sub.add(
-                        "ここに展開（スマート）\tCtrl+Shift+E",
-                        RowCommand::Archive(Mode::Smart),
-                    )?;
-                    sub.add("ここに展開", RowCommand::Archive(Mode::Here))?;
-                    let stem = path
-                        .map(crate::archive::archive_path)
-                        .as_deref()
-                        .and_then(Path::file_stem)
-                        .map(|s| s.to_string_lossy().replace('&', "&&"))
-                        .unwrap_or_else(|| "*".into());
-                    sub.add(
-                        &format!("{stem} へ展開"),
-                        RowCommand::Archive(Mode::Extract),
-                    )?;
-                    sub.add(
-                        "パスワードを指定して展開…",
-                        RowCommand::ArchiveOptions(Mode::Extract),
-                    )
-                })?;
-                menu.icon('\u{e8b7}');
+                groups.push(Item::Extract);
             }
-            frequent(&mut menu, prefs, &items)?;
+            let build =
+                |m: &mut PopupMenu<RowCommand>, item| row_submenu(m, item, tags, path, single);
+            for &item in &groups {
+                build(&mut menu, item)?;
+            }
+            frequent(&mut menu, prefs, &items, &groups, build)?;
             shell = Some(menu.extensions()?);
         }
         menu.add(item.title(), cmd)?;
@@ -443,6 +473,8 @@ pub fn background(
     prefs: Preferences,
     folder: std::path::PathBuf,
     by: crate::app::sections::By,
+    mode: crate::view::grid::Mode,
+    sort: Sort,
 ) -> Result<Option<Action>> {
     let mut menu = PopupMenu::new()?;
     let items = [
@@ -455,18 +487,60 @@ pub fn background(
         (Item::PinToSidebar, Action::Pin),
         (Item::Properties, Action::Properties),
     ];
+    menu.submenu("表示", |sub| {
+        for (choice, label) in crate::view::grid::Mode::CHOICES {
+            sub.option(label, Action::Layout(choice), true, mode == choice)?;
+        }
+        Ok(())
+    })?;
+    menu.icon('\u{e8a9}');
+    menu.submenu("並べ替え", |sub| {
+        for column in [
+            Column::Name,
+            Column::Modified,
+            Column::Created,
+            Column::Kind,
+            Column::Size,
+        ] {
+            sub.option(
+                title(column),
+                Action::Order(Sort { column, ..sort }),
+                true,
+                sort.column == column,
+            )?;
+        }
+        sub.separator()?;
+        for (descending, label) in [(false, "昇順"), (true, "降順")] {
+            sub.option(
+                label,
+                Action::Order(Sort { descending, ..sort }),
+                true,
+                descending == sort.descending,
+            )?;
+        }
+        Ok(())
+    })?;
+    menu.icon('\u{e8cb}');
     grouping_menu(&mut menu, by, |a| a)?;
+    menu.icon('\u{e902}');
+    menu.separator()?;
     menu.add("最新の情報に更新\tF5", Action::Refresh)?;
     menu.icon('\u{e72c}');
     menu.separator()?;
-    menu.add("新しいフォルダー\tCtrl+N", Action::Create(NewItem::Folder))?;
-    menu.icon('\u{e8f4}');
-    menu.add(
-        "新しいテキスト ドキュメント\tCtrl+Shift+N",
-        Action::Create(NewItem::TextFile),
-    )?;
-    menu.icon('\u{e7c3}');
-    unsafe { AppendMenuW(menu.handle, MF_SEPARATOR, 0, None)? };
+    menu.submenu("新規作成", |sub| {
+        sub.add("フォルダー\tCtrl+N", Action::Create(NewItem::Folder))?;
+        sub.icon('\u{e8f4}');
+        sub.add(
+            "テキスト ドキュメント\tCtrl+Shift+N",
+            Action::Create(NewItem::TextFile),
+        )?;
+        sub.icon('\u{e7c3}');
+        sub.add("ショートカット…", Action::NewShortcut)?;
+        sub.icon('\u{e71b}');
+        Ok(())
+    })?;
+    menu.icon('\u{e710}');
+    menu.separator()?;
     menu.add("貼り付け\tCtrl+V", Action::Paste)?;
     menu.icon('\u{e77f}');
     menu.add(Item::PasteShortcut.title(), Action::PasteShortcut)?;
@@ -481,7 +555,7 @@ pub fn background(
     menu.add(Item::PinToStart.title(), Action::PinToStart)?;
     menu.icon(symbol::glyph(Item::PinToStart));
     menu.separator()?;
-    frequent(&mut menu, prefs, &items)?;
+    frequent(&mut menu, prefs, &items, &[], |_, _| Ok(()))?;
     let shell = menu.extensions()?;
     menu.separator()?;
     menu.add(Item::Properties.title(), Action::Properties)?;

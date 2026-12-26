@@ -124,7 +124,7 @@ impl Job {
             };
             let parent = file.parent().ok_or("親フォルダーがありません")?;
             let destination = owner
-                .choose(Some(parent))
+                .choose(fast_explorer::shell::picker::Target::Extract(parent))
                 .map_err(|e| e.to_string())?
                 .ok_or("展開をキャンセルしました")?;
             let reveal = parent == destination;

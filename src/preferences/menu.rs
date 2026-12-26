@@ -9,6 +9,9 @@ pub enum Item {
     Copy,
     CopyPath,
     Rename,
+    Tag,
+    Compress,
+    Extract,
     Delete,
     Properties,
     Refresh,
@@ -29,6 +32,9 @@ impl Item {
         Self::Copy,
         Self::CopyPath,
         Self::Rename,
+        Self::Tag,
+        Self::Compress,
+        Self::Extract,
         Self::Delete,
         Self::Properties,
         Self::Refresh,
@@ -49,6 +55,9 @@ impl Item {
             Self::Copy => "コピー",
             Self::CopyPath => "パスをコピー",
             Self::Rename => "名前の変更",
+            Self::Tag => "タグ",
+            Self::Compress => "圧縮",
+            Self::Extract => "展開",
             Self::Delete => "削除",
             Self::Properties => "プロパティ",
             Self::Refresh => "最新の情報に更新",
@@ -113,6 +122,20 @@ impl Favorites {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_command_fits_and_round_trips() {
+        let mut favorites = Favorites::default();
+        for &item in Item::ALL {
+            favorites.add(item);
+        }
+        assert_eq!(
+            Favorites::parse(&favorites.encode())
+                .items()
+                .collect::<Vec<_>>(),
+            Item::ALL
+        );
+    }
+
     #[test]
     fn saved_order_skips_invalid_and_duplicate_commands() {
         let mut list = Favorites::parse(

@@ -15,13 +15,13 @@ fn save_link(output: &Path, target: &Path) -> Result<()> {
     }
 }
 
-fn create(parent: &Path, target: &Path, start: bool) -> io::Result<OsString> {
+fn create(parent: &Path, target: &Path, omit_extension: bool) -> io::Result<OsString> {
     let meta = target.metadata()?;
     let link = meta.is_file()
         && target
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
-    let stem = if link || (start && meta.is_file()) {
+    let stem = if link || (omit_extension && meta.is_file()) {
         target.file_stem()
     } else {
         target.file_name()
@@ -39,6 +39,17 @@ fn create(parent: &Path, target: &Path, start: bool) -> io::Result<OsString> {
         save_link(&output, target).map_err(io::Error::other)?;
     }
     publish_unique(&output, parent, stem.to_owned(), ".lnk")
+}
+
+/// 「新規作成」ではファイルを実行せず、選んだ名前の拡張子だけを .lnk に替える。
+pub fn choose_target(owner: picker::Owner, parent: &Path) -> std::result::Result<OsString, String> {
+    let target = owner
+        .choose(picker::Target::Shortcut(parent))
+        .map_err(|e| format!("リンク先を選択できませんでした（{e}）"))?
+        .ok_or("ショートカットの作成を中止しました")?;
+    let _com = ComApartment::initialize().map_err(|e| e.to_string())?;
+    create(parent, &target, true)
+        .map_err(|e| format!("ショートカットを作成できませんでした（{e}）"))
 }
 
 pub fn start_menu(target: &Path) -> io::Result<()> {
@@ -163,6 +174,9 @@ mod tests {
         assert_eq!(copied, "日本語 文書😀.txt (1).lnk");
         assert_eq!(fs::read(root.join(copied))?, before);
         assert_eq!(create(root, &file, true)?, "日本語 文書😀.lnk");
+        assert_eq!(create(root, &file, true)?, "日本語 文書😀 (1).lnk");
+        assert!(create(root, &root.join("消失.txt"), true).is_err());
+        assert!(!root.join("消失.lnk").exists());
         assert_eq!(fs::read(&original)?, before);
         unsafe {
             let link: IShellLinkW =

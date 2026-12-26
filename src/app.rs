@@ -50,6 +50,9 @@ const ENUMERATION: Method = Method::Basic;
 pub enum Action {
     Archive(crate::archive::Mode),
     GroupBy(sections::By),
+    Layout(view::grid::Mode),
+    Order(Sort),
+    NewShortcut,
     ClassicBackground(POINT),
     Refresh,
     Terminal,
@@ -1113,19 +1116,31 @@ impl Tab {
         self.sort_task = Some((task, pending));
     }
 
-    // 読み込み中に別タブから列が非表示になった場合も、完了後に並び順を揃える。
-    fn ensure_visible_sort(&mut self, layout: columns::Layout, context: &Workers) {
-        if self.history.special().is_some() {
-            return;
-        }
-        if !self.loading && !layout.visible(self.sort.column) {
-            self.sort = Sort::default();
-            self.request_order(context);
-        } else if !self.loading
-            && self.sort_task.is_none()
-            && self.order.files_first != self.files_first()
+    fn columns_changed(
+        &mut self,
+        previous: columns::Layout,
+        current: columns::Layout,
+        context: &Workers,
+    ) {
+        // ユーザーが現在の並べ替え列を隠したときだけ、名前順に戻す。
+        if previous.visible(self.sort.column)
+            && !current.visible(self.sort.column)
+            && self.history.special().is_none()
         {
-            // 列挙中に設定を切り替えた場合は、新しい一覧が届いてから反映する。
+            self.sort = Sort::default();
+            if !self.loading {
+                self.request_order(context);
+            }
+        }
+    }
+
+    // 余白のメニューからは非表示の列も選べる。更新・再起動でその順序を解除しない。
+    fn ensure_order(&mut self, context: &Workers) {
+        if self.history.special().is_none()
+            && !self.loading
+            && self.sort_task.is_none()
+            && (self.order.files_first != self.files_first() || self.sort != self.order.sort)
+        {
             self.request_order(context);
         }
     }
@@ -1914,7 +1929,7 @@ impl Explorer {
                     {
                         store.save(Save::Library(library::Edit::Folder(path.into())));
                     }
-                    tab.ensure_visible_sort(self.columns.layout, context);
+                    tab.ensure_order(context);
                     if let Some(path) = rename
                         && self.tabs[self.active].id == id
                         && self.edit.is_none()
@@ -1925,7 +1940,7 @@ impl Explorer {
                     match self.closed.finish(id, ticket, &result) {
                         Ok(Some((index, mut tab))) => {
                             tab.explorer_order = self.preferences.explorer_order;
-                            tab.ensure_visible_sort(self.columns.layout, context);
+                            tab.ensure_order(context);
                             self.insert_tab(index, tab);
                         }
                         Ok(None) => {}
@@ -2045,13 +2060,14 @@ impl Explorer {
                     return;
                 }
                 self.column_version += 1;
+                let previous = self.columns.layout;
                 self.columns.edit(change, self.store.as_deref());
                 if !matches!(change, Change::Width(..)) {
                     self.current().horizontal_offset = 0.0;
                 }
                 if matches!(change, Change::Show(..) | Change::ResetLayout) {
                     for tab in &mut self.tabs {
-                        tab.ensure_visible_sort(self.columns.layout, context);
+                        tab.columns_changed(previous, self.columns.layout, context);
                     }
                 }
             }
@@ -2087,6 +2103,8 @@ impl Explorer {
                     self.preferences,
                     folder.into(),
                     tab.grouping.by,
+                    tab.mode,
+                    tab.sort,
                 ) {
                     Ok(Some(action)) => self.action(action, context),
                     Ok(None) => {}
@@ -3258,6 +3276,31 @@ impl Explorer {
         };
         match action {
             Action::Archive(mode) => self.start_archive(crate::archive::Job::new(mode), context),
+            Action::Layout(mode) => self.update(Message::ViewMode(mode), context),
+            Action::Order(sort) => {
+                // 列見出しのクリックとは違い、チェック済みの項目を選び直しても反転しない。
+                tab.sort = sort;
+                tab.request_order(context);
+            }
+            Action::NewShortcut => {
+                let (id, generation) = (tab.id, tab.request);
+                let owner = shell::picker::Owner::current();
+                self.busy = true;
+                self.note.clear();
+                let done = move |result: OperationResult| {
+                    // キャンセルや作成失敗では再列挙せず、元の行選択を残す。
+                    Message::OperationDone(id, generation, result.is_ok(), Arc::new(result))
+                };
+                _ = context.submit(
+                    move |_| {
+                        done(
+                            shell::shortcut::choose_target(owner, &parent)
+                                .map(|name| Some(ItemChange::Published(name))),
+                        )
+                    },
+                    done(Err("ショートカットを作成できませんでした".into())),
+                );
+            }
             Action::GroupBy(by) => {
                 tab.mode = view::grid::Mode::Details;
                 tab.grouping.by = by;
@@ -4479,6 +4522,23 @@ mod tests {
         assert_eq!(tab.selection.file_bytes(), None);
         tab.select_all();
         assert_eq!(tab.selection.file_bytes(), Some(1333));
+    }
+
+    #[test]
+    fn background_sort_respects_direction_and_hidden_column_after_refresh() {
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit("一覧".into());
+        let sort = Sort {
+            column: Column::Created,
+            descending: true,
+        };
+        app.action(Action::Order(sort), &workers);
+        let tab = app.current();
+        assert_eq!(tab.sort, sort);
+        tab.ensure_order(&workers);
+        assert_eq!(tab.sort, sort);
+        assert!(tab.sort_task.is_some());
     }
 
     #[test]

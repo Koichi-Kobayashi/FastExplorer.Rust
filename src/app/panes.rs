@@ -21,9 +21,10 @@ impl Explorer {
         }
         if self.column_version != other.column_version {
             self.column_version = other.column_version;
+            let previous = self.columns.layout;
             self.columns = other.columns.clone();
             for tab in &mut self.tabs {
-                tab.ensure_visible_sort(self.columns.layout, ctx);
+                tab.columns_changed(previous, self.columns.layout, ctx);
             }
         }
         self.columns_loading = other.columns_loading;

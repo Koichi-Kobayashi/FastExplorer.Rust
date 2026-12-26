@@ -9,22 +9,34 @@ use windows::{
 #[derive(Clone, Copy)]
 pub struct Owner(isize);
 
+pub enum Target<'a> {
+    Extract(&'a Path),
+    Shortcut(&'a Path),
+    Background,
+}
+
 impl Owner {
     pub fn current() -> Self {
         Self(unsafe { GetActiveWindow() }.0 as isize)
     }
 
-    pub fn choose(self, folder: Option<&Path>) -> Result<Option<PathBuf>> {
+    pub fn choose(self, target: Target<'_>) -> Result<Option<PathBuf>> {
         let _com = ComApartment::initialize()?;
         unsafe {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             let mut options =
                 dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT | FOS_NOCHANGEDIR;
-            if let Some(parent) = folder {
-                options |= FOS_PICKFOLDERS;
-                dialog.SetTitle(w!("ZIPの展開先を選択"))?;
-                dialog.SetOkButtonLabel(w!("ここに展開"))?;
+            if let Target::Extract(parent) | Target::Shortcut(parent) = target {
+                if matches!(target, Target::Extract(_)) {
+                    options |= FOS_PICKFOLDERS;
+                    dialog.SetTitle(w!("アーカイブの展開先を選択"))?;
+                    dialog.SetOkButtonLabel(w!("ここに展開"))?;
+                } else {
+                    options |= FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS;
+                    dialog.SetTitle(w!("ショートカットのリンク先を選択"))?;
+                    dialog.SetOkButtonLabel(w!("作成"))?;
+                }
                 if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(
                     &HSTRING::from(parent.as_os_str()),
                     None,

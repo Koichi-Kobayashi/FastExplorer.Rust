@@ -92,7 +92,11 @@ impl Picker {
             let _ = std::thread::Builder::new()
                 .name("choose-image".into())
                 .spawn(move || {
-                    let _ = tx.send(owner.choose(None).map_err(|e| e.to_string()));
+                    let _ = tx.send(
+                        owner
+                            .choose(fast_explorer::shell::picker::Target::Background)
+                            .map_err(|e| e.to_string()),
+                    );
                     ctx.request_repaint();
                 });
         }
