@@ -256,6 +256,18 @@ impl Dialog {
                     "余白をクリックしてサイドバーを開閉する",
                 );
                 rule(ui);
+                heading(ui, "マウス");
+                toggle(
+                    ui,
+                    p,
+                    &mut self.draft.mouse_history,
+                    "戻るボタンでフォルダーの履歴を戻る",
+                );
+                ui.colored_label(
+                    p.muted,
+                    "オフの場合は親フォルダーへ移動します。進むボタンは履歴を進みます。",
+                );
+                rule(ui);
                 heading(ui, "タッチパッド");
                 toggle(ui, p, &mut self.draft.swipe, "2本指スワイプで戻る・進む");
                 ui.colored_label(p.muted,"Windows 11 24H2以降の高精度タッチパッドで、右にスワイプすると戻り、左にスワイプすると進みます。");

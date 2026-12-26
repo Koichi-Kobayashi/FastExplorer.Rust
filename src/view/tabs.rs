@@ -9,7 +9,7 @@ pub struct Strip {
     pub(super) split: bool,
     pub(super) areas: Vec<(usize, Rect)>,
     active: Option<(u64, bool)>,
-    focused: bool,
+    pub(super) focused: bool,
     headers: Vec<(usize, Rect)>,
     zone: Option<Rect>,
     drag: Option<(TabUnit, egui::Pos2)>,
@@ -185,9 +185,13 @@ impl Strip {
     pub(super) fn handle(&mut self, event: &egui::Event, out: &mut Vec<Message>) -> bool {
         match event {
             egui::Event::PointerButton {
-                pos, pressed: true, ..
+                pos,
+                pressed: true,
+                button,
+                ..
             } => {
-                self.focused = self.active.is_some_and(|(_, vertical)| vertical)
+                self.focused = *button == egui::PointerButton::Primary
+                    && self.active.is_some_and(|(_, vertical)| vertical)
                     && self.areas.iter().any(|(_, r)| r.contains(*pos));
             }
             egui::Event::Key {

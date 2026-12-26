@@ -68,6 +68,7 @@ pub enum Action {
 #[derive(Clone)]
 enum Destination {
     Visit(PathBuf),
+    Address(PathBuf),
     Step(Direction),
     Refresh,
     Reveal(ItemChange),
@@ -276,6 +277,7 @@ pub struct Loaded {
     entries: Arc<Vec<Entry>>,
     order: Arc<ListOrder>,
     reselect: Option<usize>,
+    address_file: bool,
     enumerate: Duration,
     sort: Duration,
 }
@@ -699,7 +701,7 @@ impl Tab {
         let restoring = self.deferred;
         self.deferred = false;
         let path = match &target {
-            Destination::Visit(path) => Some(path.as_path()),
+            Destination::Visit(path) | Destination::Address(path) => Some(path.as_path()),
             Destination::Step(Direction::Back) => self.history.back(),
             Destination::Step(Direction::Forward) => self.history.forward(),
             Destination::Refresh | Destination::Reveal(_) => self.history.location(),
@@ -711,6 +713,7 @@ impl Tab {
         let grouping = (!restoring && previous == Some(&path) && self.order_revision != 0)
             .then(|| self.grouping.clone());
         let details = self.mode == view::grid::Mode::Details;
+        let address = matches!(target, Destination::Address(_));
         let reveal = matches!(target, Destination::Reveal(_));
         let reselect = match &target {
             Destination::Reveal(ItemChange::Published(name)) => Some(name.clone()),
@@ -749,6 +752,17 @@ impl Tab {
         self.load_task = Some(context.submit(
             move |token| {
                 let start = Instant::now();
+                // パスを直接入力したときだけファイルかどうかを確認する。
+                // ファイルなら親フォルダーと対象行を表示し、自動では実行しない。
+                let mut path = path;
+                let address_file = address && path.is_file();
+                let reselect = if address_file {
+                    let name = path.file_name().map(OsString::from);
+                    path.pop();
+                    name
+                } else {
+                    reselect
+                };
                 let result = entries::enumerate(&path, ENUMERATION, || token.is_cancelled()).map(
                     |entries| {
                         let enumerate = start.elapsed();
@@ -767,8 +781,9 @@ impl Tab {
                             files_first,
                             || token.is_cancelled(),
                         );
-                        let reselect =
-                            reselect.and_then(|name| order.find_item(&entries, &name, reveal));
+                        let reselect = reselect.and_then(|name| {
+                            order.find_item(&entries, &name, reveal || address_file)
+                        });
                         let grouping = grouping.unwrap_or_else(|| {
                             let downloads = shell::is_downloads(&path);
                             sections::Settings {
@@ -783,6 +798,7 @@ impl Tab {
                         });
                         order.group(&entries, grouping, reselect, || token.is_cancelled());
                         Loaded {
+                            address_file,
                             entries: Arc::new(entries),
                             reselect,
                             order: Arc::new(order),
@@ -829,7 +845,10 @@ impl Tab {
             Ok(data) => {
                 // 読み込みが成功してから履歴と一覧を切り替える。失敗時は元の一覧にエラーを添える。
                 let moved = match pending {
-                    Destination::Visit(path) => {
+                    Destination::Visit(mut path) | Destination::Address(mut path) => {
+                        if data.address_file {
+                            path.pop();
+                        }
                         let changed = self.history.location() != Some(&path);
                         self.history.visit(path);
                         changed
@@ -1686,7 +1705,11 @@ impl Explorer {
                         && result.is_ok()
                         && matches!(
                             tab.pending,
-                            Some(Destination::Visit(_) | Destination::Step(_))
+                            Some(
+                                Destination::Visit(_)
+                                    | Destination::Address(_)
+                                    | Destination::Step(_)
+                            )
                         );
                     let rename = tab.receive(ticket, &result);
                     if visit
@@ -2396,6 +2419,15 @@ impl Explorer {
     }
 
     fn navigate(&mut self, path: PathBuf, context: &Workers) {
+        self.navigate_to(path, false, context);
+    }
+
+    fn navigate_to(&mut self, path: PathBuf, address: bool, context: &Workers) {
+        let target = if address {
+            Destination::Address
+        } else {
+            Destination::Visit
+        };
         self.cancel_edit();
         self.note.clear();
         if self.current().locked && self.current().history.location() != Some(&path) {
@@ -2411,7 +2443,7 @@ impl Explorer {
             let mut tab = Tab::new(self.next_tab);
             self.next_tab = self.next_tab.wrapping_add(1);
             tab.group = self.current().group;
-            tab.load(Destination::Visit(path), context);
+            tab.load(target(path), context);
             if tab.loading {
                 self.redirects.insert(source, tab);
             } else {
@@ -2419,7 +2451,7 @@ impl Explorer {
             }
             return;
         }
-        self.current().load(Destination::Visit(path), context);
+        self.current().load(target(path), context);
     }
 
     fn add_tab(&mut self, path: Option<PathBuf>, context: &Workers) {
@@ -2567,6 +2599,18 @@ impl Explorer {
             })),
             Key::Cut => Message::Action(Action::Cut),
             Key::Paste => Message::Action(Action::Paste),
+            Key::MouseBack => {
+                let history = &self.tabs[self.active].history;
+                // 直前が親なら履歴を戻すと「進む」で元の子フォルダーへ戻れる。
+                if self.preferences.mouse_history
+                    || (history.back().is_some()
+                        && history.back() == history.current().and_then(Path::parent))
+                {
+                    Message::History(Direction::Back)
+                } else {
+                    Message::Up
+                }
+            }
             Key::Back => Message::History(Direction::Back),
             Key::Forward => Message::History(Direction::Forward),
             Key::Up => Message::Up,
@@ -2657,7 +2701,7 @@ impl Explorer {
                     tab.select_top();
                 }
             }
-            EditKind::Address => self.go(&edit.text, false, context),
+            EditKind::Address => self.address(&edit.text, context),
             EditKind::Command => self.execute(&edit.text, context),
             EditKind::Rename(path) => {
                 self.note.clear();
@@ -2967,6 +3011,67 @@ mod tests {
         restored.activate_deferred(&workers);
         assert!(generation == restored.current().request);
         restored.current().cancel_tasks();
+    }
+
+    #[test]
+    fn mouse_history_reselects_child_and_returns_focus_to_the_list() {
+        use egui::{Event, PointerButton as Button};
+        let (mut app, mut screen) = list_screen(0);
+        app.vertical = true;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let child = root.join("src");
+        app.current().history.visit(root.into());
+        app.current().history.visit(child.clone());
+        let workers = Workers::new(screen.ctx.clone());
+        screen.draw(&mut app, vec![]);
+        let send = |app: &mut Explorer, screen: &mut TestScreen, event: Event| {
+            let mut input = egui::RawInput {
+                events: vec![event],
+                ..Default::default()
+            };
+            screen.screen.shortcuts(&mut input, Default::default());
+            for message in screen.draw(app, input.events) {
+                app.update(message, &workers);
+            }
+            let limit = Instant::now() + Duration::from_secs(10);
+            while app.current().loading {
+                assert!(Instant::now() < limit);
+                if let Some(msg) = workers.next() {
+                    app.update(msg, &workers);
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        };
+        let side = |button, pressed| Event::PointerButton {
+            button,
+            pressed,
+            pos: egui::pos2(241., 167.),
+            modifiers: Default::default(),
+        };
+        send(&mut app, &mut screen, side(Button::Extra1, true));
+        assert_eq!(app.current().single_path(), Some(child.clone()));
+        send(&mut app, &mut screen, side(Button::Extra1, false));
+        assert_eq!(app.current().history.current(), Some(root));
+        send(&mut app, &mut screen, side(Button::Extra2, true));
+        assert_eq!(app.current().history.current(), Some(child.as_path()));
+        send(&mut app, &mut screen, side(Button::Extra1, true));
+        send(
+            &mut app,
+            &mut screen,
+            Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            },
+        );
+        assert_eq!(app.current().history.current(), Some(child.as_path()));
+        app.preferences.mouse_history = true;
+        app.current().history.visit(root.join("tests"));
+        send(&mut app, &mut screen, side(Button::Extra1, true));
+        assert_eq!(app.current().history.current(), Some(child.as_path()));
     }
 
     #[test]
@@ -3943,6 +4048,7 @@ mod tests {
         assert!(order.filter.is_empty());
         assert!(Arc::ptr_eq(&order.visible, &order.sorted));
         let data = Ok(Loaded {
+            address_file: false,
             entries: Arc::new(entries),
             order: Arc::new(order),
             reselect: Some(index),
@@ -4007,6 +4113,7 @@ mod tests {
         assert_eq!(tab.sort, sample_tab(1).sort);
         assert_eq!(tab.filter, "*.txt");
         let data = Ok(Loaded {
+            address_file: false,
             entries: Arc::default(),
             order: Arc::new(ListOrder {
                 sort: tab.sort,

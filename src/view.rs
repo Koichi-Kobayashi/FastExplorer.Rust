@@ -272,6 +272,7 @@ pub struct Screen {
     pub external_pointer: Option<egui::Pos2>,
     file_drag: file_drag::FileDrag,
     tabs: tabs::Strip,
+    trail: Trail,
     column_drag: Option<ColumnDrag>,
     marquee: marquee::Marquee,
     focused_edit: Option<u64>,
@@ -353,6 +354,16 @@ impl Screen {
                 }
                 _ => {
                     if let Some(key) = keyboard::command(event, self.page.max(1), self.stride) {
+                        if matches!(
+                            key,
+                            keyboard::Key::MouseBack
+                                | keyboard::Key::Up
+                                | keyboard::Key::Forward
+                                | keyboard::Key::Back
+                                | keyboard::Key::Refresh
+                        ) {
+                            self.tabs.focused = false;
+                        }
                         self.shortcuts.push(Message::Keyboard(key));
                         return false;
                     }
@@ -630,7 +641,7 @@ impl Screen {
             ui.painter().rect_filled(tabs, 0, p.header);
         }
         self.tabs.draw(ui, app, p, tabs, vertical, &mut out);
-        address_bar(ui, app, p, address, focus, &mut out);
+        address_bar(ui, app, p, address, focus, &mut self.trail, &mut out);
         command_bar(ui, app, p, commands, focus, self.split, &mut out);
         self.swipe_area = Some(list);
         if app.tabs[app.active].history.is_home() {
@@ -924,12 +935,61 @@ fn suggestions(ui: &mut Ui, app: &Explorer, p: Palette, field: Rect, out: &mut V
     }
 }
 
+// 同じ場所を描き直すフレームではパスの分解も文字幅の計測も行わない。
+// 親子・兄弟間の移動では同じ階層の計測幅を引き継ぐ。
+#[derive(Default)]
+struct Trail {
+    dpi: f32,
+    parts: Vec<(fast_explorer::navigation::Breadcrumb, f32)>,
+}
+impl Trail {
+    fn update(&mut self, path: &Path, dpi: f32, mut measure: impl FnMut(&str) -> f32) {
+        if self.dpi == dpi
+            && self
+                .parts
+                .last()
+                .is_some_and(|(last, _)| last.path.as_os_str() == path.as_os_str())
+        {
+            return;
+        }
+        let parts = breadcrumbs(path);
+        self.parts = parts
+            .into_iter()
+            .enumerate()
+            .map(|(i, crumb)| {
+                let width = match self.parts.get(i) {
+                    Some((prev, w)) if self.dpi == dpi && prev.label == crumb.label => *w,
+                    _ => measure(&crumb.label) + 16.,
+                };
+                (crumb, width)
+            })
+            .collect();
+        self.dpi = dpi;
+    }
+
+    fn visible(&self, width: f32) -> usize {
+        let mut start = self.parts.len();
+        let mut used = 0.;
+        for (i, (_, w)) in self.parts.iter().enumerate().rev() {
+            let reserve = if i == 0 { 0. } else { 22. };
+            let next = used + w + if used == 0. { 0. } else { 16. };
+            if used > 0. && next + reserve > width {
+                break;
+            }
+            start = i;
+            used = next;
+        }
+        start
+    }
+}
+
 fn address_bar(
     ui: &mut Ui,
     app: &Explorer,
     p: Palette,
     r: Rect,
     focus: bool,
+    trail: &mut Trail,
     out: &mut Vec<Message>,
 ) {
     let tab = &app.tabs[app.active];
@@ -995,53 +1055,67 @@ fn address_bar(
         return;
     };
     // 長い階層は末尾を優先する。表示名が同じ階層でも、元のPathBufで移動できる。
-    let mut items = Vec::new();
-    let mut used = 0.0;
-    for crumb in breadcrumbs(path).into_iter().rev() {
-        let width = (ui
-            .painter()
-            .layout_no_wrap(crumb.label.clone(), FontId::proportional(14.0), p.text)
+    trail.update(path, ui.pixels_per_point(), |s| {
+        ui.painter()
+            .layout_no_wrap(s.to_owned(), FontId::proportional(14.), p.text)
             .size()
             .x
-            + 16.0)
-            .min(field.width() - 30.0);
-        if used + width + 22.0 > field.width() {
-            break;
-        }
-        used += width + 16.0;
-        items.push((crumb, width));
-    }
+    });
+    let start = trail.visible(field.width());
     let mut x = field.left();
-    if let Some((first, _)) = items.last()
-        && let Some(parent) = first.path.parent()
-    {
-        let b = rect(x, y, 22.0, 32.0);
-        if hit(ui, b, ui.scope_id().with("ancestor"), "上位フォルダー").clicked() {
-            out.push(Message::Navigate(parent.to_path_buf()));
+    if start > 0 {
+        let b = rect(x, y, 22., 32.);
+        let outer = &trail.parts[start - 1].0;
+        if hit(ui, b, ui.scope_id().with("ancestor"), "上位フォルダー")
+            .on_hover_text(outer.path.to_string_lossy())
+            .clicked()
+        {
+            out.push(Message::AddressAncestor(tab.id, outer.path.clone()));
         }
-        label(ui, b, "…", p.muted, 14.0);
-        x += 22.0;
+        label(ui, b, "…", p.muted, 14.);
+        x += 22.;
     }
-    for (crumb, w) in items.into_iter().rev() {
-        let b = rect(x, y, w, 32.0);
+    for (i, (crumb, width)) in trail.parts[start..].iter().enumerate() {
+        if i > 0 {
+            glyph(ui, rect(x, y, 16., 32.), '\u{e76c}', p.muted, 10.);
+            x += 16.;
+        }
+        let w = width.min((field.right() - x).max(0.));
+        let b = rect(x, y, w, 32.);
         let resp = hit(
             ui,
             b,
-            ui.scope_id().with(("crumb", &crumb.path)),
+            ui.scope_id().with(("crumb", start + i)),
             &crumb.label,
         );
         if resp.hovered() {
             ui.painter().rect_filled(b, 4, p.hover);
         }
-        label(ui, b.shrink2(vec2(7.0, 0.0)), &crumb.label, p.text, 14.0);
         if resp.clicked() {
-            out.push(Message::AddressAncestor(tab.id, crumb.path));
+            out.push(Message::AddressAncestor(tab.id, crumb.path.clone()));
+        }
+        let text = b.shrink2(vec2(7., 0.));
+        if w < *width {
+            resp.on_hover_text(crumb.path.to_string_lossy());
+            let mut job = egui::text::LayoutJob::simple(
+                crumb.label.clone(),
+                FontId::proportional(14.),
+                p.text,
+                text.width().max(1.),
+            );
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('…');
+            let galley = ui.painter().layout_job(job);
+            ui.painter_at(text).galley(
+                text.left_center() - vec2(0., galley.size().y / 2.),
+                galley,
+                p.text,
+            );
+        } else {
+            label(ui, text, &crumb.label, p.text, 14.);
         }
         x += w;
-        if x < field.left() + used - 15.9 {
-            glyph(ui, rect(x, y, 16.0, 32.0), '\u{e76c}', p.muted, 10.0);
-            x += 16.0;
-        }
     }
     if x < field.right()
         && hit(
@@ -2753,6 +2827,30 @@ fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn breadcrumbs_keep_the_leaf_and_reuse_common_widths() {
+        let mut t = Trail::default();
+        let a = Path::new(r"C:\親\子\長い名前");
+        t.update(a, 1., |_| 34.);
+        assert_eq!(t.visible(52.), 3);
+        assert_eq!(t.visible(138.), 2);
+        assert_eq!(t.visible(248.), 0);
+        for _ in 0..1000 {
+            t.update(a, 1., |_| panic!("同一パスを再計測"));
+        }
+        let mut count = 0;
+        t.update(Path::new(r"C:\親\子\別名"), 1., |_| {
+            count += 1;
+            34.
+        });
+        assert_eq!(count, 1);
+        t.update(a, 1.5, |_| {
+            count += 1;
+            34.
+        });
+        assert_eq!(count, 5);
+    }
 
     #[test]
     fn type_ahead_waits_for_ime_commit_and_ignores_confirmation_keys() {

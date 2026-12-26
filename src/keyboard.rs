@@ -31,6 +31,7 @@ pub enum Key {
     Undo,
     Redo,
     Back,
+    MouseBack,
     Forward,
     Up,
     Recycle,
@@ -67,12 +68,16 @@ pub fn text_shortcuts(input: &mut egui::RawInput) {
 
 pub fn command(event: &Event, page: isize, stride: isize) -> Option<Key> {
     if let Event::PointerButton {
-        button: PointerButton::Extra1,
+        button,
         pressed: true,
         ..
     } = event
     {
-        return Some(Key::Up);
+        return match button {
+            PointerButton::Extra1 => Some(Key::MouseBack),
+            PointerButton::Extra2 => Some(Key::Forward),
+            _ => None,
+        };
     }
     let Event::Key {
         key,

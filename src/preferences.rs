@@ -29,6 +29,7 @@ impl Density {
 pub struct Preferences {
     pub resident: bool,
     pub swipe: bool,
+    pub mouse_history: bool,
     pub hide_command: bool,
     pub toolbar: toolbar::Toolbar,
     pub dates: crate::dates::Format,
@@ -57,6 +58,7 @@ impl Preferences {
                 "resident" => value.resident = v == "true",
                 "toolbar" => value.toolbar = toolbar::Toolbar::parse(v),
                 "hide_command" => value.hide_command = v == "true",
+                "mouse_history" => value.mouse_history = v == "true",
                 "swipe" => value.swipe = v == "true",
                 "dates" => {
                     value.dates = match v {
@@ -109,10 +111,11 @@ impl Preferences {
 
     fn encode(self) -> String {
         format!(
-            "toolbar={}\nhide_command={}\nswipe={}\nresident={}\ndates={:?}\nfull_row={}\nexplorer_order={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            "toolbar={}\nhide_command={}\nswipe={}\nmouse_history={}\nresident={}\ndates={:?}\nfull_row={}\nexplorer_order={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
             self.toolbar.encode(),
             self.hide_command,
             self.swipe,
+            self.mouse_history,
             self.resident,
             self.dates,
             self.full_row,
@@ -170,6 +173,7 @@ mod tests {
         pref.resident = true;
         assert!(!pref.swipe);
         pref.swipe = true;
+        pref.mouse_history = true;
         pref.hide_command = true;
         pref.toolbar = toolbar::Toolbar::parse("Copy,Cut,-Paste");
         pref.full_row = true;

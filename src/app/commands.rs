@@ -2,6 +2,7 @@
 use super::*;
 
 const COMMANDS: &[(&str, &str)] = &[
+    ("open ", "ファイルを既定のアプリで開く"),
     ("cd ", "フォルダーへ移動"),
     ("..", "親フォルダー"),
     ("~", "ユーザーフォルダー"),
@@ -102,8 +103,16 @@ fn paths(base: Option<&Path>, text: &str, prefix: &str, task: &Task) -> Vec<Choi
         return Vec::new();
     };
     let part = part.to_lowercase();
-    let mut found = Vec::<(String, Choice)>::new();
-    // 最大10件だけ保持する。候補に使うのは子フォルダーだけで、再帰検索しない。
+    let mut found = Vec::<((bool, String), Choice)>::new();
+    let directories_only = matches!(
+        prefix
+            .trim()
+            .trim_start_matches('/')
+            .to_ascii_lowercase()
+            .as_str(),
+        "cd" | "newtab"
+    );
+    // フォルダーを優先し、候補は最大10件だけ保持する。再帰検索はしない。
     for row in dir.flatten() {
         if task.is_cancelled() {
             return Vec::new();
@@ -112,19 +121,26 @@ fn paths(base: Option<&Path>, text: &str, prefix: &str, task: &Task) -> Vec<Choi
             continue;
         };
         let key = name.to_lowercase();
-        if !key.starts_with(&part) || !row.file_type().is_ok_and(|kind| kind.is_dir()) {
+        if !key.starts_with(&part) {
             continue;
         }
+        let Ok(info) = row.file_type() else { continue };
+        let file = !info.is_dir();
+        if file && directories_only {
+            continue;
+        }
+        let key = (file, key);
         let i = found.partition_point(|(other, _)| other < &key);
         if i >= 10 {
             continue;
         }
         let path = row.path();
         let Some(path) = path.to_str() else { continue };
+        let end = if file { "" } else { "\\" };
         let value = if path.contains(' ') || text.starts_with('"') {
-            format!("\"{path}\\\"")
+            format!("\"{path}{end}\"")
         } else {
-            format!("{path}\\")
+            format!("{path}{end}")
         };
         found.insert(
             i,
@@ -132,7 +148,11 @@ fn paths(base: Option<&Path>, text: &str, prefix: &str, task: &Task) -> Vec<Choi
                 key,
                 Choice {
                     text: format!("{prefix}{value}"),
-                    description: name,
+                    description: if file {
+                        format!("{name}    ファイル")
+                    } else {
+                        name
+                    },
                 },
             ),
         );
@@ -182,7 +202,7 @@ impl Completion {
                 .trim_start_matches('/')
                 .split_once(' ')
                 .map(|(c, _)| c.to_ascii_lowercase());
-            if !matches!(command.as_deref(), Some("cd" | "newtab")) {
+            if !matches!(command.as_deref(), Some("cd" | "newtab" | "open")) {
                 return;
             }
         }
@@ -269,6 +289,16 @@ impl Explorer {
         }
     }
 
+    pub(super) fn address(&mut self, text: &str, ctx: &Workers) {
+        if text.trim().is_empty() {
+            self.navigate(PathBuf::new(), ctx);
+        } else if let Some(path) = resolve(self.current().history.current(), text) {
+            self.navigate_to(path, true, ctx);
+        } else {
+            self.note = "有効なパスを入力してください".into();
+        }
+    }
+
     pub(super) fn go(&mut self, text: &str, new_tab: bool, ctx: &Workers) {
         let Some(path) = resolve(self.current().history.current(), text) else {
             self.note = "有効なパスを入力してください".into();
@@ -286,6 +316,13 @@ impl Explorer {
         let (name, args) = text.split_once(' ').unwrap_or((text, ""));
         let args = unquote(args);
         let message = match name.to_ascii_lowercase().as_str() {
+            "open" => {
+                let Some(path) = resolve(self.current().history.current(), args) else {
+                    self.note = "開くファイルを指定してください".into();
+                    return;
+                };
+                Message::OpenRecent(path)
+            }
             "cd" => return self.go(args, false, ctx),
             "newtab" if !args.is_empty() => return self.go(args, true, ctx),
             "newtab" => Message::AddTab,
@@ -390,6 +427,31 @@ mod tests {
         assert_eq!(state.selected, Some(3));
         state.step(true);
         assert_eq!(state.selected, Some(0));
+    }
+    #[test]
+    fn address_can_reveal_a_file_without_opening_it() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let task = Task::default();
+        assert!(paths(Some(base), "Cargo.t", "/cd ", &task).is_empty());
+        assert!(paths(Some(base), "Cargo.t", "/newtab ", &task).is_empty());
+        let rows = paths(Some(base), "\"Cargo.t", "", &task);
+        let text = &rows.first().unwrap().text;
+        assert!(text.ends_with("Cargo.toml\""));
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        app.address(text, &workers);
+        let end = Instant::now() + Duration::from_secs(10);
+        while app.current().loading {
+            assert!(Instant::now() < end);
+            if let Some(msg) = workers.next() {
+                app.update(msg, &workers)
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(app.current().history.current(), Some(base));
+        assert_eq!(app.current().single_path(), Some(base.join("Cargo.toml")));
+        assert!(!app.busy);
     }
     #[test]
     fn path_suggestions_are_directories_and_can_be_cancelled() {
