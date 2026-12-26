@@ -1,4 +1,6 @@
 //! 右側のプレビュー。ファイル内容と画像のデコードは選択が落ち着いた後だけワーカーで行う。
+mod svg;
+
 use crate::{
     app::{Message, Selection, Tab},
     worker::{Task, Workers},
@@ -117,7 +119,7 @@ fn load(
         .to_string_lossy()
         .to_ascii_lowercase();
     let image = match extension.as_str() {
-        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "ico" | "webp" | "tiff" | "tif" => true,
+        "svg" | "jpg" | "jpeg" | "png" | "gif" | "bmp" | "ico" | "webp" | "tiff" | "tif" => true,
         "txt" | "log" | "json" | "xml" | "csv" | "md" | "cs" | "cpp" | "h" | "hpp" | "js"
         | "ts" | "html" | "css" | "py" | "java" | "rb" | "php" | "sh" | "bat" | "ps1" | "yml"
         | "yaml" | "ini" | "cfg" | "conf" | "rs" | "toml" => false,
@@ -138,7 +140,14 @@ fn load(
         return Ok(Content::Empty);
     }
     if image {
-        let (pixels, _) = decode(path, 800)?;
+        let pixels = if extension == "svg" {
+            let Some(image) = svg::render(File::open(path)?, task)? else {
+                return Ok(Content::Empty);
+            };
+            image
+        } else {
+            decode(path, 800)?.0
+        };
         if task.is_cancelled() {
             return Ok(Content::Empty);
         }

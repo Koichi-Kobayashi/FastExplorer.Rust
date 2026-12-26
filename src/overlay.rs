@@ -175,6 +175,29 @@ fn composite(base: &[u8], badge: &[u8]) -> Option<egui::ColorImage> {
 }
 
 pub type Pictures = Vec<(usize, Option<egui::ColorImage>, Status)>;
+// 拡張機能がある1件で落ちても、同じ行を繰り返し問い合わせない。
+// 成功済みの画像を残し、その1件だけ通常アイコンに戻して次のバッチへ進む。
+fn fetch_rows(
+    paths: Vec<(usize, PathBuf)>,
+    task: &Task,
+    pictures: &mut Pictures,
+    mut fetch: impl FnMut(&Path) -> io::Result<(Option<egui::ColorImage>, Status)>,
+) -> bool {
+    for (idx, path) in paths {
+        if task.is_cancelled() {
+            break;
+        }
+        match fetch(&path) {
+            Ok((bitmap, status)) => pictures.push((idx, bitmap, status)),
+            Err(_) => {
+                pictures.push((idx, None, Status::default()));
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[derive(Default)]
 pub struct Cache {
     source: Option<(u64, Generation, bool, bool)>,
@@ -282,19 +305,9 @@ impl Cache {
                         *pipe = Process::start().ok();
                     }
                     if let Some(client) = pipe.as_mut() {
-                        ok = true;
-                        for (idx, path) in paths {
-                            if token.is_cancelled() {
-                                break;
-                            }
-                            match client.fetch(&path, cloud, large) {
-                                Ok((bitmap, status)) => pictures.push((idx, bitmap, status)),
-                                Err(_) => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
+                        ok = fetch_rows(paths, &token, &mut pictures, |path| {
+                            client.fetch(path, cloud, large)
+                        });
                     }
                     if !ok {
                         *pipe = None;
@@ -324,6 +337,37 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worker_exit_does_not_block_the_following_rows() {
+        let mut cache = Cache::default();
+        let paths = |start| {
+            (start..3)
+                .map(|i| (i, PathBuf::from(i.to_string())))
+                .collect()
+        };
+        let mut batch = Pictures::new();
+        let ok = fetch_rows(paths(0), &Task::default(), &mut batch, |path| {
+            if path == Path::new("1") {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            Ok((None, Status(3)))
+        });
+        assert!(!ok);
+        let ctx = egui::Context::default();
+        cache.receive(0, &batch, ok, &ctx);
+        assert!(cache.retry.is_some());
+        assert_eq!(cache.items[&0].1.0, 3);
+        assert_eq!(cache.items[&1].1.0, 0);
+        assert!(!cache.items.contains_key(&2));
+        batch.clear();
+        assert!(fetch_rows(paths(2), &Task::default(), &mut batch, |_| Ok(
+            (None, Status(1))
+        )));
+        cache.receive(0, &batch, true, &ctx);
+        assert_eq!(cache.items[&2].1.0, 1);
+        assert!(cache.retry.is_none());
+    }
+
     #[test]
     fn malformed_and_stale_icon_results_are_ignored() {
         assert!(receive_blob(&mut [255u8; 4].as_slice(), 65536).is_err());
