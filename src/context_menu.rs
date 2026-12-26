@@ -119,6 +119,9 @@ pub fn closed_tabs<'a>(
 }
 
 fn history_label(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        return "ホーム".into();
+    }
     // 長いパスは先頭と末尾を残す。日本語や絵文字の途中で切らないよう文字単位で数える。
     let path = path.to_string_lossy();
     let count = path.chars().count();

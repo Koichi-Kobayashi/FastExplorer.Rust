@@ -49,12 +49,22 @@ pub struct History {
 }
 
 impl History {
+    // 履歴の空パスは仮想的なホームを表す。ファイル操作に渡す current() では
+    // ホームを必ず None にし、誤ってプロセスの作業フォルダーを操作しないようにする。
     pub fn current(&self) -> Option<&Path> {
+        self.location().filter(|p| !p.as_os_str().is_empty())
+    }
+
+    pub fn is_home(&self) -> bool {
+        self.location().is_some_and(|p| p.as_os_str().is_empty())
+    }
+
+    pub fn location(&self) -> Option<&Path> {
         self.entries.get(self.cursor).map(PathBuf::as_path)
     }
 
     pub fn visit(&mut self, path: PathBuf) {
-        if self.current() == Some(&path) {
+        if self.location() == Some(&path) {
             return;
         }
         // 「戻る」の後で別のフォルダーを開いたら、元の「進む」の履歴を消す。

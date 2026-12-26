@@ -53,6 +53,7 @@ impl eframe::App for Desktop {
         while let Some(message) = self.workers.next() {
             self.explorer.update(message, &self.workers);
         }
+        self.explorer.sync_home(&self.workers);
         let messages = self.view.draw(ui, &mut self.explorer);
         if !messages.is_empty() {
             for message in messages {

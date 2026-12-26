@@ -32,11 +32,16 @@ impl Favorite {
 pub enum Edit {
     Save(Favorite),
     Remove(PathBuf),
+    Folder(PathBuf),
+    File(PathBuf),
+    ClearRecent,
 }
 
 #[derive(Default)]
 pub struct Library {
     pub favorites: Vec<Favorite>,
+    pub folders: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
 }
 
 fn invalid() -> io::Error {
@@ -104,6 +109,15 @@ impl Library {
         results
     }
 
+    fn remember(items: &mut Vec<PathBuf>, path: PathBuf) {
+        if !path.is_absolute() {
+            return;
+        }
+        items.retain(|p| !same(p, &path));
+        items.insert(0, path);
+        items.truncate(20);
+    }
+
     fn apply(&mut self, edit: Edit) -> io::Result<()> {
         match edit {
             Edit::Save(mut f) => {
@@ -122,6 +136,12 @@ impl Library {
                 }
             }
             Edit::Remove(path) => self.favorites.retain(|f| !same(&f.path, &path)),
+            Edit::Folder(path) => Self::remember(&mut self.folders, path),
+            Edit::File(path) => Self::remember(&mut self.files, path),
+            Edit::ClearRecent => {
+                self.folders.clear();
+                self.files.clear();
+            }
         }
         Ok(())
     }
@@ -138,6 +158,18 @@ impl Library {
             let pinned = match fields.next() {
                 Some("P") => true,
                 Some("F") => false,
+                Some(kind @ ("D" | "R")) => {
+                    let path = decode(fields.next().ok_or_else(invalid)?)?;
+                    if fields.next().is_some() {
+                        return Err(invalid());
+                    }
+                    list.apply(if kind == "D" {
+                        Edit::Folder(path)
+                    } else {
+                        Edit::File(path)
+                    })?;
+                    continue;
+                }
                 _ => return Err(invalid()),
             };
             let name = fields.next().ok_or_else(invalid)?.to_owned();
@@ -165,6 +197,12 @@ impl Library {
                 f.name,
                 encode(&f.path)
             )?;
+        }
+        // 読み込み時に先頭へ追加するため、古い記録から順に保存する。
+        for (kind, items) in [("D", &list.folders), ("R", &list.files)] {
+            for path in items.iter().rev() {
+                writeln!(out, "{kind}\t{}", encode(path))?;
+            }
         }
         out.flush()?;
         drop(out);
@@ -209,6 +247,23 @@ mod tests {
         assert_eq!(fs::read_to_string(&file)?, "invalid");
         fs::remove_dir_all(dir)
     }
+    #[test]
+    fn history_keeps_latest_without_duplicates() -> io::Result<()> {
+        let mut list = Library::default();
+        for i in 0..60 {
+            list.apply(Edit::Folder(format!(r"C:\test\{i}").into()))?;
+        }
+        list.apply(Edit::Folder(r"c:\test\42".into()))?;
+        list.apply(Edit::File(r"C:\資料😀.txt".into()))?;
+        assert_eq!(list.folders.len(), 20);
+        assert_eq!(list.folders[0], Path::new(r"c:\test\42"));
+        assert_eq!(list.folders[1], Path::new(r"C:\test\59"));
+        assert_eq!(list.files.len(), 1);
+        list.apply(Edit::ClearRecent)?;
+        assert!(list.folders.is_empty() && list.files.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn paths_are_lossless_and_absolute() {
         let p = PathBuf::from(OsString::from_wide(&[67, 58, 92, 0xd800]));

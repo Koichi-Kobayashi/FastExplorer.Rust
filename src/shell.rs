@@ -10,7 +10,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
-        Storage::FileSystem::GetLogicalDrives,
+        Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives},
         System::{
             Com::*,
             DataExchange::*,
@@ -25,16 +25,19 @@ use windows::{
 pub struct Place {
     pub label: String,
     pub path: PathBuf,
+    pub network: bool,
 }
 
 pub fn places() -> Vec<Place> {
     // ドキュメントやダウンロードの実際の保存先は、ユーザーごとにWindowsへ問い合わせる。
     let known = [
-        ("ホーム", FOLDERID_Profile),
+        ("ユーザーフォルダー", FOLDERID_Profile),
         ("デスクトップ", FOLDERID_Desktop),
         ("ダウンロード", FOLDERID_Downloads),
         ("ドキュメント", FOLDERID_Documents),
         ("ピクチャ", FOLDERID_Pictures),
+        ("ミュージック", FOLDERID_Music),
+        ("ビデオ", FOLDERID_Videos),
     ];
     known
         .into_iter()
@@ -42,6 +45,7 @@ pub fn places() -> Vec<Place> {
             known_path(&id).ok().map(|path| Place {
                 label: label.into(),
                 path,
+                network: false,
             })
         })
         .collect()
@@ -55,7 +59,14 @@ pub fn drives() -> Vec<Place> {
         .map(|i| {
             let label = format!("{}:", char::from(b'A' + i));
             let path = PathBuf::from(format!("{label}\\"));
-            Place { label, path }
+            // DRIVE_REMOTE = 4。ドライブの種類もワーカー上でまとめて取得する。
+            let root = wide(path.as_os_str());
+            let network = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == 4;
+            Place {
+                label,
+                path,
+                network,
+            }
         })
         .collect()
 }
@@ -236,6 +247,62 @@ impl Drop for ComApartment {
 fn item(path: &Path) -> Result<IShellItem> {
     // APIに渡すパスは末尾に0を付け、呼び出しが終わるまでメモリ上に残す。
     unsafe { SHCreateItemFromParsingName(PCWSTR(wide(path.as_os_str()).as_ptr()), None) }
+}
+
+/// WPF版と同じ順序で、アプリ内の履歴を優先し、残りをクイックアクセスから補う。
+/// 共有先の確認を伴うためワーカー上でだけ呼ぶ。Shellから得たパスは保存しない。
+pub fn recent_files(history: Vec<PathBuf>, cancelled: impl Fn() -> bool) -> Vec<PathBuf> {
+    let mut result = Vec::<PathBuf>::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |path: PathBuf| {
+        if path.is_absolute()
+            && seen.insert(path.to_string_lossy().to_lowercase())
+            && path.is_file()
+        {
+            result.push(path);
+        }
+        result.len() >= 10
+    };
+    for path in history {
+        if cancelled() || add(path) {
+            return result;
+        }
+    }
+    if !cancelled() {
+        // Shellが使えない環境ではアプリ内の履歴だけを返す。
+        let _ = quick_access(&cancelled, add);
+    }
+    result
+}
+
+fn quick_access(cancelled: impl Fn() -> bool, mut add: impl FnMut(PathBuf) -> bool) -> Result<()> {
+    let _com = ComApartment::initialize()?;
+    // 列挙子と各項目のCOM参照は、この関数を抜ける前に同じスレッドで解放される。
+    unsafe {
+        let root: IShellItem = SHCreateItemFromParsingName(
+            w!("shell:::{679F85CB-0220-4080-B29B-5540CC05AAB6}"),
+            None,
+        )?;
+        let items: IEnumShellItems = root.BindToHandler(None, &BHID_EnumItems)?;
+        while !cancelled() {
+            let mut batch = [None];
+            let mut fetched = 0;
+            items.Next(&mut batch, Some(&mut fetched))?;
+            let [Some(item)] = batch else { break };
+            if fetched == 0 || cancelled() {
+                break;
+            }
+            let Ok(value) = item.GetDisplayName(SIGDN_FILESYSPATH) else {
+                continue;
+            };
+            let path = PathBuf::from(OsString::from_wide(value.as_wide()));
+            CoTaskMemFree(Some(value.0.cast()));
+            if add(path) {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn open(path: &Path) -> std::result::Result<(), String> {

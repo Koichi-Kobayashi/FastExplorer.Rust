@@ -56,6 +56,7 @@ enum Destination {
 
 #[derive(Clone)]
 pub enum ItemChange {
+    Opened(PathBuf),
     Created(OsString),
     Renamed(OsString),
 }
@@ -93,6 +94,8 @@ pub enum Message {
     Favorites(Option<PathBuf>),
     FavoriteEdit(library::Edit),
     Home,
+    OpenRecent(PathBuf),
+    RecentFiles(u64, Arc<Vec<PathBuf>>),
     History(Direction),
     Up,
     Refresh,
@@ -185,6 +188,7 @@ impl ListOrder {
     }
 }
 
+#[derive(Default)]
 pub struct Loaded {
     entries: Arc<Vec<Entry>>,
     order: Arc<ListOrder>,
@@ -215,6 +219,10 @@ pub struct Explorer {
     pub library: Library,
     pub favorites: Option<view::favorites::Dialog>,
     pub library_ready: bool,
+    pub recent_files: Arc<Vec<PathBuf>>,
+    recent_task: Option<Task>,
+    recent_generation: Generation,
+    recent_fresh: bool,
     pub columns_loading: bool,
 }
 
@@ -335,7 +343,7 @@ impl ClosedTabs {
     fn record(&mut self, mut tab: Tab, index: usize) {
         tab.cancel_tasks();
         // 初めての読み込みが完了する前に閉じた場合だけ、移動先を記録する。
-        if tab.history.current().is_none() {
+        if tab.history.location().is_none() {
             let Some(path) = tab.pending_path else { return };
             tab.history.visit(path);
         }
@@ -367,7 +375,7 @@ impl ClosedTabs {
         let entry = self.recent.iter().find(|entry| entry.id == closed_id)?;
         // 古いタブへの読み込み結果が届いても混ざらないよう、新しいIDを割り当てる。
         let mut tab = Tab::new(new_id);
-        tab.history.visit(entry.history.current()?.to_owned());
+        tab.history.visit(entry.history.location()?.to_owned());
         tab.sort = entry.sort;
         tab.filter.clone_from(&entry.filter);
         Some(&mut self.restoring.insert((closed_id, tab)).1)
@@ -531,7 +539,7 @@ impl Tab {
             Destination::Visit(path) => Some(path.as_path()),
             Destination::Step(Direction::Back) => self.history.back(),
             Destination::Step(Direction::Forward) => self.history.forward(),
-            Destination::Refresh | Destination::Reveal(_) => self.history.current(),
+            Destination::Refresh | Destination::Reveal(_) => self.history.location(),
         };
         let Some(path) = path.map(Path::to_path_buf) else {
             return;
@@ -561,6 +569,13 @@ impl Tab {
         self.cancel_tasks();
         self.sort_request.advance();
         let ticket = self.request.advance();
+        if path.as_os_str().is_empty() {
+            // ホームには実体のあるフォルダーがない。既存の読み込みを取り消して、
+            // 履歴と選択を通常の移動と同じ手順で同期的に更新する。
+            self.receive(ticket, &Ok(Loaded::default()));
+            self.timing = None;
+            return;
+        }
         let id = self.id;
         let sort = self.sort;
         self.load_task = Some(context.submit(
@@ -630,7 +645,7 @@ impl Tab {
                 // 読み込みが成功してから履歴と一覧を切り替える。失敗時は元の一覧にエラーを添える。
                 let moved = match pending {
                     Destination::Visit(path) => {
-                        let changed = self.history.current() != Some(&path);
+                        let changed = self.history.location() != Some(&path);
                         self.history.visit(path);
                         changed
                     }
@@ -890,6 +905,10 @@ impl Explorer {
             library: Library::default(),
             favorites: None,
             library_ready: false,
+            recent_files: Arc::default(),
+            recent_task: None,
+            recent_generation: Generation::default(),
+            recent_fresh: false,
             columns_loading: false,
         }
     }
@@ -905,13 +924,46 @@ impl Explorer {
                     }
                 }
                 ResultMessage::Library(Ok(list)) => {
+                    if list.files != self.library.files || !self.library_ready {
+                        self.invalidate_recent();
+                    }
                     self.library = list;
                     self.library_ready = true;
                 }
                 ResultMessage::Library(Err(e)) => {
-                    self.note = format!("お気に入りを読み書きできません（{e}）")
+                    self.note = format!("お気に入り・履歴を読み書きできません（{e}）")
                 }
             }
+        }
+    }
+
+    fn invalidate_recent(&mut self) {
+        if let Some(task) = self.recent_task.take() {
+            task.cancel();
+        }
+        self.recent_generation.advance();
+        self.recent_fresh = false;
+    }
+
+    // 画面を離れるときは列挙を中止する。描画や設定変更のたびには問い合わせない。
+    pub fn sync_home(&mut self, context: &Workers) {
+        let tab = &self.tabs[self.active];
+        if !tab.history.is_home() || tab.loading {
+            if self.recent_fresh || self.recent_task.is_some() {
+                self.invalidate_recent();
+            }
+        } else if self.library_ready && !self.recent_fresh && self.recent_task.is_none() {
+            let ticket = self.recent_generation.advance();
+            let history = self.library.files.clone();
+            self.recent_task = Some(context.submit(
+                move |task| {
+                    Message::RecentFiles(
+                        ticket,
+                        Arc::new(shell::recent_files(history, || task.is_cancelled())),
+                    )
+                },
+                Message::RecentFiles(ticket, Arc::default()),
+            ));
         }
     }
 
@@ -928,6 +980,7 @@ impl Explorer {
                 | Message::Icons(_)
                 | Message::TreeLoaded(..)
                 | Message::Places(_)
+                | Message::RecentFiles(..)
                 | Message::Loaded(..)
                 | Message::Sorted(..)
                 | Message::OperationDone(..)
@@ -972,6 +1025,8 @@ impl Explorer {
             Message::Start => {
                 if let Some(path) = self.initial.take() {
                     self.current().load(Destination::Visit(path), context);
+                } else {
+                    self.current().history.visit(PathBuf::new());
                 }
                 match Store::start(context.ctx.clone()) {
                     Ok(store) => {
@@ -987,12 +1042,12 @@ impl Explorer {
             }
             Message::Places(places) => {
                 self.places = places;
-                if self.tabs[0].history.current().is_none()
-                    && !self.tabs[0].loading
-                    && self.tabs[0].error.is_none()
-                    && let Some(path) = self.home()
-                {
-                    self.tabs[0].load(Destination::Visit(path), context);
+            }
+            Message::RecentFiles(ticket, paths) => {
+                if self.recent_generation.accepts(ticket) {
+                    self.recent_files = paths;
+                    self.recent_fresh = true;
+                    self.recent_task = None;
                 }
             }
             Message::Navigate(path) => self.navigate(path, context),
@@ -1011,11 +1066,8 @@ impl Explorer {
                     self.note = "お気に入りを保存できません".into();
                 }
             }
-            Message::Home => {
-                if let Some(path) = self.home() {
-                    self.navigate(path, context);
-                }
-            }
+            Message::Home => self.navigate(PathBuf::new(), context),
+            Message::OpenRecent(path) => self.run(Operation::Open(path), false, context),
             Message::History(direction) => {
                 self.cancel_edit();
                 self.current().load(Destination::Step(direction), context)
@@ -1033,23 +1085,30 @@ impl Explorer {
             }
             Message::Refresh => {
                 self.cancel_edit();
+                if self.current().history.is_home() {
+                    self.invalidate_recent();
+                    _ = context.submit(
+                        |_| Message::Places(Arc::new((shell::places(), shell::drives()))),
+                        Message::Places(self.places.clone()),
+                    );
+                }
                 self.current().load(Destination::Refresh, context);
             }
             Message::AddTab => {
                 let path = self
                     .current()
                     .history
-                    .current()
-                    .map(Path::to_path_buf)
-                    .or_else(|| self.home());
-                self.add_tab(path, context);
+                    .location()
+                    .unwrap_or(Path::new(""))
+                    .to_owned();
+                self.add_tab(Some(path), context);
             }
             Message::ClosedTabMenu if self.can_restore() => {
                 let items = self
                     .closed
                     .recent
                     .iter()
-                    .filter_map(|entry| Some((entry.id, entry.history.current()?)));
+                    .filter_map(|entry| Some((entry.id, entry.history.location()?)));
                 match context_menu::closed_tabs(items) {
                     Ok(Some(HistoryCommand::Restore(id))) => self.restore_tab(id, context),
                     Ok(Some(HistoryCommand::Clear)) => self.closed.recent.clear(),
@@ -1077,7 +1136,19 @@ impl Explorer {
             Message::Switch(_) => {}
             Message::Loaded(id, ticket, result) => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    let visit = tab.request.accepts(ticket)
+                        && result.is_ok()
+                        && matches!(
+                            tab.pending,
+                            Some(Destination::Visit(_) | Destination::Step(_))
+                        );
                     let rename = tab.receive(ticket, &result);
+                    if visit
+                        && let Some(path) = tab.history.current()
+                        && let Some(store) = &self.store
+                    {
+                        store.save(Save::Library(library::Edit::Folder(path.into())));
+                    }
                     tab.ensure_visible_sort(self.columns.layout, context);
                     if let Some(path) = rename
                         && self.tabs[self.active].id == id
@@ -1125,7 +1196,10 @@ impl Explorer {
                 }
             }
             Message::Filter => {
-                if self.edit.is_none() && !self.current().loading {
+                if self.edit.is_none()
+                    && !self.current().loading
+                    && !self.current().history.is_home()
+                {
                     self.begin_edit(EditKind::Filter, self.tabs[self.active].filter.clone());
                     self.note.clear();
                 }
@@ -1393,6 +1467,11 @@ impl Explorer {
             }
             Message::OperationDone(id, generation, refresh, result) => {
                 self.busy = false;
+                if let Ok(Some(ItemChange::Opened(path))) = result.as_ref()
+                    && let Some(store) = &self.store
+                {
+                    store.save(Save::Library(library::Edit::File(path.clone())));
+                }
                 if let Err(error) = result.as_ref() {
                     self.note = error.clone();
                 }
@@ -1508,10 +1587,6 @@ impl Explorer {
         &mut self.tabs[self.active]
     }
 
-    fn home(&self) -> Option<PathBuf> {
-        self.places.0.first().map(|place| place.path.clone())
-    }
-
     fn navigate(&mut self, path: PathBuf, context: &Workers) {
         self.cancel_edit();
         self.note.clear();
@@ -1542,6 +1617,22 @@ impl Explorer {
     }
 
     fn restore_tab(&mut self, id: u64, context: &Workers) {
+        // ホームはディスクの読み直しが不要なので、その場で元の履歴を引き継げる。
+        if !self.restoring_tab()
+            && let Some(pos) = self
+                .closed
+                .recent
+                .iter()
+                .position(|t| t.id == id && t.history.is_home())
+        {
+            let entry = self.closed.recent.remove(pos);
+            let mut tab = Tab::new(self.next_tab);
+            self.next_tab = self.next_tab.wrapping_add(1);
+            tab.history = entry.history;
+            tab.sort = entry.sort;
+            self.insert_tab(entry.index, tab);
+            return;
+        }
         if let Some(tab) = self.closed.prepare(id, self.next_tab) {
             self.next_tab = self.next_tab.wrapping_add(1);
             self.note.clear();
@@ -1795,7 +1886,18 @@ impl Explorer {
     }
 
     fn run(&mut self, operation: Operation, refresh: bool, context: &Workers) {
-        self.run_background(move || operation.run().map(|()| None), refresh, context);
+        self.run_background(
+            move || {
+                let opened = if let Operation::Open(path) = &operation {
+                    Some(ItemChange::Opened(path.clone()))
+                } else {
+                    None
+                };
+                operation.run().map(|()| opened)
+            },
+            refresh,
+            context,
+        );
     }
 
     fn run_background(
@@ -1826,6 +1928,34 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_cancels_pending_load_and_restores_without_a_file_path() {
+        let workers = Workers::new(egui::Context::default());
+        let (mut app, mut screen) = list_screen(8);
+        let previous = app.current().history.current().unwrap().to_owned();
+        let old = app.current().request.advance();
+        app.current().pending = Some(Destination::Visit("old".into()));
+        app.update(Message::Home, &workers);
+        app.current().receive(old, &Ok(Loaded::default()));
+        assert!(app.current().history.is_home());
+        assert!(app.current().history.current().is_none());
+        assert!(app.current().entries.is_empty());
+        assert_eq!(app.current().history.back(), Some(previous.as_path()));
+        app.update(Message::Action(Action::Paste), &workers);
+        assert!(!app.busy);
+        screen.draw(&mut app, vec![]);
+        app.update(Message::AddTab, &workers);
+        app.update(Message::CloseTab(0), &workers);
+        app.update(Message::Keyboard(Key::ReopenTab), &workers);
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.current().history.is_home());
+        assert_eq!(app.current().history.back(), Some(previous.as_path()));
+        assert!(!app.current().loading);
+        app.current().history.step(Direction::Back);
+        app.update(Message::History(Direction::Forward), &workers);
+        assert!(app.current().history.is_home());
+    }
 
     #[test]
     fn marquee_uses_display_order_and_adds_only_once() {

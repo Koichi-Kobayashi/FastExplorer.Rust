@@ -1,6 +1,7 @@
 //! eguiの座標はDPI補正済み。見出しと各行は同じ列幅を使う。
 pub mod favorites;
 mod file_drag;
+mod home;
 mod marquee;
 
 use crate::{
@@ -369,6 +370,15 @@ impl Screen {
         tab_bar(ui, app, p, tabs, &mut self.tab_areas, &mut out);
         address_bar(ui, app, p, address, focus, &mut out);
         command_bar(ui, app, p, commands, focus, &mut out);
+        if app.tabs[app.active].history.is_home() {
+            self.visible_rows = 0..0;
+            self.column_drag = None;
+            self.marquee = Default::default();
+            self.file_drag = Default::default();
+            home::draw(ui, app, p, header.union(list), status, &mut out);
+            out.extend(finish);
+            return out;
+        }
         let tab = &mut app.tabs[app.active];
         let mut columns = Columns::new(
             list,
@@ -710,7 +720,7 @@ fn address_bar(
         rect(r.left() + 6.0, y, 32.0, 32.0),
         '\u{e80f}',
         "ホーム",
-        !app.places.0.is_empty(),
+        true,
     ) {
         out.push(Message::Home);
     }
@@ -775,7 +785,17 @@ fn address_bar(
         if hit(ui, field, Id::unique("address"), "パスを入力").clicked() {
             out.push(Message::EditAddress);
         }
-        label(ui, field, "フォルダーのパスを入力", p.muted, 14.0);
+        label(
+            ui,
+            field,
+            if tab.history.is_home() {
+                "ホーム"
+            } else {
+                "フォルダーのパスを入力"
+            },
+            p.muted,
+            14.0,
+        );
         return;
     };
     // 長い階層は末尾を優先する。表示名が同じ階層でも、元のPathBufで移動できる。
@@ -905,12 +925,44 @@ fn command_bar(
             t.history.forward().is_some(),
             Message::History(Direction::Forward),
         ),
-        ('\u{e72c}', "更新（F5）", loc.is_some(), Message::Refresh),
+        (
+            '\u{e72c}',
+            "更新（F5）",
+            t.history.location().is_some(),
+            Message::Refresh,
+        ),
     ] {
         if tool(ui, p, rect(x, y, 32.0, 32.0), icon, name, on) {
             out.push(msg);
         }
         x += 35.0;
+    }
+    if t.history.is_home() {
+        if tool(
+            ui,
+            p,
+            rect(x + 8.0, y, 32.0, 32.0),
+            '\u{e734}',
+            "お気に入り",
+            app.library_ready,
+        ) {
+            out.push(Message::Favorites(None));
+        }
+        if !app.library.files.is_empty() || !app.library.folders.is_empty() {
+            child(ui, rect(x + 54.0, y + 4.0, 140.0, 28.0), "manage-history").menu_button(
+                "履歴の管理",
+                |ui| {
+                    if ui
+                        .button("アプリ内のファイル・フォルダー履歴を消去")
+                        .clicked()
+                    {
+                        out.push(Message::FavoriteEdit(crate::library::Edit::ClearRecent));
+                        ui.close();
+                    }
+                },
+            );
+        }
+        return;
     }
     ui.painter()
         .vline(x + 3.0, y + 5.0..=y + 27.0, (1.0, p.stroke));
@@ -983,9 +1035,40 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
     ScrollArea::vertical()
         .id_salt("navigation")
         .show(&mut sub, |ui| {
+            let (_, line) = ui.allocate_space(vec2(ui.available_width(), 39.0));
+            let response = hit(ui, line, Id::unique("nav-home"), "ホーム");
+            if app.tabs[app.active].history.is_home() {
+                ui.painter().rect_filled(line, 5, p.selection);
+            } else if response.hovered() {
+                ui.painter().rect_filled(line, 5, p.hover);
+            }
+            glyph(
+                ui,
+                rect(line.left() + 4.0, line.top(), 34.0, 39.0),
+                '\u{e80f}',
+                p.text,
+                18.0,
+            );
+            label(
+                ui,
+                line.with_min_x(line.left() + 43.0),
+                "ホーム",
+                p.text,
+                14.0,
+            );
+            if response.clicked() {
+                out.push(Message::Home)
+            }
+            if response.middle_clicked() {
+                out.push(Message::OpenInTab(PathBuf::new()));
+            }
             for (i, place) in app.places.0.iter().enumerate() {
+                if place.label == "ユーザーフォルダー" {
+                    continue;
+                }
                 let icon = match place.label.as_str() {
-                    "ホーム" => '\u{e80f}',
+                    "ミュージック" => '\u{e8d6}',
+                    "ビデオ" => '\u{e714}',
                     "デスクトップ" => '\u{e7f4}',
                     "ダウンロード" => '\u{e896}',
                     "ドキュメント" => '\u{e8a5}',
