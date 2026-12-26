@@ -62,7 +62,7 @@ pub fn text_shortcuts(input: &mut egui::RawInput) {
     }
 }
 
-pub fn command(event: &Event, page: isize) -> Option<Key> {
+pub fn command(event: &Event, page: isize, stride: isize) -> Option<Key> {
     if let Event::PointerButton {
         button: PointerButton::Extra1,
         pressed: true,
@@ -110,8 +110,10 @@ pub fn command(event: &Event, page: isize) -> Option<Key> {
             match key {
                 K::Home => Movement::First,
                 K::End => Movement::Last,
-                K::ArrowDown => Movement::By(1),
-                K::ArrowUp => Movement::By(-1),
+                K::ArrowDown => Movement::By(stride.max(1)),
+                K::ArrowUp => Movement::By(-stride.max(1)),
+                K::ArrowRight if stride > 0 => Movement::By(1),
+                K::ArrowLeft if stride > 0 => Movement::By(-1),
                 K::PageDown => Movement::By(page),
                 K::PageUp => Movement::By(-page),
                 _ => return None,

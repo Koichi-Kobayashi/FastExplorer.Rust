@@ -73,6 +73,7 @@ impl Window {
 
 #[derive(Debug, PartialEq)]
 pub struct SavedTab {
+    pub mode: crate::view::grid::Mode,
     pub group: Option<u64>,
     pub locked: bool,
     pub path: PathBuf,
@@ -125,6 +126,7 @@ impl Session {
                 SavedTab {
                     locked: t.locked,
                     group: t.group,
+                    mode: t.mode,
                     path,
                     sort: t.sort,
                     font: t.font_size,
@@ -186,6 +188,9 @@ impl Session {
         for t in &self.tabs {
             if let Some(id) = t.group {
                 write!(out, "{id}:")?;
+            }
+            if t.mode != crate::view::grid::Mode::Details {
+                write!(out, "{:?}/", t.mode)?;
             }
             // 最後のフィールドだけはタブを含む入力を許す。改行は単一行の検索欄では使わない。
             writeln!(
@@ -304,6 +309,17 @@ impl Session {
             } else {
                 (None, *id)
             };
+            // 旧形式には表示形式がないため、詳細表示として読み込む。
+            let (mode, id) = if let Some((name, suffix)) = id.split_once('/') {
+                let mode = crate::view::grid::Mode::CHOICES
+                    .into_iter()
+                    .find(|(mode, _)| format!("{mode:?}") == name)
+                    .ok_or_else(invalid)?
+                    .0;
+                (mode, suffix)
+            } else {
+                (crate::view::grid::Mode::Details, id)
+            };
             let locked = id.starts_with('L');
             let id: u8 = parse(id.strip_prefix('L').unwrap_or(id))?;
             let column = COLUMNS
@@ -315,6 +331,7 @@ impl Session {
                 return Err(invalid());
             }
             tabs.push(SavedTab {
+                mode,
                 group,
                 locked,
                 path: if path.is_empty() {
@@ -380,6 +397,7 @@ mod tests {
             .into(),
             tabs: vec![
                 SavedTab {
+                    mode: Default::default(),
                     locked: true,
                     group: Some(7),
                     path: PathBuf::new(),
@@ -388,6 +406,7 @@ mod tests {
                     filter: String::new(),
                 },
                 SavedTab {
+                    mode: crate::view::grid::Mode::Tiles,
                     locked: false,
                     group: None,
                     path: r"C:\写真😀\旅行".into(),

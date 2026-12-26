@@ -1,5 +1,5 @@
 //! 選択対象の列から始めたドラッグと、Explorerから届いたファイルのドロップ先を判定する。
-use super::{Columns, Palette, label, rect};
+use super::{Columns, Palette, grid, label, rect};
 use crate::{
     app::{Explorer, Message, Tab},
     file_drop::{Effect, Items, Transfer, same_folder},
@@ -42,6 +42,11 @@ struct Target {
 
 impl Areas<'_> {
     fn body(&self, ui: &Ui, tab: &Tab) -> Rect {
+        if let Some(grid) = grid::Grid::new(tab, self.list) {
+            return self
+                .list
+                .with_max_x(self.list.left() + grid.width * grid.stride as f32);
+        }
         self.columns.body(
             ui,
             self.list,
@@ -51,6 +56,10 @@ impl Areas<'_> {
 
     fn name_at(&self, ui: &Ui, tab: &Tab, pos: Pos2) -> Option<(usize, Rect)> {
         let body = self.body(ui, tab);
+        if let Some(grid) = grid::Grid::new(tab, self.list) {
+            let (position, area) = grid.at(self.list, tab.offset, pos)?;
+            return Some((*tab.order.visible.get(position)?, area.intersect(body)));
+        }
         let x = pos.x - self.list.left() + tab.horizontal_offset;
         if !body.contains(pos) || !self.columns.item_at(x) {
             return None;
@@ -221,8 +230,7 @@ impl FileDrag {
             && areas.list.contains(pos)
             && ((pos.y < areas.list.top() + 18.0 && tab.offset > 0.0)
                 || (pos.y >= areas.list.bottom() - 18.0
-                    && tab.offset + areas.list.height()
-                        < tab.order.visible.len() as f32 * tab.row_height()))
+                    && tab.offset + areas.list.height() < super::content_height(tab, areas.list)))
         {
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }

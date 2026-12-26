@@ -26,6 +26,7 @@ impl Explorer {
         let session = crate::session::Session {
             split: None,
             tabs: vec![crate::session::SavedTab {
+                mode: original.map(|t| t.mode).unwrap_or_default(),
                 path,
                 filter: original.map(|t| t.filter.clone()).unwrap_or_default(),
                 sort: original.map(|t| t.sort).unwrap_or_default(),
@@ -102,6 +103,7 @@ impl Explorer {
                 copy.history.visit(path.into());
                 copy.group = tab.group;
                 copy.sort = tab.sort;
+                copy.mode = tab.mode;
                 copy.filter = tab.filter.clone();
                 copy.font_size = tab.font_size;
                 copy.density = tab.density;

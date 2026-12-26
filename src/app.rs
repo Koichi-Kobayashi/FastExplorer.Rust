@@ -107,6 +107,8 @@ pub enum Message {
     Suggestions(u64, Arc<Vec<commands::Choice>>),
     Complete(usize, bool),
     ToggleSplit,
+    ViewMode(view::grid::Mode),
+    ViewMenu(POINT),
     Start,
     Places(Arc<(Vec<Place>, Vec<Place>)>),
     Navigate(PathBuf),
@@ -369,6 +371,7 @@ pub struct Edit {
 /// タブごとに現在のフォルダー、ファイル一覧、並び順、選択状態を保持する。
 pub struct Tab {
     pub preview: Option<f32>,
+    pub mode: view::grid::Mode,
     pub id: u64,
     pub group: Option<u64>,
     pub locked: bool,
@@ -406,6 +409,7 @@ pub struct Tab {
 
 // 閉じた後に必要なのは場所と表示条件だけ。大量のファイル情報や画面部品は残さない。
 struct ClosedTab {
+    mode: view::grid::Mode,
     id: u64,
     group: Option<u64>,
     locked: bool,
@@ -435,6 +439,7 @@ impl ClosedTabs {
         self.recent.insert(
             0,
             ClosedTab {
+                mode: tab.mode,
                 id: tab.id,
                 locked: tab.locked,
                 group: tab.group,
@@ -466,6 +471,7 @@ impl ClosedTabs {
         tab.group = entry.group;
         tab.history.visit(entry.history.location()?.to_owned());
         tab.sort = entry.sort;
+        tab.mode = entry.mode;
         tab.filter.clone_from(&entry.filter);
         Some(&mut self.restoring.insert((closed_id, tab)).1)
     }
@@ -593,6 +599,7 @@ impl Tab {
         Self {
             locked: false,
             preview: None,
+            mode: Default::default(),
             group: None,
             id,
             history: History::default(),
@@ -1170,6 +1177,7 @@ impl Explorer {
             tab.group = saved.group;
             tab.deferred = !tab.history.is_home();
             tab.sort = saved.sort;
+            tab.mode = saved.mode;
             tab.density = self.preferences.density;
             tab.font_size = saved.font;
             tab.filter = saved.filter;
@@ -1782,6 +1790,23 @@ impl Explorer {
             }
             Message::Pane(open) => self.pane = open,
             Message::ToggleSplit => self.pane_action = Some(PaneAction::Toggle),
+            Message::ViewMenu(point) => match context_menu::view_mode(point, self.current().mode) {
+                Ok(Some(mode)) => self.update(Message::ViewMode(mode), context),
+                Ok(None) => {}
+                Err(e) => self.note = e.to_string(),
+            },
+            Message::ViewMode(mode) => {
+                let tab = self.current();
+                if tab.mode != mode {
+                    tab.mode = mode;
+                    tab.offset = 0.0;
+                    tab.horizontal_offset = 0.0;
+                    tab.last_click = None;
+                    tab.reveal_position = tab
+                        .cursor
+                        .and_then(|idx| tab.order.visible.iter().position(|&i| i == idx));
+                }
+            }
             Message::Keyboard(key) => self.keyboard(key, context),
             Message::Suggestions(ticket, rows) => self.completion.receive(ticket, rows),
             Message::FolderChanged(serial, change) => self.folder_changed(serial, change, context),
@@ -2199,6 +2224,7 @@ impl Explorer {
             tab.locked = entry.locked;
             tab.group = entry.group;
             tab.sort = entry.sort;
+            tab.mode = entry.mode;
             self.insert_tab(entry.index, tab);
             return;
         }
@@ -3346,6 +3372,27 @@ mod tests {
         tab.zoom(0);
         assert_eq!(tab.row_height(), 24.0);
         assert!((tab.offset - 2400.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn every_layout_virtualizes_100000_items_and_reaches_the_last_item() {
+        use crate::keyboard;
+        let (mut app, mut screen) = list_screen(100_000);
+        let workers = Workers::new(screen.ctx.clone());
+        for (mode, _) in view::grid::Mode::CHOICES {
+            app.update(Message::ViewMode(mode), &workers);
+            app.current().move_cursor(keyboard::Movement::First, false);
+            screen.draw(&mut app, vec![]);
+            let top = screen.screen.visible_rows.clone();
+            assert_eq!(top.start, 0);
+            assert!((1..=128).contains(&top.len()));
+            app.current().move_cursor(keyboard::Movement::Last, false);
+            screen.draw(&mut app, vec![]);
+            let end = screen.screen.visible_rows.clone();
+            assert_eq!(end.end, 100_000);
+            assert!((1..=128).contains(&end.len()));
+            println!("{mode:?}: {top:?}, {end:?}");
+        }
     }
 
     #[test]

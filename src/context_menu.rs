@@ -310,6 +310,17 @@ pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Opt
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
+pub fn view_mode(
+    point: POINT,
+    active: crate::view::grid::Mode,
+) -> Result<Option<crate::view::grid::Mode>> {
+    let mut menu = PopupMenu::new()?;
+    for (mode, label) in crate::view::grid::Mode::CHOICES {
+        menu.option(label, mode, true, mode == active)?;
+    }
+    Ok(menu.show(point, TPM_LEFTALIGN))
+}
+
 pub fn columns(point: POINT, layout: Layout, key: u64) -> Result<Option<Change>> {
     let mut menu = PopupMenu::new()?;
     for column in layout.order {

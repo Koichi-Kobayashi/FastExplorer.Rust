@@ -161,7 +161,7 @@ impl Reader {
         })
     }
 
-    pub fn get(&mut self, path: &Path) -> Option<Picture> {
+    pub fn get(&mut self, path: &Path, large: bool) -> Option<Picture> {
         if !path.is_absolute() {
             return None;
         }
@@ -175,7 +175,11 @@ impl Reader {
         let raw = PCWSTR(name.as_ptr());
         let mut info = SHFILEINFOW::default();
         let mut flags = SHGFI_ICON
-            | SHGFI_SMALLICON
+            | if large {
+                SHGFI_LARGEICON
+            } else {
+                SHGFI_SMALLICON
+            }
             | SHGFI_SYSICONINDEX
             | SHGFI_ADDOVERLAYS
             | SHGFI_OVERLAYINDEX;
@@ -212,6 +216,28 @@ impl Reader {
             return None;
         }
         let shell_overlay = (1..=15).contains(&((info.iIcon as u32) >> 24));
+        // 詳細表示用の小さなアイコンを拡大すると縁がぼやける。
+        // 大きな表示では同じシステム番号の高解像度版を試し、取れなければ元のHICONに戻る。
+        let icon = if large {
+            use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
+            let overlay = if shell_overlay {
+                (info.iIcon as u32 >> 24) << 8
+            } else {
+                0
+            };
+            let larger = unsafe {
+                SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).and_then(|list| {
+                    list.GetIcon(info.iIcon & 0x00ff_ffff, ILD_TRANSPARENT.0 | overlay)
+                })
+            };
+            larger
+                .ok()
+                .filter(|h| !h.is_invalid())
+                .map(Icon)
+                .unwrap_or(icon)
+        } else {
+            icon
+        };
         let badge = if shell_overlay {
             None
         } else {

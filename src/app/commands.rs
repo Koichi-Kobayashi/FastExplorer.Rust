@@ -10,6 +10,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("filter ", "絞り込み"),
     ("find ", "絞り込み"),
     ("sort ", "並び替え"),
+    (
+        "view ",
+        "表示形式（details / list / tiles / large / medium / small）",
+    ),
     ("terminal", "ターミナルで開く"),
     ("split", "左右の分割を切り替え"),
     ("settings", "設定"),
@@ -309,6 +313,21 @@ impl Explorer {
                     tab.request_order(ctx);
                 }
                 return;
+            }
+            "view" => {
+                use view::grid::Mode;
+                Message::ViewMode(match args.to_ascii_lowercase().as_str() {
+                    "list" => Mode::List,
+                    "tiles" => Mode::Tiles,
+                    "icons" | "large" => Mode::Large,
+                    "medium" => Mode::Medium,
+                    "small" => Mode::Small,
+                    "details" | "" => Mode::Details,
+                    _ => {
+                        self.note = "表示形式を確認してください（/help）".into();
+                        return;
+                    }
+                })
             }
             "sort" => {
                 let column = match args.to_ascii_lowercase().as_str() {

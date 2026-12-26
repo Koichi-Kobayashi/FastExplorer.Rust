@@ -79,13 +79,13 @@ pub fn serve() -> io::Result<()> {
         }
         let path = PathBuf::from(OsString::from_wide(&name));
         let _ = sender.send(4);
-        let status = if flags[0] == 1 && path.is_absolute() {
+        let status = if flags[0] & 1 != 0 && path.is_absolute() {
             Status::read(&path)
         } else {
             Status::default()
         };
         output.write_all(&[status.0])?;
-        if let Some(picture) = reader.get(&path) {
+        if let Some(picture) = reader.get(&path, flags[0] & 2 != 0) {
             output.write_all(&[u8::from(picture.shell_overlay)])?;
             send_blob(&mut output, &picture.base)?;
             send_blob(&mut output, picture.badge.as_deref().unwrap_or_default())?;
@@ -132,13 +132,15 @@ impl Process {
         &mut self,
         path: &Path,
         cloud: bool,
+        large: bool,
     ) -> io::Result<(Option<egui::ColorImage>, Status)> {
         let bytes = path
             .as_os_str()
             .encode_wide()
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>();
-        self.input.write_all(&[u8::from(cloud)])?;
+        self.input
+            .write_all(&[u8::from(cloud) | (u8::from(large) << 1)])?;
         send_blob(&mut self.input, &bytes)?;
         self.input.flush()?;
         let mut flags = [0; 2];
@@ -175,7 +177,7 @@ fn composite(base: &[u8], badge: &[u8]) -> Option<egui::ColorImage> {
 pub type Pictures = Vec<(usize, Option<egui::ColorImage>, Status)>;
 #[derive(Default)]
 pub struct Cache {
-    source: Option<(u64, Generation, bool)>,
+    source: Option<(u64, Generation, bool, bool)>,
     items: HashMap<usize, (Option<egui::TextureHandle>, Status)>,
     process: Arc<Mutex<Option<Process>>>,
     task: Option<Task>,
@@ -187,14 +189,14 @@ pub struct Cache {
 
 impl Cache {
     pub fn texture(&self, tab: &Tab, index: usize) -> Option<egui::TextureId> {
-        if !matches!(self.source,Some((id,request,_)) if id==tab.id && request==tab.request) {
+        if !matches!(self.source,Some((id,request,_,_)) if id==tab.id && request==tab.request) {
             return None;
         }
         self.items.get(&index)?.0.as_ref().map(|image| image.id())
     }
 
     pub fn status(&self, tab: &Tab, index: usize) -> Status {
-        if self.source == Some((tab.id, tab.request, true)) {
+        if self.source == Some((tab.id, tab.request, true, tab.mode.large_shell_icon())) {
             return self
                 .items
                 .get(&index)
@@ -211,7 +213,8 @@ impl Cache {
         cloud: bool,
         workers: &Workers,
     ) {
-        let source = Some((tab.id, tab.request, cloud));
+        let large = tab.mode.large_shell_icon();
+        let source = Some((tab.id, tab.request, cloud, large));
         if self.source != source {
             self.source = source;
             self.items.clear();
@@ -284,7 +287,7 @@ impl Cache {
                             if token.is_cancelled() {
                                 break;
                             }
-                            match client.fetch(&path, cloud) {
+                            match client.fetch(&path, cloud, large) {
                                 Ok((bitmap, status)) => pictures.push((idx, bitmap, status)),
                                 Err(_) => {
                                     ok = false;

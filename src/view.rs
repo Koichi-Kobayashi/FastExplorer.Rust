@@ -1,6 +1,7 @@
 //! eguiの座標はDPI補正済み。見出しと各行は同じ列幅を使う。
 pub mod favorites;
 mod file_drag;
+pub mod grid;
 pub mod groups;
 mod home;
 mod marquee;
@@ -219,6 +220,7 @@ pub struct Screen {
     preedit: String,
     shortcuts: Vec<Message>,
     page: isize,
+    stride: isize,
     pub visible_rows: std::ops::Range<usize>,
 }
 
@@ -289,7 +291,7 @@ impl Screen {
                     return true;
                 }
                 _ => {
-                    if let Some(key) = keyboard::command(event, self.page.max(1)) {
+                    if let Some(key) = keyboard::command(event, self.page.max(1), self.stride) {
                         self.shortcuts.push(Message::Keyboard(key));
                         return false;
                     }
@@ -402,7 +404,9 @@ impl Screen {
                 &mut out,
             );
         }
-        let header = strip(main, commands.bottom(), HEADER);
+        let details = app.tabs[app.active].mode == grid::Mode::Details
+            || app.tabs[app.active].history.is_home();
+        let header = strip(main, commands.bottom(), if details { HEADER } else { 0.0 });
         let list = strip(main, header.bottom(), status.top() - header.bottom());
         for (r, fill) in [
             (address, p.bar),
@@ -419,8 +423,10 @@ impl Screen {
 
         // 編集中のキーはTextEditに任せ、変換中のEnterやEscでファイル操作を実行しない。
         let editing = app.edit.is_some() || app.modal_open();
-        self.page =
-            ((list.height() / app.tabs[app.active].row_height()).floor() as isize - 1).max(1);
+        let grid = grid::Grid::new(&app.tabs[app.active], list);
+        self.stride = grid.map_or(0, |g| g.stride as isize);
+        let row = grid.map_or_else(|| app.tabs[app.active].row_height(), |g| g.height);
+        self.page = ((list.height() / row).floor() as isize - 1).max(1) * self.stride.max(1);
         out.append(&mut self.shortcuts);
         if !app.completion.choices.is_empty() && !self.composing && !app.modal_open() {
             ui.input_mut(|input| {
@@ -551,15 +557,19 @@ impl Screen {
             app.columns.widths(tab.folder_key),
             app.preferences.full_row,
         );
-        let can_resize =
-            !editing && !tab.loading && !app.columns_loading && tab.history.current().is_some();
+        let can_resize = details
+            && !editing
+            && !tab.loading
+            && !app.columns_loading
+            && tab.history.current().is_some();
         if can_resize {
             columns.drag(ui, tab, header, &mut self.column_drag, &mut out);
         } else {
             self.column_drag = None;
         }
         // タブ移動やキー操作と同時に古い一覧の選択を確定しない。
-        let preview = if !app.busy
+        let preview = if details
+            && !app.busy
             && !tab.loading
             && !tab.filtering()
             && app
@@ -582,7 +592,11 @@ impl Screen {
             tags: &app.tags,
             preferences: app.preferences,
             preview,
-            body: columns.body(ui, list, tab.order.visible.len() as f32 * tab.row_height()),
+            body: if details {
+                columns.body(ui, list, tab.order.visible.len() as f32 * tab.row_height())
+            } else {
+                list
+            },
             colors: p,
             columns: &columns,
             rect: list,
@@ -590,7 +604,8 @@ impl Screen {
             edit: app.edit.as_ref(),
         }
         .draw(ui, tab, &mut app.icons, &mut out);
-        if let Some(column) = columns.header(ui, tab, p, header, self.column_drag, &mut out)
+        if details
+            && let Some(column) = columns.header(ui, tab, p, header, self.column_drag, &mut out)
             && can_resize
         {
             // show_rowsは画面外の予備の行も返す。実際に見える範囲に限って幅を測る。
@@ -1257,6 +1272,19 @@ fn command_bar(
     }
     if tool(ui, p, preview, '\u{e8a1}', "プレビュー（Alt+P）", ready) {
         out.push(Message::Keyboard(keyboard::Key::Preview));
+    }
+    x += 35.0;
+    let area = rect(x, y, 32.0, 32.0);
+    let button =
+        hit(ui, area, ui.scope_id().with("view-mode"), "表示形式").on_hover_text("表示形式");
+    if button.hovered() || t.mode != grid::Mode::Details {
+        ui.painter().rect_filled(area, 5, p.selection);
+    }
+    glyph(ui, area, '\u{eca5}', p.text, 16.0);
+    if (button.clicked() || button.secondary_clicked())
+        && let Some(pos) = context_menu::cursor_position()
+    {
+        out.push(Message::ViewMenu(pos));
     }
     x += 35.0;
     for (icon, name, enabled, action) in [
@@ -2107,6 +2135,13 @@ fn rename_length(name: &str, directory: bool) -> usize {
 
 // 名前を変更し始めたときとキーで移動したときだけ、見える範囲までスクロールする。
 // 矩形選択とファイルのドラッグで、端から18ポイント以内では30msに1行分スクロールする。
+fn content_height(tab: &Tab, area: Rect) -> f32 {
+    grid::Grid::new(tab, area).map_or_else(
+        || tab.order.visible.len() as f32 * tab.row_height(),
+        |g| g.rows as f32 * g.height,
+    )
+}
+
 fn scroll_at_edge(ui: &Ui, tab: &mut Tab, area: Rect, y: f32) {
     let margin = 18.0_f32.min(area.height() / 3.0);
     let direction = if y < area.top() + margin {
@@ -2117,7 +2152,7 @@ fn scroll_at_edge(ui: &Ui, tab: &mut Tab, area: Rect, y: f32) {
         return;
     };
     let row = tab.row_height();
-    let max = (tab.order.visible.len() as f32 * row - area.height()).max(0.0);
+    let max = (content_height(tab, area) - area.height()).max(0.0);
     let dt = ui.input(|i| i.stable_dt.min(0.05));
     let offset = (tab.offset + direction * row * dt / 0.03).clamp(0.0, max);
     if offset != tab.offset {
@@ -2145,6 +2180,31 @@ struct ListView<'a> {
 }
 
 impl ListView<'_> {
+    fn blank(&self, ui: &Ui, tab: &Tab, blank: Rect, out: &mut Vec<Message>) {
+        let resp = ui.interact(
+            blank,
+            ui.scope_id()
+                .with(("blank", tab.id, blank.left().to_bits())),
+            Sense::click(),
+        );
+        if resp.secondary_clicked()
+            && let Some(point) = context_menu::cursor_position()
+        {
+            out.push(Message::BlankMenu(tab.id, tab.dataset, point));
+        } else if self.preview.is_none()
+            && resp.clicked()
+            && let Some(pos) = resp.interact_pointer_pos()
+            && ui.ctx().input(|i| i.modifiers.is_none())
+        {
+            out.push(Message::BlankListClick(
+                tab.id,
+                tab.dataset,
+                (pos.x.into(), pos.y.into()),
+                Instant::now(),
+            ));
+        }
+    }
+
     fn draw(
         &self,
         ui: &mut Ui,
@@ -2152,6 +2212,9 @@ impl ListView<'_> {
         icons: &mut IconCache,
         out: &mut Vec<Message>,
     ) -> std::ops::Range<usize> {
+        if let Some(grid) = grid::Grid::new(tab, self.rect) {
+            return self.cards(ui, tab, icons, grid, out);
+        }
         let list = self.rect;
         let mut sub = child(ui, list, "files");
         let rows = &tab.order.visible;
@@ -2185,23 +2248,7 @@ impl ListView<'_> {
         // eguiは前フレームの領域を使ってクリックを判定するため、選択中も余白を登録する。
         if y < self.body.bottom() {
             let blank = rect(list.left(), y, self.body.width(), self.body.bottom() - y);
-            let resp = ui.interact(blank, ui.scope_id().with(("blank", tab.id)), Sense::click());
-            if resp.secondary_clicked()
-                && let Some(point) = context_menu::cursor_position()
-            {
-                out.push(Message::BlankMenu(tab.id, tab.dataset, point));
-            } else if self.preview.is_none()
-                && resp.clicked()
-                && let Some(pos) = resp.interact_pointer_pos()
-                && ui.ctx().input(|i| i.modifiers.is_none())
-            {
-                out.push(Message::BlankListClick(
-                    tab.id,
-                    tab.dataset,
-                    (pos.x.into(), pos.y.into()),
-                    Instant::now(),
-                ));
-            }
+            self.blank(ui, tab, blank, out);
         }
         if let Some(preview) = &self.preview {
             preview.paint(ui, scroll.inner_rect, self.colors);
@@ -2227,7 +2274,12 @@ impl ListView<'_> {
             .preview
             .as_ref()
             .map_or(selected, |preview| preview.selected(position, selected));
-        let mut first = self.columns.cell(line, Column::Name);
+        let details = tab.mode == grid::Mode::Details;
+        let mut first = if details {
+            self.columns.cell(line, Column::Name)
+        } else {
+            line.shrink(5.0)
+        };
         let editing = self.edit.filter(
             |e| matches!(&e.kind,EditKind::Rename(path) if path.file_name()==Some(&entry.name)),
         );
@@ -2245,8 +2297,15 @@ impl ListView<'_> {
                 ui.painter().rect_filled(line, 3, p.hover);
             }
             if selected {
-                ui.painter()
-                    .rect_filled(self.columns.selection_rect(line), 2, p.selection);
+                ui.painter().rect_filled(
+                    if details {
+                        self.columns.selection_rect(line)
+                    } else {
+                        line.shrink(1.0)
+                    },
+                    3,
+                    p.selection,
+                );
                 ui.painter().rect_filled(
                     rect(
                         first.left() - 4.0,
@@ -2259,7 +2318,7 @@ impl ListView<'_> {
                 );
             }
             let pos = response.interact_pointer_pos().unwrap_or(first.center());
-            let on_name = self.columns.item_at(pos.x - line.left());
+            let on_name = !details || self.columns.item_at(pos.x - line.left());
             if response.secondary_clicked()
                 && let Some(point) = context_menu::cursor_position()
             {
@@ -2286,6 +2345,9 @@ impl ListView<'_> {
             if self.preview.is_none() && name.len() > 24 {
                 response.on_hover_text(name.as_ref());
             }
+        }
+        if !details {
+            return self.card(ui, tab, icons, index, line, out);
         }
         if self.preferences.horizontal_lines {
             ui.painter()
