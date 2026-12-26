@@ -149,6 +149,12 @@ pub enum Message {
     Action(Action),
     RowMenu(u64, u64, usize, POINT),
     OperationDone(u64, Generation, bool, Arc<OperationResult>),
+    ClassicReady(
+        u64,
+        Generation,
+        POINT,
+        Arc<Result<shell::menu::Prepared, String>>,
+    ),
     DropFiles(Transfer),
     DropDone(Arc<Outcome>),
     Icons(Arc<Vec<(IconKey, Option<egui::ColorImage>)>>),
@@ -1126,6 +1132,7 @@ impl Explorer {
                 | Message::Loaded(..)
                 | Message::Sorted(..)
                 | Message::OperationDone(..)
+                | Message::ClassicReady(..)
         ) {
             if let Message::Keyboard(key) = message
                 && self.typing.defer(key)
@@ -1673,7 +1680,47 @@ impl Explorer {
                 if !tab.selection.contains(index) {
                     tab.select(index, false, false);
                 }
-                match context_menu::choose(point, tab.entries[index].directory) {
+                let single = tab.selection.count(tab.order.visible.len()) == 1;
+                match context_menu::choose(point, tab.entries[index].directory, single) {
+                    Ok(Some(RowCommand::Classic)) => {
+                        let Some(parent) = tab.history.current() else {
+                            return;
+                        };
+                        let paths = tab.selected_paths(parent.into());
+                        let generation = tab.request;
+                        if self.busy {
+                            return;
+                        }
+                        self.busy = true;
+                        let done = move |result| {
+                            Message::ClassicReady(id, generation, point, Arc::new(result))
+                        };
+                        _ = context.submit(
+                            move |_| {
+                                done(
+                                    shell::menu::Prepared::new(&paths.collect())
+                                        .map_err(|e| e.to_string()),
+                                )
+                            },
+                            done(Err("メニューを準備できませんでした".into())),
+                        );
+                    }
+                    Ok(Some(RowCommand::Shell(command))) => {
+                        let Some(parent) = tab.history.current() else {
+                            return;
+                        };
+                        let paths = tab.selected_paths(parent.into());
+                        self.run_background(
+                            move || {
+                                command
+                                    .run(&paths.collect())
+                                    .map(|()| None)
+                                    .map_err(|e| e.to_string())
+                            },
+                            command.may_modify(),
+                            context,
+                        );
+                    }
                     Ok(Some(RowCommand::OpenInNewTab)) => {
                         if let Some(path) = tab.path(index) {
                             self.add_tab(Some(path), context);
@@ -1688,6 +1735,25 @@ impl Explorer {
                     }
                     Ok(None) => {}
                     Err(error) => self.note = error.to_string(),
+                }
+            }
+            Message::ClassicReady(id, generation, point, prepared) => {
+                self.busy = false;
+                if !self.current().accepts_operation(id, generation)
+                    || self.modal_open()
+                    || self.edit.is_some()
+                {
+                    return;
+                }
+                match prepared
+                    .as_ref()
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|menu| menu.show(point).map_err(|e| e.to_string()))
+                {
+                    Ok(true) => self.current().load(Destination::Refresh, context),
+                    Ok(false) => {}
+                    Err(e) => self.note = e,
                 }
             }
             Message::OperationDone(id, generation, refresh, result) => {

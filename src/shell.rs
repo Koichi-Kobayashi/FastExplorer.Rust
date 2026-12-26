@@ -1,5 +1,6 @@
 //! Windowsとの連携処理。既知のフォルダー、既定アプリ、ファイル操作、クリップボードを扱う。
 
+pub mod menu;
 use crate::entries::wide;
 use std::{
     ffi::OsString,

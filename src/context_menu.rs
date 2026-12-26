@@ -3,7 +3,7 @@
 use crate::app::Action;
 use crate::columns::{Change, Layout, title};
 use fast_explorer::entries::Column;
-use fast_explorer::shell::NewItem;
+use fast_explorer::shell::{NewItem, menu::Command};
 use std::path::Path;
 use windows::{
     Win32::{
@@ -27,24 +27,36 @@ pub fn cursor_position() -> Option<POINT> {
 }
 
 pub enum RowCommand {
+    Classic,
     OpenInNewTab,
+    Shell(Command),
     Action(Action),
 }
 
-pub fn choose(point: POINT, directory: bool) -> Result<Option<RowCommand>> {
+pub fn choose(point: POINT, directory: bool, single: bool) -> Result<Option<RowCommand>> {
     let mut menu = PopupMenu::new()?;
     menu.add("開く", RowCommand::Action(Action::Open))?;
     if directory {
         menu.add("新しいタブで開く", RowCommand::OpenInNewTab)?;
+    } else if single {
+        menu.add(
+            "アプリを指定して開く…",
+            RowCommand::Shell(Command::OpenWith),
+        )?;
     }
-    for (label, action) in [
-        ("コピー", Action::Copy),
-        ("切り取り", Action::Cut),
-        ("名前変更", Action::Rename),
-        ("ごみ箱へ", Action::Recycle),
-    ] {
-        menu.add(label, RowCommand::Action(action))?;
+    menu.separator()?;
+    menu.add("切り取り", RowCommand::Action(Action::Cut))?;
+    menu.add("コピー", RowCommand::Action(Action::Copy))?;
+    menu.add("パスをコピー", RowCommand::Shell(Command::CopyPaths))?;
+    if single {
+        menu.add("名前の変更", RowCommand::Action(Action::Rename))?;
     }
+    menu.separator()?;
+    menu.add("削除", RowCommand::Action(Action::Recycle))?;
+    menu.separator()?;
+    menu.add("プロパティ", RowCommand::Shell(Command::Properties))?;
+    menu.separator()?;
+    menu.add("従来のWindowsメニューを表示", RowCommand::Classic)?;
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
@@ -230,6 +242,10 @@ impl<T> PopupMenu<T> {
             handle: unsafe { CreatePopupMenu()? },
             commands: Vec::new(),
         })
+    }
+
+    fn separator(&self) -> Result<()> {
+        unsafe { AppendMenuW(self.handle, MF_SEPARATOR, 0, None) }
     }
 
     fn add(&mut self, label: &str, command: T) -> Result<()> {
