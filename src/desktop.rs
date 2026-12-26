@@ -345,7 +345,16 @@ impl eframe::App for Desktop {
             self.left.explorer.note = error;
         }
         self.left.view.external_pointer = pointer;
+        // 左右で同じ既知フォルダーとドライブを使うため、更新要求を左側に集める。
+        self.left.explorer.places_dirty |= self.caption.places_changed()
+            || self
+                .right
+                .as_mut()
+                .is_some_and(|r| std::mem::take(&mut r.explorer.places_dirty));
         self.left.process();
+        if self.left.explorer.places_dirty {
+            self.left.explorer.refresh_places(&self.left.workers);
+        }
         let cut = self.cut.poll(ui.ctx());
         self.left.explorer.icons.cut = cut.clone();
         if let Some(right) = &mut self.right {

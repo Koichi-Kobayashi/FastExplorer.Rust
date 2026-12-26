@@ -156,43 +156,52 @@ pub fn draw(
         .id_salt(("home", tab.id))
         .auto_shrink([false, false])
         .show(&mut sub, |ui| {
-            let mut quick = Vec::new();
-            for f in app.library.favorites.iter().filter(|f| f.pinned) {
-                quick.push(Tile {
-                    name: &f.name,
-                    path: &f.path,
-                    icon: '\u{e718}',
-                    file: false,
-                    capacity: None,
-                });
+            let prefs = &app.preferences;
+            if prefs.hide_quick && prefs.hide_pc && prefs.hide_network && prefs.hide_recent {
+                ui.label("「設定」の「ホーム」で表示する項目を選べます。");
             }
-            for place in &app.places.0 {
-                if !quick.iter().any(|t| t.path == place.path) {
+            if !prefs.hide_quick {
+                let mut quick = Vec::new();
+                for f in app.library.favorites.iter().filter(|f| f.pinned) {
                     quick.push(Tile {
-                        name: &place.label,
-                        path: &place.path,
-                        icon: place_glyph(place),
+                        name: &f.name,
+                        path: &f.path,
+                        icon: '\u{e718}',
                         file: false,
                         capacity: None,
                     });
                 }
-            }
-            for path in &app.library.folders {
-                if !quick.iter().any(|t| t.path == path) {
-                    quick.push(Tile {
-                        name: "",
-                        path,
-                        icon: '\u{e823}',
-                        file: false,
-                        capacity: None,
-                    });
+                for place in &app.places.0 {
+                    if !quick.iter().any(|t| t.path == place.path) {
+                        quick.push(Tile {
+                            name: &place.label,
+                            path: &place.path,
+                            icon: place_glyph(place),
+                            file: false,
+                            capacity: None,
+                        });
+                    }
                 }
+                for path in &app.library.folders {
+                    if !quick.iter().any(|t| t.path == path) {
+                        quick.push(Tile {
+                            name: "",
+                            path,
+                            icon: '\u{e823}',
+                            file: false,
+                            capacity: None,
+                        });
+                    }
+                }
+                section(ui, p, "クイック アクセス", quick, true, out);
             }
-            section(ui, p, "クイック アクセス", quick, true, out);
             for (network, title, icon) in [
                 (false, "PC", '\u{eda2}'),
                 (true, "ネットワークの場所", '\u{e968}'),
             ] {
+                if (network && prefs.hide_network) || (!network && prefs.hide_pc) {
+                    continue;
+                }
                 let drives = app
                     .places
                     .1
@@ -207,6 +216,9 @@ pub fn draw(
                     })
                     .collect();
                 section(ui, p, title, drives, false, out);
+            }
+            if prefs.hide_recent {
+                return;
             }
             let files = app
                 .recent_files

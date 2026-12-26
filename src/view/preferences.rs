@@ -284,6 +284,18 @@ impl Dialog {
             }
             2 => list_settings(ui, &mut self.draft),
             3 => {
+                heading(ui, "ホームに表示する");
+                for (hidden, name) in [
+                    (&mut self.draft.hide_quick, "クイック アクセス"),
+                    (&mut self.draft.hide_pc, "PC"),
+                    (&mut self.draft.hide_network, "ネットワークの場所"),
+                    (&mut self.draft.hide_recent, "最近使用したファイル"),
+                ] {
+                    let mut show = !*hidden;
+                    toggle(ui, p, &mut show, name);
+                    *hidden = !show;
+                }
+                rule(ui);
                 heading(ui, "最近使用したファイル");
                 toggle(
                     ui,

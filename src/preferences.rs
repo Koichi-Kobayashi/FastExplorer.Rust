@@ -44,6 +44,10 @@ pub struct Preferences {
     pub horizontal_lines: bool,
     pub vertical_lines: bool,
     pub after_selected: bool,
+    pub hide_quick: bool,
+    pub hide_pc: bool,
+    pub hide_network: bool,
+    pub hide_recent: bool,
     pub hide_windows_history: bool,
 }
 
@@ -94,6 +98,10 @@ impl Preferences {
                 "horizontal" => value.horizontal_lines = v == "true",
                 "vertical" => value.vertical_lines = v == "true",
                 "after_selected" => value.after_selected = v == "true",
+                "hide_quick" => value.hide_quick = v == "true",
+                "hide_pc" => value.hide_pc = v == "true",
+                "hide_network" => value.hide_network = v == "true",
+                "hide_recent" => value.hide_recent = v == "true",
                 "hide_windows_history" => value.hide_windows_history = v == "true",
                 _ => {}
             }
@@ -111,7 +119,7 @@ impl Preferences {
 
     fn encode(self) -> String {
         format!(
-            "toolbar={}\nhide_command={}\nswipe={}\nmouse_history={}\nresident={}\ndates={:?}\nfull_row={}\nexplorer_order={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            "toolbar={}\nhide_command={}\nswipe={}\nmouse_history={}\nresident={}\ndates={:?}\nfull_row={}\nexplorer_order={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_quick={}\nhide_pc={}\nhide_network={}\nhide_recent={}\nhide_windows_history={}\n",
             self.toolbar.encode(),
             self.hide_command,
             self.swipe,
@@ -129,6 +137,10 @@ impl Preferences {
             self.horizontal_lines,
             self.vertical_lines,
             self.after_selected,
+            self.hide_quick,
+            self.hide_pc,
+            self.hide_network,
+            self.hide_recent,
             self.hide_windows_history
         )
     }
@@ -174,6 +186,10 @@ mod tests {
         assert!(!pref.swipe);
         pref.swipe = true;
         pref.mouse_history = true;
+        pref.hide_quick = true;
+        pref.hide_pc = true;
+        pref.hide_recent = true;
+        pref.hide_network = true;
         pref.hide_command = true;
         pref.toolbar = toolbar::Toolbar::parse("Copy,Cut,-Paste");
         pref.full_row = true;

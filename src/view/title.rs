@@ -79,6 +79,7 @@ impl Layout {
 
 thread_local! {
     // WindowsにRustのポインターを渡さず、このUIスレッドの直近の座標だけを使う。
+    static PLACES_CHANGED:Cell<bool>=const {Cell::new(false)};
     static LAYOUT:Cell<Option<Layout>>=const {Cell::new(None)};
 }
 
@@ -105,6 +106,10 @@ unsafe extern "system" fn callback(
     _: usize,
 ) -> LRESULT {
     unsafe {
+        if matches!(msg, WM_DEVICECHANGE | WM_SETTINGCHANGE) {
+            PLACES_CHANGED.set(true);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+        }
         if msg == WM_NCHITTEST
             && let Some(layout) = LAYOUT.get()
         {
@@ -130,6 +135,9 @@ unsafe extern "system" fn callback(
 }
 
 impl Caption {
+    pub fn places_changed(&self) -> bool {
+        PLACES_CHANGED.replace(false)
+    }
     pub fn attach(&mut self, frame: &eframe::Frame) {
         if self.0.is_none()
             && let Some(hwnd) = crate::session::hwnd(frame)

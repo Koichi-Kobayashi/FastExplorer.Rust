@@ -313,6 +313,8 @@ pub struct Explorer {
     pub tab_scroll: f32,
     next_tab: u64,
     closed: ClosedTabs,
+    pub places_dirty: bool,
+    places_loading: bool,
     pub places: Arc<(Vec<Place>, Vec<Place>)>,
     pub tree: std::collections::HashMap<PathBuf, TreeState>,
     pub pane: bool,
@@ -1159,6 +1161,8 @@ impl Explorer {
             tab_scroll: 0.0,
             next_tab: 1,
             closed: ClosedTabs::default(),
+            places_dirty: false,
+            places_loading: false,
             places: Arc::default(),
             tree: Default::default(),
             pane: true,
@@ -1351,6 +1355,27 @@ impl Explorer {
         }
     }
 
+    // USB接続や設定の変更が連続しても同時に列挙するのは1回だけ。
+    pub fn refresh_places(&mut self, ctx: &Workers) {
+        if self.places_loading {
+            self.places_dirty = true;
+            return;
+        }
+        self.places_dirty = false;
+        self.places_loading = true;
+        _ = ctx.submit(
+            |_| Message::Places(Arc::new((shell::places(), shell::drives()))),
+            Message::Places(self.places.clone()),
+        );
+    }
+
+    fn replace_places(&mut self, places: Arc<(Vec<Place>, Vec<Place>)>) {
+        // 取り外されたドライブの展開状態や古い子フォルダーは再接続時に持ち越さない。
+        self.tree
+            .retain(|path, _| places.1.iter().any(|drive| path.starts_with(&drive.path)));
+        self.places = places;
+    }
+
     fn invalidate_recent(&mut self) {
         if let Some(task) = self.recent_task.take() {
             task.cancel();
@@ -1362,7 +1387,7 @@ impl Explorer {
     // 画面を離れるときは列挙を中止する。描画や設定変更のたびには問い合わせない。
     pub fn sync_home(&mut self, context: &Workers) {
         let tab = &self.tabs[self.active];
-        if !tab.history.is_home() || tab.loading {
+        if !tab.history.is_home() || tab.loading || self.preferences.hide_recent {
             if self.recent_fresh || self.recent_task.is_some() {
                 self.invalidate_recent();
             }
@@ -1494,13 +1519,13 @@ impl Explorer {
                     }
                     Err(e) => self.note = format!("設定を保存できません（{e}）"),
                 }
-                _ = context.submit(
-                    |_| Message::Places(Arc::new((shell::places(), shell::drives()))),
-                    Message::Places(Arc::default()),
-                );
+                self.refresh_places(context);
             }
             Message::Places(places) => {
-                self.places = places;
+                self.places_loading = false;
+                if !self.places_dirty {
+                    self.replace_places(places);
+                }
             }
             Message::RecentFiles(ticket, paths) => {
                 if self.recent_generation.accepts(ticket) {
@@ -1577,13 +1602,10 @@ impl Explorer {
                 }
             }
             Message::Refresh => {
+                self.places_dirty = true;
                 self.cancel_edit();
                 if self.current().history.is_home() {
                     self.invalidate_recent();
-                    _ = context.submit(
-                        |_| Message::Places(Arc::new((shell::places(), shell::drives()))),
-                        Message::Places(self.places.clone()),
-                    );
                 }
                 self.current().load(Destination::Refresh, context);
             }
@@ -3011,6 +3033,38 @@ mod tests {
         restored.activate_deferred(&workers);
         assert!(generation == restored.current().request);
         restored.current().cancel_tasks();
+    }
+
+    #[test]
+    fn drive_removal_and_redirected_known_folders_reach_both_panes() {
+        let mut left = Explorer::create(None);
+        let mut right = Explorer::create(None);
+        let place = |s: &str| Place {
+            label: "ドキュメント".into(),
+            path: s.into(),
+            network: false,
+            capacity: None,
+            cloud: false,
+        };
+        left.replace_places(Arc::new((
+            vec![place(r"C:\Docs")],
+            vec![place(r"X:\"), place(r"Y:\")],
+        )));
+        right.sync_library(&left);
+        for drive in [r"X:\test", r"Y:\test"] {
+            right.tree.insert(
+                drive.into(),
+                TreeState {
+                    expanded: true,
+                    children: None,
+                },
+            );
+        }
+        left.replace_places(Arc::new((vec![place(r"Y:\移動先")], vec![place(r"Y:\")])));
+        right.sync_library(&left);
+        assert_eq!(right.places.0[0].path, Path::new(r"Y:\移動先"));
+        assert_eq!(right.tree.len(), 1);
+        assert!(right.tree.contains_key(Path::new(r"Y:\test")));
     }
 
     #[test]

@@ -36,8 +36,8 @@ impl Explorer {
             self.library_ready = left.library_ready;
             self.invalidate_recent();
         }
-        if self.places.0.is_empty() {
-            self.places = left.places.clone();
+        if !Arc::ptr_eq(&self.places, &left.places) {
+            self.replace_places(left.places.clone());
         }
     }
 
