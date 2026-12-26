@@ -1,5 +1,6 @@
 //! 一覧と外観の設定。列の幅やタブの状態とは別に、明示的な保存時だけ更新する。
 pub mod colors;
+pub mod menu;
 use eframe::egui::ThemePreference;
 use std::{fs, io, path::Path};
 
@@ -24,6 +25,8 @@ impl Density {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Preferences {
+    pub menu: menu::Favorites,
+    pub hide_legacy: bool,
     pub scheme: colors::Scheme,
     pub theme: ThemePreference,
     pub density: Density,
@@ -41,6 +44,8 @@ impl Preferences {
                 continue;
             };
             match key {
+                "menu" => value.menu = menu::Favorites::parse(v),
+                "hide_legacy" => value.hide_legacy = v == "true",
                 "color" => {
                     if let Some(scheme) = colors::COLORS.iter().find(|c| c.key == v) {
                         value.scheme = *scheme;
@@ -80,7 +85,9 @@ impl Preferences {
 
     fn encode(self) -> String {
         format!(
-            "color={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            "menu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_windows_history={}\n",
+            self.menu.encode(),
+            self.hide_legacy,
             self.scheme.key,
             self.theme,
             self.density,

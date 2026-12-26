@@ -122,6 +122,7 @@ impl NewItem {
 
 /// 画面から依頼されるファイル操作。結果はステータス欄に表示できる形で返す。
 pub enum Operation {
+    Terminal(PathBuf),
     Open(PathBuf),
     CopyPath(PathBuf),
     Clipboard(Vec<PathBuf>, bool),
@@ -136,6 +137,9 @@ impl Operation {
     pub fn run(self) -> std::result::Result<(), String> {
         match self {
             Self::Open(path) => open(&path),
+            Self::Terminal(path) => {
+                terminal(&path).map_err(|e| format!("ターミナルを開けませんでした（{e}）"))
+            }
             Self::CopyPath(path) => clipboard_path(&path).map_err(|e| e.to_string()),
             Self::Clipboard(paths, cut) => clipboard_write(&paths, cut).map_err(|e| e.to_string()),
             Self::Paste(destination) => {
@@ -308,6 +312,32 @@ fn quick_access(cancelled: impl Fn() -> bool, mut add: impl FnMut(PathBuf) -> bo
         }
     }
     Ok(())
+}
+
+// パスをコマンドとして解釈させず、作業フォルダーとしてWindowsに渡す。
+// 対象フォルダーに同名のプログラムがあっても起動しないよう、実行ファイルは絶対パスで指定する。
+fn terminal(path: &Path) -> io::Result<()> {
+    use std::{os::windows::process::CommandExt, process::Command};
+    if let Ok(local) = known_path(&FOLDERID_LocalAppData) {
+        let wt = local.join(r"Microsoft\WindowsApps\wt.exe");
+        if Command::new(wt)
+            .args(["-d", "."])
+            .current_dir(path)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    let ps = known_path(&FOLDERID_System)
+        .map_err(io::Error::other)?
+        .join(r"WindowsPowerShell\v1.0\powershell.exe");
+    Command::new(ps)
+        .arg("-NoProfile")
+        .current_dir(path)
+        .creation_flags(windows::Win32::System::Threading::CREATE_NEW_CONSOLE.0)
+        .spawn()
+        .map(|_| ())
 }
 
 fn open(path: &Path) -> std::result::Result<(), String> {

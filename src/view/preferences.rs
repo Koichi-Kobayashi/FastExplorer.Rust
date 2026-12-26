@@ -25,6 +25,7 @@ impl Dialog {
                 "外観",
                 "一覧とタブ",
                 "ホーム",
+                "右クリックメニュー",
                 "操作ガイド",
                 "Fast Explorer について",
             ];
@@ -67,7 +68,8 @@ impl Dialog {
                                     "最近使用したファイルをアプリ内の履歴に限定",
                                 );
                             }
-                            3 => guide(ui),
+                            3 => menu_settings(ui, &mut self.draft),
+                            4 => guide(ui),
                             _ => {
                                 ui.label(concat!("Fast Explorer  ", env!("CARGO_PKG_VERSION")));
                                 ui.label("Rust 版  /  Windows 11");
@@ -154,6 +156,56 @@ fn list_settings(ui: &mut Ui, draft: &mut Preferences) {
         &mut draft.after_selected,
         "新規タブを選択中のタブの直後に追加",
     );
+}
+
+fn menu_settings(ui: &mut Ui, draft: &mut Preferences) {
+    use crate::preferences::menu::Item;
+    let mut classic = !draft.hide_legacy;
+    if ui
+        .checkbox(&mut classic, "従来のWindowsメニューを表示")
+        .changed()
+    {
+        draft.hide_legacy = !classic;
+    }
+    ui.separator();
+    ui.strong("よく使う操作");
+    ui.label("右クリックした場所で使える操作だけを表示します。");
+    let current = draft.menu;
+    egui::ComboBox::from_id_salt("add-menu")
+        .selected_text("操作を追加…")
+        .width(240.0)
+        .show_ui(ui, |ui| {
+            for &item in Item::ALL {
+                if !current.items().any(|i| i == item)
+                    && ui.selectable_label(false, item.title()).clicked()
+                {
+                    draft.menu.add(item);
+                }
+            }
+        });
+    for (index, item) in current.items().enumerate() {
+        ui.horizontal(|ui| {
+            ui.add_sized([210.0, 26.0], egui::Label::new(item.title()));
+            if ui
+                .add_enabled(index > 0, egui::Button::new("上へ"))
+                .clicked()
+            {
+                draft.menu.move_up(index);
+            }
+            if ui
+                .add_enabled(
+                    index + 1 < current.items().count(),
+                    egui::Button::new("下へ"),
+                )
+                .clicked()
+            {
+                draft.menu.move_up(index + 1);
+            }
+            if ui.button("外す").clicked() {
+                draft.menu.remove(index);
+            }
+        });
+    }
 }
 
 fn guide(ui: &mut Ui) {

@@ -41,6 +41,10 @@ const ENUMERATION: Method = Method::Large;
 
 #[derive(Clone, Copy)]
 pub enum Action {
+    Refresh,
+    Terminal,
+    Pin,
+    Properties,
     Open,
     Copy,
     CopyPath,
@@ -1565,7 +1569,7 @@ impl Explorer {
                 }
                 tab.last_blank_click = None;
                 tab.last_click = None;
-                match context_menu::background(point) {
+                match context_menu::background(point, self.preferences) {
                     Ok(Some(action)) => self.action(action, context),
                     Ok(None) => {}
                     Err(error) => self.note = error.to_string(),
@@ -1690,6 +1694,7 @@ impl Explorer {
             Message::Action(action) => self.action(action, context),
             Message::RowMenu(id, revision, index, point) => {
                 self.cancel_edit();
+                let prefs = self.preferences;
                 let tab = self.current();
                 if tab.id != id
                     || tab.order_revision != revision
@@ -1704,7 +1709,17 @@ impl Explorer {
                     tab.select(index, false, false);
                 }
                 let single = tab.selection.count(tab.order.visible.len()) == 1;
-                match context_menu::choose(point, tab.entries[index].directory, single) {
+                match context_menu::choose(point, tab.entries[index].directory, single, prefs) {
+                    Ok(Some(RowCommand::Terminal)) => {
+                        if let Some(path) = tab.path(index) {
+                            self.run(Operation::Terminal(path), false, context);
+                        }
+                    }
+                    Ok(Some(RowCommand::Pin)) => {
+                        if let Some(path) = tab.path(index) {
+                            self.pin_folder(path, context);
+                        }
+                    }
                     Ok(Some(RowCommand::Classic)) => {
                         let Some(parent) = tab.history.current() else {
                             return;
@@ -2193,6 +2208,22 @@ impl Explorer {
         }
     }
 
+    fn pin_folder(&mut self, path: PathBuf, context: &Workers) {
+        if !self.library_ready {
+            return;
+        }
+        let mut favorite = self
+            .library
+            .find(&path)
+            .cloned()
+            .unwrap_or_else(|| library::Favorite::new(&path));
+        favorite.pinned = true;
+        self.update(
+            Message::FavoriteEdit(library::Edit::Save(favorite)),
+            context,
+        );
+    }
+
     fn action(&mut self, action: Action, context: &Workers) {
         self.finish_filter_edit();
         if self.busy || self.edit.is_some() {
@@ -2207,6 +2238,19 @@ impl Explorer {
         };
         match action {
             Action::CopyPath => self.run(Operation::CopyPath(parent), false, context),
+            Action::Terminal => self.run(Operation::Terminal(parent), false, context),
+            Action::Pin => self.pin_folder(parent, context),
+            Action::Refresh => self.update(Message::Refresh, context),
+            Action::Properties => self.run_background(
+                move || {
+                    shell::menu::Command::Properties
+                        .run(&[parent])
+                        .map(|()| None)
+                        .map_err(|e| e.to_string())
+                },
+                false,
+                context,
+            ),
             Action::Paste => self.run(Operation::Paste(parent), true, context),
             Action::Create(kind) => self.run_background(
                 move || {

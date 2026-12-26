@@ -2,6 +2,7 @@
 
 use crate::app::Action;
 use crate::columns::{Change, Layout, title};
+use crate::preferences::{Preferences, menu::Item};
 use fast_explorer::entries::Column;
 use fast_explorer::shell::{NewItem, menu::Command};
 use std::path::Path;
@@ -26,7 +27,10 @@ pub fn cursor_position() -> Option<POINT> {
     unsafe { GetCursorPos(&mut point) }.ok().map(|()| point)
 }
 
+#[derive(Clone, Copy)]
 pub enum RowCommand {
+    Terminal,
+    Pin,
     Classic,
     OpenInNewTab,
     NewWindow,
@@ -34,31 +38,72 @@ pub enum RowCommand {
     Action(Action),
 }
 
-pub fn choose(point: POINT, directory: bool, single: bool) -> Result<Option<RowCommand>> {
-    let mut menu = PopupMenu::new()?;
-    menu.add("開く", RowCommand::Action(Action::Open))?;
-    if directory {
-        menu.add("新しいタブで開く", RowCommand::OpenInNewTab)?;
-        menu.add("新しいウィンドウで開く", RowCommand::NewWindow)?;
-    } else if single {
-        menu.add(
-            "アプリを指定して開く…",
-            RowCommand::Shell(Command::OpenWith),
-        )?;
+// 実行可能な操作を一度だけ組み立て、「よく使う操作」と通常の項目で共有する。
+fn entries(directory: bool, single: bool) -> Vec<(Item, RowCommand)> {
+    use RowCommand::{Action as Act, Shell};
+    let mut items = vec![(Item::Open, Act(Action::Open))];
+    if directory && single {
+        items.push((Item::OpenInNewTab, RowCommand::OpenInNewTab));
+        items.push((Item::OpenInNewWindow, RowCommand::NewWindow));
+        items.push((Item::OpenTerminal, RowCommand::Terminal));
+        items.push((Item::PinToSidebar, RowCommand::Pin));
+    } else if !directory && single {
+        items.push((Item::OpenWith, Shell(Command::OpenWith)));
     }
-    menu.separator()?;
-    menu.add("切り取り", RowCommand::Action(Action::Cut))?;
-    menu.add("コピー", RowCommand::Action(Action::Copy))?;
-    menu.add("パスをコピー", RowCommand::Shell(Command::CopyPaths))?;
+    items.extend([
+        (Item::Cut, Act(Action::Cut)),
+        (Item::Copy, Act(Action::Copy)),
+        (Item::CopyPath, Shell(Command::CopyPaths)),
+    ]);
     if single {
-        menu.add("名前の変更", RowCommand::Action(Action::Rename))?;
+        items.push((Item::Rename, Act(Action::Rename)));
     }
-    menu.separator()?;
-    menu.add("削除", RowCommand::Action(Action::Recycle))?;
-    menu.separator()?;
-    menu.add("プロパティ", RowCommand::Shell(Command::Properties))?;
-    menu.separator()?;
-    menu.add("従来のWindowsメニューを表示", RowCommand::Classic)?;
+    items.push((Item::Delete, Act(Action::Recycle)));
+    items.push((Item::Properties, Shell(Command::Properties)));
+    items
+}
+
+fn frequent<T: Copy>(
+    menu: &mut PopupMenu<T>,
+    prefs: Preferences,
+    items: &[(Item, T)],
+) -> Result<()> {
+    let choices = prefs
+        .menu
+        .items()
+        .filter_map(|item| items.iter().find(|(key, _)| *key == item))
+        .collect::<Vec<_>>();
+    if !choices.is_empty() {
+        menu.submenu("★ よく使う操作", |child| {
+            for &(item, cmd) in choices {
+                child.add(item.title(), cmd)?;
+            }
+            Ok(())
+        })?;
+        menu.separator()?;
+    }
+    Ok(())
+}
+
+pub fn choose(
+    point: POINT,
+    directory: bool,
+    single: bool,
+    prefs: Preferences,
+) -> Result<Option<RowCommand>> {
+    let mut menu = PopupMenu::new()?;
+    let items = entries(directory, single);
+    frequent(&mut menu, prefs, &items)?;
+    for (item, cmd) in items {
+        if matches!(item, Item::Cut | Item::Delete | Item::Properties) {
+            menu.separator()?;
+        }
+        menu.add(item.title(), cmd)?;
+    }
+    if !prefs.hide_legacy {
+        menu.separator()?;
+        menu.add("従来のWindowsメニューを表示", RowCommand::Classic)?;
+    }
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
@@ -216,8 +261,19 @@ pub fn status_path(point: POINT) -> Result<Option<()>> {
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
-pub fn background(point: POINT) -> Result<Option<Action>> {
+pub fn background(point: POINT, prefs: Preferences) -> Result<Option<Action>> {
     let mut menu = PopupMenu::new()?;
+    let items = [
+        (Item::Refresh, Action::Refresh),
+        (Item::Paste, Action::Paste),
+        (Item::CopyPath, Action::CopyPath),
+        (Item::OpenTerminal, Action::Terminal),
+        (Item::PinToSidebar, Action::Pin),
+        (Item::Properties, Action::Properties),
+    ];
+    frequent(&mut menu, prefs, &items)?;
+    menu.add("最新の情報に更新\tF5", Action::Refresh)?;
+    menu.separator()?;
     menu.add("新しいフォルダー\tCtrl+N", Action::Create(NewItem::Folder))?;
     menu.add(
         "新しいテキスト ドキュメント\tCtrl+Shift+N",
@@ -226,6 +282,11 @@ pub fn background(point: POINT) -> Result<Option<Action>> {
     unsafe { AppendMenuW(menu.handle, MF_SEPARATOR, 0, None)? };
     menu.add("貼り付け\tCtrl+V", Action::Paste)?;
     menu.add("現在のパスをコピー", Action::CopyPath)?;
+    menu.separator()?;
+    menu.add(Item::OpenTerminal.title(), Action::Terminal)?;
+    menu.add(Item::PinToSidebar.title(), Action::Pin)?;
+    menu.separator()?;
+    menu.add(Item::Properties.title(), Action::Properties)?;
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
@@ -359,6 +420,20 @@ impl<T> Drop for PopupMenu<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_only_offers_valid_actions_for_the_selection() {
+        for directory in [true, false] {
+            for single in [true, false] {
+                let items = entries(directory, single);
+                let has = |item| items.iter().any(|(key, _)| *key == item);
+                assert_eq!(has(Item::Rename), single);
+                assert_eq!(has(Item::OpenWith), single && !directory);
+                assert_eq!(has(Item::OpenTerminal), single && directory);
+                assert!(has(Item::CopyPath));
+            }
+        }
+    }
 
     #[test]
     fn history_label_keeps_folder_name_and_literal_ampersand() {
