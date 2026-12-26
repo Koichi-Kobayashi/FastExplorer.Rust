@@ -1,4 +1,6 @@
 //! eguiの座標はDPI補正済み。見出しと各行は同じ列幅を使う。
+mod marquee;
+
 use crate::{
     app::{Action, Edit, EditKind, Explorer, IconCache, Message, Tab},
     columns::{self, Change, Layout, Widths},
@@ -189,6 +191,7 @@ fn child(ui: &mut Ui, r: Rect, id: &str) -> Ui {
 #[derive(Default)]
 pub struct Screen {
     column_drag: Option<ColumnDrag>,
+    marquee: marquee::Marquee,
     focused_edit: Option<u64>,
     published: Option<(u64, u64)>,
     composing: bool,
@@ -278,7 +281,7 @@ impl Screen {
                         matches!(e, egui::ImeEvent::Preedit{text,..} if !text.is_empty());
                 }
             }
-            if editing && !ime {
+            if editing && !ime && !self.marquee.active() {
                 if i.key_pressed(egui::Key::Escape) {
                     finish = Some(Message::Cancel);
                 } else if i.key_pressed(egui::Key::Enter) {
@@ -318,7 +321,23 @@ impl Screen {
         } else {
             self.column_drag = None;
         }
+        // タブ移動やキー操作と同時に古い一覧の選択を確定しない。
+        let preview = if !app.busy
+            && !tab.loading
+            && !tab.filtering()
+            && app
+                .edit
+                .as_ref()
+                .is_none_or(|edit| matches!(edit.kind, EditKind::Filter))
+            && out.is_empty()
+        {
+            self.marquee.update(ui, tab, list, &columns, &mut out)
+        } else {
+            self.marquee = marquee::Marquee::default();
+            None
+        };
         let range = ListView {
+            preview,
             colors: p,
             columns: &columns,
             rect: list,
@@ -1228,6 +1247,7 @@ fn reveal_offset(offset: f32, height: f32, position: usize, row: f32) -> f32 {
 }
 
 struct ListView<'a> {
+    preview: Option<marquee::Preview>,
     colors: Palette,
     columns: &'a Columns,
     rect: Rect,
@@ -1268,13 +1288,14 @@ impl ListView<'_> {
                 ui.set_min_width(content_width);
                 for pos in range.clone() {
                     let (_, line) = ui.allocate_space(vec2(content_width, row));
-                    self.row(ui, tab, icons, rows[pos], line, out);
+                    self.row(ui, tab, icons, pos, line, out);
                 }
                 range
             });
         tab.offset = scroll.state.clamped_offset().y;
         tab.horizontal_offset = scroll.state.clamped_offset().x;
         let y = list.top() + rows.len() as f32 * row - tab.offset;
+        // eguiは前フレームの領域を使ってクリックを判定するため、選択中も余白を登録する。
         if y < scroll.inner_rect.bottom() {
             let blank = rect(
                 list.left(),
@@ -1287,7 +1308,8 @@ impl ListView<'_> {
                 && let Some(point) = context_menu::cursor_position()
             {
                 out.push(Message::BlankMenu(tab.id, tab.dataset, point));
-            } else if resp.clicked()
+            } else if self.preview.is_none()
+                && resp.clicked()
                 && let Some(pos) = resp.interact_pointer_pos()
                 && ui.ctx().input(|i| i.modifiers.is_none())
             {
@@ -1299,6 +1321,9 @@ impl ListView<'_> {
                 ));
             }
         }
+        if let Some(preview) = &self.preview {
+            preview.paint(ui, scroll.inner_rect, self.colors);
+        }
         scroll.inner
     }
 
@@ -1307,14 +1332,19 @@ impl ListView<'_> {
         ui: &mut Ui,
         tab: &Tab,
         icons: &mut IconCache,
-        index: usize,
+        position: usize,
         line: Rect,
         out: &mut Vec<Message>,
     ) {
         let p = self.colors;
+        let index = tab.order.visible[position];
         let entry = &tab.entries[index];
         let name = entry.name.to_string_lossy();
         let selected = tab.selection.contains(index);
+        let selected = self
+            .preview
+            .as_ref()
+            .map_or(selected, |preview| preview.selected(position, selected));
         let mut first = self.columns.cell(line, Column::Name);
         let editing = self.edit.filter(
             |e| matches!(&e.kind,EditKind::Rename(path) if path.file_name()==Some(&entry.name)),
@@ -1348,7 +1378,7 @@ impl ListView<'_> {
                 && let Some(point) = context_menu::cursor_position()
             {
                 out.push(Message::RowMenu(tab.id, tab.order_revision, index, point));
-            } else if response.clicked() {
+            } else if self.preview.is_none() && response.clicked() {
                 let m = ui.ctx().input(|i| i.modifiers);
                 out.push(Message::Row(
                     tab.id,
@@ -1359,7 +1389,7 @@ impl ListView<'_> {
                     Instant::now(),
                 ));
             }
-            if name.len() > 24 {
+            if self.preview.is_none() && name.len() > 24 {
                 response.on_hover_text(name.as_ref());
             }
         }

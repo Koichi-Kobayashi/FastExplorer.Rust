@@ -78,6 +78,13 @@ pub enum Message {
     ClearFilter,
     Sort(Column),
     Row(u64, u64, usize, bool, bool, Instant),
+    Marquee {
+        tab_id: u64,
+        revision: u64,
+        rows: std::ops::Range<usize>,
+        append: bool,
+        upwards: bool,
+    },
     BlankMenu(u64, u64, POINT),
     StatusMenu(POINT),
     ColumnMenu(POINT),
@@ -731,24 +738,53 @@ impl Tab {
         });
     }
 
+    // 矩形とShiftクリックは、並べ替え・絞り込み後の表示位置を使う。
+    // 元の一覧で隣り合わない項目もあるので、visibleを通して番号を戻す。
+    fn add_rows(&mut self, rows: std::ops::Range<usize>) {
+        if rows.len() == self.order.visible.len() {
+            self.select_all();
+            return;
+        }
+        let selected = Arc::make_mut(&mut self.selection);
+        for &i in &self.order.visible[rows] {
+            if !selected.contains(i) {
+                selected.toggle(i, &self.entries[i]);
+            }
+        }
+    }
+
+    fn select_marquee(&mut self, rows: std::ops::Range<usize>, append: bool, upwards: bool) {
+        self.last_click = None;
+        self.last_blank_click = None;
+        if rows.is_empty() && append {
+            return;
+        }
+        if !append {
+            self.selection = Arc::default();
+        }
+        // 次のShift選択はドラッグを終えた側の行から始める。
+        let slice = &self.order.visible[rows.clone()];
+        self.cursor = if upwards { slice.first() } else { slice.last() }.copied();
+        self.anchor = self.cursor;
+        self.reveal = None;
+        if !rows.is_empty() {
+            self.add_rows(rows);
+        }
+    }
+
     fn select(&mut self, index: usize, control: bool, shift: bool) {
         self.cursor = Some(index);
         if !control {
             self.selection = Arc::default();
         }
-        let selected = Arc::make_mut(&mut self.selection);
         if shift
             && let Some(anchor) = self.anchor
             && let Some(a) = self.order.visible.iter().position(|&i| i == anchor)
             && let Some(b) = self.order.visible.iter().position(|&i| i == index)
         {
-            for &i in &self.order.visible[a.min(b)..=a.max(b)] {
-                if !selected.contains(i) {
-                    selected.toggle(i, &self.entries[i]);
-                }
-            }
+            self.add_rows(a.min(b)..a.max(b) + 1);
         } else {
-            selected.toggle(index, &self.entries[index]);
+            Arc::make_mut(&mut self.selection).toggle(index, &self.entries[index]);
             self.anchor = Some(index);
         }
     }
@@ -983,6 +1019,26 @@ impl Explorer {
                     tab.filter.clear();
                     tab.request_order(context);
                 }
+            }
+            Message::Marquee {
+                tab_id,
+                revision,
+                rows,
+                append,
+                upwards,
+            } => {
+                let tab = self.current();
+                if tab.id != tab_id
+                    || tab.order_revision != revision
+                    || tab.loading
+                    || tab.filtering()
+                    || tab.order.visible.get(rows.clone()).is_none()
+                {
+                    return;
+                }
+                tab.select_marquee(rows, append, upwards);
+                self.finish_filter_edit();
+                self.note.clear();
             }
             Message::Row(id, revision, index, control, shift, when) => {
                 self.cancel_edit();
@@ -1618,6 +1674,186 @@ mod tests {
     use super::*;
 
     #[test]
+    fn marquee_uses_display_order_and_adds_only_once() {
+        let mut tab = Tab::new(1);
+        tab.entries = Arc::new(vec![
+            Entry::new("A.txt".into(), 0, 1, 0),
+            Entry::new("別.log".into(), 0, 100, 0),
+            Entry::new("B.txt".into(), 0, 2, 0),
+            Entry::new("C.txt".into(), 0, 4, 0),
+        ]);
+        tab.set_order(&Arc::new(ListOrder::new(
+            &tab.entries,
+            Arc::new(vec![3, 2, 1, 0]),
+            Sort::default(),
+            "*.txt".into(),
+            || false,
+        )));
+        tab.select_marquee(1..3, false, true);
+        assert_eq!(tab.cursor, Some(2));
+        assert_eq!(tab.anchor, Some(2));
+        assert_eq!(tab.selection.file_bytes(), Some(3));
+        tab.select_marquee(0..2, true, false);
+        assert_eq!(tab.selection.count(3), 3);
+        assert_eq!(tab.selection.file_bytes(), Some(7));
+        tab.select_marquee(3..3, true, true);
+        assert_eq!(tab.selection.count(3), 3);
+        tab.select_marquee(3..3, false, true);
+        assert_eq!(tab.cursor, None);
+        assert_eq!(tab.selection.count(3), 0);
+        tab.select_marquee(0..3, false, false);
+        assert!(tab.selection.all);
+        assert_eq!(tab.selection.file_bytes(), Some(7));
+    }
+
+    fn pointer(x: f32, y: f32, pressed: bool, ctrl: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: egui::pos2(x, y),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers {
+                ctrl,
+                ..Default::default()
+            },
+        }
+    }
+
+    // 本番と同じ画面にマウス操作を送り、描画後に届くメッセージを確認する。
+    fn list_screen(count: usize) -> (Explorer, TestScreen) {
+        let mut app = Explorer::create(None);
+        app.probe.path = None;
+        let tab = app.current();
+        tab.history.visit(PathBuf::from("テスト"));
+        tab.entries = Arc::new(
+            (0..count)
+                .map(|i| Entry::new(format!("資料{i}.txt").into(), 0, 1, 0))
+                .collect(),
+        );
+        tab.order = Arc::new(ListOrder::new(
+            &tab.entries,
+            Arc::new((0..count).collect()),
+            Sort::default(),
+            String::new(),
+            || false,
+        ));
+        let ctx = egui::Context::default();
+        view::install_fonts(&ctx);
+        (
+            app,
+            TestScreen {
+                ctx,
+                screen: view::Screen::default(),
+            },
+        )
+    }
+
+    struct TestScreen {
+        ctx: egui::Context,
+        screen: view::Screen,
+    }
+
+    impl TestScreen {
+        fn draw(&mut self, app: &mut Explorer, events: Vec<egui::Event>) -> Vec<Message> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1160.0, 760.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut messages = Vec::new();
+            let mut frame = self
+                .ctx
+                .run_ui(input, |ui| messages = self.screen.draw(ui, app));
+            // テストではGPUに転送しないので、フォント画像などの更新を明示的に破棄する。
+            frame.textures_delta.clear();
+            messages
+        }
+    }
+
+    #[test]
+    fn marquee_starts_in_detail_columns_or_blank_space_and_keeps_clicks() {
+        let (mut app, mut screen) = list_screen(5);
+        screen.draw(&mut app, vec![]);
+        let mut gesture = |x, y, to, ctrl| {
+            screen.draw(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(x, y)),
+                    pointer(x, y, true, ctrl),
+                    egui::Event::PointerMoved(egui::pos2(x, to)),
+                    pointer(x, to, false, false),
+                ],
+            )
+        };
+        assert!(gesture(230.0, 167.0, 220.0, false).is_empty());
+        assert!(matches!(
+            gesture(800.0, 167.0, 167.0, false).as_slice(),
+            [Message::Row(_, _, 0, ..)]
+        ));
+        assert!(matches!(
+            gesture(800.0, 167.0, 220.0, true).as_slice(),
+            [Message::Marquee { rows, append: true, upwards: false, .. }] if *rows == (0..3)
+        ));
+        assert!(matches!(
+            gesture(230.0, 310.0, 220.0, false).as_slice(),
+            [Message::Marquee { rows, append: false, upwards: true, .. }] if *rows == (2..5)
+        ));
+        assert!(matches!(
+            gesture(230.0, 310.0, 310.0, false).as_slice(),
+            [Message::BlankListClick(..)]
+        ));
+    }
+
+    #[test]
+    fn marquee_scrolls_without_committing_and_cancels_on_escape_or_new_order() {
+        let (mut app, mut screen) = list_screen(100_000);
+        let workers = Workers::new(egui::Context::default());
+        app.current().select(99, false, false);
+        screen.draw(&mut app, vec![]);
+        let start = || {
+            vec![
+                pointer(800.0, 167.0, true, false),
+                egui::Event::PointerMoved(egui::pos2(800.0, 730.0)),
+            ]
+        };
+        let release = || vec![pointer(800.0, 730.0, false, false)];
+        assert!(screen.draw(&mut app, start()).is_empty());
+        for _ in 0..6 {
+            screen.draw(&mut app, vec![]);
+        }
+        assert!(app.current().offset > 0.0);
+        assert_eq!(app.current().single_index(), Some(99));
+        screen.draw(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(screen.draw(&mut app, release()).is_empty());
+        assert_eq!(app.current().single_index(), Some(99));
+        app.current().offset = 0.0;
+        screen.draw(&mut app, start());
+        for _ in 0..6 {
+            screen.draw(&mut app, vec![]);
+        }
+        let messages = screen.draw(&mut app, release());
+        assert!(
+            matches!(messages.as_slice(), [Message::Marquee { rows, .. }] if rows.start == 0 && rows.end > 24)
+        );
+        app.current().invalidate_order();
+        for message in messages {
+            app.update(message, &workers);
+        }
+        assert_eq!(app.current().single_index(), Some(99));
+    }
+
+    #[test]
     fn selected_status_tracks_filtered_rows_and_ctrl_click() {
         let mut tab = Tab::new(1);
         let root = PathBuf::from(r"C:\資料");
@@ -1687,40 +1923,10 @@ mod tests {
     #[test]
     fn egui_virtualizes_100000_rows_and_restores_scroll() {
         use crate::keyboard::Movement;
-        // ディスクの列挙速度とは切り離し、実際の画面と同じ描画関数を使う。
-        let mut app = Explorer::create(None);
-        app.probe.path = None;
-        let tab = app.current();
-        tab.history.visit(PathBuf::from("テスト"));
-        tab.entries = Arc::new(
-            (0..100_000)
-                .map(|i| Entry::new(format!("資料{i:06}.txt").into(), 0, i, 0))
-                .collect(),
-        );
-        tab.order = Arc::new(ListOrder::new(
-            &tab.entries,
-            Arc::new((0..100_000).collect()),
-            Sort::default(),
-            String::new(),
-            || false,
-        ));
-        let ctx = egui::Context::default();
-        view::install_fonts(&ctx);
-        let mut screen = view::Screen::default();
+        let (mut app, mut test) = list_screen(100_000);
         let mut draw = |app: &mut Explorer| {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1160.0, 760.0),
-                )),
-                ..Default::default()
-            };
-            let mut frame = ctx.run_ui(input, |ui| {
-                screen.draw(ui, app);
-            });
-            // テストではGPUに転送しないので、フォント画像などの更新を明示的に破棄する。
-            frame.textures_delta.clear();
-            screen.visible_rows.clone()
+            test.draw(app, vec![]);
+            test.screen.visible_rows.clone()
         };
         let top = draw(&mut app);
         assert_eq!(top.start, 0);
