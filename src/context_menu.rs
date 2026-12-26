@@ -310,14 +310,41 @@ pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Opt
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
+fn grouping_menu<T>(
+    menu: &mut PopupMenu<T>,
+    by: crate::app::sections::By,
+    wrap: impl Fn(Action) -> T,
+) -> Result<()> {
+    menu.submenu("グループで表示", |sub| {
+        use crate::app::sections::By;
+        for (key, name) in [
+            (By::None, "なし"),
+            (By::Name, "名前"),
+            (By::Kind, "種類"),
+            (By::Date, "更新日時"),
+        ] {
+            sub.option(name, wrap(Action::GroupBy(key)), true, by == key)?;
+        }
+        Ok(())
+    })
+}
+
 pub fn view_mode(
     point: POINT,
     active: crate::view::grid::Mode,
-) -> Result<Option<crate::view::grid::Mode>> {
+    by: crate::app::sections::By,
+) -> Result<Option<crate::app::Message>> {
     let mut menu = PopupMenu::new()?;
     for (mode, label) in crate::view::grid::Mode::CHOICES {
-        menu.option(label, mode, true, mode == active)?;
+        menu.option(
+            label,
+            crate::app::Message::ViewMode(mode),
+            true,
+            mode == active,
+        )?;
     }
+    menu.separator()?;
+    grouping_menu(&mut menu, by, crate::app::Message::Action)?;
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
@@ -368,18 +395,7 @@ pub fn background(
         (Item::PinToSidebar, Action::Pin),
         (Item::Properties, Action::Properties),
     ];
-    menu.submenu("グループで表示", |sub| {
-        use crate::app::sections::By;
-        for (key, name) in [
-            (By::None, "なし"),
-            (By::Name, "名前"),
-            (By::Kind, "種類"),
-            (By::Date, "更新日時"),
-        ] {
-            sub.option(name, Action::GroupBy(key), true, by == key)?;
-        }
-        Ok(())
-    })?;
+    grouping_menu(&mut menu, by, |a| a)?;
     menu.add("最新の情報に更新\tF5", Action::Refresh)?;
     menu.separator()?;
     menu.add("新しいフォルダー\tCtrl+N", Action::Create(NewItem::Folder))?;

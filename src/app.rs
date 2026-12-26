@@ -826,7 +826,11 @@ impl Tab {
         if self.order.filter != order.filter || self.order.grouping != order.grouping {
             self.selection = Arc::default();
             self.anchor = None;
-            self.offset = 0.0;
+            // 見出しの開閉だけなら、その見出しより上の行は変わらない。
+            // 末尾を折りたたんだときはScrollAreaが新しい末尾まで補正する。
+            if self.order.filter != order.filter || self.order.grouping.by != order.grouping.by {
+                self.offset = 0.0;
+            }
             self.cursor = None;
             self.last_click = None;
             self.last_blank_click = None;
@@ -1829,8 +1833,12 @@ impl Explorer {
             }
             Message::Pane(open) => self.pane = open,
             Message::ToggleSplit => self.pane_action = Some(PaneAction::Toggle),
-            Message::ViewMenu(point) => match context_menu::view_mode(point, self.current().mode) {
-                Ok(Some(mode)) => self.update(Message::ViewMode(mode), context),
+            Message::ViewMenu(point) => match context_menu::view_mode(
+                point,
+                self.tabs[self.active].mode,
+                self.tabs[self.active].grouping.by,
+            ) {
+                Ok(Some(message)) => self.update(message, context),
                 Ok(None) => {}
                 Err(e) => self.note = e.to_string(),
             },
@@ -3340,6 +3348,40 @@ mod tests {
             app.update(message, &workers);
         }
         assert_eq!(app.current().single_index(), Some(99));
+    }
+
+    #[test]
+    fn folding_keeps_scroll_and_changing_grouping_resets_it() {
+        let (mut app, _) = list_screen(100);
+        let tab = app.current();
+        let build = |tab: &Tab, by: sections::By, folded: bool| {
+            let mut order = ListOrder::new(
+                &tab.entries,
+                tab.order.sorted.clone(),
+                tab.sort,
+                String::new(),
+                || false,
+            );
+            let mut settings = sections::Settings {
+                by,
+                ..Default::default()
+            };
+            if folded {
+                settings.folded.insert(tab.order.sections[0].label.clone());
+            }
+            order.group(&tab.entries, settings, None, || false);
+            Arc::new(order)
+        };
+        let expanded = build(tab, sections::By::Kind, false);
+        tab.set_order(&expanded);
+        tab.offset = 399.0;
+        let folded = build(tab, sections::By::Kind, true);
+        tab.set_order(&folded);
+        assert_eq!(tab.offset, 399.);
+        tab.set_order(&expanded);
+        assert_eq!(tab.offset, 399.);
+        tab.set_order(&build(tab, sections::By::Name, false));
+        assert_eq!(tab.offset, 0.);
     }
 
     #[test]
