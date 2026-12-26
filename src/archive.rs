@@ -1,6 +1,9 @@
-//! ZIPの入出力。作業用の一時フォルダーで全件を処理し、成功した結果だけを公開する。
+//! ZIP・7zの入出力。作業用の一時フォルダーで全件を処理し、成功した結果だけを公開する。
+mod options;
+mod seven;
 use crate::app::SelectedPaths;
 use fast_explorer::shell::{publish_unique, validate_name};
+pub use options::Options;
 use std::{
     ffi::OsString,
     fs::{self, File},
@@ -11,11 +14,12 @@ use std::{
     time::Instant,
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+use zip::{CompressionMethod, ZipArchive, ZipWriter, write::FileOptions};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Zip(i64),
+    Seven(u32),
     Extract,
     Here,
     Smart,
@@ -23,10 +27,15 @@ pub enum Mode {
 }
 
 impl Mode {
+    pub fn packing(self) -> bool {
+        matches!(self, Self::Zip(_) | Self::Seven(_))
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Self::Zip(_) => "ZIPに圧縮",
-            Self::Extract => "ZIPを同名のフォルダーに展開",
+            Self::Seven(_) => "7zに圧縮",
+            Self::Extract => "同名のフォルダーに展開",
             Self::Here => "ここに展開",
             Self::Smart => "ここに展開（スマート）",
             Self::Choose => "ファイルを展開",
@@ -37,6 +46,7 @@ impl Mode {
 // 大きなファイルでも、1回の読み書きごとにメッセージを送ったり画面を再描画したりしない。
 pub struct Job {
     pub mode: Mode,
+    password: zeroize::Zeroizing<String>,
     pub start: Instant,
     pub cancelled: AtomicBool,
     pub total: AtomicU64,
@@ -49,10 +59,18 @@ pub struct Job {
     pub approved: AtomicBool,
 }
 
+struct Input {
+    path: PathBuf,
+    name: String,
+    size: Option<u64>,
+    modified: u64,
+}
+
 impl Job {
     pub fn new(mode: Mode) -> Self {
         Self {
             mode,
+            password: Default::default(),
             start: Instant::now(),
             cancelled: false.into(),
             total: 0.into(),
@@ -90,7 +108,7 @@ impl Job {
         let paths = paths.collect();
         if self.mode == Mode::Choose {
             let [file] = paths.as_slice() else {
-                return Err("ZIPファイルを1件選択してください".into());
+                return Err("ZIPまたは7zファイルを1件選択してください".into());
             };
             let parent = file.parent().ok_or("親フォルダーがありません")?;
             let destination = owner
@@ -125,11 +143,11 @@ impl Job {
         {
             return Err(io::Error::other("同じフォルダーの項目を選択してください"));
         }
-        // 先にすべてのZIPを専用の一時フォルダーへ展開する。破損や中止で途中まで公開しない。
+        // 先にすべての書庫を専用の一時フォルダーへ展開する。破損や中止で途中まで公開しない。
         let temp = tempfile::Builder::new()
             .prefix(".FastExplorer-")
             .tempdir_in(destination)?;
-        if let Mode::Zip(level) = self.mode {
+        if self.mode.packing() {
             let output = temp.path().join("result");
             let stem = if paths.len() > 1 {
                 "アーカイブ".into()
@@ -138,23 +156,35 @@ impl Job {
             } else {
                 first.file_stem().unwrap_or_default().to_owned()
             };
-            self.compress(paths, destination, &output, level)?;
+            let files = self.inputs(paths, destination)?;
+            let extension = match self.mode {
+                Mode::Zip(level) => {
+                    self.compress(files, &output, level)?;
+                    ".zip"
+                }
+                Mode::Seven(level) => {
+                    self.compress_seven(files, &output, level)?;
+                    ".7z"
+                }
+                _ => return Err(io::Error::other("未対応の圧縮形式です")),
+            };
             self.check()?;
             self.finishing.store(true, Relaxed);
-            return publish_unique(&output, destination, stem, ".zip");
+            return publish_unique(&output, destination, stem, extension);
         }
 
         let mut outputs = Vec::new();
         for (index, source) in paths.iter().enumerate() {
             self.check()?;
-            if !source
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("zip"))
-            {
-                return Err(io::Error::other("ZIPファイルを選択してください"));
-            }
+            let ext = source.extension().unwrap_or_default();
             let output = temp.path().join(index.to_string());
-            self.extract(source, &output)?;
+            if ext.eq_ignore_ascii_case("zip") {
+                self.extract(source, &output)?;
+            } else if ext.eq_ignore_ascii_case("7z") {
+                self.extract_seven(source, &output)?;
+            } else {
+                return Err(io::Error::other("ZIPまたは7zファイルを選択してください"));
+            }
             let mut children = fs::read_dir(&output)?.peekable();
             let first_child = children.next().transpose()?;
             let multiple = children.peek().is_some();
@@ -196,13 +226,7 @@ impl Job {
         selected.ok_or_else(|| io::Error::other("展開する項目がありません"))
     }
 
-    fn compress(
-        &self,
-        paths: &[PathBuf],
-        parent: &Path,
-        output: &Path,
-        level: i64,
-    ) -> io::Result<()> {
+    fn inputs(&self, paths: &[PathBuf], parent: &Path) -> io::Result<Vec<Input>> {
         let mut queue = paths.to_vec();
         let mut files = Vec::new();
         while let Some(path) = queue.pop() {
@@ -221,25 +245,44 @@ impl Job {
                 Some(info.len())
             };
             self.account(size.unwrap_or_default())?;
-            files.push((path, size, info.last_write_time()));
-        }
-        self.ready.store(true, Relaxed);
-        let mut archive = ZipWriter::new(BufWriter::new(File::create_new(output)?));
-        let options = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .compression_level(Some(level));
-        let mut buf = vec![0; 128 * 1024];
-        for (path, size, modified) in files {
-            let options = options.last_modified_time(zip_time(modified).unwrap_or_default());
-            self.check()?;
             let name = path
                 .strip_prefix(parent)
                 .ok()
                 .and_then(Path::to_str)
-                .ok_or_else(|| io::Error::other("ZIPに変換できない名前です"))?
+                .ok_or_else(|| io::Error::other("書庫に変換できない名前です"))?
                 .replace('\\', "/");
+            files.push(Input {
+                path,
+                name,
+                size,
+                modified: info.last_write_time(),
+            });
+        }
+        self.ready.store(true, Relaxed);
+        Ok(files)
+    }
+
+    fn compress(&self, files: Vec<Input>, output: &Path, level: i64) -> io::Result<()> {
+        let mut archive = ZipWriter::new(BufWriter::new(File::create_new(output)?));
+        let options = FileOptions::<()>::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(level));
+        let mut buf = vec![0; 128 * 1024];
+        for Input {
+            path,
+            name,
+            size,
+            modified,
+        } in files
+        {
+            let options = options.last_modified_time(zip_time(modified).unwrap_or_default());
+            self.check()?;
             if let Some(len) = size {
-                archive.start_file(name, options.large_file(len >= u64::from(u32::MAX)))?;
+                let mut options = options.large_file(len >= u64::from(u32::MAX));
+                if !self.password.is_empty() {
+                    options = options.with_aes_encryption(zip::AesMode::Aes256, &self.password);
+                }
+                archive.start_file(name, options)?;
                 self.copy(File::open(path)?, &mut archive, len, &mut buf)?;
             } else {
                 archive.add_directory(name, options)?;
@@ -266,34 +309,33 @@ impl Job {
         // 危険なパスやリンクが1件でもあれば、書き込み開始前に中止する。
         for i in 0..archive.len() {
             self.check()?;
-            let entry = archive.by_index(i)?;
-            if entry.is_symlink() || entry.encrypted() || entry.enclosed_name().is_none() {
+            let entry = archive.by_index_data(i)?;
+            if entry.encrypted() && self.password.is_empty() {
                 return Err(io::Error::other(
-                    "リンク・暗号化・不正なパスを含むZIPには対応していません",
+                    "展開メニューの「パスワードを指定して展開」を選択してください",
+                ));
+            }
+            if entry.is_symlink() || entry.enclosed_name().is_none() {
+                return Err(io::Error::other(
+                    "リンクや不正なパスを含むZIPには対応していません",
                 ));
             }
             relative(&entry.name()?)?;
             self.account(entry.size())?;
         }
-        let size = self.size.load(Relaxed);
-        if size > 1024 * 1024 * 1024
-            || size.saturating_sub(before) > compressed.saturating_mul(100)
-            || self.total.load(Relaxed) > 100_000
-        {
-            self.approved.store(false, Relaxed);
-            self.confirm.store(true, Relaxed);
-            while !self.approved.load(Relaxed) {
-                self.check()?;
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            self.confirm.store(false, Relaxed);
-        }
-        self.ready.store(true, Relaxed);
-        fs::create_dir(output)?;
+        self.prepare_output(output, compressed, before)?;
         let mut buf = vec![0; 128 * 1024];
         for i in 0..archive.len() {
             self.check()?;
-            let mut entry = archive.by_index(i)?;
+            let mut entry = if archive.by_index_data(i)?.encrypted() {
+                archive
+                    .by_index_decrypt(i, self.password.as_bytes())
+                    .map_err(|e| {
+                        io::Error::other(format!("パスワードまたはZIPを確認してください。{e}"))
+                    })?
+            } else {
+                archive.by_index(i)?
+            };
             let path = output.join(relative(&entry.name()?)?);
             if entry.is_dir() {
                 fs::create_dir_all(&path)?;
@@ -311,6 +353,25 @@ impl Job {
             }
             self.done.fetch_add(1, Relaxed);
         }
+        Ok(())
+    }
+
+    fn prepare_output(&self, output: &Path, compressed: u64, before: u64) -> io::Result<()> {
+        let size = self.size.load(Relaxed);
+        if size > 1024 * 1024 * 1024
+            || size.saturating_sub(before) > compressed.saturating_mul(100)
+            || self.total.load(Relaxed) > 100_000
+        {
+            self.approved.store(false, Relaxed);
+            self.confirm.store(true, Relaxed);
+            while !self.approved.load(Relaxed) {
+                self.check()?;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            self.confirm.store(false, Relaxed);
+        }
+        self.ready.store(true, Relaxed);
+        fs::create_dir(output)?;
         Ok(())
     }
 
@@ -420,6 +481,82 @@ mod tests {
             relative("./日本語/😀.txt").unwrap(),
             PathBuf::from(r"日本語\😀.txt")
         );
+    }
+
+    #[test]
+    fn protected_archives_publish_only_after_correct_password() -> io::Result<()> {
+        for mode in [Mode::Zip(1), Mode::Seven(1)] {
+            let root = tempfile::tempdir()?;
+            let file = root.path().join("資料📕.txt");
+            fs::write(&file, b"document")?;
+            let job = |mode, password: &str| {
+                let mut job = Job::new(mode);
+                job.password.push_str(password);
+                job
+            };
+            let pass = "テスト専用🔑";
+            let packed = root
+                .path()
+                .join(job(mode, pass).process(vec![file.clone()])?);
+            let dest = tempfile::tempdir()?;
+            for wrong in ["", "別のテスト"] {
+                assert!(
+                    job(Mode::Extract, wrong)
+                        .process_to(std::slice::from_ref(&packed), dest.path())
+                        .is_err()
+                );
+                assert_eq!(fs::read_dir(dest.path())?.count(), 0);
+            }
+            let name = job(Mode::Here, pass).process_to(&[packed], dest.path())?;
+            assert_eq!(fs::read(dest.path().join(name))?, fs::read(&file)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seven_preserves_times_empty_items_and_progress() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("資料📁");
+        fs::create_dir_all(folder.join("空"))?;
+        fs::write(folder.join("空.txt"), b"")?;
+        let report = folder.join("報告.txt");
+        fs::write(&report, b"abc")?;
+        let original = report.metadata()?.modified()?;
+        let job = Job::new(Mode::Seven(5));
+        let output = root.path().join(job.process(vec![folder])?);
+        assert_eq!(job.bytes.load(Relaxed), 3);
+        assert_eq!(job.done.load(Relaxed), 4);
+        assert_eq!(output.file_name().unwrap(), "資料📁.7z");
+        let extract = Job::new(Mode::Smart);
+        let name = extract.process(vec![output])?;
+        let dir = root.path().join(name);
+        assert!(dir.join("空").is_dir());
+        assert_eq!(fs::read(dir.join("空.txt"))?, b"");
+        assert_eq!(fs::read(dir.join("報告.txt"))?, b"abc");
+        assert_eq!(fs::metadata(dir.join("報告.txt"))?.modified()?, original);
+        assert_eq!(extract.bytes.load(Relaxed), 3);
+        assert_eq!(extract.done.load(Relaxed), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn seven_rejects_invalid_relative_names_before_publication() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let packed = root.path().join("test.7z");
+        let mut writer = sevenz_rust2::ArchiveWriter::new(File::create_new(&packed)?)
+            .map_err(io::Error::other)?;
+        writer
+            .push_archive_entry::<File>(sevenz_rust2::ArchiveEntry::new_directory("../外"), None)
+            .map_err(io::Error::other)?;
+        writer.finish()?;
+        let dest = tempfile::tempdir()?;
+        assert!(
+            Job::new(Mode::Here)
+                .process_to(&[packed], dest.path())
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(dest.path())?.count(), 0);
+        Ok(())
     }
 
     #[test]

@@ -204,6 +204,7 @@ pub enum Message {
     DropDone(Arc<Outcome>),
     ReviewTransfer(Arc<crate::transfer::Plan>),
     ResolveTransfer(bool),
+    ArchiveOptions(bool),
     PreviewReady(u64, Arc<crate::preview::Content>),
     Icons(Arc<Vec<(IconKey, Option<egui::ColorImage>)>>),
     Overlay(u64, Arc<crate::overlay::Pictures>, bool),
@@ -387,6 +388,7 @@ pub struct Explorer {
     pub review: Option<crate::transfer::Review>,
     pub sort_dialog: Option<view::sort_file::Dialog>,
     pub archive: Option<Arc<crate::archive::Job>>,
+    pub archive_options: Option<crate::archive::Options>,
     last_space: Option<(u64, PathBuf, Instant)>,
     pub favorites: Option<view::favorites::Dialog>,
     pub preferences: Preferences,
@@ -624,7 +626,7 @@ impl ClosedTabs {
 #[derive(Clone, Copy, Default)]
 struct SelectionTotals {
     files: usize,
-    zip_files: usize,
+    archives: usize,
     bytes: u128,
     index_xor: usize,
 }
@@ -648,13 +650,13 @@ impl SelectionTotals {
         // 全件を探し直さず残った1件の番号をそのまま使える。
         self.index_xor ^= index;
         if !entry.directory {
-            let zip = usize::from(entry.extension() == "ZIP");
+            let archive = usize::from(matches!(entry.extension(), "ZIP" | "7Z"));
             if add {
-                self.zip_files += zip;
+                self.archives += archive;
                 self.files += 1;
                 self.bytes += u128::from(entry.size);
             } else {
-                self.zip_files -= zip;
+                self.archives -= archive;
                 self.files -= 1;
                 self.bytes -= u128::from(entry.size);
             }
@@ -702,10 +704,10 @@ pub struct SelectedPaths {
 }
 
 impl SelectedPaths {
-    pub fn only_zip(&self) -> bool {
+    pub fn only_archives(&self) -> bool {
         // 右クリックのたびに10万件を走査せず、選択時の集計結果を使う。
         let count = self.selection.count(self.order.len());
-        count > 0 && self.selection.totals.zip_files == count
+        count > 0 && self.selection.totals.archives == count
     }
     pub fn collect(self) -> Vec<PathBuf> {
         // 全選択でも絞り込みで隠れた項目にはファイル操作を行わない。
@@ -1325,6 +1327,7 @@ impl Explorer {
             review: None,
             sort_dialog: None,
             archive: None,
+            archive_options: None,
             last_space: None,
             favorites: None,
             preferences: Preferences::default(),
@@ -1354,6 +1357,7 @@ impl Explorer {
             || self.group_editor.is_some()
             || self.tag_dialog.is_some()
             || self.sort_dialog.is_some()
+            || self.archive_options.is_some()
             || self.archive.is_some()
     }
 
@@ -2272,6 +2276,9 @@ impl Explorer {
                     path.as_deref(),
                     tab.selected_paths(folder.into()),
                 ) {
+                    Ok(Some(RowCommand::ArchiveOptions(mode))) => {
+                        self.archive_options = Some(crate::archive::Options::new(mode, single));
+                    }
                     Ok(Some(RowCommand::Archive(mode))) => {
                         self.action(Action::Archive(mode), context)
                     }
@@ -2586,6 +2593,14 @@ impl Explorer {
             Message::ReviewTransfer(plan) => {
                 self.busy = false;
                 self.review = Some(crate::transfer::Review::new(plan, context.ctx()));
+            }
+            Message::ArchiveOptions(accepted) => {
+                if let Some(options) = self.archive_options.take()
+                    && accepted
+                    && let Some(job) = options.into_job()
+                {
+                    self.start_archive(job, context);
+                }
             }
             Message::ResolveTransfer(accepted) => {
                 if let Some(review) = self.review.take() {
@@ -3093,6 +3108,38 @@ impl Explorer {
         );
     }
 
+    fn start_archive(&mut self, job: crate::archive::Job, context: &Workers) {
+        let tab = &self.tabs[self.active];
+        let Some(parent) = tab.history.current() else {
+            return;
+        };
+        if self.busy || tab.loading || tab.filtering() || self.edit.is_some() {
+            return;
+        }
+        let paths = tab.selected_paths(parent.into());
+        if !job.mode.packing()
+            && (!paths.only_archives()
+                || (job.mode == crate::archive::Mode::Choose
+                    && tab.selection.count(tab.order.visible.len()) != 1))
+        {
+            self.note =
+                "展開するZIPまたは7zを選択してください。展開先を指定する場合は1件だけ選択します"
+                    .into();
+            return;
+        }
+        let owner = shell::picker::Owner::current();
+        let job = Arc::new(job);
+        self.archive = Some(job.clone());
+        self.run_background(
+            move || {
+                job.run(paths, owner)
+                    .map(|name| name.map(ItemChange::Published))
+            },
+            true,
+            context,
+        );
+    }
+
     fn action(&mut self, action: Action, context: &Workers) {
         self.finish_filter_edit();
         if self.busy || self.edit.is_some() {
@@ -3106,29 +3153,7 @@ impl Explorer {
             return;
         };
         match action {
-            Action::Archive(mode) => {
-                use crate::archive::{Job, Mode};
-                let paths = tab.selected_paths(parent);
-                if !matches!(mode, Mode::Zip(_))
-                    && (!paths.only_zip()
-                        || (mode == Mode::Choose
-                            && tab.selection.count(tab.order.visible.len()) != 1))
-                {
-                    self.note="展開するZIPファイルを選択してください。展開先を指定する場合は1件だけ選択します".into();
-                    return;
-                }
-                let owner = shell::picker::Owner::current();
-                let job = Arc::new(Job::new(mode));
-                self.archive = Some(job.clone());
-                self.run_background(
-                    move || {
-                        job.run(paths, owner)
-                            .map(|name| name.map(ItemChange::Published))
-                    },
-                    true,
-                    context,
-                );
-            }
+            Action::Archive(mode) => self.start_archive(crate::archive::Job::new(mode), context),
             Action::GroupBy(by) => {
                 tab.mode = view::grid::Mode::Details;
                 tab.grouping.by = by;
@@ -4275,14 +4300,14 @@ mod tests {
     }
 
     #[test]
-    fn zip_menu_uses_selection_totals_and_cancel_keeps_selection() {
+    fn archive_menu_uses_selection_totals_and_cancel_keeps_selection() {
         let (mut app, screen) = list_screen(4);
         let workers = Workers::new(screen.ctx.clone());
         let tab = app.current();
         tab.entries = Arc::new(vec![
             Entry::new("folder.zip".into(), 0x10, 0, 0),
             Entry::new("a.zip".into(), 0, 1, 0),
-            Entry::new("b.ZIP".into(), 0, 1, 0),
+            Entry::new("b.7Z".into(), 0, 1, 0),
         ]);
         tab.set_order(&Arc::new(ListOrder::new(
             &tab.entries,
@@ -4291,12 +4316,12 @@ mod tests {
             String::new(),
             || false,
         )));
-        let only_zip = |tab: &Tab| tab.selected_paths(PathBuf::new()).only_zip();
-        assert!(!only_zip(tab));
+        let only_archives = |tab: &Tab| tab.selected_paths(PathBuf::new()).only_archives();
+        assert!(!only_archives(tab));
         tab.select_all();
-        assert!(!only_zip(tab));
+        assert!(!only_archives(tab));
         tab.select(0, true, false);
-        assert!(only_zip(tab));
+        assert!(only_archives(tab));
         tab.select(2, false, false);
         let (id, generation) = (tab.id, tab.request);
         app.archive = Some(Arc::new(crate::archive::Job::new(

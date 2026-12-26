@@ -475,6 +475,13 @@ impl Screen {
             bin.confirm(ui, &mut out);
             return out;
         }
+        if let Some(options) = &mut app.archive_options {
+            return options
+                .show(ui)
+                .map(Message::ArchiveOptions)
+                .into_iter()
+                .collect();
+        }
         if let Some(job) = app.archive.as_ref() {
             archive_progress(ui, job);
             return Vec::new();

@@ -36,6 +36,7 @@ pub fn cursor_position() -> Option<POINT> {
 pub enum RowCommand {
     Application(std::ffi::OsString),
     Archive(crate::archive::Mode),
+    ArchiveOptions(crate::archive::Mode),
     Tag(TagCommand),
     Terminal,
     Pin,
@@ -175,10 +176,15 @@ pub fn choose(
                 ] {
                     sub.add(label, RowCommand::Archive(Mode::Zip(level)))?;
                 }
-                Ok(())
+                sub.add("7z（標準）", RowCommand::Archive(Mode::Seven(5)))?;
+                sub.separator()?;
+                sub.add(
+                    "圧縮の設定・パスワード…",
+                    RowCommand::ArchiveOptions(Mode::Zip(6)),
+                )
             })?;
             menu.icon('\u{f012}');
-            if !directory && paths.only_zip() {
+            if !directory && paths.only_archives() {
                 menu.submenu("展開", |sub| {
                     sub.option(
                         "ファイルを展開…\tCtrl+E",
@@ -198,6 +204,10 @@ pub fn choose(
                     sub.add(
                         &format!("{stem} へ展開"),
                         RowCommand::Archive(Mode::Extract),
+                    )?;
+                    sub.add(
+                        "パスワードを指定して展開…",
+                        RowCommand::ArchiveOptions(Mode::Extract),
                     )
                 })?;
                 menu.icon('\u{e8b7}');
