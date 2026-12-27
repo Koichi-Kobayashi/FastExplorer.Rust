@@ -1,6 +1,8 @@
 //! ウィンドウが左右のペインにイベントを振り分ける。通常起動では右側を作らない。
 pub(crate) mod identity;
 mod interaction;
+mod launch;
+pub(crate) use launch::Launch;
 mod swipe;
 pub(crate) mod tray;
 use crate::{
@@ -85,6 +87,7 @@ impl Pane {
 }
 
 pub struct Desktop {
+    launch: Option<Launch>,
     caption: view::title::Caption,
     identity: identity::Identity,
     cut: crate::app::cut::Monitor,
@@ -106,8 +109,14 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    pub fn new(explorer: Explorer, workers: Workers, incoming: Option<PathBuf>) -> Self {
+    pub fn new(
+        explorer: Explorer,
+        workers: Workers,
+        incoming: Option<PathBuf>,
+        launch: Option<Launch>,
+    ) -> Self {
         Self {
+            launch,
             caption: Default::default(),
             identity: Default::default(),
             cut: Default::default(),
@@ -314,6 +323,27 @@ fn resize(started: &mut bool, ratio: &mut f32, area: Rect, bar: Rect, events: &[
 }
 
 impl eframe::App for Desktop {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.window_fill().to_normalized_gamma_f32()
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self
+            .launch
+            .as_ref()
+            .is_some_and(|launch| launch.reveal(ctx))
+        {
+            self.launch = None;
+            let probe = &self.left.explorer.probe;
+            if probe.path.is_some() {
+                probe.write(&format!(
+                    "reveal,{:.3}",
+                    probe.start.elapsed().as_secs_f64() * 1000.0
+                ));
+            }
+        }
+    }
+
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         if let Some(bounds) = self.bounds
             && !self.active().explorer.modal_open()
@@ -492,6 +522,9 @@ impl eframe::App for Desktop {
         self.touchpad(ui, frame);
         self.identity
             .draw(ui, frame, self.left.explorer.background.border());
+        if let Some(launch) = &mut self.launch {
+            launch.drawn(ui, self.left.explorer.waiting_for_appearance());
+        }
         // 測定専用起動では一覧の公開から2秒後に自分だけを閉じる。起動失敗時にも時間制限を設ける。
         let probe = &self.left.explorer.probe;
         if probe.benchmark && probe.path.is_some() {

@@ -21,7 +21,7 @@ pub struct Window {
     maximized: bool,
 }
 
-pub(crate) fn hwnd(frame: &eframe::Frame) -> Option<HWND> {
+pub(crate) fn hwnd(frame: &impl HasWindowHandle) -> Option<HWND> {
     let RawWindowHandle::Win32(h) = frame.window_handle().ok()?.as_raw() else {
         return None;
     };
@@ -70,7 +70,7 @@ impl Window {
         })
     }
 
-    pub fn restore(self, frame: &eframe::Frame) {
+    pub fn restore(self, frame: &impl HasWindowHandle) {
         let Some(handle) = hwnd(frame) else { return };
         let [left, top, right, bottom] = self.bounds;
         if !(300..=32768).contains(&right.saturating_sub(left))

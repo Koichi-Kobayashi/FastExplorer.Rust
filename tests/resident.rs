@@ -7,6 +7,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
+        Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         UI::{Shell::NIN_SELECT, WindowsAndMessaging::*},
     },
     core::BOOL,
@@ -52,6 +53,81 @@ fn wait(phase: &str, mut predicate: impl FnMut() -> bool) {
     }
 }
 
+fn wait_for_window(pid: u32) -> HWND {
+    let mut target = TestWindow {
+        pid,
+        hwnd: HWND::default(),
+    };
+    wait("デスクトップへの初回表示", || {
+        // IsWindowVisible だけでは、描画前に最大化したウィンドウまで表示済みと判定する。
+        unsafe {
+            EnumWindows(Some(find), LPARAM(&mut target as *mut TestWindow as isize)).unwrap();
+            if target.hwnd.is_invalid() {
+                return false;
+            }
+            let mut cloaked = 0u32;
+            DwmGetWindowAttribute(
+                target.hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            )
+            .unwrap();
+            cloaked == 0
+        }
+    });
+    target.hwnd
+}
+
+#[test]
+#[ignore = "Windowsデスクトップで通常・最大化の初回表示を確認する"]
+fn restored_window_appears_after_first_layout() {
+    for (maximized, theme) in [(false, "Dark"), (true, "Light")] {
+        let profile = tempfile::tempdir().unwrap();
+        let folder = profile.path().join("表示テスト");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("sample.txt"), b"test").unwrap();
+        let log = profile.path().join("metrics.csv");
+        let session = format!(
+            "0 true false\n74 56 983 657 {maximized}\n0\tfalse\t13\t{}\t\n",
+            folder.display()
+        );
+        std::fs::write(profile.path().join("session-v1.txt"), session).unwrap();
+        std::fs::write(
+            profile.path().join("preferences-v1.txt"),
+            format!("hide_windows_history=true\ntheme={theme}\n"),
+        )
+        .unwrap();
+        let mut child = TestApp(
+            Command::new(env!("CARGO_BIN_EXE_FastExplorer"))
+                .env("FAST_EXPLORER_SETTINGS_DIR", profile.path())
+                .env("FAST_EXPLORER_METRICS", &log)
+                .env("FAST_EXPLORER_BENCHMARK", "startup")
+                .spawn()
+                .unwrap(),
+        );
+        let hwnd = wait_for_window(child.0.id());
+        assert_eq!(unsafe { IsZoomed(hwnd) }.as_bool(), maximized);
+        let events = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            events.lines().any(|line| line.starts_with("first_layout,")),
+            "{events}"
+        );
+        wait("計測用ウィンドウの終了", || {
+            child.0.try_wait().unwrap().is_some()
+        });
+        assert!(child.0.wait().unwrap().success());
+        let events = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            events
+                .lines()
+                .filter(|line| line.starts_with("reveal,"))
+                .count(),
+            1
+        );
+    }
+}
+
 #[test]
 #[ignore = "Windowsデスクトップにテスト用のRust版を起動する"]
 fn close_restore_and_exit() {
@@ -65,17 +141,7 @@ fn close_restore_and_exit() {
             .spawn()
             .unwrap(),
     );
-    let mut target = TestWindow {
-        pid: child.0.id(),
-        hwnd: HWND::default(),
-    };
-    wait("初回表示", || {
-        unsafe {
-            EnumWindows(Some(find), LPARAM(&mut target as *mut TestWindow as isize)).unwrap();
-        }
-        !target.hwnd.is_invalid()
-    });
-    let hwnd = target.hwnd;
+    let hwnd = wait_for_window(child.0.id());
     let post = |msg, lp| unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(lp)).unwrap() };
     let visible = || unsafe { IsWindowVisible(hwnd) }.as_bool();
     std::thread::sleep(Duration::from_secs(1));

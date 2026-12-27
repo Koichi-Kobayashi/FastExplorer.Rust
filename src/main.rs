@@ -87,7 +87,7 @@ fn main() {
     };
     // GPU・ウィンドウの初期化と並行して、フォルダー列挙、設定読み込み、ドライブ取得を進める。
     let workers = Workers::prepare();
-    let (explorer, incoming) = if let Some(session) = received {
+    let (mut explorer, incoming) = if let Some(session) = received {
         let path = session.tabs[0].path.clone();
         (Explorer::receive_tab(session, &workers), Some(path))
     } else {
@@ -101,6 +101,12 @@ fn main() {
         Box::new(move |cc| {
             workers.attach(cc.egui_ctx.clone());
             let ready = start.elapsed();
+            let launch = desktop::Launch::begin(cc);
+            // 先に届いた設定は、eguiが最初の描画領域とテーマを決める前に反映する。
+            if let Some(window) = explorer.poll_settings(&workers) {
+                window.restore(cc);
+            }
+            explorer.preferences.language.activate();
             view::install_fonts(&cc.egui_ctx);
             if explorer.probe.path.is_some() {
                 if let Some(gl) = cc.gl.as_ref() {
@@ -117,7 +123,9 @@ fn main() {
                     start.elapsed().as_secs_f64() * 1000.0
                 ));
             }
-            Ok(Box::new(desktop::Desktop::new(explorer, workers, incoming)))
+            Ok(Box::new(desktop::Desktop::new(
+                explorer, workers, incoming, launch,
+            )))
         }),
     );
     if let Err(error) = result {

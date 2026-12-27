@@ -394,6 +394,7 @@ pub struct Explorer {
     pub columns: Settings,
     store: Option<std::rc::Rc<Store>>,
     waiting_session: bool,
+    waiting_preferences: bool,
     save_session_on_close: bool,
     pub library: Arc<Library>,
     pub tags: Arc<Tags>,
@@ -1378,6 +1379,7 @@ impl Explorer {
             watcher: Default::default(),
             startup: None,
             waiting_session: initial.is_none(),
+            waiting_preferences: false,
             pane_action: None,
             restored_split: None,
             column_version: 0,
@@ -1494,15 +1496,22 @@ impl Explorer {
         }
     }
 
+    // 起動時に画面全体が変わる設定だけを待つ。一覧やアイコンの取得は表示後も続ける。
+    pub fn waiting_for_appearance(&self) -> bool {
+        self.store.is_some() && (self.waiting_preferences || self.waiting_session)
+    }
+
     pub fn poll_settings(&mut self, context: &Workers) -> Option<crate::session::Window> {
         let mut window = None;
         while let Some(result) = self.store.as_deref().and_then(Store::poll) {
             match result {
                 ResultMessage::Preferences(Ok((prefs, design))) => {
+                    self.waiting_preferences = false;
                     self.background.configure(design, context.ctx());
                     self.apply_preferences(prefs, context);
                 }
                 ResultMessage::Preferences(Err(e)) => {
+                    self.waiting_preferences = false;
                     self.note = format!("表示設定を読み書きできません（{e}）")
                 }
                 ResultMessage::Session(result, prefetch) => {
@@ -1786,6 +1795,7 @@ impl Explorer {
                     Ok(store) => {
                         self.store = Some(std::rc::Rc::new(store));
                         self.columns_loading = true;
+                        self.waiting_preferences = true;
                     }
                     Err(e) => self.note = format!("設定を保存できません（{e}）"),
                 }

@@ -71,6 +71,7 @@ function Measure-RustLaunch([int]$Index) {
         $events = Read-RustMetrics $log
         $worker = $events | Where-Object { $_ -like 'icon_worker,*' } | Select-Object -Last 1
         $startup = $events | Where-Object { $_ -like 'startup,*' } | Select-Object -First 1
+        $reveal = $events | Where-Object { $_ -like 'reveal,*' } | Select-Object -First 1
         $layout = $events | Where-Object { $_ -like 'first_layout,*' } | Select-Object -First 1
         if ($worker) {
             try {
@@ -90,6 +91,8 @@ function Measure-RustLaunch([int]$Index) {
             WindowMs = $window
             ContextMs = if ($startup) { [double]$startup.Split(',')[1] }
             FontsReadyMs = if ($startup) { [double]$startup.Split(',')[2] }
+            # WindowMs は補助ウィンドウも検出する。本体の表示保留を解除した時刻を別に記録する。
+            RevealInternalMs = if ($reveal) { [double]$reveal.Split(',')[1] }
             PublishedMs = $published
             InternalMs = [double]$cols[4]
             EnumMs = [double]$cols[5]

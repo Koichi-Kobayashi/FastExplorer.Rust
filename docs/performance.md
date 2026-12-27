@@ -250,6 +250,18 @@ $data = & .\scripts\New-BenchmarkData.ps1 -Count 1000,100000
 
 測定用ウィンドウは一覧描画の2秒後に自動終了します。試行別のプロファイル・ログ・集計前のCSVを `measurements` 以下に保存します。`startup` はmainから描画環境接続とフォント設定までの経過ms、`icon_worker` は子PIDです。前倒しによって `list_published` の内部計測開始点もウィンドウ初期化より前になりました。
 
+### 起動時のちらつきと初回表示の確認
+
+以前は最初の描画中に [SetWindowPlacement](https://learn.microsoft.com/ja-jp/windows/win32/api/winuser/nf-winuser-setwindowplacement) で前回の位置と最大化状態を復元していました。検証用の設定では、ウィンドウが 909×601 または最大化時の 3840×2112 に変わっても、最初の描画領域は 1160×760 のままでした。ダーク指定でも最初の描画にライトの配色が使われる場合がありました。
+
+起動時に届いている設定を先に適用し、初回の描画結果を渡すまで [DWMWA_CLOAK](https://learn.microsoft.com/ja-jp/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute) でデスクトップへの表示を保留します。サイズは DPI 換算後に比較します。設定が未着のときなどは初回の画面を組み立ててから 150 ms を目安に待機を打ち切ります。ファイル列挙やアイコン取得の完了は待ちません。
+
+- `WindowMs` は従来どおり起動要求からハンドル検出までを測ります。この検証環境では、先に作られたイベント受信用の 16×16 の補助ウィンドウ（`Winit Thread Event Target`）も検出されました。
+- `RevealInternalMs` は本体内部の計測開始から表示保留の解除に成功するまでの経過時間です。`list_published` と同じ起点で、ログには `reveal` と記録します。表示保留が使えなかった場合は空欄です。モニターへの実際の出力時刻は測っていません。
+- `cargo test --release --test resident -- --ignored --test-threads=1` で、専用の一時設定を使って通常・最大化の初回表示と通知領域からの復帰を確認できます。
+
+修正後の確認では、通常と最大化のどちらでも最初の描画領域が復元後のサイズに一致し、ダーク指定時は初回からダークで描画されました。Release 版の計測項目の動作確認には、ファイル 1 件の専用フォルダーを引数で指定し、予備起動 1 回の後に 3 回計測しました。`RevealInternalMs` は 715.370、522.001、544.032 ms（中央値 544.032 ms、P95・最大 715.370 ms）でした。ちらつき修正による起動速度の変化は比較していません。
+
 ## 過去のegui移行時点（egui 0.38.1、eframe 0.38.1）
 
 Windows 11 x64のReleaseビルドで確認しました。実行ファイルは7,733,760バイトです。Windows App Runtimeは使用しません。

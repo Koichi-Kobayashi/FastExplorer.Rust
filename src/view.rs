@@ -43,7 +43,7 @@ const STATUS: f32 = 27.0;
 const ICON_FONT: &str = "Fluent";
 
 pub fn install_fonts(ctx: &egui::Context) {
-    install_language_fonts(ctx, crate::language::Language::default());
+    install_language_fonts(ctx, crate::language::current());
 }
 
 fn install_language_fonts(ctx: &egui::Context, language: crate::language::Language) {
