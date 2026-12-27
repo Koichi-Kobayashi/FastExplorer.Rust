@@ -219,7 +219,7 @@ impl Dialog {
             ui.horizontal(|ui| {
                 ui.label(tr("表示順"));
                 ui.add(egui::DragValue::new(&mut tag.order).range(0..=i32::MAX as u32));
-                ui.weak("小さい順に表示。同じ場合はタグ名順");
+                ui.weak(tr("小さい順に表示。同じ場合はタグ名順"));
             });
             let name = tag.name.trim();
             let duplicate = tags
@@ -227,12 +227,12 @@ impl Dialog {
                 .iter()
                 .any(|(key, t)| Some(*key) != *id && t.name.to_lowercase() == name.to_lowercase());
             if duplicate {
-                ui.label("同じ名前のタグがあります");
+                ui.label(tr("同じ名前のタグがあります"));
             }
             let mut cancel = false;
             ui.horizontal(|ui| {
                 let button = if self.targets.is_some() {
-                    "作成して付ける"
+                    tr("作成して付ける")
                 } else {
                     tr("保存")
                 };
@@ -258,9 +258,9 @@ impl Dialog {
         if let Some(id) = self.confirm {
             ui.heading(tr("タグを削除"));
             if let Some(tag) = tags.definitions.get(&id) {
-                ui.label(format!(
-                    "「{}」とその関連付けを解除します。ファイルは残ります。",
-                    tag.name
+                ui.label(crate::language::fill(
+                    "「{0}」とその関連付けを解除します。ファイルは残ります。",
+                    &tag.name,
                 ));
                 ui.horizontal(|ui| {
                     if ui.button(tr("タグを削除")).clicked() {
@@ -293,7 +293,7 @@ impl Dialog {
             (size.y - 260.).clamp(120., 380.)
         };
         if tags.definitions.is_empty() {
-            ui.weak("まだタグがありません。「新しいタグ」から作成できます。");
+            ui.weak(tr("まだタグがありません。「新しいタグ」から作成できます。"));
         }
         ScrollArea::vertical()
             .id_salt("definitions")
@@ -336,7 +336,7 @@ impl Dialog {
         ui.separator();
         let input = ui.add(
             TextEdit::singleline(&mut self.query)
-                .hint_text("タグ名・ファイル名・パスで検索")
+                .hint_text(tr("タグ名・ファイル名・パスで検索"))
                 .desired_width(f32::INFINITY),
         );
         // 検索条件か読み込み済みのデータが変わったフレームだけ検索する。
@@ -348,7 +348,7 @@ impl Dialog {
             self.snapshot = Arc::downgrade(tags);
         }
         let paths = &self.results;
-        ui.strong(format!("タグ付きの項目  （{}）", paths.len()));
+        ui.strong(format!("{}  ({})", tr("タグ付きの項目"), paths.len()));
         ScrollArea::vertical()
             .id_salt(("tagged", self.filter, &self.query))
             .max_height(height * 0.6)

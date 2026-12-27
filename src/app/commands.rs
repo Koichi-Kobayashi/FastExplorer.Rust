@@ -1,15 +1,16 @@
 //! アドレスバーと「/」コマンドの補完。編集中の文字列はOSのシェルに渡さない。
 use super::*;
+use crate::language::tr;
 mod files;
 pub use files::Rows;
 
 const COMMANDS: &[(&str, &str)] = &[
     ("open ", "ファイルを既定のアプリで開く"),
     ("cd ", "フォルダーへ移動"),
-    ("..", "親フォルダー"),
+    ("..", "上位フォルダー"),
     ("~", "ユーザーフォルダー"),
     ("newtab ", "新しいタブ"),
-    ("mkdir ", "フォルダーを新規作成"),
+    ("mkdir ", "新しいフォルダー"),
     ("touch ", "空のファイルを新規作成"),
     ("ren ", "名前を変更（旧名 新名）"),
     ("copy ", "コピー（元の名前 転送先）"),
@@ -17,14 +18,11 @@ const COMMANDS: &[(&str, &str)] = &[
     ("del ", "ごみ箱へ移動する前に確認"),
     ("select ", "一覧から名前やパターンで選択"),
     ("hidden", "隠しファイルの表示を切り替え"),
-    ("refresh", "一覧を更新"),
+    ("refresh", "更新"),
     ("filter ", "絞り込み"),
     ("find ", "絞り込み"),
-    ("sort ", "並び替え"),
-    (
-        "view ",
-        "表示形式（details / list / tiles / large / medium / small）",
-    ),
+    ("sort ", "並べ替え"),
+    ("view ", "表示形式"),
     ("cmd", "コマンドプロンプトで開く"),
     ("powershell", "PowerShell で開く"),
     ("terminal", "Windows Terminal で開く"),
@@ -38,7 +36,32 @@ const COMMANDS: &[(&str, &str)] = &[
 #[derive(Clone)]
 pub struct Choice {
     pub text: String,
-    pub description: String,
+    description: String,
+    kind: ChoiceKind,
+}
+
+#[derive(Clone, Copy)]
+enum ChoiceKind {
+    Command,
+    Folder,
+    File,
+}
+
+impl Choice {
+    // 候補の作成はワーカー側でも行うため、翻訳は表示直前のUIスレッドで行う。
+    // 「名前」「コピー」などが実際の項目名だった場合、その文字列は変えない。
+    pub fn label(&self) -> String {
+        let description = match self.kind {
+            ChoiceKind::Command => tr(&self.description).to_owned(),
+            ChoiceKind::Folder => self.description.clone(),
+            ChoiceKind::File => format!("{}    {}", self.description, tr("ファイル")),
+        };
+        if self.text.starts_with('/') {
+            format!("{}    {description}", self.text)
+        } else {
+            description
+        }
+    }
 }
 
 #[derive(Default)]
@@ -169,10 +192,11 @@ fn paths(base: Option<&Path>, text: &str, prefix: &str, task: &Task) -> Vec<Choi
                 key,
                 Choice {
                     text: format!("{prefix}{value}"),
-                    description: if file {
-                        format!("{name}    ファイル")
+                    description: name,
+                    kind: if file {
+                        ChoiceKind::File
                     } else {
-                        name
+                        ChoiceKind::Folder
                     },
                 },
             ),
@@ -242,7 +266,8 @@ fn command_options(text: &str) -> Vec<Choice> {
             .filter(|s| s.starts_with(part))
             .map(|s| Choice {
                 text: format!("/sort {s}"),
-                description: "並び替え".into(),
+                kind: ChoiceKind::Command,
+                description: "並べ替え".into(),
             })
             .collect();
     }
@@ -252,6 +277,7 @@ fn command_options(text: &str) -> Vec<Choice> {
         .map(|(name, desc)| Choice {
             text: format!("/{name}"),
             description: (*desc).into(),
+            kind: ChoiceKind::Command,
         })
         .collect()
 }
@@ -528,19 +554,47 @@ impl Explorer {
 }
 
 pub fn guide(ui: &mut egui::Ui) {
-    ui.strong("コマンド（/ で入力）");
+    ui.strong(tr("コマンド（/ で入力）"));
     for (name, description) in COMMANDS {
-        ui.label(format!("/{name}    {description}"));
+        ui.label(format!("/{name}    {}", tr(description)));
     }
-    ui.label("/L または /R で左・右を指定します。例　/R sort date");
-    ui.label("sort は name / date / type / size を指定します。");
-    ui.label("空白入りの名前は二重引用符で囲みます。例　/ren \"旧 名.txt\" \"新 名.txt\"");
-    ui.label("select は * と ? が使えます。del はごみ箱への移動を確認します。");
+    ui.add_space(6.);
+    ui.label(format!(
+        "{}    /L   /R     /R sort date",
+        tr("ペインを指定")
+    ));
+    ui.label("/sort    name / date / type / size");
+    ui.label("/view    details / list / tiles / large / medium / small");
+    ui.label("/select    *.txt    /select    file?.txt");
+    ui.label(tr("空白入りの名前は二重引用符で囲みます。"));
+    ui.label(r#"/ren "old name.txt" "new name.txt""#);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn translates_command_descriptions_but_preserves_names_and_arguments() {
+        use crate::language::Language;
+        let previous = Language::parse("en-US").activate();
+        let command = &options("/L sort da")[0];
+        assert_eq!(command.label(), "/L sort date    Sort");
+        let mut file = Choice {
+            text: "コピー".into(),
+            description: "コピー".into(),
+            kind: ChoiceKind::File,
+        };
+        assert_eq!(file.label(), "コピー    File");
+        file.kind = ChoiceKind::Folder;
+        assert_eq!(file.label(), "コピー");
+        for lang in Language::all().skip(1) {
+            lang.activate();
+            for &(_, description) in COMMANDS {
+                assert_ne!(tr(description), description, "{}", lang.code());
+            }
+        }
+        previous.activate();
+    }
     #[test]
     fn command_options_route_only_unquoted_flags() {
         for text in ["/R cd 資料", "/cd /r 資料", "/cd 資料 /R"] {

@@ -55,6 +55,17 @@ pub const COLORS:&[Scheme]=&[
     scheme("カモフラージュ", "Camouflage", 0xE3E1DD, 0xF7F6F5, 0xF2F1EF),
 ];
 
+impl Scheme {
+    /// 配色名はWPF版と同じ日本語名と、保存にも使う英語名を持つ。
+    pub fn display_name(self) -> &'static str {
+        if crate::language::current() == crate::language::Language::default() {
+            self.name
+        } else {
+            self.key
+        }
+    }
+}
+
 impl Default for Scheme {
     fn default() -> Self {
         COLORS

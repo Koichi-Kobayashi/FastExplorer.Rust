@@ -488,7 +488,7 @@ impl Dialog {
             7 => history(ui, p),
             _ => {
                 ui.heading(concat!("Fast Explorer  ", env!("CARGO_PKG_VERSION")));
-                ui.label("Rust 版  /  Windows 11");
+                ui.label("Rust  /  Windows 11");
             }
         }
     }
@@ -549,15 +549,18 @@ fn appearance(ui: &mut Ui, draft: &mut Preferences, p: Palette) {
     ui.colored_label(
         p.muted,
         format!(
-            "ライトテーマで使う色を選択してください。現在の選択は「{}」です。",
-            draft.scheme.name
+            "{}  ({})",
+            tr("ライトテーマで使用するアクセントカラーを選択してください。"),
+            draft.scheme.display_name()
         ),
     );
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8., 8.);
         for &scheme in crate::preferences::colors::COLORS {
             let (r, b) = ui.allocate_exact_size(vec2(40., 40.), Sense::click());
-            b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, scheme.name));
+            b.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, scheme.display_name())
+            });
             ui.painter().rect_filled(r, 5, scheme.main);
             ui.painter().rect_stroke(
                 r,
@@ -573,7 +576,7 @@ fn appearance(ui: &mut Ui, draft: &mut Preferences, p: Palette) {
                     .circle_filled(r.center(), 12., Color::from_black_alpha(144));
                 glyph(ui, r, '\u{e73e}', Color::WHITE, 14.);
             }
-            if b.on_hover_text(scheme.name).clicked() {
+            if b.on_hover_text(scheme.display_name()).clicked() {
                 draft.scheme = scheme;
             }
         }
@@ -590,8 +593,10 @@ fn appearance(ui: &mut Ui, draft: &mut Preferences, p: Palette) {
 }
 
 fn list_settings(ui: &mut Ui, draft: &mut Preferences) {
-    ui.collapsing("操作バーのボタンをカスタマイズ", |ui| {
-        ui.weak("チェックを外した操作や、幅に収まらない操作は「…」に入ります。");
+    ui.collapsing(tr("操作バーのボタンをカスタマイズ"), |ui| {
+        ui.weak(tr(
+            "チェックを外した操作や、幅に収まらない操作は「…」に入ります。",
+        ));
         let buttons = &mut draft.toolbar.0;
         let total = buttons.len();
         let mut change = None;
@@ -600,14 +605,14 @@ fn list_settings(ui: &mut Ui, draft: &mut Preferences) {
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(i > 0, egui::Button::new("↑"))
-                        .on_hover_text("左へ移動")
+                        .on_hover_text(tr("上へ"))
                         .clicked()
                     {
                         change = Some((i, i - 1));
                     }
                     if ui
                         .add_enabled(i + 1 < total, egui::Button::new("↓"))
-                        .on_hover_text("右へ移動")
+                        .on_hover_text(tr("下へ"))
                         .clicked()
                     {
                         change = Some((i, i + 1));
@@ -621,7 +626,7 @@ fn list_settings(ui: &mut Ui, draft: &mut Preferences) {
         if let Some((a, b)) = change {
             buttons.swap(a, b);
         }
-        if ui.button("操作バーを既定に戻す").clicked() {
+        if ui.button(tr("操作バーを既定に戻す")).clicked() {
             draft.toolbar = Default::default();
         }
     });
@@ -663,7 +668,9 @@ fn list_settings(ui: &mut Ui, draft: &mut Preferences) {
         ui.radio_value(&mut draft.full_row, false, tr("先頭列のみ"));
         ui.radio_value(&mut draft.full_row, true, tr("行全体"));
     });
-    ui.label("行全体を選ぶと、サイズや日時の列でも項目を開いたりドラッグしたりできます。");
+    ui.label(tr(
+        "行全体を選ぶと、サイズや日時の列でも項目を開いたりドラッグしたりできます。",
+    ));
     ui.strong(tr("日時の表示形式"));
     ui.horizontal(|ui| {
         use crate::dates::Format::*;
@@ -693,7 +700,7 @@ fn menu_settings(ui: &mut Ui, draft: &mut Preferences) {
     }
     ui.separator();
     ui.strong(tr("よく使う操作"));
-    ui.label("右クリックした場所で使える操作だけを表示します。");
+    ui.label(tr("右クリックした場所で使える操作だけを表示します。"));
     let current = draft.menu;
     egui::ComboBox::from_id_salt("add-menu")
         .selected_text(tr("操作を追加…"))
@@ -734,7 +741,10 @@ fn menu_settings(ui: &mut Ui, draft: &mut Preferences) {
 
 // Rust版で利用できるようになった機能を、追加した日ごとにまとめる。
 fn history(ui: &mut Ui, p: Palette) {
-    ui.colored_label(p.muted, "Fast Explorer  /  Rust 版の主な変更");
+    ui.colored_label(
+        p.muted,
+        format!("Fast Explorer  /  {}", tr("Rust 版の主な変更")),
+    );
     for (date, title, notes) in [
         (
             "2026年12月27日",
@@ -769,10 +779,15 @@ fn history(ui: &mut Ui, p: Palette) {
         ),
     ] {
         rule(ui);
+        let date = if crate::language::current() == Default::default() {
+            date.to_owned()
+        } else {
+            date.replace(['年', '月'], "-").replace('日', "")
+        };
         ui.colored_label(p.muted, date);
-        heading(ui, title);
+        heading(ui, tr(title));
         for note in notes {
-            ui.label(*note);
+            ui.label(tr(note));
         }
     }
 }
@@ -780,17 +795,35 @@ fn history(ui: &mut Ui, p: Palette) {
 fn guide(ui: &mut Ui) {
     crate::app::commands::guide(ui);
     ui.separator();
-    ui.strong("タブと移動");
-    ui.label("Ctrl+T  新しいタブ　　Ctrl+W  タブを閉じる");
-    ui.label("Ctrl+Shift+T  閉じたタブを復元　　Ctrl+Tab  次のタブ");
-    ui.label("Ctrl+L  パスを編集　　Alt+↑  親フォルダー　　F5  更新");
-    ui.label("タブの右クリックでロック・複製。縦タブでは上下キーで選択。");
-    ui.strong("一覧");
-    ui.label("名前の先頭を入力して検索。Ctrl+F で絞り込み、Esc で解除。");
-    ui.label("F2  名前変更　　Ctrl+N  フォルダー作成　　Delete  ごみ箱へ");
-    ui.label("Ctrl+Z  名前変更・移動の取り消し　　Ctrl+Y  やり直し");
-    ui.label("Ctrl+ホイール  拡大・縮小　　Ctrl+0  標準倍率に戻す");
-    ui.label("名前列からドラッグで転送。Ctrlでコピー、Shiftで移動。");
+    // キー表記を翻訳文と分けると、長い言語でも操作ごとに折り返せる。
+    let keys = |ui: &mut Ui, key: &str, label: &str| {
+        ui.label(format!("{key}    {}", tr(label)));
+    };
+    ui.strong(tr("タブと移動"));
+    keys(ui, "Ctrl+T", "新しいタブ");
+    keys(ui, "Ctrl+W", "タブを閉じる");
+    ui.label(tr("閉じたタブを開き直す\tCtrl+Shift+T"));
+    keys(ui, "Ctrl+Tab", "次のタブ");
+    keys(ui, "Ctrl+L", "パスを編集");
+    keys(ui, "Alt+↑", "上位フォルダー");
+    keys(ui, "F5", "更新");
+    ui.label(tr(
+        "タブの右クリックでロック・複製。縦タブでは上下キーで選択。",
+    ));
+    ui.strong(tr("一覧"));
+    ui.label(tr("名前の先頭を入力して検索。"));
+    keys(ui, "Ctrl+F", "絞り込み");
+    keys(ui, "Esc", "絞り込みを解除");
+    keys(ui, "F2", "名前の変更");
+    keys(ui, "Ctrl+N", "新しいフォルダー");
+    keys(ui, "Delete", "ごみ箱に移動");
+    keys(ui, "Ctrl+Z", "名前変更・移動の取り消し");
+    keys(ui, "Ctrl+Y", "やり直し");
+    keys(ui, &format!("Ctrl+{}", tr("ホイール")), "拡大・縮小");
+    keys(ui, "Ctrl+0", "標準倍率に戻す");
+    ui.label(tr("名前列からドラッグで転送。"));
+    keys(ui, "Ctrl", "コピー");
+    keys(ui, "Shift", "移動");
 }
 
 #[cfg(test)]
@@ -850,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn all_languages_render_general_settings_without_writing_preferences() {
+    fn all_languages_render_settings_guide_and_history_without_saving() {
         let ctx = egui::Context::default();
         install_fonts(&ctx);
         let mut app = Explorer::create(None);
@@ -858,19 +891,32 @@ mod tests {
             app.preferences.language = language;
             let mut dialog = Dialog::new(app.preferences, Default::default());
             let mut out = Vec::new();
-            for frame in 0..2 {
-                let input = egui::RawInput {
-                    screen_rect: Some(rect(0., 0., 970., 620.)),
-                    ..Default::default()
-                };
-                let mut output = ctx.run_ui(input, |ui| {
-                    apply_theme(ui, &app);
-                    dialog.show(ui, &app.tags, &mut out);
-                });
-                output.textures_delta.clear();
-                if frame != 0 {
-                    for key in ["全般", "言語", "保存", "キャンセル"] {
-                        assert!(output.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text() == tr(key))),"{} {key}", language.code());
+            for (page, key) in [
+                (0, "言語"),
+                (1, "テーマ"),
+                (2, "詳細一覧"),
+                (3, "ホームに表示する"),
+                (4, "よく使う操作"),
+                (5, "＋ 新しいタグ"),
+                (6, "コマンド（/ で入力）"),
+                (7, "タブと設定"),
+                (8, "Rust  /  Windows 11"),
+            ] {
+                dialog.section = page;
+                for frame in 0..2 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(rect(0., 0., 970., 620.)),
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        apply_theme(ui, &app);
+                        dialog.show(ui, &app.tags, &mut out);
+                    });
+                    output.textures_delta.clear();
+                    if frame != 0 {
+                        for key in ["全般", key, "保存", "キャンセル"] {
+                            assert!(output.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text() == tr(key))),"{} {key}", language.code());
+                        }
                     }
                 }
             }

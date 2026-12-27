@@ -75,7 +75,7 @@ impl Picker {
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.error = "画像の選択画面を開けません".into();
+                    self.error = tr("画像の選択画面を開けません").into();
                     self.pending = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -155,7 +155,7 @@ impl Design {
             let width = (ui.available_width() - 132.).max(120.);
             ui.add(
                 egui::TextEdit::singleline(&mut self.path)
-                    .hint_text("画像のフルパスを入力または貼り付け")
+                    .hint_text(tr("画像のフルパスを入力または貼り付け"))
                     .desired_width(width),
             );
             picker.button(ui, &mut self.path);
@@ -256,16 +256,19 @@ impl Background {
         // 設定変更時は受信側を取り替える。前の画像が遅れて届いても反映されない。
         let (tx, rx) = mpsc::channel();
         state.loading = Some(rx);
+        // 新しいスレッドの初期言語は日本語なので、依頼時の言語も一緒に渡す。
+        let language = crate::language::current();
         let _ = std::thread::Builder::new()
             .name("background-image".into())
             .spawn(move || {
+                language.activate();
                 let load = || {
                     let path = Path::new(&path);
                     if !path.is_absolute() {
-                        return Err("背景画像はフルパスで指定してください".into());
+                        return Err(tr("背景画像はフルパスで指定してください").into());
                     }
                     let (pixels, [w, h]) = crate::preview::decode(path, 2048)
-                        .map_err(|e| format!("背景画像を読み込めません（{e}）"))?;
+                        .map_err(|e| crate::language::fill("背景画像を読み込めません（{0}）", e))?;
                     Ok(Image {
                         texture: ctx.load_texture(
                             "background",
@@ -285,7 +288,7 @@ impl Background {
         let result = match state.loading.as_ref()?.try_recv() {
             Ok(r) => r,
             Err(mpsc::TryRecvError::Empty) => return None,
-            Err(_) => Err("背景画像の読み込み処理を開始できません".into()),
+            Err(_) => Err(tr("背景画像の読み込み処理を開始できません").into()),
         };
         state.loading = None;
         match result {

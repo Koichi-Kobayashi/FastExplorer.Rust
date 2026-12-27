@@ -1017,11 +1017,7 @@ fn suggestions(ui: &mut Ui, app: &Explorer, p: Palette, field: Rect, out: &mut V
                     ScrollArea::vertical().max_height(height).show(ui, |ui| {
                         for (index, choice) in app.completion.choices.iter().enumerate() {
                             let selected = app.completion.selected == Some(index);
-                            let text = if choice.text.starts_with('/') {
-                                format!("{}    {}", choice.text, choice.description)
-                            } else {
-                                choice.description.clone()
-                            };
+                            let text = choice.label();
                             let (_, line) = ui.allocate_space(vec2(ui.available_width(), 26.0));
                             let b = hit(ui, line, ui.scope_id().with(index), &text);
                             if selected || b.hovered() {
