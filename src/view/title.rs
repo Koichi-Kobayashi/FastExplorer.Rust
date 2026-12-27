@@ -149,7 +149,7 @@ impl Caption {
 }
 
 impl Screen {
-    pub fn title(&mut self, ui: &mut Ui, app: &Explorer) -> Vec<Message> {
+    pub fn title(&mut self, ui: &mut Ui, app: &Explorer, number: Option<usize>) -> Vec<Message> {
         let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
         let r = strip(ui.max_rect(), ui.max_rect().top(), HEIGHT);
         let layout = Layout::new(r, app, ui.pixels_per_point());
@@ -159,7 +159,23 @@ impl Screen {
         app.background.paint(ui, r);
         ui.painter()
             .hline(r.x_range(), r.bottom() - 1., (1., p.stroke));
-        glyph(ui, rect(10., r.top(), 28., HEIGHT), '\u{e8b7}', p.text, 15.);
+        if let Some(n) = number {
+            let color = crate::desktop::identity::color(n);
+            let area = rect(7., r.top() + 11., 34., 26.);
+            ui.painter()
+                .rect_filled(area, 6, color.gamma_multiply(0.18));
+            ui.painter()
+                .rect_stroke(area, 6, (1., color), egui::StrokeKind::Inside);
+            ui.painter().text(
+                area.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("#{n}"),
+                egui::FontId::proportional(12.),
+                p.text,
+            );
+        } else {
+            glyph(ui, rect(10., r.top(), 28., HEIGHT), '\u{e8b7}', p.text, 15.);
+        }
         label(
             ui,
             rect(47., r.top(), 74., HEIGHT),

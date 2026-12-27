@@ -1,5 +1,6 @@
 //! ウィンドウを閉じるときだけ通知領域に登録し、同じウィンドウを復帰させる。
 //! ネイティブのコールバックから Rust の画面状態を借りず、表示状態で復帰を伝える。
+mod preview;
 use super::Explorer;
 use windows::{
     Win32::{
@@ -10,7 +11,33 @@ use windows::{
 };
 
 const CALLBACK: u32 = WM_APP + 0x4fe;
+const RESTORE: u32 = WM_APP + 0x4fc;
 const ID: u32 = 1;
+
+// 通常起動で常駐中の同じ設定のウィンドウが見つかったときだけ再利用する。
+pub(crate) fn restore_existing() -> bool {
+    for (hwnd, _) in super::identity::windows() {
+        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            continue;
+        }
+        let mut shown = 0;
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                hwnd,
+                RESTORE,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                350,
+                Some(&mut shown),
+            );
+        }
+        if shown == 1 && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return true;
+        }
+    }
+    false
+}
 const OPEN: i32 = 1;
 const EXIT: i32 = 2;
 // shellapi.h の NIN_KEYSELECT は NIN_SELECT と NINF_KEY のビット和。
@@ -31,18 +58,9 @@ fn tip(text: &str) -> [u16; 128] {
     buf
 }
 
-fn icon(id: u32) -> Option<HICON> {
+fn icon(id: usize) -> Option<HICON> {
     // ウィンドウごとに色の異なるフォルダーを32ビットBGRAで用意する。
-    let colors = [
-        [255, 188, 57],
-        [114, 198, 255],
-        [96, 211, 167],
-        [244, 141, 142],
-        [188, 158, 255],
-        [240, 166, 97],
-        [100, 207, 220],
-    ];
-    let [r, g, b] = colors[id as usize % colors.len()];
+    let [r, g, b, _] = super::identity::color(id).to_array();
     let mut image = [0u8; 32 * 32 * 4];
     let mut mask = [0xffu8; 32 * 4];
     for y in 4..28 {
@@ -65,7 +83,7 @@ fn icon(id: u32) -> Option<HICON> {
 }
 
 impl Tray {
-    pub fn hide(hwnd: HWND, app: &Explorer) -> Option<Self> {
+    pub fn hide(hwnd: HWND, app: &Explorer, number: usize) -> Option<Self> {
         let current = app.tabs[app.active].history.current();
         let name = current
             .map(|path| {
@@ -74,8 +92,7 @@ impl Tray {
                     .to_string_lossy()
             })
             .unwrap_or_else(|| "ホーム".into());
-        let pid = std::process::id();
-        let label = format!("Fast Explorer #{pid}  ({} タブ)\n{name}", app.tabs.len());
+        let label = format!("Fast Explorer #{number}  ({} タブ)\n{name}", app.tabs.len());
         // HWND と ID の組で登録するので、別プロセスのアイコンとは独立する。
         unsafe {
             let restart = RegisterWindowMessageW(w!("TaskbarCreated"));
@@ -97,7 +114,7 @@ impl Tray {
             // 途中で失敗したときも Drop がコールバックとアイコンを解除する。
             data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
             let mut tray = Self(data);
-            tray.0.hIcon = icon(pid)?;
+            tray.0.hIcon = icon(number)?;
             if !Shell_NotifyIconW(NIM_ADD, &tray.0).as_bool()
                 || !Shell_NotifyIconW(NIM_SETVERSION, &tray.0).as_bool()
             {
@@ -107,6 +124,10 @@ impl Tray {
             tray.hidden().then_some(tray)
         }
     }
+    pub fn capture(&self, ctx: &eframe::egui::Context, number: usize) {
+        preview::capture(ctx, number);
+    }
+
     pub fn hidden(&self) -> bool {
         !unsafe { IsWindowVisible(self.0.hWnd) }.as_bool()
     }
@@ -114,6 +135,7 @@ impl Tray {
 
 impl Drop for Tray {
     fn drop(&mut self) {
+        preview::clear();
         unsafe {
             let _ = RemoveWindowSubclass(self.0.hWnd, Some(callback), CALLBACK as usize);
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.0);
@@ -133,6 +155,7 @@ fn menu(hwnd: HWND, position: WPARAM) -> i32 {
             return 0;
         };
         let _ = SetForegroundWindow(hwnd);
+        preview::append(menu);
         let _ = AppendMenuW(menu, MF_STRING, OPEN as usize, w!("再表示"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, EXIT as usize, w!("このウィンドウを終了"));
@@ -174,6 +197,13 @@ unsafe extern "system" fn callback(
     _: usize,
     restart: usize,
 ) -> LRESULT {
+    if unsafe { preview::render(msg, l) } {
+        return LRESULT(1);
+    }
+    if msg == RESTORE {
+        show(hwnd);
+        return LRESULT(1);
+    }
     if msg == CALLBACK && (l.0 as u32 >> 16) == ID {
         let action = match l.0 as u32 & 0xffff {
             NIN_SELECT | KEY_SELECT => OPEN,

@@ -11,11 +11,38 @@ impl Explorer {
         app
     }
 
+    // 別ウィンドウからは1タブ分の表示設定だけ受け取る。現在の分割や他のタブには触れない。
+    pub(crate) fn accept_tab(
+        &mut self,
+        session: crate::session::Session,
+        context: &Workers,
+    ) -> Option<(u64, PathBuf)> {
+        if self.waiting_session || self.busy || self.modal_open() || self.edit.is_some() {
+            return None;
+        }
+        let saved = session.tabs.into_iter().next()?;
+        let mut tab = Tab::new(self.next_tab);
+        self.next_tab = self.next_tab.wrapping_add(1);
+        tab.history.visit(saved.path.clone());
+        tab.sort = saved.sort;
+        tab.mode = saved.mode;
+        tab.restore_view(saved.view);
+        tab.density = self.preferences.density;
+        tab.font_size = saved.font;
+        tab.filter = saved.filter;
+        tab.explorer_order = self.preferences.explorer_order;
+        let id = tab.id;
+        tab.load(Destination::Refresh, context);
+        self.insert_tab(self.tabs.len(), tab);
+        Some((id, saved.path))
+    }
+
     pub(super) fn launch_tab(
         &mut self,
         index: Option<usize>,
         path: PathBuf,
         moving: bool,
+        target: Option<crate::window_transfer::peer::Peer>,
         context: &Workers,
     ) {
         if self.busy {
@@ -46,7 +73,19 @@ impl Explorer {
         self.busy = true;
         self.note.clear();
         _ = context.submit(
-            move |_| Message::WindowReady(source, crate::window_transfer::send(session)),
+            move |_| {
+                Message::WindowReady(
+                    source,
+                    match target {
+                        Some(peer) => {
+                            crate::window_transfer::peer::send(peer, session).map_err(|error| {
+                                format!("別のウィンドウに渡せませんでした（{error}）")
+                            })
+                        }
+                        None => crate::window_transfer::send(session),
+                    },
+                )
+            },
             Message::WindowReady(source, Err("別ウィンドウへの受け渡しに失敗しました".into())),
         );
     }
@@ -71,12 +110,17 @@ impl Explorer {
             }
             OtherPane => self.pane_action = Some(PaneAction::Move(TabUnit::Single(tab.id))),
             Vertical(vertical) => self.vertical = vertical,
-            NewWindow | MoveWindow => {
+            NewWindow | MoveWindow | Existing(..) => {
                 if let Some(path) = tab.history.location() {
                     self.launch_tab(
                         Some(index),
                         path.into(),
-                        matches!(action, MoveWindow),
+                        matches!(action, MoveWindow | Existing(_, true)),
+                        if let Existing(peer, _) = action {
+                            Some(peer)
+                        } else {
+                            None
+                        },
                         context,
                     );
                 }

@@ -278,6 +278,7 @@ pub enum TabCommand {
     Duplicate,
     NewWindow,
     MoveWindow,
+    Existing(crate::window_transfer::peer::Peer, bool),
     OtherPane,
     Vertical(bool),
     Close,
@@ -343,6 +344,24 @@ pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Opt
         count > 1 && !locked && !tab.loading && !app.busy,
         false,
     )?;
+    let peers = crate::window_transfer::peer::targets();
+    if !peers.is_empty() && !tab.loading && !tab.filtering() && !app.busy {
+        menu.submenu("開いているウィンドウへ", |sub| {
+            for peer in peers {
+                sub.add(
+                    &format!("ウィンドウ #{} に複製", peer.number),
+                    Existing(peer, false),
+                )?;
+                sub.option(
+                    &format!("ウィンドウ #{} に移動", peer.number),
+                    Existing(peer, true),
+                    count > 1 && !locked,
+                    false,
+                )?;
+            }
+            Ok(())
+        })?;
+    }
     menu.separator()?;
     menu.option(
         if vertical {

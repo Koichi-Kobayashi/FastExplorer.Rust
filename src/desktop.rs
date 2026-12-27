@@ -1,8 +1,8 @@
 //! ウィンドウが左右のペインにイベントを振り分ける。通常起動では右側を作らない。
-mod identity;
+pub(crate) mod identity;
 mod interaction;
 mod swipe;
-mod tray;
+pub(crate) mod tray;
 use crate::{
     app::{Explorer, Message, PaneAction},
     file_drop, keyboard, session, view, window_transfer,
@@ -94,6 +94,8 @@ pub struct Desktop {
     left: Pane,
     right: Option<Pane>,
     incoming: Option<PathBuf>,
+    tab_inbox: window_transfer::peer::Inbox,
+    tab_receipt: Option<(bool, u64, PathBuf, std::fs::File)>,
     split: bool,
     right_active: bool,
     ratio: f32,
@@ -117,6 +119,8 @@ impl Desktop {
             },
             right: None,
             incoming,
+            tab_inbox: Default::default(),
+            tab_receipt: None,
             split: false,
             right_active: false,
             ratio: 0.5,
@@ -334,6 +338,17 @@ impl eframe::App for Desktop {
             self.right_active = state.visible && state.right_active;
             self.ratio = state.ratio as f32 / 1000.0;
         }
+        if !closing
+            && self.tab_receipt.is_none()
+            && let Some(hwnd) = session::hwnd(frame)
+            && let Some((session, pipe)) = self.tab_inbox.poll(hwnd, ui.ctx())
+        {
+            let right = self.right_active;
+            let active = self.active();
+            if let Some((id, path)) = active.explorer.accept_tab(session, &active.workers) {
+                self.tab_receipt = Some((right, id, path, pipe));
+            }
+        }
         view::apply_theme(ui, &self.left.explorer);
         let pointer = file_drop::external_pointer(ui, frame);
         if let Some(error) = self.left.explorer.background.receive() {
@@ -370,8 +385,9 @@ impl eframe::App for Desktop {
             right.explorer.watch_folder(count, &right.workers);
         }
         self.caption.attach(frame);
+        let number = self.identity.visible_number();
         let active = self.active();
-        for message in active.view.title(ui, &active.explorer) {
+        for message in active.view.title(ui, &active.explorer, number) {
             active.explorer.update(message, &active.workers);
             ui.ctx().request_repaint();
         }
@@ -402,6 +418,25 @@ impl eframe::App for Desktop {
             .is_some_and(|path| window_transfer::acknowledge(&self.left.explorer, path))
         {
             self.incoming = None;
+        }
+        if let Some((right, id, path, mut pipe)) = self.tab_receipt.take() {
+            use std::io::Write;
+            let pane = if right {
+                self.right.as_ref().filter(|_| self.split)
+            } else {
+                Some(&self.left)
+            };
+            if let Some(tab) = pane.map(|pane| &pane.explorer.tabs[pane.explorer.active])
+                && tab.id == id
+            {
+                if tab.loading || tab.filtering() {
+                    self.tab_receipt = Some((right, id, path, pipe));
+                } else {
+                    let success =
+                        tab.error.is_none() && tab.history.location() == Some(path.as_path());
+                    let _ = pipe.write_all(&[u8::from(success)]);
+                }
+            }
         }
         if let Some(action) = self.left.explorer.pane_action.take() {
             self.action(false, action);
@@ -446,12 +481,14 @@ impl eframe::App for Desktop {
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 return;
             }
+            let number = self.identity.number().unwrap_or(1);
             if !exiting_tray
                 && self.left.explorer.preferences.resident
                 && self.left.explorer.probe.path.is_none()
                 && let Some(hwnd) = session::hwnd(frame)
-                && let Some(tray) = tray::Tray::hide(hwnd, &self.active().explorer)
+                && let Some(tray) = tray::Tray::hide(hwnd, &self.active().explorer, number)
             {
+                tray.capture(ui.ctx(), number);
                 self.tray = Some(tray);
                 self.left.explorer.watch_folder(0, &self.left.workers);
                 if let Some(right) = &mut self.right {

@@ -2438,7 +2438,7 @@ impl Explorer {
                     }
                     Ok(Some(RowCommand::NewWindow)) => {
                         if let Some(path) = tab.path(index) {
-                            self.launch_tab(None, path, false, context);
+                            self.launch_tab(None, path, false, None, context);
                         }
                     }
                     Ok(Some(RowCommand::OpenInNewTab)) => {
@@ -2494,7 +2494,7 @@ impl Explorer {
                                 self.update(Message::CloseTab(id), context);
                             } else {
                                 self.note =
-                                    "新しいウィンドウに複製しました。元のタブは保持します".into();
+                                    "別のウィンドウに複製しました。元のタブは保持します".into();
                             }
                         }
                     }

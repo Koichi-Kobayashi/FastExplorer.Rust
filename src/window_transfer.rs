@@ -1,4 +1,5 @@
 //! 別ウィンドウには選んだタブ1件だけを渡す。セッションファイルは上書きしない。
+pub mod peer;
 use crate::{app::Explorer, session::Session};
 use std::{
     io::{self, Read, Write},

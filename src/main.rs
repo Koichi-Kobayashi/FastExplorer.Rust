@@ -51,6 +51,14 @@ fn main() {
     let initial = std::env::args_os()
         .nth(1)
         .map(|path| std::path::absolute(&path).unwrap_or_else(|_| path.into()));
+    // 引数付き起動、計測、選択タブだけを別窓で開く場合は独立したウィンドウを使う。
+    if initial.is_none()
+        && std::env::var_os("FAST_EXPLORER_METRICS").is_none()
+        && std::env::var_os("FAST_EXPLORER_BENCHMARK").is_none()
+        && desktop::tray::restore_existing()
+    {
+        return;
+    }
     // 垂直同期を切るのは専用の操作計測で明示した場合だけ。通常起動の既定値は変えない。
     let compare_vsync = std::env::var("FAST_EXPLORER_BENCHMARK").as_deref() == Ok("interaction")
         && std::env::var_os("FAST_EXPLORER_METRICS").is_some()

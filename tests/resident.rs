@@ -79,7 +79,7 @@ fn close_restore_and_exit() {
     let post = |msg, lp| unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(lp)).unwrap() };
     let visible = || unsafe { IsWindowVisible(hwnd) }.as_bool();
     std::thread::sleep(Duration::from_secs(1));
-    for i in 0..3 {
+    for i in 0..4 {
         post(WM_CLOSE, 0);
         wait("待機", || !visible());
         std::thread::sleep(Duration::from_millis(250));
@@ -91,6 +91,21 @@ fn close_restore_and_exit() {
                 unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) },
                 0,
             ),
+            2 => {
+                let mut next = TestApp(
+                    Command::new(env!("CARGO_BIN_EXE_FastExplorer"))
+                        .env("FAST_EXPLORER_SETTINGS_DIR", profile.path())
+                        .env_remove("FAST_EXPLORER_METRICS")
+                        .env_remove("FAST_EXPLORER_BENCHMARK")
+                        .spawn()
+                        .unwrap(),
+                );
+                wait(
+                    "通常起動を待機中のウィンドウへ引き継ぐ",
+                    || next.0.try_wait().unwrap().is_some(),
+                );
+                assert!(next.0.wait().unwrap().success());
+            }
             _ => break,
         }
         wait("同じウィンドウの復帰", visible);
