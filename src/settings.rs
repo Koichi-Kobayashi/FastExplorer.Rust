@@ -42,6 +42,7 @@ pub enum Save {
     Columns(Change),
     Library(Edit),
     Tags(crate::tags::Edit),
+    RefreshTags,
     Session(crate::session::Session),
 }
 pub enum ResultMessage {
@@ -97,6 +98,12 @@ impl Store {
                 }
                 ctx.request_repaint();
                 let _ = tx.send(ResultMessage::Library(Library::read(&library)));
+                let stamp = || {
+                    fs::metadata(&tags)
+                        .ok()
+                        .map(|m| (m.len(), m.modified().ok()))
+                };
+                let mut tag_stamp = Some(stamp());
                 let _ = tx.send(ResultMessage::Tags(crate::tags::Tags::read(&tags)));
                 ctx.request_repaint();
                 for edit in edits {
@@ -116,7 +123,21 @@ impl Store {
                             let _ = tx.send(ResultMessage::Library(Library::save(&library, edit)));
                             ctx.request_repaint();
                         }
+                        Save::RefreshTags => {
+                            // フォーカス復帰時だけ更新を確認。変化のない場合は検索結果も再利用する。
+                            let current = stamp();
+                            if tag_stamp != Some(current) {
+                                let result = crate::tags::Tags::read(&tags);
+                                if result.is_ok() {
+                                    tag_stamp = Some(current);
+                                }
+                                let _ = tx.send(ResultMessage::Tags(result));
+                                ctx.request_repaint();
+                            }
+                        }
                         Save::Tags(edit) => {
+                            // 別窓で保存直後にさらに更新された可能性があるため、次の復帰時に読み直す。
+                            tag_stamp = None;
                             let _ =
                                 tx.send(ResultMessage::Tags(crate::tags::Tags::save(&tags, edit)));
                             ctx.request_repaint();

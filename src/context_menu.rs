@@ -63,7 +63,7 @@ fn tag_menu<T>(
     wrap: fn(TagCommand) -> T,
 ) -> Result<()> {
     menu.submenu("タグ", |child| {
-        for (&id, tag) in &tags.definitions {
+        for (&id, tag) in tags.ordered() {
             let label = tag.name.replace('&', "&&");
             if let Some(path) = path {
                 let checked = tags.has(path, id);

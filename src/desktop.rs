@@ -326,6 +326,13 @@ impl eframe::App for Desktop {
             self.tray = None;
             // 休止中に外した監視は、次にペインを描くときに再開して差分を取り込む。
         }
+        if ui.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(true)))
+        }) {
+            self.left.explorer.refresh_tags();
+        }
         if let Some(window) = self.left.explorer.poll_settings(&self.left.workers) {
             window.restore(frame);
         }

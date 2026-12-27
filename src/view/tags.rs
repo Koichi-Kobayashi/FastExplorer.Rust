@@ -108,6 +108,7 @@ pub struct Dialog {
     snapshot: Weak<Tags>,
     results: Vec<Arc<Path>>,
     selected: Option<PathBuf>,
+    changes: std::collections::BTreeMap<u64, bool>,
     draft: Option<(Option<u64>, Tag)>,
     targets: Option<Targets>,
     confirm: Option<u64>,
@@ -144,6 +145,12 @@ impl Dialog {
         embedded: bool,
     ) -> bool {
         let previous = self.filter;
+        if self
+            .filter
+            .is_some_and(|id| !tags.definitions.contains_key(&id))
+        {
+            self.filter = None;
+        }
         let size = ui.ctx().content_rect().size();
         let mut close = false;
         if let Some(path) = &self.selected {
@@ -151,21 +158,37 @@ impl Dialog {
             ui.label(path.to_string_lossy());
             ui.separator();
             ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                for (&id, tag) in &tags.definitions {
-                    let mut checked = tags.has(path, id);
+                for (&id, tag) in tags.ordered() {
+                    let original = tags.has(path, id);
+                    let mut checked = self.changes.get(&id).copied().unwrap_or(original);
                     ui.horizontal(|ui| {
                         ui.colored_label(color(tag), "●");
                         if ui.checkbox(&mut checked, &tag.name).changed() {
-                            out.push(Message::TagEdit(TagEdit::Assign(
-                                id,
-                                Targets::Single(path.clone()),
-                                checked,
-                            )));
+                            if original == checked {
+                                self.changes.remove(&id);
+                            } else {
+                                self.changes.insert(id, checked);
+                            }
                         }
                     });
                 }
             });
-            if ui.button("戻る").clicked() {
+            let mut done = false;
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.changes.is_empty(), egui::Button::new("保存"))
+                    .clicked()
+                {
+                    out.push(Message::TagEdit(TagEdit::Set(
+                        path.clone(),
+                        std::mem::take(&mut self.changes),
+                    )));
+                    done = true;
+                }
+                done |= ui.button("キャンセル").clicked();
+            });
+            if done {
+                self.changes.clear();
                 self.selected = None;
             }
             return false;
@@ -192,6 +215,11 @@ impl Dialog {
                 let [r, g, b] = tag.color;
                 ui.label(format!("#{r:02X}{g:02X}{b:02X}"));
                 ui.colored_label(color(tag), tag.name.trim());
+            });
+            ui.horizontal(|ui| {
+                ui.label("表示順");
+                ui.add(egui::DragValue::new(&mut tag.order).range(0..=i32::MAX as u32));
+                ui.weak("小さい順に表示。同じ場合はタグ名順");
             });
             let name = tag.name.trim();
             let duplicate = tags
@@ -282,7 +310,7 @@ impl Dialog {
                 {
                     self.filter = None;
                 }
-                for (&id, tag) in &tags.definitions {
+                for (&id, tag) in tags.ordered() {
                     ui.horizontal(|ui| {
                         if list_button(
                             ui,

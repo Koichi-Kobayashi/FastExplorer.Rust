@@ -1327,6 +1327,12 @@ impl Tab {
 }
 
 impl Explorer {
+    pub fn refresh_tags(&self) {
+        if let Some(store) = &self.store {
+            store.save(Save::RefreshTags);
+        }
+    }
+
     fn save_tags(&mut self, edit: tags::Edit) {
         if !self
             .store

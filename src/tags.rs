@@ -15,6 +15,7 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tag {
     pub name: String,
+    pub order: u32,
     pub color: [u8; 3],
 }
 
@@ -22,6 +23,7 @@ impl Default for Tag {
     fn default() -> Self {
         Self {
             name: String::new(),
+            order: 100,
             color: [59, 130, 246],
         }
     }
@@ -48,6 +50,7 @@ pub enum Edit {
     Update(u64, Tag),
     Remove(u64),
     Assign(u64, Targets, bool),
+    Set(PathBuf, BTreeMap<u64, bool>),
     Rename(PathBuf, PathBuf),
     Moved(Arc<Vec<crate::journal::Step>>, bool),
 }
@@ -56,6 +59,7 @@ pub enum Edit {
 pub struct Tags {
     last: u64,
     pub definitions: BTreeMap<u64, Tag>,
+    ordered: Vec<u64>,
     // 比較用のキーとは別に、ユーザーに見せる元の大文字・小文字を保持する。
     paths: BTreeMap<PathBuf, (Arc<Path>, BTreeSet<u64>)>,
 }
@@ -74,12 +78,19 @@ fn invalid() -> io::Error {
 }
 
 impl Tags {
+    // 一覧の各行でソートし直さず、定義の更新時にだけ表示用の順番を作る。
+    pub fn ordered(&self) -> impl Iterator<Item = (&u64, &Tag)> {
+        self.ordered
+            .iter()
+            .filter_map(|id| self.definitions.get_key_value(id))
+    }
+
     pub fn badges(&self, path: &Path) -> impl Iterator<Item = &Tag> {
-        self.paths
-            .get(&key(path))
-            .into_iter()
-            .flat_map(|(_, ids)| ids.iter())
-            .filter_map(|id| self.definitions.get(id))
+        self.paths.get(&key(path)).into_iter().flat_map(|(_, ids)| {
+            self.ordered()
+                .filter(move |(id, _)| ids.contains(id))
+                .map(|(_, tag)| tag)
+        })
     }
 
     pub fn has(&self, path: &Path, id: u64) -> bool {
@@ -128,6 +139,14 @@ impl Tags {
                 "同じ名前のタグがあります",
             ));
         }
+        if self.definitions.contains_key(&id) {
+            self.ordered.retain(|&key| key != id);
+        }
+        let index = self.ordered.partition_point(|key| {
+            let other = &self.definitions[key];
+            (other.order, &other.name) < (tag.order, &tag.name)
+        });
+        self.ordered.insert(index, id);
         self.definitions.insert(id, tag);
         Ok(())
     }
@@ -169,6 +188,7 @@ impl Tags {
             }
             Edit::Remove(id) => {
                 self.definitions.remove(&id);
+                self.ordered.retain(|&n| n != id);
                 self.paths.retain(|_, (_, ids)| {
                     ids.remove(&id);
                     !ids.is_empty()
@@ -178,6 +198,15 @@ impl Tags {
                 // 全選択の場合も、パスの展開は設定用スレッドで行う。
                 for path in targets.paths() {
                     self.assign(id, path, add)?;
+                }
+            }
+            Edit::Set(path, changes) => {
+                // ダイアログを開いている間に別ウィンドウで付いたタグは残す。
+                if changes.keys().any(|id| !self.definitions.contains_key(id)) {
+                    return Err(invalid());
+                }
+                for (id, add) in changes {
+                    self.assign(id, path.clone(), add)?;
                 }
             }
             Edit::Moved(steps, forward) => {
@@ -247,7 +276,12 @@ impl Tags {
         for line in lines {
             let fields: Vec<_> = line.split('\t').collect();
             match fields.as_slice() {
-                ["T", id, rgb, name] => {
+                ["T", id, rgb, name] | ["T", id, rgb, name, _] => {
+                    let order = fields
+                        .get(4)
+                        .map(|n| n.parse::<u32>().map_err(|_| invalid()))
+                        .transpose()?
+                        .unwrap_or(100);
                     let id = number(id)?;
                     if tags.definitions.contains_key(&id) || rgb.len() != 6 {
                         return Err(invalid());
@@ -259,6 +293,7 @@ impl Tags {
                         id,
                         Tag {
                             name: name.to_string(),
+                            order,
                             color: [r, g, b],
                         },
                     )?;
@@ -282,7 +317,11 @@ impl Tags {
         writeln!(out, "{}", tags.last)?;
         for (id, tag) in &tags.definitions {
             let [r, g, b] = tag.color;
-            writeln!(out, "T\t{id}\t{r:02x}{g:02x}{b:02x}\t{}", tag.name)?;
+            writeln!(
+                out,
+                "T\t{id}\t{r:02x}{g:02x}{b:02x}\t{}\t{}",
+                tag.name, tag.order
+            )?;
         }
         for (path, ids) in tags.paths.values() {
             let path = encode(path);
@@ -327,6 +366,79 @@ mod tests {
         tags.apply(Edit::Remove(1))?;
         tags.apply(Edit::Assign(2, Targets::Single(new.into()), false))?;
         assert!(tags.empty());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_tags_use_default_order_and_keep_assignment_when_reordered() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("tags.txt");
+        fs::write(&file, "2\nT\t1\t112233\tB\nT\t2\t223344\tA\n")?;
+        let tags = Tags::read(&file)?;
+        assert_eq!(
+            tags.ordered()
+                .map(|(_, t)| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+        for id in [1, 2] {
+            Tags::save(
+                &file,
+                Edit::Assign(id, Targets::Single(root.path().into()), true),
+            )?;
+        }
+        let mut updated = tag("B");
+        updated.order = 0;
+        Tags::save(&file, Edit::Update(1, updated))?;
+        let tags = Tags::read(&file)?;
+        assert_eq!(
+            tags.badges(root.path())
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["B", "A"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn assignment_changes_are_atomic_and_follow_move_undo_redo() -> io::Result<()> {
+        use crate::journal::{Step, Version};
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("tags.txt");
+        let from = temp.path().join("資料😀.txt");
+        let dir = temp.path().join("移動先");
+        fs::create_dir(&dir)?;
+        let to = dir.join("資料😀.txt");
+        fs::write(&from, "test")?;
+        for name in ["A", "B", "別窓で追加"] {
+            Tags::save(
+                &file,
+                Edit::Add(tag(name), Some(Targets::Single(from.clone()))),
+            )?;
+        }
+        let before = fs::read(&file)?;
+        assert!(
+            Tags::save(
+                &file,
+                Edit::Set(from.clone(), [(1, false), (33, true)].into())
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&file)?, before);
+        let mut data = Tags::save(
+            &file,
+            Edit::Set(from.clone(), [(1, false), (2, true)].into()),
+        )?;
+        assert!(!data.has(&from, 1) && data.has(&from, 2) && data.has(&from, 3));
+        let version = Version::read(&from)?;
+        fs::rename(&from, &to)?;
+        let step = Step::recorded(from.clone(), to.clone(), Some(version)).unwrap();
+        let steps = Arc::new(vec![step]);
+        for forward in [true, false, true] {
+            data.apply(Edit::Moved(steps.clone(), forward))?;
+            assert_eq!(data.has(&to, 2), forward);
+            assert_eq!(data.has(&from, 3), !forward);
+        }
         Ok(())
     }
 
