@@ -947,8 +947,8 @@ fn editor(
     }
     let mut value = edit.text.clone();
     let font = FontId::proportional(font_size);
-    let address = matches!(edit.kind, EditKind::Address);
-    let response = if rename || address {
+    let filter = matches!(edit.kind, EditKind::Filter);
+    let response = if rename || filter || matches!(edit.kind, EditKind::Address) {
         // 通常の label と同じ行の左中央を基準にする。枠の余白で文字を押し込まない。
         let color = ui.visuals().text_color();
         let mut layout = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| {
@@ -956,7 +956,11 @@ fn editor(
                 .layout_no_wrap(text.as_str().to_owned(), font.clone(), color)
         };
         let galley = layout(ui, &value, r.width());
-        let mut inner = if address { address_text(r) } else { r };
+        let mut inner = match edit.kind {
+            EditKind::Address => address_text(r),
+            EditKind::Filter => filter_text(r),
+            _ => r,
+        };
         // 125%や150%でも通常描画と同じ物理ピクセルに揃えてから入力欄を配置する。
         use egui::emath::GuiRounding as _;
         inner.min = Align2::LEFT_CENTER
@@ -964,15 +968,16 @@ fn editor(
             .min
             .round_to_pixels(ui.pixels_per_point());
         let mut border = r;
-        if address {
-            ui.painter()
-                .rect_filled(border, 4, ui.visuals().extreme_bg_color);
-        } else {
+        let radius = if filter { 5 } else { 4 };
+        if rename {
             border.min.x -= 4.0;
+        } else {
+            ui.painter()
+                .rect_filled(border, radius, ui.visuals().extreme_bg_color);
         }
         ui.painter().rect_stroke(
             border,
-            4,
+            radius,
             (1.0, ui.visuals().hyperlink_color),
             egui::StrokeKind::Inside,
         );
@@ -1002,7 +1007,7 @@ fn editor(
         )
     };
     if response.changed() {
-        if matches!(edit.kind, EditKind::Filter) {
+        if filter {
             out.push(Message::FilterText(edit.id, value));
         } else {
             out.push(Message::EditText(value));
@@ -1400,6 +1405,13 @@ fn preview_pane(
     divider.left()
 }
 
+// 絞り込み欄は入力前・入力中・確定後でフォントと文字の開始位置を共有する。
+const FILTER_FONT_SIZE: f32 = 13.;
+
+fn filter_text(field: Rect) -> Rect {
+    field.shrink2(vec2(8., 0.))
+}
+
 fn command_bar(
     ui: &mut Ui,
     app: &Explorer,
@@ -1435,12 +1447,20 @@ fn command_bar(
     if let Some(edit) = &app.edit
         && matches!(edit.kind, EditKind::Filter)
     {
-        editor(ui, field, edit, focus, edit.text.chars().count(), 14.0, out);
+        editor(
+            ui,
+            field,
+            edit,
+            focus,
+            edit.text.chars().count(),
+            FILTER_FONT_SIZE,
+            out,
+        );
     } else {
         ui.painter().rect_filled(field, 5, p.list);
         ui.painter()
             .rect_stroke(field, 5, (1.0, p.stroke), egui::StrokeKind::Inside);
-        let mut text = field.shrink2(vec2(8.0, 0.0));
+        let mut text = filter_text(field);
         if t.filter.is_empty() {
             glyph(
                 ui,
@@ -1472,7 +1492,7 @@ fn command_bar(
         } else {
             &t.filter
         };
-        label(ui, text, value, p.muted, 13.0);
+        label(ui, text, value, p.muted, FILTER_FONT_SIZE);
         if hit(ui, text, ui.scope_id().with("filter"), value)
             .on_hover_text(tr("絞り込み（Ctrl+F）"))
             .clicked()
@@ -2777,6 +2797,31 @@ mod tests {
         previous.activate();
     }
 
+    // 画面に描く文字の頂点だけを物理ピクセルに変換し、枠・選択背景・カーソルを除いて比較する。
+    fn text_pixels(
+        ctx: &egui::Context,
+        mut frame: egui::FullOutput,
+        keep: impl Fn(&str) -> bool,
+    ) -> Vec<egui::Pos2> {
+        frame.textures_delta.clear();
+        frame
+            .shapes
+            .retain(|s| matches!(&s.shape, egui::Shape::Text(t) if keep(t.galley.text())));
+        let dpi = frame.pixels_per_point;
+        let mut points = Vec::new();
+        for item in ctx.tessellate(frame.shapes, dpi) {
+            if let egui::epaint::Primitive::Mesh(mesh) = item.primitive {
+                points.extend(
+                    mesh.vertices
+                        .iter()
+                        .filter(|v| v.uv != egui::epaint::WHITE_UV)
+                        .map(|v| (v.pos * dpi).round()),
+                );
+            }
+        }
+        points
+    }
+
     #[test]
     fn address_edit_preserves_the_drive_origin_in_physical_pixels() {
         let ctx = egui::Context::default();
@@ -2798,7 +2843,7 @@ mod tests {
                     .get_mut(&egui::ViewportId::ROOT)
                     .unwrap()
                     .native_pixels_per_point = Some(dpi);
-                let mut frame = ctx.run_ui(input, |ui| {
+                let frame = ctx.run_ui(input, |ui| {
                     address_bar(
                         ui,
                         &app,
@@ -2809,25 +2854,76 @@ mod tests {
                         &mut Vec::new(),
                     );
                 });
-                frame.textures_delta.clear();
-                // レイアウト上の枠ではなく、描画されるドライブ文字の頂点を比較する。
-                frame.shapes.retain(|s| {
-                    matches!(&s.shape, egui::Shape::Text(t)
-                    if t.galley.text().starts_with(r"C:\"))
-                });
-                ctx.tessellate(frame.shapes, frame.pixels_per_point)
+                text_pixels(&ctx, frame, |text| text.starts_with(r"C:\"))
                     .into_iter()
-                    .find_map(|s| match s.primitive {
-                        egui::epaint::Primitive::Mesh(m) => m
-                            .vertices
-                            .iter()
-                            .find(|v| v.uv != egui::epaint::WHITE_UV)
-                            .map(|v| (v.pos * dpi).round()),
-                        _ => None,
-                    })
+                    .next()
                     .expect("ドライブ文字が描画される")
             };
             assert_eq!(origin(false), origin(true), "DPI={dpi}");
+        }
+    }
+
+    #[test]
+    fn filter_keeps_text_pixels_on_focus_and_first_input() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut app = Explorer::create(None);
+        app.tabs[0].history.visit(r"C:\検証".into());
+        let value = "資料7";
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            for width in [960., 360.] {
+                // 同じ文字を通常表示・再編集・空欄への入力直後で比較する。
+                let mut pixels = |editing: bool, typing: bool| {
+                    let initial = if typing { "" } else { value };
+                    app.tabs[0].filter = initial.into();
+                    app.edit = editing.then(|| Edit {
+                        id: 1,
+                        kind: EditKind::Filter,
+                        text: initial.into(),
+                    });
+                    let mut input = egui::RawInput::default();
+                    input
+                        .viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(dpi);
+                    if typing {
+                        input.events.push(egui::Event::Text(value.into()));
+                    }
+                    let mut out = Vec::new();
+                    let frame = ctx.run_ui(input, |ui| {
+                        command_bar(
+                            ui,
+                            &app,
+                            Palette::new(false),
+                            rect(52., 91., width, COMMANDS),
+                            editing,
+                            width < 400.,
+                            &mut out,
+                        );
+                    });
+                    let points = text_pixels(&ctx, frame, |text| text == value);
+                    if typing {
+                        assert!(
+                            out.iter()
+                                .any(|m| matches!(m, Message::FilterText(1, s) if s == value))
+                        );
+                    }
+                    points
+                };
+                let before = pixels(false, false);
+                assert!(!before.is_empty());
+                assert_eq!(
+                    before,
+                    pixels(true, false),
+                    "focus: DPI={dpi}, width={width}"
+                );
+                assert_eq!(
+                    before,
+                    pixels(true, true),
+                    "typing: DPI={dpi}, width={width}"
+                );
+            }
         }
     }
 
@@ -2853,7 +2949,7 @@ mod tests {
                         .get_mut(&egui::ViewportId::ROOT)
                         .unwrap()
                         .native_pixels_per_point = Some(dpi);
-                    let mut frame = ctx.run_ui(input, |ui| {
+                    let frame = ctx.run_ui(input, |ui| {
                         if editing {
                             editor(
                                 ui,
@@ -2868,21 +2964,7 @@ mod tests {
                             label(ui, cell, name, Color::BLACK, size);
                         }
                     });
-                    frame.textures_delta.clear();
-                    frame
-                        .shapes
-                        .retain(|s| matches!(&s.shape, egui::Shape::Text(_)));
-                    let mut points = Vec::new();
-                    for item in ctx.tessellate(frame.shapes, frame.pixels_per_point) {
-                        if let egui::epaint::Primitive::Mesh(mesh) = item.primitive {
-                            for v in mesh.vertices {
-                                if v.uv != egui::epaint::WHITE_UV {
-                                    points.push((v.pos * dpi).round());
-                                }
-                            }
-                        }
-                    }
-                    points
+                    text_pixels(&ctx, frame, |_| true)
                 };
                 let before = positions(false);
                 let after = positions(true);
