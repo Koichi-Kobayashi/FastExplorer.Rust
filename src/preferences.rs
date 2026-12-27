@@ -1,10 +1,13 @@
-//! 一覧と外観の設定。列の幅やタブの状態とは別に、明示的な保存時だけ更新する。
+//! 一覧と外観の設定。サイドメニューの幅はドラッグ終了時にも保存する。
 pub mod colors;
 pub mod menu;
 pub mod toolbar;
 use crate::background::Design;
 use eframe::egui::ThemePreference;
 use std::{fs, io, path::Path};
+
+pub const SIDEBAR_MIN: u16 = 160;
+pub const SIDEBAR_MAX: u16 = 480;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Density {
@@ -61,6 +64,8 @@ impl RefreshPolicy {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Preferences {
+    // WPF には開閉状態だけがある。幅が未設定なら WPF と同じ既定幅を使う。
+    pub sidebar_width: Option<u16>,
     pub refresh: RefreshPolicy,
     pub resident: bool,
     pub swipe: bool,
@@ -105,6 +110,12 @@ impl Preferences {
                 continue;
             };
             match key {
+                "sidebar_width" => {
+                    value.sidebar_width = v
+                        .parse::<u16>()
+                        .ok()
+                        .map(|w| w.clamp(SIDEBAR_MIN, SIDEBAR_MAX));
+                }
                 "dialog_bounds" => {
                     if let Some([x, y, w, h]) = parse_dialog_bounds(v)
                         && w > 0
@@ -183,7 +194,7 @@ impl Preferences {
     }
 
     fn encode(self) -> String {
-        format!(
+        let mut text = format!(
             "language={}\ndialog_bounds={}\nbackground_refresh={:?}\nrefresh_threshold={}\ntoolbar={}\nhide_command={}\nswipe={}\nmouse_history={}\nresident={}\ndates={:?}\nfull_row={}\nexplorer_order={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_quick={}\nhide_pc={}\nhide_network={}\nhide_recent={}\nhide_windows_history={}\n",
             self.language.code(),
             self.dialog_bounds
@@ -213,13 +224,42 @@ impl Preferences {
             self.hide_network,
             self.hide_recent,
             self.hide_windows_history
-        )
+        );
+        if let Some(width) = self.sidebar_width {
+            text.push_str(&format!("sidebar_width={width}\n"));
+        }
+        text
     }
 
     pub fn save(self, file: &Path, design: &Design) -> io::Result<()> {
         let _lock = crate::settings::lock(file)?;
+        Self::replace(file, &(self.encode() + &design.encode()))
+    }
+
+    // ドラッグ完了時は、別の窓で変更された設定や背景を古い値で上書きしない。
+    pub fn save_sidebar_width(file: &Path, width: u16) -> io::Result<()> {
+        let _lock = crate::settings::lock(file)?;
+        let mut text = String::new();
+        match fs::read_to_string(file) {
+            Ok(current) => {
+                for line in current
+                    .lines()
+                    .filter(|line| !line.starts_with("sidebar_width="))
+                {
+                    text.push_str(line);
+                    text.push('\n');
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        text.push_str(&format!("sidebar_width={width}\n"));
+        Self::replace(file, &text)
+    }
+
+    fn replace(file: &Path, text: &str) -> io::Result<()> {
         let tmp = file.with_extension("tmp");
-        fs::write(&tmp, self.encode() + &design.encode())?;
+        fs::write(&tmp, text)?;
         fs::rename(tmp, file)
     }
 }
@@ -227,6 +267,34 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sidebar_width_round_trips_without_replacing_other_settings() -> io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("preferences-v1.txt");
+        assert_eq!(Preferences::read(&file)?.0.sidebar_width, None);
+        Preferences::save_sidebar_width(&file, 300)?;
+        assert_eq!(Preferences::read(&file)?.0.sidebar_width, Some(300));
+        fs::write(&file, "language=en-US\nsidebar_width=300\nfuture=keep\n")?;
+        Preferences::save_sidebar_width(&file, 314)?;
+        let text = fs::read_to_string(&file)?;
+        assert!(text.contains("future=keep"));
+        assert_eq!(text.matches("sidebar_width=").count(), 1);
+        let (prefs, design) = Preferences::read(&file)?;
+        assert_eq!(prefs.language.code(), "en-US");
+        assert_eq!(prefs.sidebar_width, Some(314));
+        prefs.save(&file, &design)?;
+        assert_eq!(Preferences::read(&file)?.0.sidebar_width, Some(314));
+        assert_eq!(
+            Preferences::parse("sidebar_width=0").sidebar_width,
+            Some(SIDEBAR_MIN)
+        );
+        assert_eq!(
+            Preferences::parse("sidebar_width=999").sidebar_width,
+            Some(SIDEBAR_MAX)
+        );
+        Ok(())
+    }
+
     #[test]
     fn language_uses_a_stable_code_and_falls_back_to_japanese() {
         for language in crate::language::Language::all() {

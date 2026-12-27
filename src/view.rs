@@ -1,5 +1,6 @@
 //! eguiの座標はDPI補正済み。見出しと各行は同じ列幅を使う。
 use crate::language::tr;
+mod divider;
 pub mod favorites;
 mod file_drag;
 pub mod grid;
@@ -291,6 +292,8 @@ pub struct Screen {
     pub inactive: bool,
     pub external: Option<crate::file_drop::ole::Hover>,
     file_drag: file_drag::FileDrag,
+    sidebar_divider: divider::Divider,
+    tab_divider: divider::Divider,
     tabs: tabs::Strip,
     trail: Trail,
     column_drag: Option<ColumnDrag>,
@@ -568,37 +571,41 @@ impl Screen {
         let area = ui.max_rect();
         ui.painter().rect_filled(area, 0, p.window);
         app.background.paint(ui, area);
-        let side = rect(
-            area.left(),
-            area.top(),
-            if self.split {
-                0.0
-            } else if app.pane {
-                PANE
-            } else {
-                52.0
-            },
-            area.height(),
-        );
-        if !self.split {
-            sidebar::draw(ui, app, p, side, &mut out);
-        }
         self.tabs.split = self.split;
-        let mut main = area.with_min_x(side.right());
+        let mut main = if self.split {
+            area
+        } else {
+            let (side, messages) = self.navigation(ui, app, false);
+            out = messages;
+            area.with_min_x(side.right())
+        };
         let tabs = strip(main, area.top(), if app.vertical { 0. } else { TABS });
         let address = strip(main, tabs.bottom(), ADDRESS);
         let commands = strip(main, address.bottom(), COMMANDS);
         // 縦タブは一覧と並べる。アドレスバーとツールバーは幅いっぱいに使える。
-        let vertical = app.vertical.then(|| {
-            let r = self
-                .tabs
-                .resize(ui, app, main.with_min_y(commands.bottom()), p);
+        let vertical = if app.vertical {
+            let body = main.with_min_y(commands.bottom());
+            let (bar, width) = self.tab_divider.draw(
+                ui,
+                body,
+                divider::Kind::Tabs,
+                app.tab_width,
+                !app.modal_open() && app.edit.is_none(),
+                p,
+            );
+            if let Some(width) = width {
+                app.tab_width = width;
+            }
+            let r = body.with_max_x(bar.left());
             ui.painter().rect_filled(r, 0, p.bar);
             app.background.paint(ui, r);
             ui.painter().hline(r.x_range(), r.top(), (1.0, p.stroke));
-            main.min.x = r.right() + 5.0;
-            r
-        });
+            main.min.x = bar.right();
+            Some(r)
+        } else {
+            self.tab_divider = Default::default();
+            None
+        };
         let status = strip(main, area.bottom() - STATUS, STATUS);
         if app.tabs[app.active].preview.is_some()
             && app.tabs[app.active].history.current().is_some()
@@ -627,8 +634,6 @@ impl Screen {
             app.background.paint(ui, r);
             ui.painter().hline(r.x_range(), r.top(), (1.0, p.stroke));
         }
-        ui.painter()
-            .vline(side.right(), side.y_range(), (1.0, p.stroke));
 
         // 編集中のキーはTextEditに任せ、変換中のEnterやEscでファイル操作を実行しない。
         let editing = app.edit.is_some() || app.modal_open();
@@ -1477,20 +1482,48 @@ fn command_bar(
     }
 }
 
-pub fn shared_nav(ui: &mut Ui, app: &Explorer) -> (Rect, Vec<Message>) {
-    let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
-    let area = ui.max_rect();
-    let side = rect(
-        area.left(),
-        area.top(),
-        if app.pane { PANE } else { 52.0 },
-        area.height(),
-    );
-    ui.painter().rect_filled(side, 0, p.window);
-    app.background.paint(ui, side);
-    let mut out = Vec::new();
-    sidebar::draw(ui, app, p, side, &mut out);
-    (side, out)
+impl Screen {
+    // 分割時もサイドメニューはウィンドウに1つだけ。左右どちらが選択中でも同じ幅を使う。
+    pub fn navigation(&mut self, ui: &mut Ui, app: &Explorer, split: bool) -> (Rect, Vec<Message>) {
+        let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
+        let area = ui.max_rect();
+        let mut out = Vec::new();
+        let (side, content, resized) = if app.pane {
+            let (bar, width) = self.sidebar_divider.draw(
+                ui,
+                area,
+                divider::Kind::Sidebar { split },
+                app.preferences.sidebar_width.unwrap_or(PANE as u16),
+                !app.modal_open() && app.edit.is_none(),
+                p,
+            );
+            (
+                area.with_max_x(bar.right()),
+                area.with_max_x(bar.left()),
+                width,
+            )
+        } else {
+            self.sidebar_divider = Default::default();
+            let compact = area.with_max_x(area.left() + 52.);
+            (compact, compact, None)
+        };
+        if split {
+            ui.painter().rect_filled(content, 0, p.window);
+            app.background.paint(ui, content);
+        }
+        sidebar::draw(ui, app, p, content, &mut out);
+        // egui が前フレームの余白に対するクリックも返す場合がある。
+        // 幅を確定したボタン解放でメニューを閉じたり、項目を開いたりしない。
+        if let Some(width) = resized {
+            out.clear();
+            out.push(Message::SidebarWidth(width));
+        }
+        if !app.pane {
+            ui.painter()
+                .vline(side.right(), side.y_range(), (1.0, p.stroke));
+        }
+        (side, out)
+    }
 }
 
 // タブとアドレスバーで同じ見出しを使う。実在する「ホーム」や「ごみ箱」は翻訳しない。

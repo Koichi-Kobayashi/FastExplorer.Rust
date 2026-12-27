@@ -211,7 +211,7 @@ impl Desktop {
     fn panes(&mut self, ui: &mut Ui) {
         let area = ui.max_rect();
         let active = self.active();
-        let (nav, events) = view::shared_nav(ui, &active.explorer);
+        let (nav, events) = active.view.navigation(ui, &active.explorer, true);
         for message in events {
             active.explorer.update(message, &active.workers);
             ui.ctx().request_repaint();

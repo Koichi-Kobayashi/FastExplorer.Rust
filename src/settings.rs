@@ -38,6 +38,7 @@ pub fn lock(path: &Path) -> io::Result<fs::File> {
 }
 
 pub enum Save {
+    SidebarWidth(u16),
     Preferences(crate::preferences::Preferences, crate::background::Design),
     Columns(Change),
     Width(PathBuf, Change, i64),
@@ -118,6 +119,15 @@ impl Store {
                 ctx.request_repaint();
                 for edit in edits {
                     match edit {
+                        Save::SidebarWidth(width) => {
+                            if let Err(e) = crate::preferences::Preferences::save_sidebar_width(
+                                &preferences,
+                                width,
+                            ) {
+                                let _ = tx.send(ResultMessage::Preferences(Err(e)));
+                                ctx.request_repaint();
+                            }
+                        }
                         Save::Preferences(prefs, design) => {
                             if let Err(e) = shared
                                 .save_preferences(&prefs, &design)

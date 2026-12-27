@@ -183,6 +183,7 @@ pub enum Message {
     TreeExpand(PathBuf, bool),
     TreeLoaded(PathBuf, Arc<io::Result<Vec<OsString>>>),
     Pane(bool),
+    SidebarWidth(u16),
     Keyboard(Key),
     TypeAhead(Input, Instant),
     PrefixResult(u64, Option<usize>),
@@ -2280,6 +2281,16 @@ impl Explorer {
                 }
             }
             Message::Pane(open) => self.pane = open,
+            Message::SidebarWidth(width) => {
+                self.preferences.sidebar_width = Some(width);
+                if !self
+                    .store
+                    .as_ref()
+                    .is_some_and(|s| s.save(Save::SidebarWidth(width)))
+                {
+                    self.note = crate::language::tr("表示設定を保存できません").into();
+                }
+            }
             Message::ToggleSplit => self.pane_action = Some(PaneAction::Toggle),
             Message::ViewMenu(point) => match context_menu::view_mode(
                 point,
@@ -4485,6 +4496,107 @@ mod tests {
         assert!(!details.follows(name));
         assert!(click(edge + 2.0).follows(details));
         assert!(!click(600.0).follows(details));
+    }
+
+    #[test]
+    fn first_drag_from_inside_vertical_tab_divider_can_widen_either_pane() {
+        // 以前はマウスが強調表示の左寄りにあると、押してもドラッグを開始しなかった。
+        for split in [false, true] {
+            let (mut app, mut screen) = list_screen(5);
+            app.vertical = true;
+            app.current().select(2, false, false);
+            screen.screen.split = split;
+            screen.screen.inactive = split;
+            let x = if split { 0. } else { view::PANE } + 170.;
+            let y = 192.;
+            screen.draw(&mut app, vec![egui::Event::PointerMoved(egui::pos2(x, y))]);
+            for event in [
+                pointer(x, y, true, false),
+                egui::Event::PointerMoved(egui::pos2(x + 64., y)),
+                pointer(x + 64., y, false, false),
+            ] {
+                assert!(screen.draw(&mut app, vec![event]).is_empty());
+            }
+            assert_eq!(app.tab_width, 244);
+            assert_eq!(app.current().single_index(), Some(2));
+        }
+    }
+
+    #[test]
+    fn sidebar_drag_commits_once_and_compact_rail_stays_fixed() {
+        let (mut app, mut screen) = list_screen(5);
+        app.preferences.toggle_blank = true;
+        app.vertical = true;
+        screen.draw(&mut app, vec![]);
+        let y = 500.;
+        let x = view::PANE - 6.;
+        assert!(
+            screen
+                .draw(&mut app, vec![pointer(x, y, true, false)])
+                .is_empty()
+        );
+        assert!(
+            screen
+                .draw(
+                    &mut app,
+                    vec![egui::Event::PointerMoved(egui::pos2(x + 64., y))]
+                )
+                .is_empty()
+        );
+        let messages = screen.draw(&mut app, vec![pointer(x + 64., y, false, false)]);
+        assert!(matches!(messages.as_slice(), [Message::SidebarWidth(314)]));
+        assert_eq!(app.tab_width, 180);
+        app.preferences.sidebar_width = Some(314);
+        app.pane = false;
+        screen.draw(&mut app, vec![]);
+        let events = screen.draw(
+            &mut app,
+            vec![pointer(49., y, true, false), pointer(110., y, false, false)],
+        );
+        assert!(!events.iter().any(|m| matches!(m, Message::SidebarWidth(_))));
+        app.pane = true;
+        screen.draw(&mut app, vec![]);
+        let events = screen.draw(
+            &mut app,
+            vec![
+                pointer(308., y, true, false),
+                pointer(240., y, false, false),
+            ],
+        );
+        assert!(matches!(events.as_slice(), [Message::SidebarWidth(246)]));
+    }
+
+    #[test]
+    fn sidebar_drag_loses_capture_on_blur() {
+        let (mut app, mut screen) = list_screen(0);
+        app.preferences.sidebar_width = Some(320);
+        let x = 314.;
+        let y = 295.;
+        screen.draw(&mut app, vec![egui::Event::PointerMoved(egui::pos2(x, y))]);
+        screen.draw(&mut app, vec![pointer(x, y, true, false)]);
+        screen.draw(
+            &mut app,
+            vec![egui::Event::PointerMoved(egui::pos2(371., y))],
+        );
+        screen.draw(&mut app, vec![egui::Event::WindowFocused(false)]);
+        let events = screen.draw(&mut app, vec![pointer(405., y, false, false)]);
+        assert!(!events.iter().any(|m| matches!(m, Message::SidebarWidth(_))));
+        assert_eq!(screen.screen.swipe_area.unwrap().left(), 320.);
+    }
+
+    #[test]
+    fn sidebar_double_click_resets_width() {
+        let (mut app, mut screen) = list_screen(0);
+        app.preferences.sidebar_width = Some(320);
+        let x = 314.;
+        let y = 295.;
+        screen.draw(&mut app, vec![egui::Event::PointerMoved(egui::pos2(x, y))]);
+        let mut click = || {
+            screen.draw(&mut app, vec![pointer(x, y, true, false)]);
+            screen.draw(&mut app, vec![pointer(x, y, false, false)])
+        };
+        assert!(click().is_empty());
+        assert!(matches!(click().as_slice(), [Message::SidebarWidth(250)]));
     }
 
     #[test]

@@ -6,6 +6,8 @@
 
 Rust は `%LOCALAPPDATA%\FastExplorer.Rust` の preferences-v1、library-v1、columns-v1、session-v1 の各 txt をローカルな補助データとして残す。共有側で明示された項目を優先する。既存の非対応項目や将来の列挙値は再保存時に元のノードをそのまま残す。未知の値を UI の既定値と区別するため、差分は読み込んだ UI 表現と編集後の UI 表現の間で求める。空白やプロパティの順序、コメントの保持は保証しない。重複キーを持つ JSON はサポート対象外。
 
+サイドメニューの開閉状態は `IsNavigationPaneOpen` で共有する。WPF 版は展開幅が `OpenPaneLength="250"` で固定のため、Rust 版では展開幅だけを `preferences-v1.txt` の `sidebar_width` に保存する。縦タブの幅は引き続き左右別の `LeftSideTabWidth` と `RightSideTabWidth` を使う。
+
 ## WPF のプロパティ一覧
 
 表の既定値は WPF の WindowSettings 初期化時の値。すべてのプロパティは省略可能。null は nullable と明記した項目のみを新規出力する。タブ配列の並び・グループ ID については [セッション](session-schema.md) を参照。

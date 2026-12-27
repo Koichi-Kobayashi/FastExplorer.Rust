@@ -4,7 +4,6 @@ use crate::app::{TabUnit, groups::GroupAction};
 
 #[derive(Default)]
 pub struct Strip {
-    sizing: Option<f32>,
     was_vertical: bool,
     pub(super) split: bool,
     pub(super) areas: Vec<(usize, Rect)>,
@@ -110,81 +109,6 @@ impl Strip {
             .find(|(_, area)| area.contains(pos))
     }
 
-    // 右端の5ポイントを幅変更だけに使う。狭いペインでは保存値を変えずに表示幅だけを制限する。
-    pub(super) fn resize(&mut self, ui: &Ui, app: &mut Explorer, area: Rect, p: Palette) -> Rect {
-        let limit = (area.width() - 180.0).clamp(96.0, 320.0);
-        let grip = |width: u16| {
-            rect(
-                area.left() + (width as f32).min(limit) - 5.0,
-                area.top(),
-                5.0,
-                area.height(),
-            )
-        };
-        let bar = grip(app.tab_width);
-        let response = ui
-            .interact(
-                bar,
-                ui.scope_id().with("tab-width"),
-                Sense::click_and_drag(),
-            )
-            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-        if app.modal_open() || app.edit.is_some() {
-            self.sizing = None;
-        } else {
-            ui.input(|i| {
-                for event in &i.events {
-                    match *event {
-                        egui::Event::PointerButton {
-                            button: egui::PointerButton::Primary,
-                            pos,
-                            pressed: true,
-                            ..
-                        } => {
-                            self.sizing = bar.contains(pos).then_some(bar.right() - pos.x);
-                        }
-                        egui::Event::PointerMoved(pos)
-                        | egui::Event::PointerButton {
-                            button: egui::PointerButton::Primary,
-                            pos,
-                            pressed: false,
-                            ..
-                        } => {
-                            if let Some(offset) = self.sizing {
-                                app.tab_width =
-                                    (pos.x - area.left() + offset).round().clamp(96.0, limit)
-                                        as u16;
-                                if matches!(event, egui::Event::PointerButton { .. }) {
-                                    self.sizing = None;
-                                }
-                            }
-                        }
-                        egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
-                            self.sizing = None
-                        }
-                        _ => {}
-                    }
-                }
-            });
-            if response.double_clicked() {
-                app.tab_width = 180;
-            }
-        }
-        let bar = grip(app.tab_width);
-        ui.painter().rect_filled(bar, 0, p.bar);
-        let highlight = self.sizing.is_some() || response.hovered();
-        ui.painter().vline(
-            bar.center().x,
-            bar.y_range(),
-            if highlight {
-                (2.0, p.accent)
-            } else {
-                (1.0, p.stroke)
-            },
-        );
-        area.with_max_x(bar.left())
-    }
-
     // 縦タブにフォーカスがある間だけ上下キーを使う。一覧を押したら通常の行移動へ戻す。
     pub(super) fn handle(&mut self, event: &egui::Event, out: &mut Vec<Message>) -> bool {
         match event {
@@ -273,7 +197,6 @@ impl Strip {
         }
         if !app.vertical || app.edit.is_some() {
             self.focused = false;
-            self.sizing = None;
             if !app.vertical {
                 self.was_vertical = false;
             }
