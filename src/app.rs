@@ -85,7 +85,11 @@ pub enum ItemChange {
     Published(OsString),
     Transferred(Arc<HashSet<OsString>>),
     Opened(PathBuf),
-    Created(OsString),
+    Created {
+        name: OsString,
+        rename: bool,
+        record: crate::journal::Group,
+    },
     Renamed(PathBuf, OsString, Arc<Vec<crate::journal::Step>>),
 }
 
@@ -844,9 +848,9 @@ impl Tab {
         };
         let reselect = match &target {
             Destination::Reveal(ItemChange::Published(name)) => Some(name.clone()),
-            Destination::Reveal(ItemChange::Created(name) | ItemChange::Renamed(_, name, _)) => {
-                Some(name.clone())
-            }
+            Destination::Reveal(
+                ItemChange::Created { name, .. } | ItemChange::Renamed(_, name, _),
+            ) => Some(name.clone()),
             _ => previous
                 .filter(|old| old.parent() == Some(&path))
                 .and_then(Path::file_name)
@@ -990,7 +994,10 @@ impl Tab {
             return None;
         }
         let pending = self.pending.take()?;
-        let created = matches!(pending, Destination::Reveal(ItemChange::Created(_)));
+        let created = matches!(
+            pending,
+            Destination::Reveal(ItemChange::Created { rename: true, .. })
+        );
         let view = self.pending_view.take();
         self.load_task = None;
         self.loading = false;
@@ -2527,7 +2534,7 @@ impl Explorer {
                 };
                 self.journal.finish(redo, &report);
                 self.note = report.note();
-                if !report.done.is_empty() && !self.tags.empty() {
+                if !self.tags.empty() && report.done.iter().any(|step| step.moves_tags()) {
                     self.save_tags(tags::Edit::Moved(report.done.clone(), redo));
                 }
                 for tab in &mut self.tabs {
@@ -2572,6 +2579,9 @@ impl Explorer {
                 let refresh = refresh && published;
                 if refresh && result.is_ok() {
                     self.journal.invalidate_redo();
+                }
+                if let Ok(Some(ItemChange::Created { record, .. })) = result.as_ref() {
+                    self.journal.record(record.clone());
                 }
                 if let Ok(Some(ItemChange::Renamed(old, name, record))) = result.as_ref() {
                     self.journal.record(record.clone());
@@ -3010,7 +3020,7 @@ impl Explorer {
                     return;
                 }
                 let redo = matches!(key, Key::Redo);
-                let Some(group) = self.journal.next(redo) else {
+                let Some(job) = self.journal.job(redo) else {
                     self.note = if redo {
                         crate::language::tr("やり直せる操作はありません")
                     } else {
@@ -3024,14 +3034,7 @@ impl Explorer {
                 let tab = self.current();
                 let (id, generation) = (tab.id, tab.request);
                 _ = context.submit(
-                    move |_| {
-                        Message::Replayed(
-                            redo,
-                            id,
-                            generation,
-                            Some(Arc::new(crate::journal::replay(&group, redo))),
-                        )
-                    },
+                    move |_| Message::Replayed(redo, id, generation, Some(Arc::new(job()))),
                     Message::Replayed(redo, id, generation, None),
                 );
                 return;
@@ -3428,8 +3431,14 @@ impl Explorer {
             ),
             Action::Create(kind) => self.run_background(
                 move || {
-                    kind.create(&parent)
-                        .map(|name| Some(ItemChange::Created(name)))
+                    kind.create_open(&parent)
+                        .map(|(name, file)| {
+                            Some(ItemChange::Created {
+                                record: crate::journal::Step::created(&parent.join(&name), file),
+                                name,
+                                rename: true,
+                            })
+                        })
                         .map_err(|e| e.to_string())
                 },
                 true,
@@ -4930,7 +4939,11 @@ mod tests {
         });
         let mut tab = Tab::new(1);
         tab.history.visit(root.clone());
-        tab.pending = Some(Destination::Reveal(ItemChange::Created(name.clone())));
+        tab.pending = Some(Destination::Reveal(ItemChange::Created {
+            name: name.clone(),
+            rename: true,
+            record: Arc::default(),
+        }));
         let ticket = tab.request.advance();
         assert_eq!(tab.receive(ticket, &data), Some(root.join(&name)));
         assert!(tab.selection.contains(index));

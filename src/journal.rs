@@ -1,5 +1,6 @@
-//! 名前変更と同一ボリューム内の移動を取り消す履歴。操作の前後で同一のものと
+//! ペインごとのファイル操作履歴。操作の前後で同一のものと
 //! 確認できた項目だけを記録し、再実行の際も名前だけを信用しない。
+mod created;
 mod parents;
 pub(crate) use parents::Guards;
 use parents::Location;
@@ -109,21 +110,34 @@ pub(crate) fn inspect_merge_folder(path: &Path, expected: Version, finish: bool)
     if finish {
         // このハンドルが指す空ディレクトリだけを対象にする。子が1件でも
         // 残っていればWindowsが失敗させる。再帰削除やパスでの再試行はしない。
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-        unsafe {
-            SetFileInformationByHandle(
-                handle,
-                FileDispositionInfo,
-                std::ptr::from_ref(&disposition).cast(),
-                size_of::<FILE_DISPOSITION_INFO>() as u32,
-            )?;
-        }
+        dispose(&directory)?;
+    }
+    Ok(())
+}
+
+// 検証に使ったハンドルだけを操作する。削除に失敗してもパスでやり直さない。
+fn dispose(file: &File) -> io::Result<()> {
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            std::ptr::from_ref(&disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )?;
     }
     Ok(())
 }
 
 #[derive(Clone)]
+enum Kind {
+    Move,
+    Created,
+}
+
+#[derive(Clone)]
 pub struct Step {
+    kind: Kind,
     pub from: PathBuf,
     pub to: PathBuf,
     version: Version,
@@ -132,6 +146,10 @@ pub struct Step {
 }
 
 impl Step {
+    pub fn moves_tags(&self) -> bool {
+        matches!(self.kind, Kind::Move)
+    }
+
     pub fn confirmed(&self) -> bool {
         Version::read(&self.to).ok() == Some(self.version)
     }
@@ -173,9 +191,12 @@ impl Step {
         }
     }
 
-    fn execute(&self, redo: bool, guards: &mut Guards) -> io::Result<()> {
-        let (source, dest) = self.paths(redo);
+    fn execute(&self, redo: bool, guards: &mut Guards) -> io::Result<Self> {
         guards.check(self)?;
+        if matches!(self.kind, Kind::Created) {
+            return self.replay_creation(redo);
+        }
+        let (source, dest) = self.paths(redo);
         let file = handle(source, true)?;
         if Version::inspect(&file)? != self.version {
             return Err(io::Error::other("操作後に項目が変更されました"));
@@ -207,11 +228,11 @@ impl Step {
                 size as u32,
             )?;
         }
-        Ok(())
+        Ok(self.clone())
     }
 }
 
-type Group = Arc<Vec<Step>>;
+pub type Group = Arc<Vec<Step>>;
 #[derive(Default)]
 pub struct History {
     undo: VecDeque<Group>,
@@ -225,6 +246,7 @@ pub struct Report {
     failed: Group,
     redo: bool,
     first_error: Option<(PathBuf, String)>,
+    following: Option<VecDeque<Group>>,
 }
 
 impl Report {
@@ -247,7 +269,13 @@ impl Report {
     }
 }
 
+#[cfg(test)]
 pub fn replay(group: &[Step], redo: bool) -> Report {
+    replay_steps(group, redo, VecDeque::new())
+}
+
+fn replay_steps(group: &[Step], redo: bool, mut following: VecDeque<Group>) -> Report {
+    let mut rebound = HashMap::new();
     let mut done = Vec::new();
     let mut failed = Vec::new();
     let mut error = None;
@@ -255,7 +283,12 @@ pub fn replay(group: &[Step], redo: bool) -> Report {
     for i in 0..group.len() {
         let step = &group[if redo { i } else { group.len() - 1 - i }];
         match step.execute(redo, &mut guards) {
-            Ok(()) => done.push(step.clone()),
+            Ok(next) => {
+                if redo && next.version != step.version && !following.is_empty() {
+                    rebound.insert(step.version, next.version);
+                }
+                done.push(next);
+            }
             Err(e) => {
                 error.get_or_insert_with(|| (step.paths(redo).0.to_owned(), e.to_string()));
                 failed.push(step.clone());
@@ -273,11 +306,21 @@ pub fn replay(group: &[Step], redo: bool) -> Report {
         if let Some(parent) = from.parent() {
             affected.entry(parent.to_owned()).or_default();
         }
+        if !step.moves_tags() && !redo {
+            // 新規作成を取り消した時は一覧だけ更新し、消えた名前を再選択しない。
+            continue;
+        }
         if let (Some(parent), Some(name)) = (to.parent(), to.file_name()) {
             Arc::make_mut(affected.entry(parent.to_owned()).or_default()).insert(name.to_owned());
         }
     }
+    // 「作成 → 名前変更」をまとめて取り消してから順にやり直すと、再作成時に
+    // ファイルIDが変わる。自分が再作成した実体のIDだけを後続の履歴に引き継ぐ。
+    if !rebound.is_empty() {
+        parents::rebind(&mut following, &rebound);
+    }
     Report {
+        following: (!rebound.is_empty()).then_some(following),
         affected,
         done: Arc::new(done),
         failed: Arc::new(failed),
@@ -299,6 +342,16 @@ impl History {
     pub fn next(&self, redo: bool) -> Option<Group> {
         (if redo { &self.redo } else { &self.undo }).back().cloned()
     }
+    pub fn job(&self, redo: bool) -> Option<impl FnOnce() -> Report + use<>> {
+        let group = self.next(redo)?;
+        // UIスレッドは最大32個のArcを共有するだけ。後続の照合作業もワーカーで行う。
+        let mut following = VecDeque::new();
+        if redo {
+            following.clone_from(&self.redo);
+            following.pop_back();
+        }
+        Some(move || replay_steps(&group, redo, following))
+    }
     pub fn invalidate_redo(&mut self) {
         self.redo.clear();
     }
@@ -309,6 +362,9 @@ impl History {
             (&mut self.undo, &mut self.redo)
         };
         from.pop_back();
+        if let Some(following) = &report.following {
+            from.clone_from(following);
+        }
         // 成功した項目だけを反対側に送り、失敗分は再試行できるよう残す。
         if !report.failed.is_empty() {
             from.push_back(report.failed.clone());

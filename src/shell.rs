@@ -130,6 +130,18 @@ pub enum NewItem {
 impl NewItem {
     /// 作成に成功した名前を返す。一覧の再読み込み後に同じ項目を選択するために使う。
     pub fn create(self, parent: &Path) -> io::Result<OsString> {
+        self.create_open(parent).map(|(name, _)| name)
+    }
+
+    /// 作成したファイルのハンドルを呼び出し側に渡す。パスを開き直さずに識別子を取得できる。
+    pub fn create_exact(self, path: &Path) -> io::Result<Option<fs::File>> {
+        match self {
+            Self::Folder => fs::create_dir(path).map(|()| None),
+            Self::TextFile => fs::File::create_new(path).map(Some),
+        }
+    }
+
+    pub fn create_open(self, parent: &Path) -> io::Result<(OsString, Option<fs::File>)> {
         let (stem, extension) = match self {
             Self::Folder => ("新しいフォルダー", ""),
             Self::TextFile => ("新しいテキスト ドキュメント", ".txt"),
@@ -143,12 +155,8 @@ impl NewItem {
             let path = parent.join(&name);
             // 存在確認と作成の間に別のアプリが同名のファイルを作ることがある。
             // create_new と create_dir は既存の項目を上書きせずに失敗する。
-            let result = match self {
-                Self::Folder => fs::create_dir(&path),
-                Self::TextFile => fs::File::create_new(&path).map(drop),
-            };
-            match result {
-                Ok(()) => return Ok(name.into()),
+            match self.create_exact(&path) {
+                Ok(file) => return Ok((name.into(), file)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 // Windowsでは同名のフォルダーがあるとファイル作成がアクセス拒否になる場合がある。
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied && path.is_dir() => continue,

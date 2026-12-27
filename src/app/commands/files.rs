@@ -45,13 +45,14 @@ fn arguments(mut input: &str) -> Result<Vec<&str>, String> {
     Ok(args)
 }
 
-fn create(path: &Path, folder: bool) -> io::Result<()> {
-    // 同名があれば失敗させる。既存ファイルの内容・日時は変更しない。
-    if folder {
-        std::fs::create_dir(path)
+fn create(path: &Path, folder: bool) -> io::Result<crate::journal::Group> {
+    let kind = if folder {
+        NewItem::Folder
     } else {
-        std::fs::File::create_new(path).map(drop)
-    }
+        NewItem::TextFile
+    };
+    let file = kind.create_exact(path)?;
+    Ok(crate::journal::Step::created(path, file))
 }
 
 impl Explorer {
@@ -80,7 +81,13 @@ impl Explorer {
                 self.run_background(
                     move || {
                         create(&path, folder)
-                            .map(|()| Some(ItemChange::Published(file_name)))
+                            .map(|record| {
+                                Some(ItemChange::Created {
+                                    name: file_name,
+                                    rename: false,
+                                    record,
+                                })
+                            })
                             .map_err(|e| format!("新規作成できませんでした（{e}）"))
                     },
                     true,
@@ -260,6 +267,10 @@ mod tests {
         } else {
             app.execute(input, workers);
         }
+        wait_idle(app, workers, input);
+    }
+
+    fn wait_idle(app: &mut Explorer, workers: &Workers, input: &str) {
         let end = Instant::now() + Duration::from_secs(10);
         while app.busy || app.current().loading || app.current().filtering() {
             assert!(Instant::now() < end, "{input}");
@@ -269,6 +280,27 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
+    }
+
+    #[test]
+    fn command_creation_and_keyboard_share_history() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(root.path().into());
+        for (input, name) in [("/mkdir 資料", "資料"), ("/touch 表.txt", "表.txt")] {
+            let path = root.path().join(name);
+            run(&mut app, &workers, input);
+            assert!(path.exists());
+            app.update(Message::Keyboard(Key::Undo), &workers);
+            wait_idle(&mut app, &workers, "Undo");
+            assert!(!path.try_exists()?);
+            app.update(Message::Keyboard(Key::Redo), &workers);
+            wait_idle(&mut app, &workers, "Redo");
+            assert!(path.exists());
+            assert_eq!(app.current().single_path(), Some(path));
+        }
+        Ok(())
     }
 
     #[test]

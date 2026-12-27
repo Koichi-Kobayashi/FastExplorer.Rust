@@ -2,7 +2,7 @@
 //! ルートから直接の親までの識別子を保存し、実行直前に同じ順で確認する。
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Identity {
     volume: u32,
     file: u64,
@@ -97,9 +97,53 @@ impl ParentCache {
             from: from.into(),
             to: to.into(),
             version,
+            kind: Kind::Move,
             source,
             destination,
         })
+    }
+}
+
+impl From<Version> for Identity {
+    fn from(v: Version) -> Self {
+        Self {
+            volume: v.volume,
+            file: v.file,
+            created: v.created,
+        }
+    }
+}
+
+pub(super) fn rebind(following: &mut VecDeque<Group>, rebound: &HashMap<Version, Version>) {
+    let dirs: HashMap<_, _> = rebound
+        .iter()
+        .filter(|(old, _)| old.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0)
+        .map(|(&old, &new)| (Identity::from(old), Identity::from(new)))
+        .collect();
+    for group in following {
+        let changed =
+            |loc: &Location| !dirs.is_empty() && loc.0.iter().any(|p| dirs.contains_key(&p.entry));
+        if !group.iter().any(|step| {
+            rebound.contains_key(&step.version)
+                || changed(&step.source)
+                || changed(&step.destination)
+        }) {
+            continue;
+        }
+        for step in Arc::make_mut(group) {
+            if let Some(&version) = rebound.get(&step.version) {
+                step.version = version;
+            }
+            for location in [&mut step.source, &mut step.destination] {
+                if changed(location) {
+                    for parent in Arc::make_mut(&mut location.0) {
+                        if let Some(&id) = dirs.get(&parent.entry) {
+                            parent.entry = id;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

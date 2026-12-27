@@ -214,6 +214,7 @@ impl Tags {
                 // 一括移動の全件を設定用スレッドで処理し、タグファイルの保存は1回だけ。
                 let mapping: std::collections::HashMap<_, _> = steps
                     .iter()
+                    .filter(|s| s.moves_tags())
                     .map(|s| {
                         let (from, to) = s.paths(forward);
                         (key(from), to)
@@ -227,6 +228,7 @@ impl Tags {
                 let paths = pairs.iter().map(|(from, to)| (key(from), to.as_path()));
                 let verified = steps
                     .iter()
+                    .filter(|step| step.moves_tags())
                     .map(|step| (key(&step.from), step.to.as_path()));
                 self.relocate(paths.chain(verified).collect());
             }
