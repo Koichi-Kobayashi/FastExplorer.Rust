@@ -65,6 +65,25 @@ pub fn places() -> Vec<Place> {
         .collect()
 }
 
+// ドライブ名も空き容量と同じワーカーで取得する。ラベル未設定ならドライブ文字を残す。
+fn volume_name(root: &[u16]) -> Option<String> {
+    let mut buffer = [0; 261];
+    // root は末尾が NUL のドライブのルートパス。出力先の長さはスライスから渡される。
+    unsafe {
+        windows::Win32::Storage::FileSystem::GetVolumeInformationW(
+            PCWSTR(root.as_ptr()),
+            Some(&mut buffer),
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .ok()?;
+    let len = buffer.iter().position(|&c| c == 0)?;
+    (len != 0).then(|| String::from_utf16_lossy(&buffer[..len]))
+}
+
 pub fn drives() -> Vec<Place> {
     // 割り当て済みのドライブ文字だけを取得する。この時点では各ドライブの中身を読まない。
     let mask = unsafe { GetLogicalDrives() };
@@ -94,6 +113,14 @@ pub fn drives() -> Vec<Place> {
                 Some((free, total))
             } else {
                 None
+            };
+            // ネットワークやメディア待ちのドライブは名前の取得で起こさない。
+            let label = if kind == 3
+                && let Some(name) = volume_name(&root)
+            {
+                format!("{name} ({label})")
+            } else {
+                label
             };
             Place {
                 capacity,

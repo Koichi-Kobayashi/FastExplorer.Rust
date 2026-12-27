@@ -1,0 +1,536 @@
+//! WPF版と同じ順で親項目を並べる。幅を縮めた場合も、同じ子項目をポップアップに表示する。
+use super::*;
+use crate::library::Favorite;
+use fast_explorer::{
+    navigation::{BIN, NETWORK},
+    shell::Place,
+};
+use std::borrow::Cow;
+
+// egui の座標は論理ピクセル。拡大率にかかわらず親項目と設定の中心をそろえる。
+const ROW: f32 = 40.;
+const ICON_X: f32 = 24.;
+const TEXT_X: f32 = 44.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Group {
+    Pinned,
+    Drives,
+    Tags,
+    Cloud,
+}
+
+impl Group {
+    const ORDER: [Self; 4] = [Self::Pinned, Self::Drives, Self::Tags, Self::Cloud];
+
+    fn title(self) -> (&'static str, char) {
+        match self {
+            Self::Pinned => (tr("ピン留め"), '\u{e718}'),
+            Self::Drives => (tr("ドライブ"), '\u{eda2}'),
+            Self::Tags => (tr("タグ"), '\u{e8ec}'),
+            Self::Cloud => (tr("クラウドドライブ"), '\u{e753}'),
+        }
+    }
+}
+
+pub(super) fn favorite_name<'a>(f: &'a Favorite, places: &'a [Place]) -> &'a str {
+    let key = if f.path == Path::new(BIN) {
+        "ごみ箱"
+    } else if let Some(place) = places
+        .iter()
+        .find(|place| !place.cloud && place.path == f.path)
+    {
+        &place.label
+    } else {
+        return &f.name;
+    };
+    // 実フォルダー名・既定の訳名に限って現在の言語に合わせる。保存された名前は変更しない。
+    let original = f.path.file_name().unwrap_or(f.path.as_os_str());
+    if original.eq_ignore_ascii_case(&f.name) || crate::language::is_translation(key, &f.name) {
+        tr(key)
+    } else {
+        &f.name
+    }
+}
+
+fn drive_name(drive: &Place) -> Cow<'_, str> {
+    if drive.capacity.is_some() && drive.label.ends_with(':') {
+        crate::language::fill("ローカルディスク ({0})", &drive.label).into()
+    } else {
+        drive.label.as_str().into()
+    }
+}
+
+fn next_line(ui: &mut Ui) -> Rect {
+    ui.allocate_space(vec2(ui.available_width(), ROW)).1
+}
+
+fn button(ui: &Ui, p: Palette, line: Rect, id: Id, name: &str, selected: bool) -> Response {
+    let response = hit(ui, line, id, name);
+    let bg = line.shrink2(vec2(4., 2.));
+    if selected || response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_filled(bg, 5, if selected { p.selection } else { p.hover });
+    }
+    if selected {
+        ui.painter()
+            .rect_filled(rect(bg.left(), bg.top() + 10., 3., 16.), 2, p.accent);
+    }
+    response
+}
+
+fn item(ui: &Ui, p: Palette, line: Rect, icon: char, name: &str, indent: f32) {
+    let center = pos2(line.left() + indent + ICON_X, line.center().y);
+    if icon == '\u{eda2}' {
+        // フォントのドライブ記号は正面の細い枠だけなので、WPF版と同じく上面も描く。
+        let stroke = egui::Stroke::new(1., p.text);
+        let front = Rect::from_center_size(center + vec2(0., 3.), vec2(15., 5.));
+        ui.painter()
+            .rect_stroke(front, 1.5, stroke, egui::StrokeKind::Middle);
+        ui.painter().add(egui::Shape::line(
+            vec![
+                front.left_top() + vec2(0., 1.),
+                center + vec2(-4.5, -5.5),
+                center + vec2(4.5, -5.5),
+                front.right_top() + vec2(0., 1.),
+            ],
+            stroke,
+        ));
+        ui.painter()
+            .circle_filled(front.center() + vec2(4.5, 0.), 0.8, p.text);
+    } else {
+        glyph(
+            ui,
+            Rect::from_center_size(center, vec2(24., ROW)),
+            icon,
+            p.text,
+            14.,
+        );
+    }
+    let text = line
+        .with_min_x(line.left() + indent + TEXT_X)
+        .with_max_x(line.right() - 6.);
+    label(ui, text, name, p.text, 14.);
+}
+
+pub(super) fn draw(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {
+    let toggle = rect(r.left() + 4., r.top(), ROW, ROW);
+    let name = tr("ナビゲーションペイン");
+    let response = button(ui, p, toggle, ui.scope_id().with("nav-toggle"), name, false);
+    glyph(ui, toggle, '\u{e700}', p.text, 13.);
+    if response.on_hover_text(name).clicked() {
+        out.push(Message::Pane(!app.pane));
+    }
+
+    let top = r.top() + 55.;
+    let bottom = r.bottom() - 47.;
+    let divider = if ui.visuals().dark_mode {
+        p.stroke
+    } else {
+        Color::from_white_alpha(185)
+    };
+    for y in [top, bottom] {
+        ui.painter()
+            .hline(r.left() + 4.0..=r.right() - 8.0, y, (1., divider));
+    }
+    let settings = strip(r, bottom + 4., ROW);
+    let response = button(
+        ui,
+        p,
+        settings,
+        ui.scope_id().with("nav-settings"),
+        tr("設定"),
+        false,
+    );
+    item(
+        ui,
+        p,
+        settings,
+        '\u{e713}',
+        if app.pane { tr("設定") } else { "" },
+        0.,
+    );
+    if response.on_hover_text(tr("設定と操作ガイド")).clicked() {
+        out.push(Message::Settings);
+    }
+
+    let middle = r.with_min_y(top + 5.).with_max_y(bottom - 4.);
+    if !middle.is_positive() {
+        return;
+    }
+    let mut sub = child(ui, middle, "navigation");
+    // 展開時のスクロール量をアイコンだけの表示に持ち込まない。
+    ScrollArea::vertical()
+        .id_salt(("sidebar", app.pane))
+        .auto_shrink([false, false])
+        .show(&mut sub, |ui| {
+            let history = &app.tabs[app.active].history;
+            let mut root = |key, name, icon, selected| {
+                let line = next_line(ui);
+                let response = button(ui, p, line, ui.scope_id().with(key), name, selected);
+                item(ui, p, line, icon, if app.pane { name } else { "" }, 0.);
+                response.on_hover_text(name)
+            };
+            let home = root("nav-home", tr("ホーム"), '\u{e80f}', history.is_home());
+            if home.clicked() {
+                out.push(Message::Home);
+            } else if home.middle_clicked() {
+                out.push(Message::OpenInTab(PathBuf::new()));
+            }
+            if root("nav-favorites", tr("お気に入り"), '\u{e734}', false).clicked()
+                && app.library_ready
+            {
+                out.push(Message::Favorites(None));
+            }
+            for group in Group::ORDER {
+                group_row(ui, app, p, group, out);
+            }
+            let network = Path::new(NETWORK);
+            let line = next_line(ui);
+            let response = button(
+                ui,
+                p,
+                line,
+                ui.scope_id().with("nav-network"),
+                tr("ネットワーク"),
+                history.location() == Some(network),
+            );
+            item(
+                ui,
+                p,
+                line,
+                '\u{e774}',
+                if app.pane {
+                    tr("ネットワーク")
+                } else {
+                    ""
+                },
+                0.,
+            );
+            navigate(response.on_hover_text(tr("ネットワーク")), network, out);
+
+            // 余白にだけ開閉用のクリック領域を置き、項目やスクロールバーとの二重動作を防ぐ。
+            let blank = ui.clip_rect().with_min_y(ui.next_widget_position().y);
+            if app.preferences.toggle_blank
+                && blank.is_positive()
+                && hit(
+                    ui,
+                    blank,
+                    ui.scope_id().with("nav-blank"),
+                    "ナビゲーションの開閉",
+                )
+                .clicked()
+            {
+                out.push(Message::Pane(!app.pane));
+            }
+        });
+}
+
+fn group_row(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Vec<Message>) {
+    let (name, icon) = group.title();
+    let line = next_line(ui);
+    let id = ui.scope_id().with(group);
+    let response = button(ui, p, line, id, name, false);
+    item(ui, p, line, icon, if app.pane { name } else { "" }, 0.);
+    if group == Group::Tags && response.secondary_clicked() {
+        out.push(Message::ShowTags(None));
+    }
+    if !app.pane {
+        let response = response.on_hover_text(name);
+        egui::Popup::from_toggle_button_response(&response)
+            .align(egui::RectAlign::RIGHT_START)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(PANE)
+            .show(|ui| {
+                ui.set_width(PANE);
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                let heading = next_line(ui);
+                item(ui, p, heading, icon, name, 0.);
+                let before = out.len();
+                ScrollArea::vertical()
+                    .max_height(ui.ctx().content_rect().height() * 0.65)
+                    .show(ui, |ui| {
+                        children(ui, app, p, group, out);
+                    });
+                // ツリーの矢印では閉じず、移動先を選んだ時点で閉じる。
+                if out[before..]
+                    .iter()
+                    .any(|msg| !matches!(msg, Message::TreeExpand(..)))
+                {
+                    ui.close();
+                }
+            });
+        return;
+    }
+    // 初期状態は展開。子の表示状態だけを覚え、切り替えてもツリーの読み込み結果は捨てない。
+    // clicked() も egui の状態を読む。書き込みロックを取る前に入力を確認する。
+    let clicked = response.clicked();
+    let collapsed = ui.data_mut(|data| {
+        let collapsed = data.get_temp_mut_or_default::<bool>(id.with("collapsed"));
+        if clicked {
+            *collapsed = !*collapsed;
+        }
+        *collapsed
+    });
+    if collapsed || response.hovered() {
+        glyph(
+            ui,
+            line.with_min_x(line.right() - 30.),
+            if collapsed { '\u{e76c}' } else { '\u{e70d}' },
+            p.muted,
+            10.,
+        );
+    }
+    if !collapsed {
+        children(ui, app, p, group, out);
+    }
+}
+
+fn navigate(response: Response, path: &Path, out: &mut Vec<Message>) {
+    if response.middle_clicked() {
+        out.push(Message::OpenInTab(path.into()));
+    } else if response.clicked() {
+        out.push(Message::Navigate(path.into()));
+    }
+}
+
+fn children(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Vec<Message>) {
+    let current = app.tabs[app.active].history.location();
+    // 子のないグループは、折りたたみ時でも空のポップアップにならないようにする。
+    let start = ui.next_widget_position().y;
+    match group {
+        Group::Pinned | Group::Cloud => {
+            let mut folder = |name: &str, path: &Path, icon| {
+                let line = next_line(ui);
+                if ui.is_rect_visible(line) {
+                    let id = ui.scope_id().with((group, path));
+                    let response = button(ui, p, line, id, name, current == Some(path));
+                    item(ui, p, line, icon, name, 30.);
+                    if group == Group::Pinned && response.secondary_clicked() {
+                        out.push(Message::Favorites(Some(path.into())));
+                    }
+                    navigate(response.on_hover_text(path.to_string_lossy()), path, out);
+                }
+            };
+            if group == Group::Pinned {
+                for f in app.library.favorites.iter().filter(|f| f.pinned) {
+                    let icon = if f.path == Path::new(BIN) {
+                        '\u{e74d}'
+                    } else {
+                        '\u{e8b7}'
+                    };
+                    folder(favorite_name(f, &app.places.0), &f.path, icon);
+                }
+            } else {
+                for place in app.places.0.iter().filter(|place| place.cloud) {
+                    folder(&place.label, &place.path, '\u{e753}');
+                }
+            }
+        }
+        Group::Drives => {
+            for drive in &app.places.1 {
+                tree(ui, app, p, &drive.path, Some(drive), 0, out);
+            }
+        }
+        Group::Tags => {
+            for (&id, tag) in app.tags.ordered() {
+                let line = next_line(ui);
+                if ui.is_rect_visible(line) {
+                    let response = button(
+                        ui,
+                        p,
+                        line,
+                        ui.scope_id().with((group, id)),
+                        &tag.name,
+                        false,
+                    );
+                    tag_icon(ui, line, tags::color(tag), p.window);
+                    label(
+                        ui,
+                        line.with_min_x(line.left() + 76.),
+                        &tag.name,
+                        p.text,
+                        14.,
+                    );
+                    if response.on_hover_text(&tag.name).clicked() {
+                        out.push(Message::ShowTags(Some(id)));
+                    }
+                }
+            }
+        }
+    }
+    if ui.next_widget_position().y == start && (group == Group::Tags || !app.pane) {
+        let line = next_line(ui);
+        let empty = if group == Group::Tags {
+            tr("タグなし")
+        } else {
+            tr("項目はありません")
+        };
+        label(
+            ui,
+            line.with_min_x(line.left() + TEXT_X),
+            empty,
+            p.muted,
+            14.,
+        );
+        if group == Group::Tags
+            && hit(ui, line, ui.scope_id().with("new-tag"), tr("タグの管理")).clicked()
+        {
+            out.push(Message::ShowTags(None));
+        }
+    }
+}
+
+// 輪郭だけの親アイコンと区別できるよう、子のタグは登録色で塗り、右上に穴を開ける。
+fn tag_icon(ui: &Ui, line: Rect, color: Color, background: Color) {
+    let center = pos2(line.left() + 54., line.center().y);
+    let points = [
+        (-8., 0.),
+        (0., -8.),
+        (7., -8.),
+        (8., -7.),
+        (8., 0.),
+        (0., 8.),
+        (-2., 8.),
+        (-8., 2.),
+    ];
+    ui.painter().add(egui::Shape::convex_polygon(
+        points
+            .into_iter()
+            .map(|(x, y)| center + vec2(x, y))
+            .collect(),
+        color,
+        egui::Stroke::NONE,
+    ));
+    ui.painter()
+        .circle_filled(center + vec2(4., -4.), 1.2, background);
+}
+
+fn tree(
+    ui: &mut Ui,
+    app: &Explorer,
+    p: Palette,
+    path: &Path,
+    drive: Option<&Place>,
+    depth: usize,
+    out: &mut Vec<Message>,
+) {
+    let node = app.tree.get(path);
+    let open = node.is_some_and(|n| n.expanded);
+    let line = next_line(ui);
+    if ui.is_rect_visible(line) {
+        let left = line.left() + 30. + (depth as f32 * 14.).min(92.);
+        let arrow = rect(left, line.top(), 25., ROW);
+        if hit(
+            ui,
+            arrow,
+            ui.scope_id().with(("expand", path)),
+            "展開・折りたたみ",
+        )
+        .clicked()
+        {
+            out.push(Message::TreeExpand(path.to_owned(), !open));
+        }
+        glyph(
+            ui,
+            arrow,
+            if open { '\u{e70d}' } else { '\u{e76c}' },
+            p.muted,
+            9.,
+        );
+        let name = drive.map_or_else(
+            || {
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+            },
+            drive_name,
+        );
+        let body = line.with_min_x(arrow.right());
+        let response = button(
+            ui,
+            p,
+            body,
+            ui.scope_id().with(("tree", path)),
+            &name,
+            app.tabs[app.active].history.current() == Some(path),
+        );
+        if drive.is_some() {
+            label(ui, body, &name, p.text, 14.);
+        } else {
+            glyph(
+                ui,
+                body.with_max_x(body.left() + 22.),
+                '\u{e8b7}',
+                p.text,
+                14.,
+            );
+            label(ui, body.with_min_x(body.left() + 28.), &name, p.text, 14.);
+        }
+        navigate(response.on_hover_text(path.to_string_lossy()), path, out);
+    }
+    if open {
+        match node.and_then(|n| n.children.as_deref()) {
+            Some(Ok(names)) => {
+                for name in names {
+                    tree(ui, app, p, &path.join(name), None, depth + 1, out);
+                }
+            }
+            state => {
+                let line = next_line(ui);
+                label(
+                    ui,
+                    line.with_min_x(line.left() + 55.),
+                    if state.is_none() {
+                        tr("読み込み中…")
+                    } else {
+                        "読み込めません"
+                    },
+                    p.muted,
+                    12.,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn place(label: &str, path: &str) -> Place {
+        Place {
+            cloud: false,
+            capacity: None,
+            label: label.into(),
+            path: path.into(),
+            network: false,
+        }
+    }
+
+    #[test]
+    fn pins_translate_only_default_names_at_known_locations() {
+        let locations = [place("ダウンロード", r"D:\Downloads")];
+        let mut favorite = Favorite::new(&locations[0].path);
+        assert_eq!(favorite_name(&favorite, &locations), "ダウンロード");
+        favorite.name = "作業用".into();
+        assert_eq!(favorite_name(&favorite, &locations), "作業用");
+        let custom = Favorite::new(Path::new(r"E:\Downloads"));
+        assert_eq!(favorite_name(&custom, &locations), "Downloads");
+        let mut bin = Favorite::new(Path::new(BIN));
+        bin.name = "Recycle Bin".into();
+        assert_eq!(favorite_name(&bin, &locations), "ごみ箱");
+    }
+
+    #[test]
+    fn named_and_unnamed_drives_are_distinct_from_network_drives() {
+        let mut drive = place("C:", r"C:\");
+        drive.capacity = Some((1, 2));
+        assert_eq!(drive_name(&drive), "ローカルディスク (C:)");
+        drive.label = "OS (C:)".into();
+        assert_eq!(drive_name(&drive), "OS (C:)");
+        let mut network = place("Z:", r"Z:\");
+        network.network = true;
+        assert_eq!(drive_name(&network), "Z:");
+    }
+}

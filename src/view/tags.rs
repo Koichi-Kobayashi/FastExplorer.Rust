@@ -3,7 +3,7 @@ use super::*;
 use crate::tags::{Edit as TagEdit, Tag, Tags, Targets};
 use std::sync::{Arc, Weak};
 
-fn color(tag: &Tag) -> Color {
+pub(super) fn color(tag: &Tag) -> Color {
     let [r, g, b] = tag.color;
     Color::from_rgb(r, g, b)
 }
@@ -118,6 +118,14 @@ pub struct Dialog {
 }
 
 impl Dialog {
+    // サイドバーで選んだタグに絞って、既存のタグ検索画面を開く。
+    pub fn filtered(filter: Option<u64>) -> Self {
+        Self {
+            filter,
+            ..Self::default()
+        }
+    }
+
     pub fn create(targets: Targets) -> Self {
         Self {
             draft: Some((None, Tag::default())),
@@ -312,15 +320,18 @@ impl Dialog {
                 }
                 for (&id, tag) in tags.ordered() {
                     ui.horizontal(|ui| {
-                        if list_button(
+                        let response = list_button(
                             ui,
                             &tag.name,
                             ui.available_width() - 132.,
                             self.filter == Some(id),
                             &[tag],
-                        )
-                        .clicked()
-                        {
+                        );
+                        // サイドバーから一覧の下の方のタグを開いたときも、選択行を最初に見せる。
+                        if self.filter == Some(id) && self.snapshot.strong_count() == 0 {
+                            response.scroll_to_me(None);
+                        }
+                        if response.clicked() {
                             self.filter = Some(id);
                         }
                         if ui.button(tr("編集")).clicked() {

@@ -15,6 +15,11 @@ pub struct Favorite {
 }
 
 impl Favorite {
+    // WPF版は「ごみ箱」もピン留めできる。通常の相対パスや任意の shell: URI は許可しない。
+    pub(crate) fn accepts(path: &Path) -> bool {
+        path.is_absolute() || path == Path::new(fast_explorer::navigation::BIN)
+    }
+
     pub fn new(path: &Path) -> Self {
         Self {
             path: path.into(),
@@ -122,7 +127,10 @@ impl Library {
         match edit {
             Edit::Save(mut f) => {
                 f.name = f.name.trim().to_owned();
-                if f.name.is_empty() || f.name.contains(char::is_control) || !f.path.is_absolute() {
+                if f.name.is_empty()
+                    || f.name.contains(char::is_control)
+                    || !Favorite::accepts(&f.path)
+                {
                     return Err(invalid());
                 }
                 if let Some(old) = self
@@ -173,7 +181,11 @@ impl Library {
                 _ => return Err(invalid()),
             };
             let name = fields.next().ok_or_else(invalid)?.to_owned();
-            let path = decode(fields.next().ok_or_else(invalid)?)?;
+            // 履歴のデコードは実フォルダー限定のまま、お気に入りだけ仮想のごみ箱を許可する。
+            let path = match fields.next().ok_or_else(invalid)? {
+                fast_explorer::navigation::BIN => fast_explorer::navigation::BIN.into(),
+                encoded => decode(encoded)?,
+            };
             if fields.next().is_some() {
                 return Err(invalid());
             }

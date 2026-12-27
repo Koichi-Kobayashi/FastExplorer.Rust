@@ -129,6 +129,8 @@ fn section(
                         if response.clicked() {
                             out.push(if item.file {
                                 Message::OpenRecent(item.path.into())
+                            } else if item.path == Path::new(fast_explorer::navigation::BIN) {
+                                Message::ShowBin
                             } else {
                                 Message::Navigate(item.path.into())
                             });
@@ -207,9 +209,20 @@ pub fn draw(
                 let mut quick = Vec::new();
                 for f in app.library.favorites.iter().filter(|f| f.pinned) {
                     quick.push(Tile {
-                        name: &f.name,
+                        name: sidebar::favorite_name(f, &app.places.0),
                         path: &f.path,
                         icon: '\u{e718}',
+                        file: false,
+                        capacity: None,
+                    });
+                }
+                // サイドバーに固定の「ごみ箱」は置かず、ピン留めしていない場合もホームから開けるようにする。
+                let bin = Path::new(fast_explorer::navigation::BIN);
+                if !quick.iter().any(|t| t.path == bin) {
+                    quick.push(Tile {
+                        name: tr("ごみ箱"),
+                        path: bin,
+                        icon: '\u{e74d}',
                         file: false,
                         capacity: None,
                     });

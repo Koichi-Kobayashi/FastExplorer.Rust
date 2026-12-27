@@ -120,7 +120,7 @@ impl Shared {
                 let Some(path) = row["Path"]
                     .as_str()
                     .map(PathBuf::from)
-                    .filter(|p| p.is_absolute())
+                    .filter(|p| Favorite::accepts(p))
                 else {
                     continue;
                 };

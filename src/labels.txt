@@ -444,3 +444,6 @@ Windowsで操作中…|Waiting for Windows…|正在等待 Windows…|Esperando 
 操作を完了できませんでした。|The operation could not be completed.|操作未能完成。|No se pudo completar la operación.|Der Vorgang konnte nicht abgeschlossen werden.|L’opération n’a pas pu aboutir.|작업을 완료할 수 없습니다.|कार्रवाई पूरी नहीं हो सकी।
 ごみ箱の処理を完了できませんでした。更新してください。|Could not complete the Recycle Bin operation. Refresh the list.|无法完成回收站操作。请刷新列表。|No se pudo completar la operación en la Papelera. Actualiza la lista.|Der Papierkorbvorgang ist fehlgeschlagen. Liste aktualisieren.|L’opération sur la corbeille a échoué. Actualisez la liste.|휴지통 작업에 실패했습니다. 목록을 새로 고치세요.|रीसायकल बिन की कार्रवाई विफल रही। सूची ताज़ा करें।
 選択内容を確認してください|Check the selection|请检查所选内容|Comprueba la selección|Auswahl prüfen|Vérifiez la sélection|선택 항목을 확인하세요|चयन जाँचें
+クラウドドライブ|Cloud drives|云驱动器|Unidades en la nube|Cloudlaufwerke|Lecteurs cloud|클라우드 드라이브|क्लाउड ड्राइव
+ローカルディスク ({0})|Local Disk ({0})|本地磁盘 ({0})|Disco local ({0})|Lokaler Datenträger ({0})|Disque local ({0})|로컬 디스크 ({0})|स्थानीय डिस्क ({0})
+タグなし|No tags|无标签|Sin etiquetas|Keine Tags|Aucune étiquette|태그 없음|कोई टैग नहीं

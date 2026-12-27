@@ -140,7 +140,7 @@ pub enum Message {
     OpenInTab(PathBuf),
     Favorites(Option<PathBuf>),
     FavoriteEdit(library::Edit),
-    ShowTags,
+    ShowTags(Option<u64>),
     TagEdit(tags::Edit),
     CommandRows(Option<Arc<commands::Rows>>),
     Home,
@@ -1837,9 +1837,9 @@ impl Explorer {
                     dialog.finish(token.clone(), &result);
                 }
             }
-            Message::ShowTags => {
+            Message::ShowTags(filter) => {
                 self.cancel_edit();
-                self.tag_dialog = Some(Default::default());
+                self.tag_dialog = Some(view::tags::Dialog::filtered(filter));
             }
             Message::TagEdit(edit) => self.save_tags(edit),
             Message::CommandRows(rows) => self.command_rows(rows, context),
@@ -4006,6 +4006,41 @@ mod tests {
         }
     }
     #[test]
+    fn sidebar_groups_keep_pins_under_their_heading_and_network_in_the_compact_rail() {
+        let (mut app, mut screen) = list_screen(1);
+        let path = PathBuf::from(r"C:\ピン留め先");
+        let mut pin = library::Favorite::new(&path);
+        pin.pinned = true;
+        Arc::get_mut(&mut app.library).unwrap().favorites.push(pin);
+        let mut click = |app: &mut Explorer, x, y| {
+            screen.draw(app, vec![]);
+            screen.draw(
+                app,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(x, y)),
+                    pointer(x, y, true, false),
+                ],
+            );
+            screen.draw(app, vec![pointer(x, y, false, false)])
+        };
+        // 上余白60、行高40。3行目がピン留め、4行目がその子フォルダー。
+        assert!(
+            matches!(click(&mut app, 80., 200.).as_slice(), [Message::Navigate(p)] if p == &path)
+        );
+        assert!(click(&mut app, 80., 160.).is_empty());
+        assert!(click(&mut app, 80., 200.).is_empty());
+        app.pane = false;
+        // 縮小時の7行目は、ピン留め数や展開状態にかかわらずネットワーク。
+        assert!(
+            matches!(click(&mut app, 24., 320.).as_slice(), [Message::Navigate(p)] if p == Path::new(fast_explorer::navigation::NETWORK))
+        );
+        assert!(matches!(
+            click(&mut app, 24., 736.).as_slice(),
+            [Message::Settings]
+        ));
+    }
+
+    #[test]
     fn file_drag_uses_the_pressed_row_or_the_full_selection_and_honors_ctrl() {
         use crate::file_drop::{Effect, Items};
         let (mut app, mut screen) = list_screen(4);
@@ -4355,14 +4390,15 @@ mod tests {
             Arc::get_mut(&mut tab.entries).unwrap()[50] = Entry::new(long_name.into(), 0, 1, 0);
             app.columns.edit(Change::Width(42, Column::Name, 240), None);
             screen.draw(&mut app, vec![]);
-            // 一覧の左端200 + 余白6 + 名前列240 - 境界の半幅4。
+            // サイドバーの右端から、余白・名前列・境界の半幅を考慮してクリック位置を求める。
+            let edge = view::PANE + 6.0 + 240.0 - 4.0;
             let mut click = || {
                 screen.draw(
                     &mut app,
                     vec![
-                        egui::Event::PointerMoved(egui::pos2(442.0, 140.0)),
-                        pointer(442.0, 140.0, true, false),
-                        pointer(442.0, 140.0, false, false),
+                        egui::Event::PointerMoved(egui::pos2(edge, 140.0)),
+                        pointer(edge, 140.0, true, false),
+                        pointer(edge, 140.0, false, false),
                     ],
                 )
             };
@@ -4441,12 +4477,13 @@ mod tests {
             };
             *click
         };
-        let name = click(441.0);
-        let details = click(443.0);
+        let edge = view::PANE + 6.0 + 240.0 - 4.0;
+        let name = click(edge - 1.0);
+        let details = click(edge + 1.0);
         assert!(name.on_name);
         assert!(!details.on_name);
         assert!(!details.follows(name));
-        assert!(click(444.0).follows(details));
+        assert!(click(edge + 2.0).follows(details));
         assert!(!click(600.0).follows(details));
     }
 
@@ -4455,19 +4492,21 @@ mod tests {
         let (mut app, mut screen) = list_screen(5);
         app.vertical = true;
         screen.draw(&mut app, vec![]);
-        let drag = |x, end| {
+        let drag = |from, to| {
+            let x = view::PANE + from;
+            let end = view::PANE + to;
             vec![
                 pointer(x, 208.0, true, false),
                 egui::Event::PointerMoved(egui::pos2(end, 208.0)),
                 pointer(end, 208.0, false, false),
             ]
         };
-        let messages = screen.draw(&mut app, drag(378.0, 432.0));
+        let messages = screen.draw(&mut app, drag(178.0, 232.0));
         assert!(messages.is_empty());
         assert_eq!(app.tab_width, 234);
-        screen.draw(&mut app, drag(432.0, 720.0));
+        screen.draw(&mut app, drag(232.0, 520.0));
         assert_eq!(app.tab_width, 320);
-        screen.draw(&mut app, drag(518.0, 210.0));
+        screen.draw(&mut app, drag(318.0, 10.0));
         assert_eq!(app.tab_width, 96);
     }
 
@@ -4586,7 +4625,7 @@ mod tests {
                 ],
             )
         };
-        assert!(gesture(230.0, 167.0, 220.0, false).is_empty());
+        assert!(gesture(view::PANE + 30.0, 167.0, 220.0, false).is_empty());
         assert!(matches!(
             gesture(800.0, 167.0, 167.0, false).as_slice(),
             [Message::Row(_, _, 0, ..)]
@@ -4596,11 +4635,11 @@ mod tests {
             [Message::Marquee { rows, append: true, upwards: false, .. }] if *rows == (0..3)
         ));
         assert!(matches!(
-            gesture(230.0, 310.0, 220.0, false).as_slice(),
+            gesture(view::PANE + 30.0, 310.0, 220.0, false).as_slice(),
             [Message::Marquee { rows, append: false, upwards: true, .. }] if *rows == (2..5)
         ));
         assert!(matches!(
-            gesture(230.0, 310.0, 310.0, false).as_slice(),
+            gesture(view::PANE + 30.0, 310.0, 310.0, false).as_slice(),
             [Message::BlankListClick(..)]
         ));
     }

@@ -6,6 +6,38 @@ use eframe::egui::ThemePreference;
 use std::time::{Duration, Instant};
 
 #[test]
+fn pinned_recycle_bin_round_trips_without_allowing_arbitrary_shell_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut shared = Shared::open(tmp.path().into());
+    let legacy = tmp.path().join("library-v1.txt");
+    let bin = fast_explorer::navigation::BIN;
+    fs::write(
+        shared.favorites(),
+        json!([
+            {"Path":bin,"Name":"Recycle Bin","NameResourceKey":"RecycleBin","IsPinned":true},
+            {"Path":"shell:Other","IsPinned":true},
+            {"Path":"relative","IsPinned":true}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let mut list = shared.library(Library::default()).unwrap();
+    assert_eq!(list.favorites.len(), 1);
+    let mut item = list.favorites.pop().unwrap();
+    assert!(item.pinned);
+    assert_eq!(item.path, Path::new(bin));
+    item.pinned = false;
+    shared
+        .save_library(&legacy, Edit::Save(item.clone()))
+        .unwrap();
+    assert_eq!(Library::read(&legacy).unwrap().favorites, [item]);
+    let json = file::read(&shared.favorites(), json!([])).unwrap();
+    assert_eq!(json[0]["NameResourceKey"], "RecycleBin");
+    assert_eq!(json[0]["IsPinned"], false);
+    assert_eq!(json.as_array().unwrap().len(), 3);
+}
+
+#[test]
 fn legacy_and_unknown_json_survive() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("window_settings.json");

@@ -75,6 +75,11 @@ fn table() -> &'static HashMap<&'static str, Row> {
     })
 }
 
+// 既知のフォルダーが別の言語で保存されていても、既定の表示名だけを翻訳する。
+pub fn is_translation(label: &str, name: &str) -> bool {
+    table().get(label).is_some_and(|row| row.contains(&name))
+}
+
 pub fn current() -> Language {
     CURRENT.get()
 }

@@ -288,7 +288,11 @@ impl Strip {
                 p.text,
                 14.0,
             );
-            let mut sub = child(ui, side.with_min_y(side.top() + TABS), "vertical-tabs");
+            // ナビゲーションとの境界に余白を取り、タブとグループ見出しをまとめて揃える。
+            let area = side
+                .with_min_y(side.top() + TABS)
+                .with_min_x(side.left() + 6.);
+            let mut sub = child(ui, area, "vertical-tabs");
             let restore = app.tab_scroll > 0.0 && reveal && !self.was_vertical;
             self.was_vertical = true;
             let scroll = ScrollArea::vertical()
@@ -305,6 +309,7 @@ impl Strip {
                         let (_, r) = ui.allocate_space(vec2(width, 34.0));
                         self.item(ui, app, p, idx, (r, reveal && !restore), out);
                     }
+                    ui.add_space(12.);
                     let (_, bounds) = ui.allocate_space(vec2(width, 35.0));
                     let add = hit(
                         ui,
@@ -327,7 +332,7 @@ impl Strip {
                         bounds.with_min_x(bounds.left() + 35.0),
                         tr("新しいタブ"),
                         p.text,
-                        13.0,
+                        14.0,
                     );
                     if add.on_hover_text(tr("新しいタブ（Ctrl+T）")).clicked() {
                         out.push(Message::AddTab);
@@ -503,7 +508,15 @@ impl Strip {
         } else {
             r
         };
-        let title = title(t);
+        let path = t.pending_path.as_deref().or_else(|| t.history.current());
+        let known = path.and_then(|path| app.places.0.iter().find(|place| place.path == path));
+        // サイドバーと同じ既知フォルダー名を使う。普通のフォルダーの実名は翻訳しない。
+        let title = match known {
+            Some(place) if app.vertical && !place.cloud && place.label != "ユーザーフォルダー" => {
+                place_name(place).into()
+            }
+            _ => title(t),
+        };
         let resp = hit(ui, body, ui.scope_id().with(("tab", t.id)), &title);
         self.areas.push((idx, body.intersect(ui.clip_rect())));
         if app.vertical {
@@ -525,26 +538,24 @@ impl Strip {
         } else if resp.hovered() {
             ui.painter().rect_filled(r, 6, p.hover);
         }
-        let path = t.pending_path.as_deref().or_else(|| t.history.current());
         let icon = match path {
             None if t.bin.is_some() => '\u{e74d}',
             None if t.network.is_some() => '\u{e968}',
             None => '\u{e80f}',
             Some(path) if path.parent().is_none() => '\u{eda2}',
-            Some(path) if app.library.find(path).is_some() => '\u{e735}',
-            Some(path) => app
-                .places
-                .0
-                .iter()
-                .find(|place| place.path == path)
-                .map_or('\u{e8b7}', place_glyph),
+            Some(path) if !app.vertical && app.library.find(path).is_some() => '\u{e735}',
+            Some(_) => known.map_or('\u{e8b7}', place_glyph),
         };
         glyph(
             ui,
             rect(body.left() + 5.0, body.top(), 24.0, body.height()),
             icon,
-            if idx == app.active { p.accent } else { p.muted },
-            15.0,
+            if !app.vertical && idx == app.active {
+                p.accent
+            } else {
+                p.muted
+            },
+            if app.vertical { 13.0 } else { 15.0 },
         );
         let mut text_area = body.with_min_x(body.left() + 33.0);
         if !app.tags.empty()
@@ -557,7 +568,7 @@ impl Strip {
         if width > 0.0 {
             let mut job = egui::text::LayoutJob::simple(
                 title.to_string(),
-                FontId::proportional(if app.vertical { 13.0 } else { 14.0 }),
+                FontId::proportional(14.0),
                 p.text,
                 width,
             );
