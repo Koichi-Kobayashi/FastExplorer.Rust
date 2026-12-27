@@ -312,6 +312,10 @@ impl Dialog {
             .with_min_y(title.bottom() + 14.)
             .with_max_y(footer.top() - 9.);
         let mut page = child(ui, content, "settings-content");
+        // 行頭のラジオボタンは円の輪郭が配置枠の左に少しはみ出す。
+        // 文字やクリック位置は動かさず、線とアンチエイリアスの分だけ左余白にも描画する。
+        let clip = content.with_min_x(content.left() - 3.);
+        page.set_clip_rect(ui.clip_rect().intersect(clip));
         page.spacing_mut().item_spacing = vec2(9., 9.);
         page.spacing_mut().interact_size.y = 28.;
         page.spacing_mut().button_padding = vec2(10., 5.);
@@ -880,6 +884,54 @@ mod tests {
             assert_eq!(placement(small, Some(remember(small, area))), area);
         }
         assert_eq!(placement(small, None).center(), small.center());
+    }
+
+    #[test]
+    fn radio_outlines_fit_inside_the_settings_clip_at_each_dpi() {
+        let app = Explorer::create(None);
+        let mut dialog = Dialog::new(app.preferences, Default::default());
+        for scale in [1., 1.25, 1.5, 2.] {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            // 「全般」「外観」「一覧とタブ」のラジオボタン。背景画像の配置も含む。
+            for (section, expected) in [(0, 3), (1, 9), (2, 10)] {
+                dialog.section = section;
+                let mut input = egui::RawInput {
+                    screen_rect: Some(rect(0., 0., 1240., 980.)),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&input.viewport_id)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                // モーダルの初回はサイズ計測なので、次のフレームで描画結果を確認する。
+                let mut draw = |ui: &mut Ui| {
+                    apply_theme(ui, &app);
+                    dialog.show(ui, &app.tags, &mut Vec::new());
+                };
+                ctx.run_ui(input.clone(), &mut draw).textures_delta.clear();
+                let mut output = ctx.run_ui(input, draw);
+                output.textures_delta.clear();
+                let radius = ctx.global_style().spacing.icon_width * 0.5;
+                let mut count = 0;
+                for shape in &output.shapes {
+                    if let egui::Shape::Circle(circle) = &shape.shape
+                        && !circle.stroke.is_empty()
+                        && (circle.radius - radius).abs() < 0.01
+                    {
+                        count += 1;
+                        let left = circle.visual_bounding_rect().left();
+                        assert!(
+                            left >= shape.clip_rect.left(),
+                            "section={section}, scale={scale}, left={left}, clip={:?}",
+                            shape.clip_rect
+                        );
+                    }
+                }
+                assert_eq!(count, expected, "section={section}, scale={scale}");
+            }
+        }
     }
 
     #[test]
