@@ -34,6 +34,7 @@ struct Folder {
 #[derive(Default)]
 pub(super) struct Completed {
     pub history: Vec<Step>,
+    pub budget: crate::journal::copies::Budget,
     pub nested: Vec<Step>,
     pub track_moves: bool,
     pub tag_paths: Vec<(PathBuf, PathBuf)>,
@@ -226,6 +227,40 @@ impl Completed {
         if paths.is_empty() {
             return Ok(());
         }
+        // 既存フォルダーとの結合・置換は従来どおりShellへ渡す。新しく作るコピー
+        // だけ、確定前に内容を記録する。「両方保持」と同じ場所への貼り付けを含む。
+        let mut names = HashSet::new();
+        let mut regular = Vec::new();
+        let paths = if moving {
+            paths
+        } else {
+            let mut fresh = Vec::new();
+            for path in paths {
+                let new = path.file_name().is_some_and(|name| {
+                    let target = folder.join(name);
+                    keep_both || crate::file_drop::same_folder(path, &target)
+                        || matches!(target.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                });
+                if new {
+                    fresh.push(path.clone());
+                } else {
+                    regular.push(path.clone());
+                }
+            }
+            let published = crate::journal::copies::copy_new(
+                &fresh,
+                folder,
+                None,
+                &mut self.budget,
+                &mut self.history,
+                &mut names,
+            );
+            if let Err(error) = published {
+                self.add_names(folder, root, names)?;
+                return Err(error);
+            }
+            regular.as_slice()
+        };
         let mut before = Vec::new();
         let mut parents = crate::journal::ParentCache::default();
         if moving {
@@ -248,7 +283,7 @@ impl Completed {
             ..Default::default()
         };
         let result = shell::transfer_recorded(paths, folder, moving, keep_both, &mut receipt);
-        let names = receipt.names;
+        names.extend(receipt.names);
         self.tag_paths.extend(receipt.moves);
         // Shell側の一部成功でも、実際の出力と移動前のIDを照合できた項目だけを反映する。
         let steps = if before.is_empty() {
@@ -257,8 +292,22 @@ impl Completed {
             Step::renamed_moves(before, folder, &names)
         };
         if folder == root {
-            self.created.extend(names);
             self.history.extend(steps);
+        } else {
+            self.nested.extend(steps);
+        }
+        self.add_names(folder, root, names)?;
+        result
+    }
+
+    fn add_names(
+        &mut self,
+        folder: &Path,
+        root: &Path,
+        names: HashSet<OsString>,
+    ) -> Result<(), String> {
+        if folder == root {
+            self.created.extend(names);
         } else if !names.is_empty() {
             let first = folder
                 .strip_prefix(root)
@@ -266,10 +315,8 @@ impl Completed {
                 .and_then(|p| p.iter().next())
                 .ok_or("結合先を確認できませんでした")?;
             self.created.insert(first.to_owned());
-            // 元の空フォルダーの整理が終わるまでは、取り消せるか確定しない。
-            self.nested.extend(steps);
         }
-        result
+        Ok(())
     }
 }
 

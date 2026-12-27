@@ -395,3 +395,4 @@ Visual Studio Code で開く|Open in Visual Studio Code|在 Visual Studio Code �
 移動しました|Move completed|移动完成|Traslado completado|Verschieben abgeschlossen|Déplacement terminé|이동 완료|स्थानांतरण पूरा हुआ
 コピーしました|Copy completed|复制完成|Copia completada|Kopieren abgeschlossen|Copie terminée|복사 완료|कॉपी पूरी हुई
 転送処理が終了しました。{0} 件をスキップしました|Transfer complete. Skipped ({0})|传输完成。已跳过 {0} 项|Transferencia terminada. Omitidos ({0})|Übertragung abgeschlossen. Übersprungen ({0})|Transfert terminé. Éléments ignorés ({0})|전송 완료. {0}개 건너뜀|स्थानांतरण पूरा हुआ। छोड़े गए आइटम ({0})
+取り消し対象外のコピーが {0} 件あります|Copies that cannot be undone ({0})|无法撤销的副本数为 {0}|Copias que no se pueden deshacer ({0})|Nicht rückgängig zu machende Kopien ({0})|Copies non annulables ({0})|실행 취소할 수 없는 복사본 {0}개|पूर्ववत न की जा सकने वाली प्रतियाँ ({0})

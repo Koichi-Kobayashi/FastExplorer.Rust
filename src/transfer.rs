@@ -200,6 +200,7 @@ impl Plan {
             tag_paths: Arc::new(completed.tag_paths),
             created: Arc::new(completed.created),
             skipped,
+            unrecorded: completed.budget.unrecorded,
         }))
     }
 }
@@ -439,6 +440,8 @@ mod tests {
         };
         assert!(done.result.is_ok(), "{:?}", done.result);
         assert_eq!(done.created.len(), 2);
+        assert_eq!(done.history.len(), 2);
+        assert!(!done.history.iter().any(crate::journal::Step::moves_tags));
         assert!(done.created.contains(std::ffi::OsStr::new("資料.txt")));
 
         let plan = Plan::new(vec![first.clone()], destination.clone(), false, None);
@@ -451,6 +454,13 @@ mod tests {
         assert_eq!(done.created.len(), 1);
         let created = done.created.iter().next().unwrap();
         assert_ne!(created, "資料.txt");
+        assert_eq!(std::fs::read(destination.join(created))?, b"one");
+        let undo = crate::journal::replay(&done.history, false);
+        assert_eq!(undo.done.len(), 1, "{}", undo.note());
+        assert!(!destination.join(created).try_exists()?);
+        assert_eq!(std::fs::read(destination.join("資料.txt"))?, b"one");
+        let redo = crate::journal::replay(&undo.done, true);
+        assert_eq!(redo.done.len(), 1, "{}", redo.note());
         assert_eq!(std::fs::read(destination.join(created))?, b"one");
         let Message::DropDone(skipped) = plan.execute(&[Choice::Skip]) else {
             panic!("スキップ")
@@ -519,6 +529,13 @@ mod tests {
         assert_eq!(std::fs::read(output.join("競合.txt"))?, b"old");
         assert_eq!(std::fs::read(output.join("新規/表.txt"))?, b"nested");
         assert_eq!(std::fs::read(input.join("競合.txt"))?, b"new");
+        let undo = crate::journal::replay(&done.history, false);
+        assert_eq!(undo.done.len(), 1, "{}", undo.note());
+        assert!(!output.join("新規").try_exists()?);
+        assert_eq!(std::fs::read(output.join("競合.txt"))?, b"old");
+        let redo = crate::journal::replay(&undo.done, true);
+        assert_eq!(redo.done.len(), 1, "{}", redo.note());
+        assert_eq!(std::fs::read(output.join("新規/表.txt"))?, b"nested");
         let moving = Plan::new(vec![source.clone()], root.clone(), true, None);
         // 直前にコピーした「新規/表.txt」も次の移動では競合する。
         assert_eq!(moving.conflicts.len(), 2);

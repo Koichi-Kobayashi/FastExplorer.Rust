@@ -1,6 +1,8 @@
 //! ペインごとのファイル操作履歴。操作の前後で同一のものと
 //! 確認できた項目だけを記録し、再実行の際も名前だけを信用しない。
+pub(crate) mod copies;
 mod created;
+use created::changed;
 mod parents;
 pub(crate) use parents::Guards;
 use parents::Location;
@@ -79,13 +81,22 @@ impl Version {
 // 移動元の子が増減するとフォルダーの更新日時は変わる。ID、作成日時、属性で
 // 同じフォルダーか確かめる。名付きストリームは空フォルダーでもデータを持つ。
 pub(crate) fn inspect_merge_folder(path: &Path, expected: Version, finish: bool) -> io::Result<()> {
-    use windows::Win32::Foundation::ERROR_HANDLE_EOF;
-
     let directory = handle(path, finish)?;
     let current = Version::inspect(&directory)?;
     if !current.same_directory(expected) {
         return Err(io::Error::other("移動元のフォルダーが入れ替わりました"));
     }
+    directory_streams(&directory)?;
+    if finish {
+        // このハンドルが指す空ディレクトリだけを対象にする。子が1件でも
+        // 残っていればWindowsが失敗させる。再帰削除やパスでの再試行はしない。
+        dispose(&directory)?;
+    }
+    Ok(())
+}
+
+fn directory_streams(directory: &File) -> io::Result<()> {
+    use windows::Win32::Foundation::ERROR_HANDLE_EOF;
     let handle = HANDLE(directory.as_raw_handle());
     // ディレクトリの通常の内容はファイルとして扱わない。ストリームの有無を
     // 確認できないファイルシステムでは、このフォルダーを取り除かない。
@@ -106,11 +117,6 @@ pub(crate) fn inspect_merge_folder(path: &Path, expected: Version, finish: bool)
                 "フォルダーに別のデータがあるか確認できません",
             ));
         }
-    }
-    if finish {
-        // このハンドルが指す空ディレクトリだけを対象にする。子が1件でも
-        // 残っていればWindowsが失敗させる。再帰削除やパスでの再試行はしない。
-        dispose(&directory)?;
     }
     Ok(())
 }
@@ -133,6 +139,7 @@ fn dispose(file: &File) -> io::Result<()> {
 enum Kind {
     Move,
     Created,
+    Copy(Arc<copies::Snapshot>),
 }
 
 #[derive(Clone)]
@@ -193,8 +200,10 @@ impl Step {
 
     fn execute(&self, redo: bool, guards: &mut Guards) -> io::Result<Self> {
         guards.check(self)?;
-        if matches!(self.kind, Kind::Created) {
-            return self.replay_creation(redo);
+        match &self.kind {
+            Kind::Created => return self.replay_creation(redo),
+            Kind::Copy(snapshot) => return self.replay_copy(redo, snapshot),
+            Kind::Move => {}
         }
         let (source, dest) = self.paths(redo);
         let file = handle(source, true)?;
@@ -286,6 +295,9 @@ fn replay_steps(group: &[Step], redo: bool, mut following: VecDeque<Group>) -> R
             Ok(next) => {
                 if redo && next.version != step.version && !following.is_empty() {
                     rebound.insert(step.version, next.version);
+                    if let (Kind::Copy(before), Kind::Copy(after)) = (&step.kind, &next.kind) {
+                        before.rebind_descendants(after, &mut rebound);
+                    }
                 }
                 done.push(next);
             }
@@ -303,11 +315,13 @@ fn replay_steps(group: &[Step], redo: bool, mut following: VecDeque<Group>) -> R
     let mut affected: HashMap<PathBuf, Arc<HashSet<OsString>>> = HashMap::new();
     for step in &done {
         let (from, to) = step.paths(redo);
-        if let Some(parent) = from.parent() {
+        if let Some(parent) = from.parent()
+            && (step.moves_tags() || !redo)
+        {
             affected.entry(parent.to_owned()).or_default();
         }
         if !step.moves_tags() && !redo {
-            // 新規作成を取り消した時は一覧だけ更新し、消えた名前を再選択しない。
+            // 新規作成やコピーを取り消した時は一覧だけ更新し、消えた名前を再選択しない。
             continue;
         }
         if let (Some(parent), Some(name)) = (to.parent(), to.file_name()) {

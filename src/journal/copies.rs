@@ -1,0 +1,421 @@
+//! 新しいコピーを公開する前に、作業場所で内容とファイルIDを記録する。
+//! 「元に戻す」で現在の中身を一括検証するまで、子は一つも取り除かない。
+mod streams;
+use super::*;
+use fast_explorer::shell;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, fs, io::Read};
+use streams::Streams;
+
+// 転送そのものは制限しない。大量のファイルに対して履歴用の追加読み込みや
+// 取り消し時に同時に開くハンドルの数が増え過ぎないよう、1操作の予算を決める。
+#[derive(Default)]
+pub(crate) struct Budget {
+    items: usize,
+    bytes: u64,
+    pub unrecorded: usize,
+}
+
+impl Budget {
+    fn charge(&mut self, version: Version) -> io::Result<()> {
+        self.items += 1;
+        let bytes = self.bytes.saturating_add(version.size);
+        if self.items > 4096 || bytes > 256 * 1024 * 1024 {
+            return Err(io::Error::other("コピー履歴の上限を超えています"));
+        }
+        self.bytes = bytes;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Entry {
+    version: Version,
+    hash: Option<[u8; 32]>,
+    streams: Streams,
+}
+
+pub(super) struct Snapshot(BTreeMap<PathBuf, Entry>);
+
+fn digest(file: &mut File, version: Version) -> io::Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    let mut read = 0u64;
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        read += count as u64;
+        if read > version.size {
+            return Err(changed());
+        }
+        digest.update(&buffer[..count]);
+    }
+    if read != version.size {
+        return Err(changed());
+    }
+    Ok(digest.finalize().into())
+}
+
+fn open(path: &Path, undo: bool) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(FILE_READ_DATA.0 | FILE_READ_ATTRIBUTES.0 | if undo { DELETE.0 } else { 0 })
+        .custom_flags(
+            FILE_FLAG_BACKUP_SEMANTICS.0
+                | FILE_FLAG_OPEN_REPARSE_POINT.0
+                | FILE_FLAG_SEQUENTIAL_SCAN.0,
+        )
+        .share_mode(FILE_SHARE_READ.0)
+        .open(path)
+}
+
+impl Snapshot {
+    // 移動前のルートは空の相対パス。すべての子を親より後に処理する。
+    fn capture(root: &Path, budget: &mut Budget) -> io::Result<Self> {
+        let mut entries = BTreeMap::new();
+        let mut pending = vec![root.to_owned()];
+        while let Some(path) = pending.pop() {
+            let mut file = open(&path, false)?;
+            let version = Version::inspect(&file)?;
+            budget.charge(version)?;
+            if version.attrs & (FILE_ATTRIBUTE_OFFLINE.0 | FILE_ATTRIBUTE_READONLY.0) != 0 {
+                return Err(changed());
+            }
+            let mut named = Streams::new();
+            let hash = if version.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+                directory_streams(&file)?;
+                for child in fs::read_dir(&path)? {
+                    if pending.len() + budget.items >= 4096 {
+                        return Err(io::Error::other("コピー履歴の上限を超えています"));
+                    }
+                    pending.push(child?.path());
+                }
+                None
+            } else {
+                named = streams::capture(&path, &file, budget, &mut Vec::new())?;
+                Some(digest(&mut file, version)?)
+            };
+            let relative = path.strip_prefix(root).map_err(|_| changed())?;
+            entries.insert(
+                relative.to_owned(),
+                Entry {
+                    version,
+                    hash,
+                    streams: named,
+                },
+            );
+        }
+        Ok(Self(entries))
+    }
+
+    fn root(&self) -> io::Result<Version> {
+        self.0
+            .get(Path::new(""))
+            .map(|entry| entry.version)
+            .ok_or_else(changed)
+    }
+
+    fn verify_and_remove(&self, root: &Path) -> io::Result<()> {
+        let mut locked = Vec::with_capacity(self.0.len());
+        let mut budget = Budget::default();
+        for (name, expected) in &self.0 {
+            let path = if name.as_os_str().is_empty() {
+                root.to_owned()
+            } else {
+                root.join(name)
+            };
+            let mut file = open(&path, true)?;
+            let current = Version::inspect(&file)?;
+            let mut holds = Vec::new();
+            if let Some(hash) = expected.hash {
+                if current != expected.version
+                    || streams::capture(&path, &file, &mut budget, &mut holds)? != expected.streams
+                    || digest(&mut file, current)? != hash
+                {
+                    return Err(changed());
+                }
+            } else {
+                if !current.same_directory(expected.version) {
+                    return Err(changed());
+                }
+                directory_streams(&file)?;
+                for child in fs::read_dir(&path)? {
+                    if !self.0.contains_key(&name.join(child?.file_name())) {
+                        return Err(changed());
+                    }
+                }
+            }
+            locked.push((file, holds));
+        }
+        // 名前を再検索せず、検証したハンドルに対して子から処理する。新しい子が
+        // 増えた場合も、空でないディレクトリの取り除きはWindowsが拒否する。
+        for (file, holds) in locked.into_iter().rev() {
+            dispose(&file)?;
+            drop(holds);
+        }
+        Ok(())
+    }
+
+    fn same_data(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self.0.iter().all(|(path, saved)| {
+                other
+                    .0
+                    .get(path)
+                    .is_some_and(|current| current.hash == saved.hash)
+            })
+    }
+
+    pub(super) fn rebind_descendants(&self, new: &Self, rebound: &mut HashMap<Version, Version>) {
+        for (name, entry) in &self.0 {
+            if let Some(next) = new.0.get(name) {
+                rebound.insert(entry.version, next.version);
+            }
+        }
+    }
+}
+
+// 作業用フォルダーに予期しないデータが残った時は再帰削除しない。
+struct Stage(PathBuf, Option<Version>);
+
+impl Stage {
+    fn create(parent: &Path) -> io::Result<Self> {
+        let path = tempfile::Builder::new()
+            .prefix(".fe-copy-")
+            .tempdir_in(parent)?
+            .keep();
+        let id = Version::read(&path).ok();
+        Ok(Self(path, id))
+    }
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if let Some(id) = self.1 {
+            let _ = inspect_merge_folder(&self.0, id, true);
+        } else {
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+}
+
+impl Step {
+    pub(super) fn replay_copy(&self, redo: bool, saved: &Snapshot) -> io::Result<Self> {
+        if !redo {
+            saved.verify_and_remove(&self.to)?;
+            return Ok(self.clone());
+        }
+        // やり直しで「両方保持」の名前を再採番しない。コピー元の変更も検出する。
+        if self.to.try_exists()? {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+        let source = Snapshot::capture(&self.from, &mut Budget::default())?;
+        if !saved.same_data(&source) {
+            return Err(changed());
+        }
+        let stage = Stage::create(self.to.parent().ok_or_else(changed)?)?;
+        let mut receipt = shell::Receipt::default();
+        shell::stage_copies(std::slice::from_ref(&self.from), &stage.0, &mut receipt)
+            .map_err(io::Error::other)?;
+        let [(_, path)] = receipt.copies.as_slice() else {
+            return Err(changed());
+        };
+        let snapshot = Snapshot::capture(path, &mut Budget::default())?;
+        let publish = || -> io::Result<()> {
+            if !saved.same_data(&snapshot) {
+                return Err(changed());
+            }
+            shell::move_without_replace(path, &self.to)?;
+            Ok(())
+        };
+        if let Err(e) = publish() {
+            let _ = snapshot.verify_and_remove(path);
+            return Err(e);
+        }
+        let mut next = self.clone();
+        next.version = snapshot.root()?;
+        next.kind = Kind::Copy(Arc::new(snapshot));
+        Ok(next)
+    }
+}
+
+// 「置換」はこの関数に渡さない。再度同名項目ができても上書きせず、別名にする。
+// 複数項目を1回のShell操作にまとめ、確定したものだけを結果に追加する。
+pub(crate) fn copy_new(
+    paths: &[PathBuf],
+    parent: &Path,
+    requested: Option<&std::ffi::OsStr>,
+    budget: &mut Budget,
+    history: &mut Vec<Step>,
+    created: &mut HashSet<OsString>,
+) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    if let Some(name) = requested {
+        shell::validate_name(name.to_str().ok_or("保存する名前を指定してください")?)
+            .map_err(|e| e.to_string())?;
+    }
+    let stage = Stage::create(parent).map_err(|e| e.to_string())?;
+    let mut receipt = shell::Receipt::default();
+    let mut result = shell::stage_copies(paths, &stage.0, &mut receipt);
+    let mut parents = ParentCache::default();
+    for (source, path) in receipt.copies {
+        let mut publish = || -> io::Result<_> {
+            let name = requested.or_else(|| path.file_name()).ok_or_else(changed)?;
+            let snapshot = Snapshot::capture(&path, budget).ok();
+            let target = parent.join(name);
+            let step = snapshot.and_then(|snapshot| {
+                let mut step = parents.prepare(&source, &target, snapshot.root().ok()?)?;
+                step.kind = Kind::Copy(Arc::new(snapshot));
+                Some(step)
+            });
+            // 普通の名前はUTF-8に変換せずそのまま使う。衝突時だけ拡張子を分ける。
+            let published = match shell::move_without_replace(&path, &target) {
+                Ok(()) => name.to_owned(),
+                Err(_) if target.try_exists()? => {
+                    let file = Path::new(name);
+                    let (stem, ext) = match (
+                        path.is_file(),
+                        file.file_stem(),
+                        file.extension().and_then(|s| s.to_str()),
+                    ) {
+                        (true, Some(stem), Some(ext)) => (stem, format!(".{ext}")),
+                        _ => (name, String::new()),
+                    };
+                    shell::publish_unique(&path, parent, stem.into(), &ext)?
+                }
+                Err(e) => return Err(e.into()),
+            };
+            Ok((published, step))
+        };
+        match publish() {
+            Ok((name, step)) => {
+                if let Some(step) = step
+                    .map(|mut step| {
+                        step.to = parent.join(&name);
+                        step
+                    })
+                    .filter(Step::confirmed)
+                {
+                    history.push(step);
+                } else {
+                    budget.unrecorded += 1;
+                }
+                created.insert(name);
+            }
+            Err(error) => {
+                result = Err(format!(
+                    "コピーを確定できませんでした。{} ({error})",
+                    path.display()
+                ));
+            }
+        }
+    }
+    if fs::read_dir(&stage.0).is_ok_and(|mut files| files.next().is_some()) {
+        return Err(format!(
+            "一時フォルダーに未確定の項目があります。{}",
+            stage.0.display()
+        ));
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn copy(source: &Path, destination: &Path) -> io::Result<Vec<Step>> {
+        let mut history = Vec::new();
+        copy_new(
+            &[source.into()],
+            destination,
+            None,
+            &mut Budget::default(),
+            &mut history,
+            &mut HashSet::new(),
+        )
+        .map_err(io::Error::other)?;
+        assert_eq!(history.len(), 1);
+        Ok(history)
+    }
+
+    #[test]
+    fn unchanged_tree_can_repeat_and_changes_protect_siblings() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("資料");
+        let folder = temp.path().join("送り先");
+        let dest = folder.join("資料");
+        fs::create_dir_all(source.join("下/空"))?;
+        fs::write(source.join("最初"), b"keep")?;
+        fs::write(source.join("下/表😀.txt"), b"abc")?;
+        fs::create_dir(&folder)?;
+        let steps = copy(&source, &folder)?;
+        let undo = replay(&steps, false);
+        assert_eq!(undo.done.len(), 1, "{}", undo.note());
+        assert!(!dest.try_exists()?);
+        assert!(!undo.affected.contains_key(temp.path()));
+        let redo = replay(&undo.done, true);
+        assert_eq!(redo.done.len(), 1, "{}", redo.note());
+        assert!(dest.join("下/空").is_dir());
+        assert!(redo.affected[&folder].contains(std::ffi::OsStr::new("資料")));
+        let file = dest.join("下/表😀.txt");
+        let modified = fs::metadata(&file)?.modified()?;
+        fs::write(&file, b"xyz")?;
+        File::options()
+            .write(true)
+            .open(&file)?
+            .set_modified(modified)?;
+        assert!(replay(&redo.done, false).done.is_empty());
+        assert_eq!(fs::read(&file)?, b"xyz");
+        assert_eq!(fs::read(dest.join("最初"))?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn added_children_and_streams_are_never_removed() -> io::Result<()> {
+        for change in ["追加", "名前:extra", "下:extra"] {
+            let temp = tempfile::tempdir()?;
+            let source = temp.path().join("資料");
+            let folder = temp.path().join("先");
+            fs::create_dir_all(source.join("下"))?;
+            fs::write(source.join("名前"), b"test")?;
+            fs::create_dir(&folder)?;
+            let steps = copy(&source, &folder)?;
+            let file = steps[0].to.join(change);
+            fs::write(&file, b"new")?;
+            assert!(replay(&steps, false).done.is_empty());
+            assert_eq!(fs::read(&file)?, b"new");
+            assert_eq!(fs::read(steps[0].to.join("名前"))?, b"test");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_results_preserve_replacements_and_redo_never_overwrites() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("先");
+        fs::create_dir(&folder)?;
+        let mut steps = Vec::new();
+        for name in ["通常", "別物"] {
+            let source = temp.path().join(name);
+            fs::write(&source, b"original")?;
+            steps.extend(copy(&source, &folder)?);
+        }
+        let replaced = folder.join("別物");
+        fs::rename(&replaced, folder.join("退避"))?;
+        fs::write(&replaced, b"original")?;
+        let undo = replay(&steps, false);
+        assert_eq!((undo.done.len(), undo.failed.len()), (1, 1));
+        assert!(replaced.is_file());
+        let normal = folder.join("通常");
+        assert!(!normal.try_exists()?);
+        fs::write(&normal, b"occupied")?;
+        assert!(replay(&undo.done, true).done.is_empty());
+        assert_eq!(fs::read(&normal)?, b"occupied");
+        fs::rename(&normal, folder.join("別名"))?;
+        fs::write(temp.path().join("通常"), b"modified")?;
+        assert!(replay(&undo.done, true).done.is_empty());
+        assert!(!normal.try_exists()?);
+        Ok(())
+    }
+}

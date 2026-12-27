@@ -1039,6 +1039,7 @@ dependencies = [
  "raw-window-handle",
  "resvg",
  "sevenz-rust2",
+ "sha2",
  "tempfile",
  "unicode-segmentation",
  "windows 0.61.3",

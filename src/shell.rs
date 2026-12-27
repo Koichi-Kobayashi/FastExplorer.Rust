@@ -613,7 +613,7 @@ pub fn transfer_recorded(
     keep_both: bool,
     receipt: &mut Receipt,
 ) -> std::result::Result<(), String> {
-    transfer_items(paths, destination, cut, keep_both, None, receipt)
+    transfer_items(paths, destination, cut, keep_both, None, receipt, false)
 }
 
 /// コマンド入力で名前まで指定された場合だけ使う。同名項目が発生しても上書きしない。
@@ -632,7 +632,25 @@ pub fn transfer_as(
         .ok_or("保存する名前を指定してください")?;
     validate_name(name).map_err(|e| e.to_string())?;
     let name = windows::core::HSTRING::from(name);
-    transfer_items(&[source.to_owned()], parent, cut, true, Some(name), receipt)
+    transfer_items(
+        &[source.to_owned()],
+        parent,
+        cut,
+        true,
+        Some(name),
+        receipt,
+        false,
+    )
+}
+
+/// 履歴の照合に使う一時領域へまとめてコピーする。作業途中のパスを
+/// Windows側の「元に戻す」に登録しない。採番された名前は完了通知から得る。
+pub fn stage_copies(
+    paths: &[PathBuf],
+    stage: &Path,
+    receipt: &mut Receipt,
+) -> std::result::Result<(), String> {
+    transfer_items(paths, stage, false, true, None, receipt, true)
 }
 
 fn transfer_items(
@@ -642,11 +660,16 @@ fn transfer_items(
     keep_both: bool,
     new_name: Option<windows::core::HSTRING>,
     receipt: &mut Receipt,
+    staging: bool,
 ) -> std::result::Result<(), String> {
     if paths.is_empty() {
         return Ok(());
     }
-    let mut flags = FOFX_ADDUNDORECORD;
+    let mut flags = if staging {
+        FILEOPERATION_FLAGS(0)
+    } else {
+        FOFX_ADDUNDORECORD
+    };
     if keep_both {
         flags |= FOF_RENAMEONCOLLISION | FOFX_PRESERVEFILEEXTENSIONS;
     }
@@ -680,13 +703,20 @@ fn transfer_items(
                     specific.as_ref().unwrap_or(&common),
                 )?;
             } else {
-                operation.CopyItem(&source, &target, requested, &common)?;
+                let specific = staging.then(|| observer(Some(path.clone())));
+                operation.CopyItem(
+                    &source,
+                    &target,
+                    requested,
+                    specific.as_ref().unwrap_or(&common),
+                )?;
             }
         }
         Ok(())
     });
     if let Ok(mut finished) = created.lock() {
         receipt.names.extend(finished.names.drain());
+        receipt.copies.append(&mut finished.copies);
         // 完了通知が届いても、スキップや中断で元が残っているときはタグを変更しない。
         let moved = finished.moves.drain(..).filter(|(from, to)| {
             matches!(from.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)

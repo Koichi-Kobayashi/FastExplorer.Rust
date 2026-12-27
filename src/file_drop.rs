@@ -66,6 +66,7 @@ pub struct Outcome {
     pub tag_paths: Arc<Vec<(PathBuf, PathBuf)>>,
     pub created: Arc<std::collections::HashSet<std::ffi::OsString>>,
     pub skipped: usize,
+    pub unrecorded: usize,
 }
 
 impl Outcome {
@@ -78,6 +79,7 @@ impl Outcome {
             tag_paths: Arc::default(),
             created: Arc::default(),
             skipped: 0,
+            unrecorded: 0,
         }
     }
 }
@@ -164,14 +166,21 @@ fn transfer_as(path: PathBuf, target: PathBuf, moving: bool, track_moves: bool) 
     } else if !matches!(target.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
     {
         outcome.result = Err("同名の項目があるか、転送先を確認できません".into());
+    } else if !moving {
+        let mut budget = crate::journal::copies::Budget::default();
+        outcome.result = crate::journal::copies::copy_new(
+            &[path],
+            parent,
+            target.file_name(),
+            &mut budget,
+            Arc::make_mut(&mut outcome.history),
+            Arc::make_mut(&mut outcome.created),
+        );
+        outcome.unrecorded = budget.unrecorded;
     } else {
-        let before = if moving {
-            Version::read(&path).ok().and_then(|version| {
-                crate::journal::ParentCache::default().prepare(&path, &target, version)
-            })
-        } else {
-            None
-        };
+        let before = Version::read(&path).ok().and_then(|version| {
+            crate::journal::ParentCache::default().prepare(&path, &target, version)
+        });
         let mut receipt = fast_explorer::shell::Receipt {
             track_moves,
             ..Default::default()
@@ -179,11 +188,9 @@ fn transfer_as(path: PathBuf, target: PathBuf, moving: bool, track_moves: bool) 
         outcome.result = fast_explorer::shell::transfer_as(&path, &target, moving, &mut receipt);
         let created = receipt.names;
         outcome.tag_paths = Arc::new(receipt.moves);
-        if moving {
-            outcome.source = path.parent().map(Path::to_owned);
-            if let Some(step) = before {
-                outcome.history = Arc::new(Step::renamed_moves(vec![step], parent, &created));
-            }
+        outcome.source = path.parent().map(Path::to_owned);
+        if let Some(step) = before {
+            outcome.history = Arc::new(Step::renamed_moves(vec![step], parent, &created));
         }
         if outcome.result.is_ok() && created.is_empty() {
             outcome.skipped = 1;

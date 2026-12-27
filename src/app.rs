@@ -2794,10 +2794,11 @@ impl Explorer {
                 self.busy = false;
                 if !outcome.history.is_empty() {
                     self.journal.record(outcome.history.clone());
-                } else if outcome.result.is_ok() {
+                } else if outcome.result.is_ok() && !outcome.created.is_empty() {
                     self.journal.invalidate_redo();
                 }
-                if !self.tags.empty()
+                if outcome.source.is_some()
+                    && !self.tags.empty()
                     && (!outcome.history.is_empty() || !outcome.tag_paths.is_empty())
                 {
                     self.save_tags(tags::Edit::Transferred(
@@ -2816,6 +2817,13 @@ impl Explorer {
                     Ok(()) => crate::language::tr("コピーしました").into(),
                     Err(error) => error.clone(),
                 };
+                if outcome.unrecorded > 0 {
+                    self.note.push_str("  ");
+                    self.note.push_str(&crate::language::fill(
+                        "取り消し対象外のコピーが {0} 件あります",
+                        outcome.unrecorded,
+                    ));
+                }
                 let target = self.transfer_target.take();
                 // タブの切り替え後や一部だけ転送された場合も、関係する一覧を更新する。
                 for tab in &mut self.tabs {

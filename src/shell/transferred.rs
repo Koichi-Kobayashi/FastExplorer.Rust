@@ -14,6 +14,7 @@ pub struct Receipt {
     pub names: HashSet<OsString>,
     pub moves: Vec<(PathBuf, PathBuf)>,
     pub track_moves: bool,
+    pub copies: Vec<(PathBuf, PathBuf)>,
 }
 
 #[implement(IFileOperationProgressSink)]
@@ -24,7 +25,13 @@ pub(super) struct Completed {
 }
 
 impl Completed_Impl {
-    fn record(&self, result: HRESULT, created: Ref<'_, IShellItem>, original: Option<PathBuf>) {
+    fn record(
+        &self,
+        result: HRESULT,
+        created: Ref<'_, IShellItem>,
+        original: Option<PathBuf>,
+        copying: bool,
+    ) {
         if result.is_err() {
             return;
         }
@@ -41,7 +48,11 @@ impl Completed_Impl {
         {
             receipt.names.insert(name.into());
             if let Some(source) = original {
-                receipt.moves.push((source, path));
+                if copying {
+                    receipt.copies.push((source, path));
+                } else {
+                    receipt.moves.push((source, path));
+                }
             }
         }
     }
@@ -92,7 +103,7 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
         created: Ref<'_, IShellItem>,
     ) -> Result<()> {
         // 移動後には元のShell項目からパスを復元できないことがある。
-        self.record(result, created, self.original.clone());
+        self.record(result, created, self.original.clone(), false);
         Ok(())
     }
     fn PreCopyItem(
@@ -113,7 +124,7 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
         result: HRESULT,
         created: Ref<'_, IShellItem>,
     ) -> Result<()> {
-        self.record(result, created, None);
+        self.record(result, created, self.original.clone(), true);
         Ok(())
     }
     fn PreDeleteItem(&self, _dwflags: u32, _psiitem: Ref<'_, IShellItem>) -> Result<()> {

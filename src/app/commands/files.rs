@@ -288,7 +288,11 @@ mod tests {
         let workers = Workers::new(egui::Context::default());
         let mut app = Explorer::create(None);
         app.current().history.visit(root.path().into());
-        for (input, name) in [("/mkdir 資料", "資料"), ("/touch 表.txt", "表.txt")] {
+        for (input, name) in [
+            ("/mkdir 資料", "資料"),
+            ("/touch 表.txt", "表.txt"),
+            ("/copy 表.txt 別名.txt", "別名.txt"),
+        ] {
             let path = root.path().join(name);
             run(&mut app, &workers, input);
             assert!(path.exists());
