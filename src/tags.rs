@@ -53,7 +53,7 @@ pub enum Edit {
     Set(PathBuf, BTreeMap<u64, bool>),
     Rename(PathBuf, PathBuf),
     Moved(Arc<Vec<crate::journal::Step>>, bool),
-    Merged(Arc<Vec<(PathBuf, PathBuf)>>),
+    Transferred(Arc<Vec<crate::journal::Step>>, Arc<Vec<(PathBuf, PathBuf)>>),
 }
 
 #[derive(Default)]
@@ -221,13 +221,14 @@ impl Tags {
                     .collect();
                 self.relocate(mapping);
             }
-            Edit::Merged(pairs) => {
-                self.relocate(
-                    pairs
-                        .iter()
-                        .map(|(from, to)| (key(from), to.as_path()))
-                        .collect(),
-                );
+            Edit::Transferred(steps, pairs) => {
+                // 別ドライブの移動や親の結合でもShellが通知した転送先が分かる。
+                // IDで再確認できた履歴を優先し、全件をまとめて1回だけ保存する。
+                let paths = pairs.iter().map(|(from, to)| (key(from), to.as_path()));
+                let verified = steps
+                    .iter()
+                    .map(|step| (key(&step.from), step.to.as_path()));
+                self.relocate(paths.chain(verified).collect());
             }
             Edit::Rename(old, new) => {
                 let prefix = key(&old);
@@ -321,7 +322,11 @@ impl Tags {
     pub fn save(file: &Path, edit: Edit) -> io::Result<Self> {
         let _lock = crate::settings::lock(file)?;
         let mut tags = Self::read(file)?;
-        if matches!(edit, Edit::Rename(..) | Edit::Moved(..) | Edit::Merged(..)) && tags.empty() {
+        if matches!(
+            edit,
+            Edit::Rename(..) | Edit::Moved(..) | Edit::Transferred(..)
+        ) && tags.empty()
+        {
             return Ok(tags);
         }
         tags.apply(edit)?;
@@ -387,7 +392,7 @@ mod tests {
         let mut tags = Tags::default();
         let file = PathBuf::from(r"C:\元\資料\項目.txt");
         let folder = PathBuf::from(r"C:\元\資料");
-        let dest = PathBuf::from(r"C:\先\資料");
+        let dest = PathBuf::from(r"D:\先\資料");
         let numbered = dest.join("項目 (2).txt");
         tags.apply(Edit::Add(
             tag("ファイル"),
@@ -397,10 +402,10 @@ mod tests {
             tag("フォルダー"),
             Some(Targets::Single(folder.clone())),
         ))?;
-        tags.apply(Edit::Merged(Arc::new(vec![
-            (folder, dest.clone()),
-            (file, numbered.clone()),
-        ])))?;
+        tags.apply(Edit::Transferred(
+            Arc::default(),
+            Arc::new(vec![(folder, dest.clone()), (file, numbered.clone())]),
+        ))?;
         assert!(tags.has(&numbered, 1));
         assert!(tags.has(&dest, 2));
         assert!(!tags.has(&dest.join("項目.txt"), 1));

@@ -3,19 +3,28 @@ use super::{IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellI
 use std::{
     collections::HashSet,
     ffi::OsString,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use windows::core::{HRESULT, PCWSTR, Ref, Result, implement};
 
+/// コピー先の選択には名前だけ、タグの移動にはShellが通知した移動元と移動先の組を使う。
+#[derive(Default)]
+pub struct Receipt {
+    pub names: HashSet<OsString>,
+    pub moves: Vec<(PathBuf, PathBuf)>,
+    pub track_moves: bool,
+}
+
 #[implement(IFileOperationProgressSink)]
 pub(super) struct Completed {
-    pub(super) destination: PathBuf,
-    pub(super) names: Arc<Mutex<HashSet<OsString>>>,
+    pub(super) destination: Arc<Path>,
+    pub(super) receipt: Arc<Mutex<Receipt>>,
+    pub(super) original: Option<PathBuf>,
 }
 
 impl Completed_Impl {
-    fn record(&self, result: HRESULT, created: Ref<'_, IShellItem>) {
+    fn record(&self, result: HRESULT, created: Ref<'_, IShellItem>, original: Option<PathBuf>) {
         if result.is_err() {
             return;
         }
@@ -24,13 +33,16 @@ impl Completed_Impl {
         };
         // 再帰コピーで子孫の通知も届く場合、宛先直下のものだけを選択する。
         if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-            && (parent == self.destination
+            && (parent == self.destination.as_ref()
                 || parent
                     .as_os_str()
                     .eq_ignore_ascii_case(self.destination.as_os_str()))
-            && let Ok(mut names) = self.names.lock()
+            && let Ok(mut receipt) = self.receipt.lock()
         {
-            names.insert(name.into());
+            receipt.names.insert(name.into());
+            if let Some(source) = original {
+                receipt.moves.push((source, path));
+            }
         }
     }
 }
@@ -79,7 +91,8 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
         result: HRESULT,
         created: Ref<'_, IShellItem>,
     ) -> Result<()> {
-        self.record(result, created);
+        // 移動後には元のShell項目からパスを復元できないことがある。
+        self.record(result, created, self.original.clone());
         Ok(())
     }
     fn PreCopyItem(
@@ -100,7 +113,7 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
         result: HRESULT,
         created: Ref<'_, IShellItem>,
     ) -> Result<()> {
-        self.record(result, created);
+        self.record(result, created, None);
         Ok(())
     }
     fn PreDeleteItem(&self, _dwflags: u32, _psiitem: Ref<'_, IShellItem>) -> Result<()> {
@@ -147,4 +160,49 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
     fn ResumeTimer(&self) -> Result<()> {
         Ok(())
     }
+}
+
+#[test]
+fn shell_reports_actual_move_paths_independently_of_the_undo_history() -> std::io::Result<()> {
+    use std::fs;
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("元 1.txt");
+    let folder = root.path().join("先");
+    fs::create_dir(&folder)?;
+    fs::write(&source, b"new")?;
+    let requested = folder.join("別名.txt");
+    let mut receipt = Receipt {
+        track_moves: true,
+        ..Default::default()
+    };
+    super::transfer_as(&source, &requested, true, &mut receipt).map_err(std::io::Error::other)?;
+    assert_eq!(receipt.moves.len(), 1);
+    let (from, to) = &receipt.moves[0];
+    assert_eq!(from, &source);
+    // Shellが親ディレクトリの英字をディスク上の大文字・小文字に直す場合がある。
+    assert_eq!(fs::canonicalize(to)?, fs::canonicalize(&requested)?);
+    assert_eq!(fs::read(&requested)?, b"new");
+    fs::write(&source, b"also")?;
+    let existing = folder.join("元 1.txt");
+    fs::write(&existing, b"old")?;
+    receipt.moves.clear();
+    super::transfer_recorded(
+        std::slice::from_ref(&source),
+        &folder,
+        true,
+        true,
+        &mut receipt,
+    )
+    .map_err(std::io::Error::other)?;
+    assert_eq!(receipt.moves.len(), 1);
+    let (from, to) = &receipt.moves[0];
+    assert_eq!(from, &source);
+    assert_ne!(fs::canonicalize(to)?, fs::canonicalize(&existing)?);
+    assert_eq!(fs::read(to)?, b"also");
+    assert_eq!(fs::read(existing)?, b"old");
+    receipt.moves.clear();
+    super::transfer_recorded(&[requested], root.path(), false, false, &mut receipt)
+        .map_err(std::io::Error::other)?;
+    assert!(receipt.moves.is_empty());
+    Ok(())
 }

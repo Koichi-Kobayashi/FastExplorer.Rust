@@ -51,6 +51,7 @@ pub struct Plan {
     source: Option<PathBuf>,
     destination: PathBuf,
     moving: bool,
+    track_moves: bool,
     cut: Option<u32>,
     conflicts: Vec<Conflict>,
     layout: merge::Layout,
@@ -67,6 +68,7 @@ impl Plan {
             paths: Vec::with_capacity(paths.len()),
             destination,
             moving,
+            track_moves: false,
             cut,
             conflicts: Vec::new(),
             layout: merge::Layout::default(),
@@ -110,7 +112,8 @@ impl Plan {
         });
     }
 
-    pub fn start(self) -> Message {
+    pub fn start(mut self, track_moves: bool) -> Message {
+        self.track_moves = track_moves;
         if self.conflicts.is_empty() {
             self.execute(&[])
         } else {
@@ -159,7 +162,10 @@ impl Plan {
     }
 
     fn execute(&self, choices: &[Choice]) -> Message {
-        let mut completed = merge::Completed::default();
+        let mut completed = merge::Completed {
+            track_moves: self.track_moves,
+            ..Default::default()
+        };
         let skipped = choices.iter().filter(|&&c| c == Choice::Skip).count();
         let result = (|| {
             let (normal, both) = self.batches(choices)?;
@@ -190,7 +196,7 @@ impl Plan {
             destination: self.destination.clone(),
             result,
             history: Arc::new(completed.history),
-            merged: Arc::new(completed.merged),
+            tag_paths: Arc::new(completed.tag_paths),
             created: Arc::new(completed.created),
             skipped,
         }))
@@ -427,7 +433,7 @@ mod tests {
             false,
             None,
         );
-        let Message::DropDone(done) = plan.start() else {
+        let Message::DropDone(done) = plan.start(false) else {
             panic!("衝突なし")
         };
         assert!(done.result.is_ok(), "{:?}", done.result);
@@ -568,7 +574,7 @@ mod tests {
         assert!(done.result.is_ok(), "{:?}", done.result);
         assert!(done.history.is_empty());
         let numbered = done
-            .merged
+            .tag_paths
             .iter()
             .find(|(old, _)| old == &from.join("同名.txt"))
             .unwrap();

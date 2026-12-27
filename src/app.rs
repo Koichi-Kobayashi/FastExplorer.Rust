@@ -2705,7 +2705,11 @@ impl Explorer {
                     })
                     .map(|_| (tab.id, tab.request));
                 let failed = Outcome::failed(transfer.destination.clone());
-                _ = context.submit(move |_| transfer.run(), Message::DropDone(Arc::new(failed)));
+                let track_moves = !self.tags.empty();
+                _ = context.submit(
+                    move |_| transfer.run(track_moves),
+                    Message::DropDone(Arc::new(failed)),
+                );
             }
             Message::ReviewTransfer(plan) => {
                 self.busy = false;
@@ -2780,14 +2784,16 @@ impl Explorer {
                 self.busy = false;
                 if !outcome.history.is_empty() {
                     self.journal.record(outcome.history.clone());
-                    if !self.tags.empty() {
-                        self.save_tags(tags::Edit::Moved(outcome.history.clone(), true));
-                    }
                 } else if outcome.result.is_ok() {
                     self.journal.invalidate_redo();
                 }
-                if !outcome.merged.is_empty() && !self.tags.empty() {
-                    self.save_tags(tags::Edit::Merged(outcome.merged.clone()));
+                if !self.tags.empty()
+                    && (!outcome.history.is_empty() || !outcome.tag_paths.is_empty())
+                {
+                    self.save_tags(tags::Edit::Transferred(
+                        outcome.history.clone(),
+                        outcome.tag_paths.clone(),
+                    ));
                 }
                 self.note = match &outcome.result {
                     Ok(()) if outcome.skipped > 0 => format!(

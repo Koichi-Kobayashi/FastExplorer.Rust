@@ -34,7 +34,8 @@ struct Folder {
 #[derive(Default)]
 pub(super) struct Completed {
     pub history: Vec<Step>,
-    pub merged: Vec<(PathBuf, PathBuf)>,
+    pub track_moves: bool,
+    pub tag_paths: Vec<(PathBuf, PathBuf)>,
     pub created: HashSet<OsString>,
 }
 
@@ -160,7 +161,7 @@ impl Layout {
             };
             match cleanup() {
                 Ok(true) => completed
-                    .merged
+                    .tag_paths
                     .push((source.clone(), folder.target.clone())),
                 Ok(false) => {}
                 Err(e) => {
@@ -226,8 +227,13 @@ impl Completed {
                 }
             }
         }
-        let mut names = HashSet::new();
-        let result = shell::transfer_recorded(paths, folder, moving, keep_both, &mut names);
+        let mut receipt = shell::Receipt {
+            track_moves: self.track_moves,
+            ..Default::default()
+        };
+        let result = shell::transfer_recorded(paths, folder, moving, keep_both, &mut receipt);
+        let names = receipt.names;
+        self.tag_paths.extend(receipt.moves);
         // Shell側の一部成功でも、実際の出力と移動前のIDを照合できた項目だけを反映する。
         let steps = if before.is_empty() {
             Vec::new()
@@ -245,7 +251,7 @@ impl Completed {
                 .ok_or("結合先を確認できませんでした")?;
             self.created.insert(first.to_owned());
             // 結合で元の親がなくなる場合があるので、タグの移動と取り消し履歴を分ける。
-            self.merged
+            self.tag_paths
                 .extend(steps.into_iter().map(|step| (step.from, step.to)));
         }
         result

@@ -62,7 +62,7 @@ pub struct Outcome {
     pub destination: PathBuf,
     pub result: Result<(), String>,
     pub history: Arc<Vec<crate::journal::Step>>,
-    pub merged: Arc<Vec<(PathBuf, PathBuf)>>,
+    pub tag_paths: Arc<Vec<(PathBuf, PathBuf)>>,
     pub created: Arc<std::collections::HashSet<std::ffi::OsString>>,
     pub skipped: usize,
 }
@@ -74,7 +74,7 @@ impl Outcome {
             source: None,
             result: Err("ファイル転送を完了できませんでした".into()),
             history: Arc::default(),
-            merged: Arc::default(),
+            tag_paths: Arc::default(),
             created: Arc::default(),
             skipped: 0,
         }
@@ -100,7 +100,7 @@ impl Transfer {
         })
     }
 
-    pub fn run(self) -> Message {
+    pub fn run(self, track_moves: bool) -> Message {
         let destination = self.destination;
         let create_today = matches!(&self.items, Items::Sort(_, true));
         let paste = matches!(&self.items, Items::Clipboard);
@@ -109,7 +109,7 @@ impl Transfer {
         let mut failed = Outcome::failed(destination.clone());
         let paths = match self.items {
             Items::Command(path) if !destination.is_dir() => {
-                return transfer_as(path, destination, moving);
+                return transfer_as(path, destination, moving, track_moves);
             }
             Items::Command(path) | Items::Sort(path, _) => vec![path],
             Items::Selection(selection) => selection.collect(),
@@ -140,14 +140,14 @@ impl Transfer {
         } else if create_today && let Err(e) = prepare_today(&paths[0], &destination) {
             failed.result = Err(format!("仕分け先を準備できません（{e}）"));
         } else {
-            return Plan::new(paths, destination, moving, sequence).start();
+            return Plan::new(paths, destination, moving, sequence).start(track_moves);
         }
         Message::DropDone(Arc::new(failed))
     }
 }
 
 // 指定先が既存のフォルダーなら通常の競合確認を使う。新しいパスなら最終名をShellに渡す。
-fn transfer_as(path: PathBuf, target: PathBuf, moving: bool) -> Message {
+fn transfer_as(path: PathBuf, target: PathBuf, moving: bool, track_moves: bool) -> Message {
     use crate::journal::{Step, Version};
     let Some(parent) = target.parent() else {
         return Message::DropDone(Arc::new(Outcome::failed(target)));
@@ -168,8 +168,13 @@ fn transfer_as(path: PathBuf, target: PathBuf, moving: bool) -> Message {
         } else {
             None
         };
-        let mut created = std::collections::HashSet::new();
-        outcome.result = fast_explorer::shell::transfer_as(&path, &target, moving, &mut created);
+        let mut receipt = fast_explorer::shell::Receipt {
+            track_moves,
+            ..Default::default()
+        };
+        outcome.result = fast_explorer::shell::transfer_as(&path, &target, moving, &mut receipt);
+        let created = receipt.names;
+        outcome.tag_paths = Arc::new(receipt.moves);
         if moving {
             outcome.source = path.parent().map(Path::to_owned);
             if let Some(version) = before {

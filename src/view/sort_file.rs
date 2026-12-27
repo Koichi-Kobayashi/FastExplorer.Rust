@@ -295,7 +295,7 @@ mod tests {
         assert_eq!(transfer.destination.parent(), Some(desktop.as_path()));
         assert!(!transfer.destination.exists());
         let dest = transfer.destination.join("メモ.txt");
-        let Message::DropDone(outcome) = transfer.run() else {
+        let Message::DropDone(outcome) = transfer.run(false) else {
             panic!("競合なし")
         };
         assert!(outcome.result.is_ok(), "{:?}", outcome.result);

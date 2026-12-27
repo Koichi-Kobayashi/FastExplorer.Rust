@@ -14,6 +14,7 @@ use std::{
     os::windows::ffi::OsStringExt,
     path::{Component, Path, PathBuf},
 };
+pub use transferred::Receipt;
 use windows::{
     Win32::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
@@ -601,9 +602,9 @@ pub fn transfer_recorded(
     destination: &Path,
     cut: bool,
     keep_both: bool,
-    names: &mut std::collections::HashSet<OsString>,
+    receipt: &mut Receipt,
 ) -> std::result::Result<(), String> {
-    transfer_items(paths, destination, cut, keep_both, None, names)
+    transfer_items(paths, destination, cut, keep_both, None, receipt)
 }
 
 /// コマンド入力で名前まで指定された場合だけ使う。同名項目が発生しても上書きしない。
@@ -611,7 +612,7 @@ pub fn transfer_as(
     source: &Path,
     destination: &Path,
     cut: bool,
-    names: &mut std::collections::HashSet<OsString>,
+    receipt: &mut Receipt,
 ) -> std::result::Result<(), String> {
     let parent = destination
         .parent()
@@ -622,7 +623,7 @@ pub fn transfer_as(
         .ok_or("保存する名前を指定してください")?;
     validate_name(name).map_err(|e| e.to_string())?;
     let name = windows::core::HSTRING::from(name);
-    transfer_items(&[source.to_owned()], parent, cut, true, Some(name), names)
+    transfer_items(&[source.to_owned()], parent, cut, true, Some(name), receipt)
 }
 
 fn transfer_items(
@@ -631,7 +632,7 @@ fn transfer_items(
     cut: bool,
     keep_both: bool,
     new_name: Option<windows::core::HSTRING>,
-    names: &mut std::collections::HashSet<OsString>,
+    receipt: &mut Receipt,
 ) -> std::result::Result<(), String> {
     if paths.is_empty() {
         return Ok(());
@@ -640,29 +641,49 @@ fn transfer_items(
     if keep_both {
         flags |= FOF_RENAMEONCOLLISION | FOFX_PRESERVEFILEEXTENSIONS;
     }
-    let created = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let created = std::sync::Arc::new(std::sync::Mutex::new(Receipt::default()));
     let result = with_file_operation(flags, |operation| unsafe {
         let target = item(destination)?;
-        let sink: IFileOperationProgressSink = transferred::Completed {
-            destination: item_path(&target).unwrap_or_else(|| destination.into()),
-            names: created.clone(),
-        }
-        .into();
+        let destination: std::sync::Arc<Path> = item_path(&target)
+            .unwrap_or_else(|| destination.into())
+            .into();
+        let observer = |original| -> IFileOperationProgressSink {
+            transferred::Completed {
+                destination: destination.clone(),
+                receipt: created.clone(),
+                original,
+            }
+            .into()
+        };
+        let common = observer(None);
         let requested = new_name
             .as_ref()
             .map_or(PCWSTR::null(), |name| PCWSTR(name.as_ptr()));
         for path in paths {
             let source = item(path)?;
             if cut {
-                operation.MoveItem(&source, &target, requested, &sink)?;
+                // タグを引き継ぐ場合だけ項目別に移動元を控える。コピー時は共通の通知先を使う。
+                let specific = receipt.track_moves.then(|| observer(Some(path.clone())));
+                operation.MoveItem(
+                    &source,
+                    &target,
+                    requested,
+                    specific.as_ref().unwrap_or(&common),
+                )?;
             } else {
-                operation.CopyItem(&source, &target, requested, &sink)?;
+                operation.CopyItem(&source, &target, requested, &common)?;
             }
         }
         Ok(())
     });
     if let Ok(mut finished) = created.lock() {
-        names.extend(finished.drain());
+        receipt.names.extend(finished.names.drain());
+        // 完了通知が届いても、スキップや中断で元が残っているときはタグを変更しない。
+        let moved = finished.moves.drain(..).filter(|(from, to)| {
+            matches!(from.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                && to.symlink_metadata().is_ok()
+        });
+        receipt.moves.extend(moved);
     }
     result
 }
