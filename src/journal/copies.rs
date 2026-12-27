@@ -390,6 +390,71 @@ mod tests {
         Ok(())
     }
 
+    // 同じデータ・同じShell設定で、履歴用の追加読み込みと公開にかかる時間を測る。
+    // 通常のテストを遅くしないよう、明示したときだけReleaseで実行する。
+    #[test]
+    #[ignore = "コピー履歴の追加コストを一時データで計測する"]
+    fn measure_copy_history() -> io::Result<()> {
+        use std::time::Instant;
+        for (case, count, bytes) in [("small", 100, 4096), ("large", 1, 16 * 1024 * 1024)] {
+            let root = tempfile::tempdir()?;
+            let data: Vec<u8> = (0..bytes).map(|n| (n % 251) as u8).collect();
+            let mut paths = Vec::new();
+            for i in 0..count {
+                let path = root.path().join(format!("資料{i:03}.bin"));
+                fs::write(&path, &data)?;
+                paths.push(path);
+            }
+            let mut plain = Vec::new();
+            let mut recorded = Vec::new();
+            // 初回は予備。以降は先に実行する条件を入れ替える。
+            for round in 0..=6 {
+                for history in [round % 2 == 1, round % 2 == 0] {
+                    let target = tempfile::tempdir_in(root.path())?;
+                    let mut steps = Vec::new();
+                    let mut receipt = shell::Receipt::default();
+                    let mut created = HashSet::new();
+                    let now = Instant::now();
+                    if history {
+                        copy_new(
+                            &paths,
+                            target.path(),
+                            None,
+                            &mut Budget::default(),
+                            &mut steps,
+                            &mut created,
+                        )
+                        .map_err(io::Error::other)?;
+                    } else {
+                        shell::stage_copies(&paths, target.path(), &mut receipt)
+                            .map_err(io::Error::other)?;
+                    }
+                    let elapsed = now.elapsed().as_secs_f64() * 1000.;
+                    assert_eq!(
+                        if history {
+                            steps.len()
+                        } else {
+                            receipt.copies.len()
+                        },
+                        count
+                    );
+                    assert_eq!(fs::read_dir(target.path())?.count(), count);
+                    for path in &paths {
+                        assert_eq!(
+                            fs::read(target.path().join(path.file_name().unwrap()))?,
+                            data
+                        );
+                    }
+                    if round != 0 {
+                        if history { &mut recorded } else { &mut plain }.push(elapsed);
+                    }
+                }
+            }
+            println!("{case} shell_ms={plain:.3?} history_ms={recorded:.3?}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn mixed_results_preserve_replacements_and_redo_never_overwrites() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
