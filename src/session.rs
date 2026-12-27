@@ -9,6 +9,7 @@ use std::{
 };
 use windows::Win32::{
     Foundation::{HWND, RECT},
+    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect},
     UI::WindowsAndMessaging::{
         GetWindowPlacement, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SetWindowPlacement, WINDOWPLACEMENT,
     },
@@ -25,6 +26,33 @@ pub(crate) fn hwnd(frame: &eframe::Frame) -> Option<HWND> {
         return None;
     };
     Some(HWND(h.hwnd.get() as *mut _))
+}
+
+// モニターを取り外した場合でも、タイトルバーをつかめる位置で開く。
+// 複数画面にまたがるウィンドウや左側モニターの負の座標は、そのまま維持する。
+fn reachable(bounds: RECT, work: RECT) -> RECT {
+    let horizontal = bounds
+        .right
+        .min(work.right)
+        .saturating_sub(bounds.left.max(work.left));
+    if horizontal >= 120 && bounds.top >= work.top && bounds.top.saturating_add(40) <= work.bottom {
+        return bounds;
+    }
+    let w = work.right.saturating_sub(work.left);
+    let h = work.bottom.saturating_sub(work.top);
+    if w < 300 || h < 200 {
+        return bounds;
+    }
+    let width = bounds.right.saturating_sub(bounds.left).clamp(300, w);
+    let height = bounds.bottom.saturating_sub(bounds.top).clamp(200, h);
+    let left = bounds.left.clamp(work.left, work.right - width);
+    let top = bounds.top.clamp(work.top, work.bottom - height);
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
 }
 
 impl Window {
@@ -50,6 +78,26 @@ impl Window {
         {
             return;
         }
+        let mut rect = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            // WINDOWPLACEMENT は作業領域座標。左端・上端にタスクバーがある場合の差を取り除く。
+            let mut work = info.rcWork;
+            work.right -= work.left - info.rcMonitor.left;
+            work.bottom -= work.top - info.rcMonitor.top;
+            work.left = info.rcMonitor.left;
+            work.top = info.rcMonitor.top;
+            rect = reachable(rect, work);
+        }
         let w = WINDOWPLACEMENT {
             length: size_of::<WINDOWPLACEMENT>() as u32,
             showCmd: if self.maximized {
@@ -58,15 +106,9 @@ impl Window {
                 SW_SHOWNORMAL
             }
             .0 as u32,
-            rcNormalPosition: RECT {
-                left,
-                top,
-                right,
-                bottom,
-            },
+            rcNormalPosition: rect,
             ..Default::default()
         };
-        // 画面構成の変化による画面外の位置補正はWindowsに任せる。
         let _ = unsafe { SetWindowPlacement(handle, &w) };
     }
 }
@@ -544,6 +586,52 @@ mod tests {
             assert!(ViewState::read(invalid).is_err());
         }
         assert_eq!(ViewState::read("L0").unwrap(), (ViewState::default(), "L0"));
+    }
+
+    #[test]
+    fn detached_monitors_restore_the_caption_and_preserve_valid_negative_coordinates() {
+        let left = RECT {
+            left: -1920,
+            top: -200,
+            right: 0,
+            bottom: 840,
+        };
+        let window = RECT {
+            left: -1500,
+            top: -100,
+            right: -500,
+            bottom: 550,
+        };
+        assert_eq!(reachable(window, left), window);
+        let primary = RECT {
+            left: 0,
+            top: 0,
+            right: 1366,
+            bottom: 728,
+        };
+        assert_eq!(
+            reachable(window, primary),
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1000,
+                bottom: 650
+            }
+        );
+        let spanning = RECT {
+            left: -150,
+            top: 50,
+            right: 1010,
+            bottom: 810,
+        };
+        assert_eq!(reachable(spanning, primary), spanning);
+        let large = RECT {
+            left: 2300,
+            top: 960,
+            right: 5200,
+            bottom: 3000,
+        };
+        assert_eq!(reachable(large, primary), primary);
     }
 
     #[test]
