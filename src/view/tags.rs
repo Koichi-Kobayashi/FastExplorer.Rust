@@ -154,7 +154,7 @@ impl Dialog {
         let size = ui.ctx().content_rect().size();
         let mut close = false;
         if let Some(path) = &self.selected {
-            ui.heading("タグの割り当て");
+            ui.heading(tr("タグの割り当て"));
             ui.label(path.to_string_lossy());
             ui.separator();
             ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
@@ -176,7 +176,7 @@ impl Dialog {
             let mut done = false;
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!self.changes.is_empty(), egui::Button::new("保存"))
+                    .add_enabled(!self.changes.is_empty(), egui::Button::new(tr("保存")))
                     .clicked()
                 {
                     out.push(Message::TagEdit(TagEdit::Set(
@@ -185,7 +185,7 @@ impl Dialog {
                     )));
                     done = true;
                 }
-                done |= ui.button("キャンセル").clicked();
+                done |= ui.button(tr("キャンセル")).clicked();
             });
             if done {
                 self.changes.clear();
@@ -195,14 +195,14 @@ impl Dialog {
         }
         if let Some((id, tag)) = &mut self.draft {
             ui.heading(if id.is_some() {
-                "タグの編集"
+                tr("タグの編集")
             } else {
-                "新しいタグを作成"
+                tr("新しいタグを作成")
             });
             ui.separator();
             let field = ui.add(
                 TextEdit::singleline(&mut tag.name)
-                    .hint_text("タグ名")
+                    .hint_text(tr("タグ名"))
                     .char_limit(80)
                     .desired_width(f32::INFINITY),
             );
@@ -210,14 +210,14 @@ impl Dialog {
                 field.request_focus();
             }
             ui.horizontal(|ui| {
-                ui.label("色");
+                ui.label(tr("色"));
                 ui.color_edit_button_srgb(&mut tag.color);
                 let [r, g, b] = tag.color;
                 ui.label(format!("#{r:02X}{g:02X}{b:02X}"));
                 ui.colored_label(color(tag), tag.name.trim());
             });
             ui.horizontal(|ui| {
-                ui.label("表示順");
+                ui.label(tr("表示順"));
                 ui.add(egui::DragValue::new(&mut tag.order).range(0..=i32::MAX as u32));
                 ui.weak("小さい順に表示。同じ場合はタグ名順");
             });
@@ -234,7 +234,7 @@ impl Dialog {
                 let button = if self.targets.is_some() {
                     "作成して付ける"
                 } else {
-                    "保存"
+                    tr("保存")
                 };
                 if ui
                     .add_enabled(!name.is_empty() && !duplicate, egui::Button::new(button))
@@ -247,7 +247,7 @@ impl Dialog {
                     out.push(Message::TagEdit(edit));
                     cancel = true;
                 }
-                cancel |= ui.button("キャンセル").clicked();
+                cancel |= ui.button(tr("キャンセル")).clicked();
             });
             if cancel {
                 self.draft = None;
@@ -256,19 +256,19 @@ impl Dialog {
             return close;
         }
         if let Some(id) = self.confirm {
-            ui.heading("タグを削除");
+            ui.heading(tr("タグを削除"));
             if let Some(tag) = tags.definitions.get(&id) {
                 ui.label(format!(
                     "「{}」とその関連付けを解除します。ファイルは残ります。",
                     tag.name
                 ));
                 ui.horizontal(|ui| {
-                    if ui.button("タグを削除").clicked() {
+                    if ui.button(tr("タグを削除")).clicked() {
                         out.push(Message::TagEdit(TagEdit::Remove(id)));
                         self.filter = None;
                         self.confirm = None;
                     }
-                    if ui.button("キャンセル").clicked() {
+                    if ui.button(tr("キャンセル")).clicked() {
                         self.confirm = None;
                     }
                 });
@@ -279,9 +279,9 @@ impl Dialog {
         }
         ui.horizontal(|ui| {
             if !embedded {
-                ui.heading("タグの管理");
+                ui.heading(tr("タグの管理"));
             }
-            if ui.button("＋ 新しいタグ").clicked() {
+            if ui.button(tr("＋ 新しいタグ")).clicked() {
                 self.draft = Some((None, Tag::default()));
                 self.focus = true;
             }
@@ -301,7 +301,7 @@ impl Dialog {
             .show(ui, |ui| {
                 if list_button(
                     ui,
-                    "すべてのタグ",
+                    tr("すべてのタグ"),
                     ui.available_width(),
                     self.filter.is_none(),
                     &[],
@@ -323,11 +323,11 @@ impl Dialog {
                         {
                             self.filter = Some(id);
                         }
-                        if ui.button("編集").clicked() {
+                        if ui.button(tr("編集")).clicked() {
                             self.draft = Some((Some(id), tag.clone()));
                             self.focus = true;
                         }
-                        if ui.button("削除").clicked() {
+                        if ui.button(tr("削除")).clicked() {
                             self.confirm = Some(id);
                         }
                     });
@@ -367,7 +367,7 @@ impl Dialog {
                         for tag in badges {
                             ui.colored_label(color(tag), &tag.name);
                         }
-                        ui.label("タグの割り当てを編集");
+                        ui.label(tr("タグの割り当てを編集"));
                     })
                     .clicked()
                     {
@@ -376,6 +376,6 @@ impl Dialog {
                 }
             });
         ui.separator();
-        !embedded && ui.button("閉じる").clicked()
+        !embedded && ui.button(tr("閉じる")).clicked()
     }
 }

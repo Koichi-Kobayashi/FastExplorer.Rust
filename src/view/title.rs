@@ -184,8 +184,8 @@ impl Screen {
             12.,
         );
         for (x, icon, name, direction) in [
-            (119., '\u{e72b}', "前に選択したタブ", Direction::Back),
-            (150., '\u{e72a}', "次に選択したタブ", Direction::Forward),
+            (119., '\u{e72b}', tr("前に選択したタブ"), Direction::Back),
+            (150., '\u{e72a}', tr("次に選択したタブ"), Direction::Forward),
         ] {
             if tool(
                 ui,
@@ -203,7 +203,7 @@ impl Screen {
             p,
             rect(181., r.top() + 9., 30., 30.),
             '\u{e823}',
-            "閉じたタブの履歴（Ctrl+Shift+T）",
+            tr("閉じたタブの履歴（Ctrl+Shift+T）"),
             app.can_restore(),
         ) {
             out.push(Message::ClosedTabMenu);
@@ -239,7 +239,7 @@ impl Screen {
                 label(
                     ui,
                     field.with_min_x(field.left() + 24.),
-                    "コマンドを入力",
+                    tr("コマンドを入力"),
                     p.muted,
                     13.,
                 );
@@ -247,9 +247,9 @@ impl Screen {
                     ui,
                     field,
                     ui.scope_id().with("command"),
-                    "コマンドを入力（/）",
+                    tr("コマンドを入力（/）"),
                 )
-                .on_hover_text("コマンドを入力（/）")
+                .on_hover_text(tr("コマンドを入力（/）"))
                 .clicked()
                 {
                     out.push(Message::Command);
@@ -262,9 +262,9 @@ impl Screen {
             rect(r.right() - 178., r.top() + 8., 32., 32.),
             if app.vertical { '\u{e8a1}' } else { '\u{e89f}' },
             if app.vertical {
-                "横タブに切り替え"
+                tr("横タブに切り替え")
             } else {
-                "縦タブに切り替え"
+                tr("縦タブに切り替え")
             },
             true,
         ) {
@@ -272,17 +272,17 @@ impl Screen {
         }
         let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
         for (i, (icon, name, cmd)) in [
-            ('\u{e921}', "最小化", Window::Minimized(true)),
+            ('\u{e921}', tr("最小化"), Window::Minimized(true)),
             (
                 if max { '\u{e923}' } else { '\u{e922}' },
                 if max {
-                    "元のサイズに戻す"
+                    tr("元のサイズに戻す")
                 } else {
-                    "最大化"
+                    tr("最大化")
                 },
                 Window::Maximized(!max),
             ),
-            ('\u{e8bb}', "閉じる", Window::Close),
+            ('\u{e8bb}', tr("閉じる"), Window::Close),
         ]
         .into_iter()
         .enumerate()

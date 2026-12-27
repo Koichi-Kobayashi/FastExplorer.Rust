@@ -1,0 +1,308 @@
+ja-JP|en-US|zh-Hans|es-ES|de-DE|fr-FR|ko-KR|hi-IN
+2本指スワイプで戻る・進む|Go back and forward with a two-finger swipe|双指滑动以返回或前进|Retroceder y avanzar deslizando dos dedos|Mit zwei Fingern zurück und vorwärts navigieren|Reculer et avancer d’un balayage à deux doigts|두 손가락으로 스와이프하여 뒤로 또는 앞으로 이동|दो उँगलियों से स्वाइप करके पीछे या आगे जाएँ
+7z（標準）|7z · Standard|7z · 标准|7z · Estándar|7z · Standard|7z · Standard|7z · 표준|7z · मानक
+Fast Explorer について|About Fast Explorer|关于 Fast Explorer|Acerca de Fast Explorer|Über Fast Explorer|À propos de Fast Explorer|Fast Explorer 정보|Fast Explorer के बारे में
+Windows 11 24H2以降の高精度タッチパッドで、右にスワイプすると戻り、左にスワイプすると進みます。|Swipe right to go back or left to go forward on a precision touchpad (Windows 11 24H2 or later).|使用精确式触摸板向右滑动后退，向左滑动前进（Windows 11 24H2 及以上）。|Desliza a la derecha para retroceder o a la izquierda para avanzar con un panel de precisión (Windows 11 24H2 o posterior).|Auf einem Präzisionstouchpad nach rechts für Zurück oder nach links für Vorwärts wischen (ab Windows 11 24H2).|Balayez à droite pour revenir ou à gauche pour avancer sur un pavé tactile de précision (Windows 11 24H2 ou ultérieur).|정밀 터치패드에서 오른쪽으로 밀면 뒤로, 왼쪽으로 밀면 앞으로 이동합니다(Windows 11 24H2 이상).|प्रिसिज़न टचपैड पर वापस जाने के लिए दाएँ और आगे जाने के लिए बाएँ स्वाइप करें (Windows 11 24H2 या बाद का संस्करण)।
+ZIP（サイズ優先）|ZIP · Ultra|ZIP · 极限|ZIP · Máximo|ZIP · Ultra|ZIP · Ultra|ZIP · 최고|ZIP · अधिकतम
+ZIP（標準）|ZIP · Standard|ZIP · 标准|ZIP · Estándar|ZIP · Standard|ZIP · Standard|ZIP · 표준|ZIP · मानक
+ZIP（速度優先）|ZIP · Fastest|ZIP · 最快|ZIP · Más rápido|ZIP · Am schnellsten|ZIP · Le plus rapide|ZIP · 가장 빠름|ZIP · सबसे तेज़
+{0} へ展開|Extract to {0}|解压缩到 {0}|Extraer a {0}|Nach {0} entpacken|Extraire vers {0}|{0} 에 압축 해제|Extract to {0}
+{0} 個の項目を選択|{0} items selected|已选择 {0} 个项目|{0} elementos seleccionados|{0} Elemente ausgewählt|{0} éléments sélectionnés|{0}개 항목 선택됨|{0} आइटम चुने गए
+★ よく使う操作|★ Favorite commands|★ 常用操作|★ Acciones favoritas|★ Häufige Aktionen|★ Actions favorites|★ 자주 사용하는 작업|★ पसंदीदा कार्रवाइयाँ
+「{0}」に追加|Add to “{0}”|添加到“{0}”|Añadir a «{0}»|Zu „{0}“ hinzufügen|Ajouter à « {0} »|“{0}”에 추가|“{0}” में जोड़ें
+「{0}」をごみ箱に移動しますか？|Move “{0}” to the Recycle Bin?|将“{0}”移到回收站吗？|¿Mover «{0}» a la Papelera?|„{0}“ in den Papierkorb verschieben?|Mettre « {0} » à la corbeille ?|“{0}”을(를) 휴지통으로 이동할까요?|“{0}” को रीसायकल बिन में भेजें?
+お気に入り|Favorites|收藏夹|Favoritos|Favoriten|Favoris|즐겨찾기|पसंदीदा
+お気に入りから削除|Remove from favorites|从收藏夹中移除|Quitar de favoritos|Aus Favoriten entfernen|Retirer des favoris|즐겨찾기에서 제거|पसंदीदा से हटाएँ
+お気に入りに追加|Add to favorites|添加到收藏夹|Agregar a favoritos|Zu Favoriten hinzufügen|Ajouter aux favoris|즐겨찾기에 추가|पसंदीदा में जोड़ें
+お気に入りの編集|Edit favorite|编辑收藏|Editar favorito|Favorit bearbeiten|Modifier le favori|즐겨찾기 편집|पसंदीदा संपादित करें
+お気に入りはありません|No favorites yet.|暂无收藏。|Todavía no hay favoritos.|Noch keine Favoriten.|Aucun favori pour le moment.|아직 즐겨찾기가 없습니다.|अभी कोई पसंदीदा नहीं है।
+ここに展開|Extract here|在此处解压|Extraer aquí|Hier entpacken|Extraire ici|여기에 압축 풀기|यहाँ निकालें
+ここに展開（スマート）	Ctrl+Shift+E|Extract here (Smart)	Ctrl+Shift+E|智能解压	Ctrl+Shift+E|Extraer aquí (Inteligente)	Ctrl+Shift+E|Hier entpacken (Smart)	Ctrl+Shift+E|Extraire ici (Intelligent)	Ctrl+Shift+E|여기에 압축 해제 (스마트)	Ctrl+Shift+E|Extract here (Smart)	Ctrl+Shift+E
+このグループをすべて選択|Select all items in this group|选择此组中的所有项目|Seleccionar todos los elementos de este grupo|Alle Elemente in dieser Gruppe auswählen|Sélectionner tous les éléments de ce groupe|이 그룹의 모든 항목 선택|इस समूह के सभी आइटम चुनें
+このデバイスで使用可能|Locally available|本地可用|Disponible localmente|Lokal verfügbar|Disponible localement|로컬에서 사용 가능|स्थानीय रूप से उपलब्ध
+このデバイス上で常に保持する|Always available on this device|始终在此设备上可用|Siempre disponible en este dispositivo|Immer auf diesem Gerät verfügbar|Toujours disponible sur cet appareil|이 장치에서 항상 사용 가능|इस डिवाइस पर हमेशा उपलब्ध
+このフォルダーの列幅を元に戻す|Reset column widths for this folder|重置此文件夹的列宽|Restablecer anchos en esta carpeta|Spaltenbreiten für diesen Ordner zurücksetzen|Réinitialiser la largeur des colonnes de ce dossier|이 폴더의 열 너비 초기화|इस फ़ोल्डर की स्तंभ चौड़ाई रीसेट करें
+この一覧を絞り込む|Filter this list|筛选此列表|Filtrar esta lista|Liste filtern|Filtrer cette liste|이 목록 필터링|इस सूची को फ़िल्टर करें
+これより上のタブを閉じる|Close tabs above|关闭上方标签页|Cerrar pestañas superiores|Tabs darüber schließen|Fermer les onglets au-dessus|위쪽 탭 닫기|ऊपर के टैब बंद करें
+これより下のタブを閉じる|Close tabs below|关闭下方标签页|Cerrar pestañas inferiores|Tabs darunter schließen|Fermer les onglets en dessous|아래쪽 탭 닫기|नीचे के टैब बंद करें
+これより右のタブを閉じる|Close tabs to the right|关闭右侧标签页|Cerrar pestañas a la derecha|Registerkarten rechts schließen|Fermer les onglets à droite|오른쪽 탭 모두 닫기|दाएं की ओर टैब बंद करें
+これより左のタブを閉じる|Close tabs to the left|关闭左侧标签页|Cerrar pestañas a la izquierda|Registerkarten links schließen|Fermer les onglets à gauche|왼쪽 탭 모두 닫기|बाएं की ओर टैब बंद करें
+ごみ箱|Recycle Bin|回收站|Papelera de reciclaje|Papierkorb|Corbeille|휴지통|रीसाइकिल बिन
+ごみ箱に移動|Move to Recycle Bin|移到回收站|Mover a la Papelera|In den Papierkorb|Mettre à la corbeille|휴지통으로 이동|रीसायकल बिन में भेजें
+ごみ箱へ（Delete）|Move to Recycle Bin (Delete)|移到回收站 (Delete)|Mover a la Papelera (Delete)|In den Papierkorb (Delete)|Mettre à la corbeille (Delete)|휴지통으로 이동 (Delete)|रीसायकल बिन में भेजें (Delete)
+すべてに適用|Apply to all displayed conflicts|应用于显示的所有冲突|Aplicar a todos los conflictos mostrados|Auf alle angezeigten Konflikte anwenden|Appliquer à tous les conflits affichés|표시된 모든 충돌에 적용|दिखाई गई सभी समान नाम वाली फ़ाइलों पर लागू करें
+すべてのタグ|All tags|所有标签|Todas las etiquetas|Alle Tags|Toutes les étiquettes|모든 태그|सभी टैग
+すべて選択|Select all|全选|Seleccionar todo|Alles auswählen|Tout sélectionner|모두 선택|सभी चुनें
+その他|Other|其他|Otros|Sonstiges|Autres|기타|अन्य
+その他の操作|Other|其他|Otros|Sonstiges|Autres|기타|अन्य
+なし|None|无|Ninguno|Keine|Aucun|없음|कोई नहीं
+ゆったり|Comfortable|宽松|Espaciosa|Großzügig|Aérée|넓게|आरामदायक
+よく使うフォルダー|Frequently Used Folders|常用文件夹|Carpetas usadas frecuentemente|Häufig verwendete Ordner|Dossiers fréquemment utilisés|자주 사용하는 폴더|अक्सर उपयोग किए जाने वाले फ़ोल्डर
+よく使う操作|Favorite commands|常用操作|Acciones favoritas|Häufige Aktionen|Actions favorites|자주 사용하는 작업|पसंदीदा कार्रवाइयाँ
+アクセス日時|Accessed|访问日期|Accedido|Zugegriffen|Accédé|액세스한 날짜|एक्सेस किया गया
+アップロード待ち|Pending upload|等待上传|Carga pendiente|Upload ausstehend|Chargement en attente|업로드 대기 중|अपलोड लंबित
+アプリ|App|应用|Aplicación|App|Application|앱|ऐप
+アプリを指定して開く|Open with|选择应用打开|Abrir con|Öffnen mit|Ouvrir avec|연결 프로그램|के साथ खोलें
+アプリ内のファイル・フォルダー履歴を消去|Clear file and folder history in this app|清除此应用中的文件和文件夹历史记录|Borrar historial de archivos y carpetas de esta aplicación|Datei- und Ordnerverlauf dieser App löschen|Effacer l’historique des fichiers et dossiers de cette application|이 앱의 파일 및 폴더 기록 지우기|इस ऐप का फ़ाइल और फ़ोल्डर इतिहास मिटाएँ
+アプリ内の履歴に限定する|Only show history from this app|仅显示本应用的历史记录|Solo el historial de esta aplicación|Nur Verlauf dieser App anzeigen|Afficher uniquement l’historique de cette application|이 앱의 기록만 표시|केवल इस ऐप का इतिहास दिखाएँ
+アーカイブ|Archive|存档|Archivo|Archiv|Archive|보관|आर्काइव
+ウィンドウ #{0} に移動|Move to window #{0}|移动到窗口 #{0}|Mover a ventana #{0}|In Fenster #{0} verschieben|Déplacer vers la fenêtre nº {0}|창 #{0}(으)로 이동|विंडो #{0} में ले जाएँ
+ウィンドウ #{0} に複製|Duplicate in window #{0}|复制到窗口 #{0}|Duplicar en ventana #{0}|In Fenster #{0} duplizieren|Dupliquer dans la fenêtre nº {0}|창 #{0}에 복제|विंडो #{0} में डुप्लिकेट करें
+エクスプローラーと同じ順序にする|Use File Explorer ordering|使用与文件资源管理器相同的顺序|Usar el orden del Explorador de archivos|Reihenfolge wie im Datei-Explorer|Utiliser l’ordre de l’Explorateur de fichiers|파일 탐색기와 같은 순서 사용|फ़ाइल एक्सप्लोरर जैसा क्रम उपयोग करें
+オフの場合は親フォルダーへ移動します。進むボタンは履歴を進みます。|When off, Back opens the parent folder. Forward always follows history.|关闭时后退按钮打开上级文件夹。前进按钮始终按历史记录前进。|Si se desactiva, Atrás sube un nivel. Adelante siempre usa el historial.|Sonst öffnet Zurück den übergeordneten Ordner. Vorwärts folgt immer dem Verlauf.|Sinon, Précédent ouvre le dossier parent. Suivant suit toujours l’historique.|끄면 상위 폴더로 이동합니다. 앞으로는 항상 기록을 따릅니다.|बंद होने पर वापस बटन पैरेंट फ़ोल्डर खोलता है। आगे बटन हमेशा इतिहास का उपयोग करता है।
+オンラインのみ|Online-only|仅联机|Solo en línea|Nur online|En ligne uniquement|온라인 전용|केवल ऑनलाइन
+キャンセル|Cancel|取消|Cancelar|Abbrechen|Annuler|취소|रद्द करें
+クイック アクセス|Quick Access|快速访问|Acceso rápido|Schnellzugriff|Accès rapide|빠른 액세스|त्वरित पहुंच
+グループから外す|Remove from group|从组中移除|Quitar del grupo|Aus Gruppe entfernen|Retirer du groupe|그룹에서 제거|समूह से हटाएँ
+グループで表示|Group by|分组显示|Agrupar por|Gruppieren nach|Grouper par|그룹으로 표시|समूह बनाएं
+グループに新しいタブを追加|Add new tab to this group|在此组中添加新标签页|Añadir una pestaña nueva a este grupo|Neuen Tab zu dieser Gruppe hinzufügen|Ajouter un nouvel onglet à ce groupe|이 그룹에 새 탭 추가|इस समूह में नया टैब जोड़ें
+グループを反対側のペインへ移動|Move to opposite pane|移至另一侧窗格|Mover al panel opuesto|In den anderen Bereich verschieben|Déplacer vers le volet opposé|반대쪽 창으로 이동|दूसरे पैन में ले जाएँ
+グループを解除|Ungroup tabs|取消标签页分组|Desagrupar pestañas|Tab-Gruppierung aufheben|Dissocier les onglets|탭 그룹 해제|टैब का समूह हटाएँ
+グループ名|Group name|组名|Nombre del grupo|Gruppenname|Nom du groupe|그룹 이름|समूह का नाम
+グループ名と色を編集|Edit group name and color…|编辑组名和颜色…|Editar nombre y color del grupo…|Gruppennamen und Farbe bearbeiten…|Modifier le nom et la couleur du groupe…|그룹 이름과 색 편집…|समूह का नाम और रंग बदलें…
+グループ名と色を編集…|Edit group name and color…|编辑组名和颜色…|Editar nombre y color del grupo…|Gruppennamen und Farbe bearbeiten…|Modifier le nom et la couleur du groupe…|그룹 이름과 색 편집…|समूह का नाम और रंग बदलें…
+コピー|Copy|复制|Copiar|Kopieren|Copier|복사|कॉपी करें
+コピー先|Destination|目标文件|Destino|Ziel|Destination|대상|गंतव्य
+コピー（Ctrl+C）|Copy (Ctrl+C)|复制 (Ctrl+C)|Copiar (Ctrl+C)|Kopieren (Ctrl+C)|Copier (Ctrl+C)|복사 (Ctrl+C)|कॉपी करें (Ctrl+C)
+コマンドを入力|Enter a command|输入命令|Introduce un comando|Befehl eingeben|Saisir une commande|명령 입력|कमांड दर्ज करें
+コマンドを入力（/）|Enter a command (/)|输入命令 (/)|Introduce un comando (/)|Befehl eingeben (/)|Saisir une commande (/)|명령 입력 (/)|कमांड दर्ज करें (/)
+コンパクト|Compact|紧凑|Compacta|Kompakt|Compacte|좁게|सघन
+サイズ|Size|大小|Tamaño|Größe|Taille|크기|आकार
+サイドバー|Sidebar|侧边栏|Barra lateral|Seitenleiste|Barre latérale|사이드바|साइडबार
+サイドバーにピン留め|Pin to sidebar|固定到侧边栏|Anclar a la barra lateral|An Seitenleiste anheften|Épingler à la barre latérale|사이드바에 고정|साइडबार पर पिन करें
+システム|System|系统|Sistema|System|Système|시스템|सिस्टम
+システムに合わせる|System|系统|Sistema|System|Système|시스템|सिस्टम
+システムフォルダー|System Folders|系统文件夹|Carpetas del sistema|Systemordner|Dossiers système|시스템 폴더|सिस्टम फ़ोल्डर
+ショートカット…|Shortcut…|快捷方式…|Acceso directo…|Verknüpfung…|Raccourci…|바로 가기…|शॉर्टकट…
+ショートカットを貼り付け|Paste shortcut|粘贴快捷方式|Pegar acceso directo|Verknüpfung einfügen|Coller le raccourci|바로 가기 붙여넣기|शॉर्टकट पेस्ट करें
+スキップ|Skip|跳过|Omitir|Überspringen|Ignorer|건너뛰기|छोड़ें
+スタートメニューにショートカットを作る|Create shortcut in Start menu|在开始菜单中创建快捷方式|Crear acceso directo en el menú Inicio|Verknüpfung im Startmenü erstellen|Créer un raccourci dans le menu Démarrer|시작 메뉴에 바로 가기 만들기|स्टार्ट मेनू में शॉर्टकट बनाएं
+タイトルバーにコマンド入力欄を表示|Show command bar|显示命令栏|Mostrar barra de comandos|Befehlsleiste anzeigen|Afficher la barre de commandes|명령 모음 표시|कमांड बार दिखाएं
+タイル|Tile|平铺|Mosaico|Kacheln|Mosaïque|바둑판식|टाइल
+タグ|Tags|标签|Etiquetas|Tags|Étiquettes|태그|टैग
+タグの割り当て|Assign tags|分配标签|Asignar etiquetas|Tags zuweisen|Attribuer des étiquettes|태그 지정|टैग असाइन करें
+タグの割り当てを編集|Assign tags|分配标签|Asignar etiquetas|Tags zuweisen|Attribuer des étiquettes|태그 지정|टैग असाइन करें
+タグの管理|Manage tags...|管理标签...|Administrar etiquetas...|Tags verwalten...|Gérer les étiquettes...|태그 관리...|टैग प्रबंधित करें...
+タグの管理…|Manage tags...|管理标签...|Administrar etiquetas...|Tags verwalten...|Gérer les étiquettes...|태그 관리...|टैग प्रबंधित करें...
+タグの編集|Edit Tag|编辑标签|Editar etiqueta|Tag bearbeiten|Modifier l'étiquette|태그 편집|टैग संपादित करें
+タグを削除|Delete tag|删除标签|Eliminar etiqueta|Tag löschen|Supprimer l’étiquette|태그 삭제|टैग हटाएँ
+タグ名|Tag Name:|标签名称:|Nombre de etiqueta:|Tag-Name:|Nom de l'étiquette:|태그 이름:|टैग नाम:
+タッチパッド|Touchpad|触摸板|Panel táctil|Touchpad|Pavé tactile|터치패드|टचपैड
+タブ|Tabs|标签页|Pestañas|Tabs|Onglets|탭|टैब
+タブとウィンドウを保持して次回の起動を速くします。待機中もメモリを使用します。通知領域から完全に終了できます。|Keeps tabs and windows in memory for a faster start. Exit fully from the system tray.|将标签页和窗口保留在内存中以加快启动。可从系统托盘完全退出。|Conserva pestañas y ventanas en memoria para acelerar el inicio. Sal desde la bandeja del sistema.|Tabs und Fenster bleiben für einen schnelleren Start im Speicher. Im Infobereich vollständig beenden.|Les onglets et fenêtres restent en mémoire pour accélérer le démarrage. Quittez depuis la zone de notification.|빠른 시작을 위해 탭과 창을 메모리에 유지합니다. 알림 영역에서 완전히 종료할 수 있습니다.|तेज़ शुरुआत के लिए टैब और विंडो मेमोरी में रहते हैं। सिस्टम ट्रे से पूरी तरह बंद करें।
+タブのロックを解除|Unlock tab|解锁标签页|Desbloquear pestaña|Tab entsperren|Déverrouiller l'onglet|탭 잠금 해제|टैब अनलॉक करें
+タブの合計が|Pause at|达到|Pausar a partir de|Pausieren ab|Suspendre à partir de|탭|रोकें जब
+タブをロック|Lock tab|锁定标签页|Bloquear pestaña|Tab sperren|Verrouiller l'onglet|탭 잠금|टैब लॉक करें
+タブを複製|Duplicate tab|复制标签页|Duplicar pestaña|Registerkarte duplizieren|Dupliquer l'onglet|탭 복제|टैब डुप्लिकेट करें
+タブを閉じる|Close tab|关闭标签页|Cerrar pestaña|Tab schließen|Fermer cet onglet|탭 닫기|टैब बंद करें
+タブグループ|Tab group|标签页组|Grupo de pestañas|Tab-Gruppe|Groupe d’onglets|탭 그룹|टैब समूह
+タブ表示方式|Tab display|标签页显示方式|Visualización de pestañas|Tab-Anzeige|Affichage des onglets|탭 표시 방식|टैब प्रदर्शन
+ターミナルで開く|Open in terminal|在终端中打开|Abrir en terminal|Im Terminal öffnen|Ouvrir dans le terminal|터미널에서 열기|टर्मिनल में खोलें
+ダウンロード|Downloads|下载|Descargas|Downloads|Téléchargements|다운로드|डाउनलोड
+ダウンロード待ち|Pending download|等待下载|Descarga pendiente|Download ausstehend|Téléchargement en attente|다운로드 대기 중|डाउनलोड लंबित
+ダーク|Dark|深色|Oscuro|Dunkel|Sombre|어둡게|डार्क
+テキスト ドキュメント	Ctrl+Shift+N|Text Document	Ctrl+Shift+N|文本文档	Ctrl+Shift+N|Documento de texto	Ctrl+Shift+N|Textdokument	Ctrl+Shift+N|Document texte	Ctrl+Shift+N|텍스트 문서	Ctrl+Shift+N|टेक्स्ट दस्तावेज़	Ctrl+Shift+N
+テーマ|Theme|主题|Tema|Design|Thème|테마|थीम
+テーマカラー|Theme Color|主题颜色|Color del tema|Designfarbe|Couleur du thème|테마 색상|थीम रंग
+デスクトップ|Desktop|桌面|Escritorio|Desktop|Bureau|바탕 화면|डेस्कटॉप
+ドキュメント|Documents|文档|Documentos|Dokumente|Documents|문서|दस्तावेज़
+ドライブ|Drives|驱动器|Unidades|Laufwerke|Lecteurs|드라이브|ड्राइव
+ナビゲーションにピン留め|Pin to sidebar|固定到侧边栏|Anclar a la barra lateral|An Seitenleiste anheften|Épingler à la barre latérale|사이드바에 고정|साइडबार पर पिन करें
+ナビゲーションペイン|Sidebar|侧边栏|Barra lateral|Seitenleiste|Barre latérale|사이드바|साइडबार
+ネットワーク|Network|网络|Red|Netzwerk|Réseau|네트워크|नेटवर्क
+ネットワークの場所|Network Places|网络位置|Ubicaciones de red|Netzwerkorte|Emplacements réseau|네트워크 위치|नेटवर्क स्थान
+パスをコピー|Copy full path|复制完整路径|Copiar ruta completa|Vollständigen Pfad kopieren|Copier le chemin complet|전체 경로 복사|पूरा पथ कॉपी करें
+パスを入力|Enter a path|输入路径|Escribir ruta|Pfad eingeben|Saisir un chemin|경로 입력|पथ दर्ज करें
+パスを編集（Ctrl+L）|Edit path (Ctrl+L)|编辑路径 (Ctrl+L)|Editar ruta (Ctrl+L)|Pfad bearbeiten (Ctrl+L)|Modifier le chemin (Ctrl+L)|경로 편집 (Ctrl+L)|पथ संपादित करें (Ctrl+L)
+パスワードを指定して展開…|Extract with password…|使用密码解压…|Extraer con contraseña…|Mit Kennwort entpacken…|Extraire avec un mot de passe…|암호로 압축 풀기…|पासवर्ड से निकालें…
+ビデオ|Videos|视频|Videos|Videos|Vidéos|동영상|वीडियो
+ピクチャ|Pictures|图片|Imágenes|Bilder|Images|사진|चित्र
+ピン留め|Pinned|已固定|Fijado|Angeheftet|Épinglé|고정됨|पिन किया गया
+ピン留めを外す|Unpin from sidebar|从侧边栏取消固定|Desanclar de la barra lateral|Von Seitenleiste lösen|Détacher de la barre latérale|사이드바에서 고정 해제|साइडबार से अनपिन करें
+ピン留め済み|Pinned|已固定|Fijado|Angeheftet|Épinglé|고정됨|पिन किया गया
+ファイル|File|文件|Archivo|Datei|Fichier|파일|फ़ाइल
+ファイルの仕分け|Sort Files|分类文件|Clasificar archivos|Dateien sortieren|Trier les fichiers|파일 정렬|फ़ाइलें क्रमबद्ध करें
+ファイルを展開…	Ctrl+E|Extract files…	Ctrl+E|解压缩文件…	Ctrl+E|Extraer archivos…	Ctrl+E|Dateien entpacken…	Ctrl+E|Extraire les fichiers…	Ctrl+E|파일 압축 해제…	Ctrl+E|Extract files…	Ctrl+E
+フォルダー|Folder|文件夹|Carpeta|Ordner|Dossier|폴더|फ़ोल्डर
+フォルダー	Ctrl+N|Folder	Ctrl+N|文件夹	Ctrl+N|Carpeta	Ctrl+N|Ordner	Ctrl+N|Dossier	Ctrl+N|폴더	Ctrl+N|फ़ोल्डर	Ctrl+N
+フォルダーのパスを入力|Enter a path|输入路径|Escribir ruta|Pfad eingeben|Saisir un chemin|경로 입력|पथ दर्ज करें
+フォルダーの並び順|Folder order|文件夹排列顺序|Orden de las carpetas|Ordnerreihenfolge|Ordre des dossiers|폴더 정렬 순서|फ़ोल्डरों का क्रम
+フルパスをコピー|Copy full path|复制完整路径|Copiar ruta completa|Vollständigen Pfad kopieren|Copier le chemin complet|전체 경로 복사|पूरा पथ कॉपी करें
+プレビュー|Preview|预览|Vista previa|Vorschau|Aperçu|미리 보기|पूर्वावलोकन
+プレビューはありません|Cannot display preview|无法显示预览|No se puede mostrar la vista previa|Vorschau kann nicht angezeigt werden|Impossible d'afficher l'aperçu|미리 보기를 표시할 수 없습니다|पूर्वावलोकन प्रदर्शित नहीं कर सकते
+プレビュー（Alt+P）|Preview (Alt+P)|预览 (Alt+P)|Vista previa (Alt+P)|Vorschau (Alt+P)|Aperçu (Alt+P)|미리 보기 (Alt+P)|पूर्वावलोकन (Alt+P)
+プロパティ|Properties|属性|Propiedades|Eigenschaften|Propriétés|속성|गुण
+ホーム|Home|主页|Inicio|Startseite|Accueil|홈|होम
+ホームに表示する|Show on Home|在主页显示|Mostrar en Inicio|Auf der Startseite anzeigen|Afficher sur l’accueil|홈에 표시|होम पर दिखाएँ
+マウス|Mouse|鼠标|Ratón|Maus|Souris|마우스|माउस
+ミュージック|Music|音乐|Música|Musik|Musique|음악|संगीत
+ライト|Light|浅色|Claro|Hell|Clair|밝게|लाइट
+一致する項目はありません|No matching favorites.|没有匹配的收藏。|No hay favoritos que coincidan.|Keine passenden Favoriten.|Aucun favori correspondant.|일치하는 즐겨찾기가 없습니다.|कोई मेल खाता पसंदीदा नहीं मिला।
+一覧|List|列表|Lista|Liste|Liste|목록|सूची
+一覧とタブ|Files and tabs|文件与选项卡|Archivos y pestañas|Dateien und Tabs|Fichiers et onglets|파일 및 탭|फ़ाइलें और टैब
+上|Top|顶部|Superior|Oben|Haut|위|शीर्ष
+上へ|Move up|上移|Subir|Nach oben|Monter|위로|ऊपर
+上位フォルダー|Go to parent directory|转到父文件夹|Ir al directorio padre|Zum übergeordneten Verzeichnis|Aller au répertoire parent|상위 폴더로|पैरेंट डायरेक्टरी पर जाएं
+下|Bottom|底部|Inferior|Unten|Bas|아래|नीचे
+下へ|Move down|下移|Bajar|Nach unten|Descendre|아래로|नीचे
+不透明度|Opacity|不透明度|Opacidad|Deckkraft|Opacité|불투명도|अपारदर्शिता
+両方保持|Rename and keep both|重命名并保留两者|Cambiar el nombre y conservar ambos|Umbenennen und beide behalten|Renommer et conserver les deux|이름을 바꾸고 둘 다 유지|नाम बदलकर दोनों रखें
+並べて表示|Tile repeat|平铺重复|Repetir en mosaico|Kacheln wiederholen|Répéter en mosaïque|바둑판식 반복|टाइल दोहराएं
+並べ替え|Sort|排序|Ordenar|Sortieren|Trier|정렬|क्रमबद्ध करें
+中アイコン|Medium Icons|中图标|Iconos medianos|Mittlere Symbole|Icônes moyennes|보통 아이콘|मध्यम आइकन
+中央|Center|居中|Centro|Zentriert|Centre|중앙|केंद्र
+中止しています…|Cancelling…|正在取消…|Cancelando…|Wird abgebrochen…|Annulation…|취소하는 중…|रद्द किया जा रहा है…
+今日だけ|Today Only|仅今天|Solo hoy|Nur heute|Aujourd'hui seulement|오늘만|केवल आज
+他のタブをすべて閉じる|Close other tabs|关闭其他标签页|Cerrar otras pestañas|Andere Registerkarten schließen|Fermer les autres onglets|다른 탭 모두 닫기|अन्य टैब बंद करें
+余白をクリックしてサイドバーを開閉する|Click empty space to expand or collapse the sidebar|点击空白处展开或折叠侧边栏|Haz clic en un espacio vacío para expandir o contraer la barra lateral|Seitenleiste durch Klick auf eine freie Fläche ein- oder ausklappen|Cliquer dans un espace vide pour ouvrir ou fermer la barre latérale|빈 공간을 클릭하여 사이드바 펼치기 또는 접기|साइडबार को खोलने या बंद करने के लिए खाली जगह पर क्लिक करें
+作成|Create|创建|Crear|Erstellen|Créer|만들기|बनाएँ
+作成日時|Date created|创建日期|Fecha de creación|Erstellungsdatum|Date de création|만든 날짜|निर्मित दिनांक
+保存|Save|保存|Guardar|Speichern|Enregistrer|저장|सहेजें
+停止中の変更はタブを再表示したときに読み込みます。|Changes load when you return to the tab.|返回标签页时加载更改。|Los cambios se cargan al volver a la pestaña.|Änderungen werden beim erneuten Öffnen des Tabs geladen.|Les changements sont chargés au retour sur l’onglet.|탭을 다시 열 때 변경 사항을 불러옵니다.|टैब पर लौटने पर बदलाव लोड होंगे।
+元のサイズに戻す|Restore down|还原|Restaurar|Wiederherstellen|Restaurer|이전 크기로|पुनर्स्थापित करें
+元の場所|Location|位置|Ubicación|Speicherort|Emplacement|위치|स्थान
+先頭列のみ|First column|仅第一列|Primera columna|Erste Spalte|Première colonne|첫 번째 열|पहला स्तंभ
+全体を表示|Fit to Window|适应窗口|Ajustar a la ventana|An Fenster anpassen|Ajuster à la fenêtre|창에 맞추기|विंडो में फिट करें
+全般|General|常规|General|Allgemein|Général|일반|सामान्य
+再試行|Retry|重试|Reintentar|Erneut versuchen|Réessayer|다시 시도|फिर से कोशिश करें
+処理中…|Working…|处理中…|Procesando…|Wird verarbeitet…|Traitement…|처리 중…|प्रक्रिया जारी है…
+分割を解除|Disable split pane|禁用分割窗格|Deshabilitar panel dividido|Geteiltes Fenster deaktivieren|Désactiver le panneau divisé|분할 창 사용 안 함|स्प्लिट पेन अक्षम करें
+切り取り|Cut|剪切|Cortar|Ausschneiden|Couper|잘라내기|कट करें
+切り取り（Ctrl+X）|Cut (Ctrl+X)|剪切 (Ctrl+X)|Cortar (Ctrl+X)|Ausschneiden (Ctrl+X)|Couper (Ctrl+X)|잘라내기 (Ctrl+X)|कट करें (Ctrl+X)
+別のアプリを選択…|Choose another app...|选择其他应用...|Elegir otra aplicación...|Andere App auswählen...|Choisir une autre application...|다른 앱 선택...|दूसरा ऐप चुनें...
+削除|Delete|删除|Eliminar|Löschen|Supprimer|삭제|हटाएं
+削除日時|Deleted date|删除日期|Fecha de eliminación|Gelöscht am|Date de suppression|삭제 날짜|हटाने की तारीख
+前に選択したタブ|Go back to the previous tab|返回上一个选项卡|Volver a la pestaña anterior|Zum vorherigen Tab zurück|Revenir à l’onglet précédent|이전 탭으로 돌아가기|पिछले टैब पर वापस जाएँ
+原寸|Display at original size|原始大小显示|Mostrar en tamaño original|In Originalgröße anzeigen|Afficher en taille d'origine|원래 크기로 표시|मूल आकार में प्रदर्शित करें
+参照…|Browse…|浏览…|Examinar…|Durchsuchen…|Parcourir…|찾아보기…|ब्राउज़ करें…
+反対側のペインへ移動|Move to opposite pane|移至另一侧窗格|Mover al panel opuesto|In den anderen Bereich verschieben|Déplacer vers le volet opposé|반대쪽 창으로 이동|दूसरे पैन में ले जाएँ
+右|Right|右侧|Derecha|Rechts|Droite|오른쪽|दाएं
+右クリックメニュー|Context Menu|右键菜单|Menú contextual|Kontextmenü|Menu contextuel|컨텍스트 메뉴|संदर्भ मेनू
+合計 {0}|Total {0}|总计 {0}|Total {0}|Gesamt {0}|Total {0}|합계 {0}|कुल {0}
+同期エラー|Sync error|同步错误|Error de sincronización|Synchronisierungsfehler|Erreur de synchronisation|동기화 오류|सिंक त्रुटि
+同期中|Syncing|正在同步|Sincronizando|Synchronisierung läuft|Synchronisation en cours|동기화 중|सिंक हो रहा है
+同期対象外|Excluded from sync|已排除同步|Excluido de la sincronización|Von der Synchronisierung ausgeschlossen|Exclu de la synchronisation|동기화에서 제외됨|सिंक से बाहर
+同期待ち|Sync pending|等待同步|Sincronización pendiente|Synchronisierung ausstehend|Synchronisation en attente|동기화 대기 중|सिंक लंबित
+同期状態は不明です|Unknown status|状态未知|Estado desconocido|Unbekannter Status|État inconnu|알 수 없는 상태|स्थिति अज्ञात
+名前|Name|名称|Nombre|Name|Nom|이름|नाम
+名前の変更|Rename|重命名|Renombrar|Umbenennen|Renommer|이름 바꾸기|नाम बदलें
+名前またはパスで検索|Search favorites|搜索收藏夹|Buscar en favoritos|Favoriten durchsuchen|Rechercher dans les favoris|즐겨찾기 검색|पसंदीदा खोजें
+名前変更（F2）|Rename (F2)|重命名 (F2)|Renombrar (F2)|Umbenennen (F2)|Renommer (F2)|이름 바꾸기 (F2)|नाम बदलें (F2)
+圧縮|Compress|压缩|Comprimir|Komprimieren|Compresser|압축|संपीड़ित करें
+圧縮の設定・パスワード…|Compression settings and password…|压缩设置和密码…|Compresión y contraseña…|Komprimierung und Kennwort…|Compression et mot de passe…|압축 설정 및 암호…|संपीड़न और पासवर्ड…
+場所|Location|位置|Ubicación|Speicherort|Emplacement|위치|स्थान
+外す|Remove|移除|Quitar|Entfernen|Retirer|제거|हटाएँ
+外観|Appearance|外观|Apariencia|Darstellung|Apparence|모양|दिखावट
+大アイコン|Large Icons|大图标|Iconos grandes|Große Symbole|Grandes icônes|큰 아이콘|बड़े आइकन
+完全に削除…|Permanently delete…|永久删除…|Eliminar permanentemente…|Endgültig löschen…|Supprimer définitivement…|영구 삭제…|स्थायी रूप से हटाएँ…
+完全に削除する|Permanently delete|永久删除|Eliminar permanentemente|Endgültig löschen|Supprimer définitivement|영구 삭제|स्थायी रूप से हटाएँ
+小アイコン|Small Icons|小图标|Iconos pequeños|Kleine Symbole|Petites icônes|작은 아이콘|छोटे आइकन
+展開|Extract|解压缩|Extraer|Entpacken|Extraire|압축 해제|निकाल
+履歴の管理|Manage history|管理历史记录|Gestionar historial|Verlauf verwalten|Gérer l’historique|기록 관리|इतिहास प्रबंधित करें
+左|Left|左侧|Izquierda|Links|Gauche|왼쪽|बाएं
+左右に分割|Split panes|分栏视图|Paneles divididos|Geteilte Ansicht|Volets divisés|분할 창|विभाजित फलक
+常にフォルダーを先頭に表示（既定）|Always show folders first (default)|始终优先显示文件夹（默认）|Mostrar siempre las carpetas primero (predeterminado)|Ordner immer zuerst anzeigen (Standard)|Toujours afficher les dossiers en premier (par défaut)|항상 폴더를 먼저 표시(기본값)|फ़ोल्डर हमेशा पहले दिखाएँ (डिफ़ॉल्ट)
+常に停止する|Always pause until shown|始终暂停，直到再次显示|Pausar siempre hasta mostrarlas|Immer bis zur Anzeige pausieren|Toujours suspendre jusqu’à l’affichage|다시 표시할 때까지 항상 보류|दोबारा दिखने तक हमेशा रोकें
+常に更新する|Always update|始终更新|Actualizar siempre|Immer aktualisieren|Toujours actualiser|항상 업데이트|हमेशा अद्यतन करें
+従来のWindowsメニューを表示|Show classic Windows menu|显示传统 Windows 菜单|Mostrar menú clásico de Windows|Klassisches Windows-Menü anzeigen|Afficher le menu Windows classique|기존 Windows 메뉴 표시|क्लासिक Windows मेनू दिखाएँ
+復元…|Restore to original location…|还原到原始位置…|Restaurar a la ubicación original…|An ursprünglichen Ort wiederherstellen…|Restaurer à l’emplacement d’origine…|원래 위치로 복원…|मूल स्थान पर पुनर्स्थापित करें…
+復元する|Restore to original location|还原到原始位置|Restaurar a la ubicación original|An ursprünglichen Ort wiederherstellen|Restaurer à l’emplacement d’origine|원래 위치로 복원|मूल स्थान पर पुनर्स्थापित करें
+情報を読み込んでいます…|Reading file information…|正在读取文件信息…|Leyendo la información de los archivos…|Dateiinformationen werden gelesen…|Lecture des informations des fichiers…|파일 정보를 읽는 중…|फ़ाइलों की जानकारी पढ़ी जा रही है…
+戻る|Back|返回|Atrás|Zurück|Retour|뒤로|वापस
+戻るボタンでフォルダーの履歴を戻る|Use the Back button for folder history|后退按钮返回上一个文件夹|Usar Atrás para el historial de carpetas|Mit Zurück im Ordnerverlauf zurückgehen|Revenir dans l’historique avec le bouton Précédent|뒤로 버튼으로 폴더 기록 탐색|वापस बटन से पिछले फ़ोल्डर पर जाएँ
+操作を追加…|Add action…|添加操作…|Añadir acción…|Aktion hinzufügen…|Ajouter une action…|작업 추가…|कार्रवाई जोड़ें…
+操作ガイド|Common keyboard shortcuts|常用键盘快捷键|Atajos de teclado habituales|Häufige Tastenkürzel|Raccourcis clavier courants|자주 사용하는 키보드 단축키|सामान्य कीबोर्ड शॉर्टकट
+新しいウィンドウで開く|Open in new window|在新窗口中打开|Abrir en ventana nueva|In neuem Fenster öffnen|Ouvrir dans une nouvelle fenêtre|새 창에서 열기|नई विंडो में खोलें
+新しいウィンドウにタブを複製|Duplicate tab in new window|在新窗口中复制标签页|Duplicar pestaña en nueva ventana|Registerkarte in neuem Fenster duplizieren|Dupliquer l'onglet dans une nouvelle fenêtre|새 창에 탭 복제|नई विंडो में टैब डुप्लिकेट करें
+新しいウィンドウへ移動|Move tab to new window|将标签页移动到新窗口|Mover pestaña a nueva ventana|Registerkarte in neues Fenster verschieben|Déplacer l'onglet vers une nouvelle fenêtre|새 창으로 탭 이동|टैब को नई विंडो में ले जाएं
+新しいグループを作成…|Add to new group…|添加到新组…|Añadir a un grupo nuevo…|Zu neuer Gruppe hinzufügen…|Ajouter à un nouveau groupe…|새 그룹에 추가…|नए समूह में जोड़ें…
+新しいタグを作成|Create Tag|创建标签|Crear etiqueta|Tag erstellen|Créer une étiquette|태그 만들기|टैग बनाएं
+新しいタグを作成…|Create new tag...|创建新标签...|Crear etiqueta nueva...|Neues Tag erstellen...|Créer une étiquette...|새 태그 만들기...|नया टैग बनाएँ...
+新しいタブ|New tab|新建标签页|Nueva pestaña|Neuer Tab|Nouvel onglet|새 탭|नया टैब
+新しいタブで開く|Open in new tab|在新选项卡中打开|Abrir en una pestaña nueva|In neuem Tab öffnen|Ouvrir dans un nouvel onglet|새 탭에서 열기|नए टैब में खोलें
+新しいタブグループ|New tab group|新建标签页组|Nuevo grupo de pestañas|Neue Tabgruppe|Nouveau groupe d’onglets|새 탭 그룹|नया टैब समूह
+新しいタブ（Ctrl+T）|New tab (Ctrl+T)|新建标签页 (Ctrl+T)|Nueva pestaña (Ctrl+T)|Neuer Tab (Ctrl+T)|Nouvel onglet (Ctrl+T)|새 탭 (Ctrl+T)|नया टैब (Ctrl+T)
+新しいテキスト ドキュメント（Ctrl+Shift+N）|Text Document (Ctrl+Shift+N)|文本文档 (Ctrl+Shift+N)|Documento de texto (Ctrl+Shift+N)|Textdokument (Ctrl+Shift+N)|Document texte (Ctrl+Shift+N)|텍스트 문서 (Ctrl+Shift+N)|टेक्स्ट दस्तावेज़ (Ctrl+Shift+N)
+新しいフォルダー（Ctrl+N）|New folder (Ctrl+N)|新建文件夹 (Ctrl+N)|Nueva carpeta (Ctrl+N)|Neuer Ordner (Ctrl+N)|Nouveau dossier (Ctrl+N)|새 폴더 (Ctrl+N)|नया फ़ोल्डर (Ctrl+N)
+新規タブを選択中のタブの直後に追加|Add after the selected tab|添加到所选标签页之后|Añadir después de la pestaña seleccionada|Nach dem ausgewählten Tab hinzufügen|Ajouter après l'onglet sélectionné|선택한 탭 바로 뒤에 추가|चुने हुए टैब के बाद जोड़ें
+新規作成|New|新建|Nuevo|Neu|Nouveau|새로 만들기|नया
+既定値に戻す|Reset|重置|Restablecer|Zurücksetzen|Réinitialiser|초기화|रीसेट करें
+日時の表示形式|Date format|日期格式|Formato de fecha|Datumsformat|Format de date|날짜 형식|दिनांक प्रारूप
+昇順|Ascending|升序|Ascendente|Aufsteigend|Croissant|오름차순|आरोही
+昇順ではフォルダーを先頭、降順ではファイルを先頭に表示します。|Show folders first in ascending order and files first in descending order.|升序时优先显示文件夹，降序时优先显示文件。|Muestra las carpetas primero en orden ascendente y los archivos primero en orden descendente.|Bei aufsteigender Sortierung stehen Ordner zuerst, bei absteigender Sortierung Dateien.|Affiche les dossiers en premier en ordre croissant et les fichiers en premier en ordre décroissant.|오름차순에서는 폴더를 먼저, 내림차순에서는 파일을 먼저 표시합니다.|आरोही क्रम में फ़ोल्डर पहले और अवरोही क्रम में फ़ाइलें पहले दिखाता है।
+昇順・降順に関係なく、フォルダーを先頭に表示します。|Show folders first in both ascending and descending order.|无论升序还是降序，都优先显示文件夹。|Muestra las carpetas primero tanto en orden ascendente como descendente.|Ordner werden bei aufsteigender und absteigender Sortierung zuerst angezeigt.|Affiche les dossiers en premier en ordre croissant comme décroissant.|오름차순과 내림차순 모두 폴더를 먼저 표시합니다.|आरोही और अवरोही, दोनों क्रम में फ़ोल्डर पहले दिखाता है।
+更新|Refresh|刷新|Actualizar|Aktualisieren|Actualiser|새로 고침|रीफ़्रेश करें
+更新履歴|Release history|版本历史|Historial de versiones|Versionsverlauf|Historique des versions|버전 기록|संस्करण इतिहास
+更新日時|Last modified|最后修改|Última modificación|Zuletzt geändert|Dernière modification|수정한 날짜|अंतिम संशोधित
+更新（F5）|Refresh (F5)|刷新 (F5)|Actualizar (F5)|Aktualisieren (F5)|Actualiser (F5)|새로 고침 (F5)|रीफ़्रेश करें (F5)
+最大化|Maximize|最大化|Maximizar|Maximieren|Agrandir|최대화|बड़ा करें
+最小化|Minimize|最小化|Minimizar|Minimieren|Réduire|최소화|छोटा करें
+最新の情報に更新|Refresh|刷新|Actualizar|Aktualisieren|Actualiser|새로 고침|रीफ़्रेश करें
+最新の情報に更新	F5|Refresh	F5|刷新	F5|Actualizar	F5|Aktualisieren	F5|Actualiser	F5|새로 고침	F5|रीफ़्रेश करें	F5
+最近使用したファイル|Recent files|最近使用的文件|Archivos recientes|Zuletzt verwendete Dateien|Fichiers récents|최근 사용한 파일|हाल ही में उपयोग की गई फ़ाइलें
+枚以上のときに停止する|tabs or more|个标签页时暂停|pestañas|Tabs|onglets|개 이상일 때 중지|या अधिक टैब हों
+検索|Search|搜索|Buscar|Suchen|Rechercher|검색|खोजें
+標準|Standard|标准|Estándar|Standard|Standard|표준|मानक
+横タブ|Top tabs|顶部标签页|Pestañas superiores|Tabs oben|Onglets en haut|상단 탭|ऊपरी टैब
+横タブに切り替え|Top tabs|顶部标签页|Pestañas superiores|Tabs oben|Onglets en haut|상단 탭|ऊपरी टैब
+横罫線を表示|Show horizontal grid lines|显示水平网格线|Mostrar líneas horizontales|Horizontale Gitternetzlinien anzeigen|Afficher les lignes horizontales|가로 눈금선 표시|क्षैतिज ग्रिड रेखाएँ दिखाएँ
+次に選択したタブ|Go forward to the next tab|前进到下一个选项卡|Avanzar a la siguiente pestaña|Zum nächsten Tab vor|Avancer à l’onglet suivant|다음 탭으로 이동|अगले टैब पर जाएँ
+汎用（秒付き）|Universal|通用|Universal|Universal|Universel|범용|यूनिवर्सल
+準備中…|Loading...|加载中...|Cargando...|Wird geladen...|Chargement...|로딩 중...|लोड हो रहा है...
+状態|Status|状态|Estado|Status|État|상태|स्थिति
+現在のパスをコピー|Copy full path|复制完整路径|Copiar ruta completa|Vollständigen Pfad kopieren|Copier le chemin complet|전체 경로 복사|पूरा पथ कॉपी करें
+現在のフォルダーを追加|Add the current folder to favorites|将当前文件夹添加到收藏夹|Añadir la carpeta actual a favoritos|Aktuellen Ordner zu Favoriten hinzufügen|Ajouter le dossier actuel aux favoris|현재 폴더를 즐겨찾기에 추가|वर्तमान फ़ोल्डर को पसंदीदा में जोड़ें
+現在の登録を編集|Edit favorite|编辑收藏|Editar favorito|Favorit bearbeiten|Modifier le favori|즐겨찾기 편집|पसंदीदा संपादित करें
+画面を埋める|Fill window|填充窗口|Llenar ventana|Fenster ausfüllen|Remplir la fenêtre|창 채우기|विंडो भरें
+移動|Move|移动|Mover|Verschieben|Déplacer|이동|स्थानांतरित करें
+移動できる候補がありません|Sort candidate folders not found.|未找到分类候选文件夹。|No se encontraron carpetas candidatas para clasificar.|Keine Sortierordner gefunden.|Aucun dossier de tri trouvé.|정렬 후보 폴더를 찾을 수 없습니다.|क्रमबद्ध फ़ोल्डर नहीं मिले।
+種類|Type|类型|Tipo|Typ|Type|종류|प्रकार
+絞り込みを解除|Clear filter|清除筛选|Borrar filtro|Filter löschen|Effacer le filtre|필터 지우기|फ़िल्टर हटाएँ
+絞り込み中…|Filtering…|筛选中…|Filtrando…|Filtern…|Filtrage…|필터링 중…|फ़िल्टर हो रहा है…
+絞り込み（Ctrl+F）|Filter this list (Ctrl+F)|筛选此列表 (Ctrl+F)|Filtrar esta lista (Ctrl+F)|Liste filtern (Ctrl+F)|Filtrer cette liste (Ctrl+F)|이 목록 필터링 (Ctrl+F)|इस सूची को फ़िल्टर करें (Ctrl+F)
+続行|Continue|继续|Continuar|Weiter|Continuer|계속|जारी रखें
+編集|Edit|编辑|Editar|Bearbeiten|Modifier|편집|संपादित करें
+縦タブ|Side tabs|侧边标签页|Pestañas laterales|Seitliche Tabs|Onglets latéraux|사이드 탭|साइड टैब
+縦タブに切り替え|Side tabs|侧边标签页|Pestañas laterales|Seitliche Tabs|Onglets latéraux|사이드 탭|साइड टैब
+縦罫線を表示|Show vertical grid lines|显示垂直网格线|Mostrar líneas verticales|Vertikale Gitternetzlinien anzeigen|Afficher les lignes verticales|세로 눈금선 표시|ऊर्ध्वाधर ग्रिड रेखाएँ दिखाएँ
+置換|Replace the file|替换文件|Reemplazar el archivo|Datei ersetzen|Remplacer le fichier|파일 바꾸기|फ़ाइल बदलें
+背景画像|Background Image|背景图片|Imagen de fondo|Hintergrundbild|Image d'arrière-plan|배경 이미지|पृष्ठभूमि छवि
+色|Color:|颜色:|Color:|Farbe:|Couleur:|색상:|रंग:
+行全体|Entire row|整行|Fila completa|Ganze Zeile|Ligne entière|전체 행|पूरी पंक्ति
+表示|View Mode|查看模式|Modo de visualización|Ansichtsmodus|Mode d'affichage|보기 모드|दृश्य मोड
+表示列と順序を元に戻す|Reset column settings|重置列设置|Restablecer la configuración de columnas|Spalteneinstellungen zurücksetzen|Réinitialiser les paramètres des colonnes|열 설정 초기화|कॉलम सेटिंग रीसेट करें
+表示形式|View Mode|查看模式|Modo de visualización|Ansichtsmodus|Mode d'affichage|보기 모드|दृश्य मोड
+表示順|Sort Order:|排序顺序:|Orden de clasificación:|Sortierreihenfolge:|Ordre de tri:|정렬 순서:|क्रमबद्धता:
+複数のウィンドウを開いたときに識別枠を表示|Show colored borders when multiple windows are open|打开多个窗口时显示彩色边框|Mostrar bordes de color cuando haya varias ventanas abiertas|Farbige Rahmen bei mehreren geöffneten Fenstern anzeigen|Afficher des bordures colorées lorsque plusieurs fenêtres sont ouvertes|여러 창이 열려 있을 때 색상 테두리 표시|कई विंडो खुली होने पर रंगीन बॉर्डर दिखाएँ
+解除|Clear background image|清除背景图片|Limpiar imagen de fondo|Hintergrundbild löschen|Effacer l'image d'arrière-plan|배경 이미지 지우기|पृष्ठभूमि छवि साफ़ करें
+言語|Language|语言|Idioma|Sprache|Langue|언어|भाषा
+設定|Settings|设置|Configuración|Einstellungen|Paramètres|설정|सेटिंग्स
+設定と操作ガイド|Settings|设置|Configuración|Einstellungen|Paramètres|설정|सेटिंग्स
+詳細|Details|详细信息|Detalles|Details|Détails|자세히|विवरण
+詳細一覧|Details|详细信息|Detalles|Details|Détails|자세히|विवरण
+読み取り専用|Read-only|只读|Solo lectura|Nur-Lese|Lecture seule|읽기 전용|केवल पढ़ने के लिए
+読み込み中…|Loading...|加载中...|Cargando...|Wird geladen...|Chargement...|로딩 중...|लोड हो रहा है...
+警告|Warning|警告|Advertencia|Warnung|Avertissement|경고|चेतावनी
+貼り付け|Paste|粘贴|Pegar|Einfügen|Coller|붙여넣기|पेस्ट करें
+貼り付け	Ctrl+V|Paste	Ctrl+V|粘贴	Ctrl+V|Pegar	Ctrl+V|Einfügen	Ctrl+V|Coller	Ctrl+V|붙여넣기	Ctrl+V|पेस्ट करें	Ctrl+V
+貼り付け（Ctrl+V）|Paste (Ctrl+V)|粘贴 (Ctrl+V)|Pegar (Ctrl+V)|Einfügen (Ctrl+V)|Coller (Ctrl+V)|붙여넣기 (Ctrl+V)|पेस्ट करें (Ctrl+V)
+追加|Add|添加|Añadir|Hinzufügen|Ajouter|추가|जोड़ें
+進む|Go forward|前进|Adelante|Vorwärts|Avancer|앞으로|आगे जाएं
+選択する列|Selection area|选择区域|Área de selección|Auswahlbereich|Zone de sélection|선택 영역|चयन क्षेत्र
+選択項目から外す|Remove from selection|从所选项目中移除|Quitar de la selección|Aus Auswahl entfernen|Retirer de la sélection|선택 항목에서 제거|चयन से हटाएँ
+選択項目に付ける|Assign to selection|添加到所选项目|Asignar a la selección|Der Auswahl zuweisen|Attribuer à la sélection|선택 항목에 지정|चयन में जोड़ें
+閉じたタブの履歴を消去|Clear closed tab history|清除关闭的标签页历史|Borrar historial de pestañas cerradas|Verlauf geschlossener Tabs löschen|Effacer l'historique des onglets fermés|닫은 탭 기록 지우기|बंद टैब का इतिहास मिटाएँ
+閉じたタブの履歴（Ctrl+Shift+T）|Recently closed tabs (Ctrl+Shift+T)|最近关闭的标签页 (Ctrl+Shift+T)|Pestañas cerradas recientemente (Ctrl+Shift+T)|Zuletzt geschlossene Tabs (Ctrl+Shift+T)|Onglets récemment fermés (Ctrl+Shift+T)|최근에 닫은 탭 (Ctrl+Shift+T)|हाल ही में बंद किए गए टैब (Ctrl+Shift+T)
+閉じたタブを開き直す	Ctrl+Shift+T|Reopen closed tab	Ctrl+Shift+T|重新打开关闭的标签页	Ctrl+Shift+T|Reabrir pestaña cerrada	Ctrl+Shift+T|Geschlossenen Tab wieder öffnen	Ctrl+Shift+T|Rouvrir l'onglet fermé	Ctrl+Shift+T|닫은 탭 다시 열기	Ctrl+Shift+T|बंद टैब फिर से खोलें	Ctrl+Shift+T
+閉じた後もバックグラウンドで待機する|Keep running in the background after closing|关闭窗口后继续在后台运行|Seguir en segundo plano después de cerrar|Nach dem Schließen im Hintergrund weiterlaufen|Rester en arrière-plan après la fermeture|창을 닫은 후에도 백그라운드에서 대기|बंद करने के बाद भी पृष्ठभूमि में चलते रहें
+閉じる|Close|关闭|Cerrar|Schließen|Fermer|닫기|बंद करें
+開いているウィンドウへ|To open window|到已打开的窗口|A ventana abierta|In geöffnetes Fenster|Vers une fenêtre ouverte|열린 창으로|खुली विंडो में
+開く|Open|打开|Abrir|Öffnen|Ouvrir|열기|खोलें
+降順|Descending|降序|Descendente|Absteigend|Décroissant|내림차순|अवरोही
+隠しファイル|Hidden|隐藏文件|Oculto|Ausgeblendet|Masqué|숨김 파일|छुपा हुआ
+非表示タブの自動更新|Background tab updates|后台标签页自动更新|Actualización de pestañas en segundo plano|Aktualisierung von Hintergrund-Tabs|Actualisation des onglets en arrière-plan|백그라운드 탭 자동 업데이트|पृष्ठभूमि टैब का स्वतः अद्यतन
+項目|items|个项目|elementos|Elemente|éléments|개 항목|आइटम
+項目はありません|No items|无项目|No hay elementos|Keine Elemente|Aucun élément|항목 없음|कोई आइटम नहीं
+高さの半分|Half size|一半大小|Mitad del tamaño|Halbe Größe|Moitié de la taille|절반 크기|आधा आकार
+高速な再起動|Fast reopening|快速重新打开|Reapertura rápida|Schnelles Wiederöffnen|Réouverture rapide|빠른 다시 열기|तेज़ी से दोबारा खोलें
+＋ 新しいタグ|＋ Create Tag|＋ 创建标签|＋ Crear etiqueta|＋ Tag erstellen|＋ Créer une étiquette|＋ 태그 만들기|＋ टैग बनाएं

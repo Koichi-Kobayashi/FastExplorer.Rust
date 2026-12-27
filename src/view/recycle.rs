@@ -196,7 +196,7 @@ impl Dialog {
         let response = egui::Modal::new(Id::unique("recycle-bin")).show(ui.ctx(), |ui| {
             let size = ui.ctx().content_rect().size();
             ui.set_width((size.x - 66.).clamp(280., 960.));
-            ui.heading("ごみ箱");
+            ui.heading(tr("ごみ箱"));
             ui.separator();
             if let Some(command) = self.confirm {
                 ui.strong(if command == Command::Restore {
@@ -227,13 +227,13 @@ impl Dialog {
                     });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("キャンセル").clicked() {
+                    if ui.button(tr("キャンセル")).clicked() {
                         self.confirm = None;
                     }
                     let label = if command == Command::Restore {
-                        "復元する"
+                        tr("復元する")
                     } else {
-                        "完全に削除する"
+                        tr("完全に削除する")
                     };
                     if ui.button(label).clicked() {
                         out.push(Message::BinRead(true));
@@ -253,20 +253,26 @@ impl Dialog {
         ui.spacing_mut().interact_size.y = 26.;
         let active = idle && self.can_act();
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(active, egui::Button::new("復元…")).clicked() {
+            if ui
+                .add_enabled(active, egui::Button::new(tr("復元…")))
+                .clicked()
+            {
                 self.confirm = Some(Command::Restore);
             }
             if ui
-                .add_enabled(active, egui::Button::new("完全に削除…"))
+                .add_enabled(active, egui::Button::new(tr("完全に削除…")))
                 .clicked()
             {
                 self.confirm = Some(Command::PermanentDelete);
             }
-            if ui.add_enabled(idle, egui::Button::new("更新")).clicked() {
+            if ui
+                .add_enabled(idle, egui::Button::new(tr("更新")))
+                .clicked()
+            {
                 out.push(Message::BinRead(false));
             }
             if ui
-                .add_enabled(idle, egui::Button::new("すべて選択"))
+                .add_enabled(idle, egui::Button::new(tr("すべて選択")))
                 .clicked()
             {
                 self.selection = Arc::new((0..self.data.rows.len()).collect());
@@ -292,11 +298,12 @@ impl Dialog {
                     ]
                 };
                 let (_, header) = ui.allocate_space(vec2(width, 25.));
-                for (r, name) in
-                    bounds(header)
-                        .into_iter()
-                        .zip(["名前", "元の場所", "削除日時", "サイズ"])
-                {
+                for (r, name) in bounds(header).into_iter().zip([
+                    tr("名前"),
+                    tr("元の場所"),
+                    tr("削除日時"),
+                    tr("サイズ"),
+                ]) {
                     label(ui, r, name, palette.text, 13.);
                 }
                 ui.separator();
@@ -353,11 +360,11 @@ impl Dialog {
                         }
                         if idle && self.can_act() && self.selection.contains(&i) {
                             hit.context_menu(|ui| {
-                                if ui.button("復元…").clicked() {
+                                if ui.button(tr("復元…")).clicked() {
                                     self.confirm = Some(Command::Restore);
                                     ui.close();
                                 }
-                                if ui.button("完全に削除…").clicked() {
+                                if ui.button(tr("完全に削除…")).clicked() {
                                     self.confirm = Some(Command::PermanentDelete);
                                     ui.close();
                                 }

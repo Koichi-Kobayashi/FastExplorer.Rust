@@ -1,4 +1,5 @@
 //! 操作バーの並び。無効化した項目も順番は覚えておき、再度チェックした場所で復活させる。
+use crate::language::tr;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
     Back,
@@ -28,22 +29,22 @@ const ALL: [Button; 16] = [
 impl Button {
     pub fn label(self) -> &'static str {
         match self {
-            Back => "戻る",
-            Up => "上へ",
-            Forward => "進む",
-            Refresh => "更新（F5）",
-            Favorite => "お気に入り",
-            Split => "左右に分割",
-            CopyPath => "現在のパスをコピー",
-            Preview => "プレビュー（Alt+P）",
-            View => "表示形式",
-            Folder => "新しいフォルダー（Ctrl+N）",
-            Text => "新しいテキスト ドキュメント（Ctrl+Shift+N）",
-            Copy => "コピー（Ctrl+C）",
-            Cut => "切り取り（Ctrl+X）",
-            Paste => "貼り付け（Ctrl+V）",
-            Rename => "名前変更（F2）",
-            Recycle => "ごみ箱へ（Delete）",
+            Back => tr("戻る"),
+            Up => tr("上へ"),
+            Forward => tr("進む"),
+            Refresh => tr("更新（F5）"),
+            Favorite => tr("お気に入り"),
+            Split => tr("左右に分割"),
+            CopyPath => tr("現在のパスをコピー"),
+            Preview => tr("プレビュー（Alt+P）"),
+            View => tr("表示形式"),
+            Folder => tr("新しいフォルダー（Ctrl+N）"),
+            Text => tr("新しいテキスト ドキュメント（Ctrl+Shift+N）"),
+            Copy => tr("コピー（Ctrl+C）"),
+            Cut => tr("切り取り（Ctrl+X）"),
+            Paste => tr("貼り付け（Ctrl+V）"),
+            Rename => tr("名前変更（F2）"),
+            Recycle => tr("ごみ箱へ（Delete）"),
         }
     }
     pub fn icon(self) -> char {

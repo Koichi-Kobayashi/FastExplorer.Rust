@@ -32,10 +32,10 @@ impl Bar<'_> {
     }
     fn title(&self, b: Button) -> &'static str {
         match b {
-            Favorite if self.tab.history.is_home() => "お気に入り",
-            Favorite if self.saved => "お気に入りの編集",
-            Favorite => "お気に入りに追加",
-            Split if self.split => "分割を解除",
+            Favorite if self.tab.history.is_home() => tr("お気に入り"),
+            Favorite if self.saved => tr("お気に入りの編集"),
+            Favorite => tr("お気に入りに追加"),
+            Split if self.split => tr("分割を解除"),
             _ => b.label(),
         }
     }
@@ -161,8 +161,13 @@ pub(super) fn draw(
         response.on_hover_text(title);
     }
     if ordered.peek().is_some() {
-        let response = hit(ui, more, ui.scope_id().with("toolbar-more"), "その他の操作")
-            .on_hover_text("その他の操作");
+        let response = hit(
+            ui,
+            more,
+            ui.scope_id().with("toolbar-more"),
+            tr("その他の操作"),
+        )
+        .on_hover_text(tr("その他の操作"));
         if response.hovered() {
             ui.painter().rect_filled(more, 5, p.hover);
         }

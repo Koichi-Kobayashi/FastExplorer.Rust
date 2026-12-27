@@ -54,13 +54,13 @@ impl Editor {
             ui.set_width(360.0);
             ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
             ui.heading(if self.creating {
-                "新しいタブグループ"
+                tr("新しいタブグループ")
             } else {
-                "グループ名と色を編集"
+                tr("グループ名と色を編集")
             });
             let field = ui.add(
                 TextEdit::singleline(&mut self.draft.name)
-                    .hint_text("グループ名")
+                    .hint_text(tr("グループ名"))
                     .desired_width(f32::INFINITY)
                     .char_limit(80),
             );
@@ -68,7 +68,7 @@ impl Editor {
                 field.request_focus();
             }
             ui.horizontal(|ui| {
-                ui.label("色");
+                ui.label(tr("色"));
                 for rgb in [
                     [30, 144, 255],
                     [112, 121, 135],
@@ -103,7 +103,11 @@ impl Editor {
                 if ui
                     .add_enabled(
                         valid,
-                        egui::Button::new(if self.creating { "作成" } else { "保存" }),
+                        egui::Button::new(if self.creating {
+                            tr("作成")
+                        } else {
+                            tr("保存")
+                        }),
                     )
                     .clicked()
                     || valid && enter && field.lost_focus()
@@ -117,7 +121,7 @@ impl Editor {
                     }));
                     close = true;
                 }
-                if ui.button("キャンセル").clicked() {
+                if ui.button(tr("キャンセル")).clicked() {
                     close = true;
                 }
             });

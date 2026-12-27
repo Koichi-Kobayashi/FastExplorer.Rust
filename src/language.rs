@@ -1,0 +1,130 @@
+//! 画面の固定文言だけを翻訳する。パスやタグ、設定の保存キーは表示言語に依存しない。
+use std::{cell::Cell, collections::HashMap, sync::OnceLock};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Language(usize);
+
+// インデックスは翻訳ファイルの列に対応する。設定には将来も変わらない言語コードを保存する。
+const LANGUAGES: [(&str, &str); 8] = [
+    ("ja-JP", "日本語"),
+    ("en-US", "English"),
+    ("zh-Hans", "简体中文 (Chinese)"),
+    ("es-ES", "Español"),
+    ("de-DE", "Deutsch"),
+    ("fr-FR", "Français"),
+    ("ko-KR", "Korean"),
+    ("hi-IN", "Hindi"),
+];
+
+thread_local! {
+    // egui と右クリックメニューは同じUIスレッドで描画する。
+    static CURRENT: Cell<Language> = const { Cell::new(Language(0)) };
+}
+
+impl Language {
+    pub fn all() -> impl Iterator<Item = Self> {
+        (0..LANGUAGES.len()).map(Self)
+    }
+
+    pub fn parse(code: &str) -> Self {
+        Self::all()
+            .find(|lang| lang.code().eq_ignore_ascii_case(code))
+            .unwrap_or_default()
+    }
+
+    pub fn code(self) -> &'static str {
+        LANGUAGES[self.0].0
+    }
+    pub fn name(self) -> &'static str {
+        LANGUAGES[self.0].1
+    }
+
+    pub fn font(self) -> Option<(&'static str, u32)> {
+        match self.code() {
+            "zh-Hans" => Some(("msyh.ttc", 1)),
+            "ko-KR" => Some(("malgun.ttf", 0)),
+            "hi-IN" => Some(("Nirmala.ttc", 0)),
+            _ => None,
+        }
+    }
+
+    pub fn activate(self) -> Self {
+        CURRENT.replace(self)
+    }
+}
+
+const LABELS: &str = include_str!("labels.txt");
+type Row = [&'static str; LANGUAGES.len()];
+
+// 日本語のままなら辞書は作らない。各文字列は実行ファイルに含まれる同じ領域を参照する。
+fn table() -> &'static HashMap<&'static str, Row> {
+    static TABLE: OnceLock<HashMap<&str, Row>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        LABELS
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let mut cells = line.split('|');
+                let row: Row = std::array::from_fn(|_| cells.next().unwrap_or_default());
+                if row.contains(&"") || cells.next().is_some() {
+                    return None;
+                }
+                Some((row[0], row))
+            })
+            .collect()
+    })
+}
+
+pub fn tr(label: &str) -> &str {
+    let language = CURRENT.get();
+    if language.0 == 0 {
+        return label;
+    }
+    table().get(label).map_or(label, |row| row[language.0])
+}
+
+// 値の中に {0} が含まれても、置き換えは1回だけ。
+pub fn fill(label: &str, value: impl std::fmt::Display) -> String {
+    tr(label).replace("{0}", &value.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resources_are_unique_and_keep_format_parameters() {
+        assert_eq!(
+            LABELS.lines().next().unwrap(),
+            Language::all()
+                .map(Language::code)
+                .collect::<Vec<_>>()
+                .join("|")
+        );
+        assert_eq!(table().len(), LABELS.lines().count() - 1);
+        for (key, row) in table() {
+            for cell in row {
+                for token in ["{0}", "\t"] {
+                    assert_eq!(
+                        key.matches(token).count(),
+                        cell.matches(token).count(),
+                        "{key} -> {cell}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn localized_controls_leave_substitutions_untouched() {
+        let previous = Language::parse("en-US").activate();
+        assert_eq!(tr("設定"), "Settings");
+        assert_eq!(
+            crate::columns::title(fast_explorer::entries::Column::Name),
+            "Name"
+        );
+        assert!(fill("「{0}」に追加", "ホーム{0}").contains("ホーム{0}"));
+        assert_eq!(tr("未登録"), "未登録");
+        previous.activate();
+    }
+}

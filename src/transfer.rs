@@ -1,5 +1,6 @@
 //! 転送先の同名ファイルを比較してからShellに渡す。UIはファイルを開かず、
 //! 比較結果の届いていない行でもスキップやキャンセルを選べる。
+use crate::language::tr;
 mod merge;
 use crate::{
     app::Message,
@@ -296,15 +297,15 @@ impl Review {
                 let verb = if self.plan.moving {
                     "移動先"
                 } else {
-                    "コピー先"
+                    tr("コピー先")
                 };
                 let path = format!("{verb}　{}", self.plan.destination.display());
                 ui.add(egui::Label::new(path.as_str()).truncate())
                     .on_hover_text(&path);
                 ui.horizontal(|ui| {
-                    ui.strong("すべてに適用");
+                    ui.strong(tr("すべてに適用"));
                     for (choice, text) in OPTIONS {
-                        if ui.button(text).clicked() {
+                        if ui.button(tr(text)).clicked() {
                             self.choices.fill(choice);
                             self.pending = 0;
                         }
@@ -354,10 +355,13 @@ impl Review {
                         ui.label("すべて選択済み");
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("キャンセル").clicked() {
+                        if ui.button(tr("キャンセル")).clicked() {
                             cancel = true;
                         }
-                        if ui.add_enabled(ready, egui::Button::new("続行")).clicked() {
+                        if ui
+                            .add_enabled(ready, egui::Button::new(tr("続行")))
+                            .clicked()
+                        {
                             out.push(Message::ResolveTransfer(true));
                         }
                     });
@@ -429,7 +433,7 @@ impl Conflict {
         }
         ui.horizontal(|ui| {
             for (action, text) in OPTIONS {
-                ui.selectable_value(choice, action, text);
+                ui.selectable_value(choice, action, tr(text));
             }
         });
     }

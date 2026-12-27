@@ -1,4 +1,5 @@
 //! 詳細一覧の列設定。表示と順序は全タブで共有し、手動で変えた幅だけを場所別に記録する。
+use crate::language::tr;
 use crate::settings::{self, Save, Store};
 use fast_explorer::entries::Column;
 use std::{
@@ -24,13 +25,13 @@ const LIMIT: usize = 10_000;
 
 pub fn title(column: Column) -> &'static str {
     match column {
-        Column::Name => "名前",
-        Column::Size => "サイズ",
-        Column::Kind => "種類",
-        Column::Modified => "更新日時",
-        Column::Created => "作成日時",
-        Column::Cloud => "状態",
-        Column::Tags => "タグ",
+        Column::Name => tr("名前"),
+        Column::Size => tr("サイズ"),
+        Column::Kind => tr("種類"),
+        Column::Modified => tr("更新日時"),
+        Column::Created => tr("作成日時"),
+        Column::Cloud => tr("状態"),
+        Column::Tags => tr("タグ"),
     }
 }
 

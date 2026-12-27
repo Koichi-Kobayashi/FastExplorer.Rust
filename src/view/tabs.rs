@@ -284,7 +284,7 @@ impl Strip {
             label(
                 ui,
                 side.shrink2(vec2(16.0, 0.0)).with_max_y(side.top() + TABS),
-                "タブ",
+                tr("タブ"),
                 p.text,
                 14.0,
             );
@@ -306,7 +306,12 @@ impl Strip {
                         self.item(ui, app, p, idx, (r, reveal && !restore), out);
                     }
                     let (_, bounds) = ui.allocate_space(vec2(width, 35.0));
-                    let add = hit(ui, bounds, ui.scope_id().with("add-vertical"), "新しいタブ");
+                    let add = hit(
+                        ui,
+                        bounds,
+                        ui.scope_id().with("add-vertical"),
+                        tr("新しいタブ"),
+                    );
                     if add.hovered() {
                         ui.painter().rect_filled(bounds.shrink(2.0), 6, p.hover);
                     }
@@ -320,11 +325,11 @@ impl Strip {
                     label(
                         ui,
                         bounds.with_min_x(bounds.left() + 35.0),
-                        "新しいタブ",
+                        tr("新しいタブ"),
                         p.text,
                         13.0,
                     );
-                    if add.on_hover_text("新しいタブ（Ctrl+T）").clicked() {
+                    if add.on_hover_text(tr("新しいタブ（Ctrl+T）")).clicked() {
                         out.push(Message::AddTab);
                     }
                 });
@@ -352,7 +357,7 @@ impl Strip {
                 (left + width * (app.tabs.len() + app.groups.len()) as f32 + 3.0)
                     .min(bar.right() - 42.0),
             );
-            if tool(ui, p, add, '\u{e710}', "新しいタブ（Ctrl+T）", true) {
+            if tool(ui, p, add, '\u{e710}', tr("新しいタブ（Ctrl+T）"), true) {
                 out.push(Message::AddTab);
             }
         }
@@ -585,7 +590,7 @@ impl Strip {
                 ui,
                 close,
                 ui.scope_id().with(("close", t.id)),
-                "タブを閉じる",
+                tr("タブを閉じる"),
             );
             if b.hovered() {
                 ui.painter().rect_filled(close, 4, p.hover);
@@ -629,6 +634,14 @@ fn title(tab: &Tab) -> std::borrow::Cow<'_, str> {
     tab.pending_path
         .as_deref()
         .or_else(|| tab.history.location())
-        .map(fast_explorer::navigation::location_name)
-        .unwrap_or_else(|| "ホーム".into())
+        .map(|path| {
+            use fast_explorer::navigation::{Virtual, location_name, virtual_place};
+            // 「ごみ箱」と名付けられた通常のフォルダーは翻訳しない。
+            match virtual_place(path) {
+                Some(Virtual::Network) => tr("ネットワーク").into(),
+                Some(Virtual::RecycleBin) => tr("ごみ箱").into(),
+                _ => location_name(path),
+            }
+        })
+        .unwrap_or_else(|| tr("ホーム").into())
 }

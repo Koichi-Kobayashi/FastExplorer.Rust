@@ -104,7 +104,12 @@ impl Dialog {
         };
         let mut count = 0;
         for f in &library.favorites {
-            if add(f.name.clone(), f.path.clone(), "よく使うフォルダー", false) {
+            if add(
+                f.name.clone(),
+                f.path.clone(),
+                tr("よく使うフォルダー"),
+                false,
+            ) {
                 count += 1;
                 if count == 5 {
                     break;
@@ -116,14 +121,14 @@ impl Dialog {
             add(
                 place.label.clone(),
                 place.path.clone(),
-                "システムフォルダー",
+                tr("システムフォルダー"),
                 false,
             );
         }
         if let Some(place) = find("デスクトップ") {
             let name = format!("今日だけ ({})", crate::dates::today());
             let path = place.path.join(&name);
-            add(name, path, "今日だけ", true);
+            add(name, path, tr("今日だけ"), true);
         }
         choices
     }
@@ -145,7 +150,7 @@ impl Dialog {
             ui.set_width((size.x - 60.0).clamp(350.0, 540.0));
             ui.spacing_mut().item_spacing = vec2(8.0, 9.0);
             ui.horizontal(|ui| {
-                ui.heading("ファイルの仕分け");
+                ui.heading(tr("ファイルの仕分け"));
                 if self.pending.is_some() {
                     ui.weak("候補を確認中…");
                 }
@@ -154,7 +159,7 @@ impl Dialog {
                 .on_hover_text(self.source.display().to_string());
             ui.separator();
             if self.pending.is_none() && self.choices.is_empty() {
-                ui.label("移動できる候補がありません");
+                ui.label(tr("移動できる候補がありません"));
             }
             let direction = ui.input_mut(|i| {
                 if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
@@ -208,10 +213,10 @@ impl Dialog {
             }
             ui.horizontal(|ui| {
                 submit = ui
-                    .add_enabled(self.selected.is_some(), egui::Button::new("移動"))
+                    .add_enabled(self.selected.is_some(), egui::Button::new(tr("移動")))
                     .clicked()
                     || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                close = ui.button("キャンセル").clicked();
+                close = ui.button(tr("キャンセル")).clicked();
             });
         });
         // should_close はEscを消費する。2回目の判定ではキーが残っていない。

@@ -1,4 +1,5 @@
 //! eguiの座標はDPI補正済み。見出しと各行は同じ列幅を使う。
+use crate::language::tr;
 pub mod favorites;
 mod file_drag;
 pub mod grid;
@@ -42,6 +43,10 @@ const STATUS: f32 = 27.0;
 const ICON_FONT: &str = "Fluent";
 
 pub fn install_fonts(ctx: &egui::Context) {
+    install_language_fonts(ctx, crate::language::Language::default());
+}
+
+fn install_language_fonts(ctx: &egui::Context, language: crate::language::Language) {
     // Windowsにあるフォントを利用し、配布物には含めない。
     let dir = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into()))
         .join("Fonts");
@@ -53,6 +58,15 @@ pub fn install_fonts(ctx: &egui::Context) {
         (
             "Japanese",
             &[("YuGothM.ttc", 1), ("meiryo.ttc", 2), ("msgothic.ttc", 1)][..],
+        ),
+        ("Language", language.font().as_slice()),
+        (
+            "Hindi",
+            if language.code() == "hi-IN" {
+                &[("Nirmala.ttf", 0)][..]
+            } else {
+                &[]
+            },
         ),
         ("UI", &[("segoeui.ttf", 0)][..]),
         (ICON_FONT, &[("SegoeIcons.ttf", 0), ("segmdl2.ttf", 0)][..]),
@@ -172,6 +186,10 @@ impl Palette {
 }
 
 pub fn apply_theme(ui: &Ui, app: &Explorer) {
+    let language = app.preferences.language;
+    if language.activate().font() != language.font() {
+        install_language_fonts(ui.ctx(), language);
+    }
     let dark = ui.visuals().dark_mode;
     let p = Palette::themed(dark, app.preferences.scheme);
     let selected = if dark { Color::from_gray(73) } else { p.window };
@@ -420,9 +438,9 @@ impl Screen {
                 .single_path()
                 .and_then(|path| path.file_name().map(|s| s.to_string_lossy().into_owned()))
                 .unwrap_or_else(|| {
-                    format!(
-                        "選択した {} 項目",
-                        tab.selection.count(tab.order.visible.len())
+                    crate::language::fill(
+                        "{0} 個の項目を選択",
+                        tab.selection.count(tab.order.visible.len()),
                     )
                 });
             out.clear();
@@ -438,20 +456,26 @@ impl Screen {
                         ui.horizontal(|ui| {
                             let (_, icon) = ui.allocate_space(vec2(25., 25.));
                             glyph(ui, icon, '\u{e74d}', p.accent, 20.);
-                            ui.heading("ごみ箱に移動");
+                            ui.heading(tr("ごみ箱に移動"));
                         });
                     });
-                ui.add(egui::Label::new(format!("「{name}」をごみ箱に移動しますか？")).wrap());
+                ui.add(
+                    egui::Label::new(crate::language::fill(
+                        "「{0}」をごみ箱に移動しますか？",
+                        name,
+                    ))
+                    .wrap(),
+                );
                 ui.separator();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_sized([116., 34.], egui::Button::new("キャンセル"))
+                        .add_sized([116., 34.], egui::Button::new(tr("キャンセル")))
                         .clicked()
                     {
                         out.push(Message::Cancel);
                     }
                     if ui
-                        .add_sized([132., 34.], egui::Button::new("ごみ箱に移動"))
+                        .add_sized([132., 34.], egui::Button::new(tr("ごみ箱に移動")))
                         .clicked()
                     {
                         out.push(Message::Submit);
@@ -707,7 +731,7 @@ impl Screen {
                 }
             });
             let info = tab.error.as_deref().unwrap_or(if tab.loading {
-                "読み込み中…"
+                tr("読み込み中…")
             } else {
                 &app.note
             });
@@ -1085,7 +1109,7 @@ fn address_bar(
         p,
         rect(r.left() + 6.0, y, 32.0, 32.0),
         '\u{e80f}',
-        "ホーム",
+        tr("ホーム"),
         true,
     ) {
         out.push(Message::Home);
@@ -1102,7 +1126,7 @@ fn address_bar(
             p,
             rect(r.right() - 39.0, y, 32.0, 32.0),
             '\u{e72a}',
-            "移動",
+            tr("移動"),
             true,
         ) {
             out.push(Message::Submit);
@@ -1114,7 +1138,7 @@ fn address_bar(
         p,
         rect(r.right() - 39.0, y, 32.0, 32.0),
         '\u{e70f}',
-        "パスを編集（Ctrl+L）",
+        tr("パスを編集（Ctrl+L）"),
         true,
     ) {
         out.push(Message::EditAddress);
@@ -1124,7 +1148,7 @@ fn address_bar(
         .as_deref()
         .or_else(|| tab.history.current())
     else {
-        if hit(ui, field, ui.scope_id().with("address"), "パスを入力").clicked() {
+        if hit(ui, field, ui.scope_id().with("address"), tr("パスを入力")).clicked() {
             out.push(Message::EditAddress);
         }
         label(
@@ -1133,7 +1157,7 @@ fn address_bar(
             &tab.history
                 .location()
                 .map(fast_explorer::navigation::location_name)
-                .unwrap_or_else(|| "フォルダーのパスを入力".into()),
+                .unwrap_or_else(|| tr("フォルダーのパスを入力").into()),
             p.muted,
             14.0,
         );
@@ -1151,7 +1175,7 @@ fn address_bar(
     if start > 0 {
         let b = rect(x, y, 22., 32.);
         let outer = &trail.parts[start - 1].0;
-        if hit(ui, b, ui.scope_id().with("ancestor"), "上位フォルダー")
+        if hit(ui, b, ui.scope_id().with("ancestor"), tr("上位フォルダー"))
             .on_hover_text(outer.path.to_string_lossy())
             .clicked()
         {
@@ -1207,7 +1231,7 @@ fn address_bar(
             ui,
             rect(x, y, field.right() - x, 32.0),
             ui.scope_id().with("address"),
-            "パスを入力",
+            tr("パスを入力"),
         )
         .clicked()
     {
@@ -1313,7 +1337,7 @@ fn preview_pane(
         header
             .with_min_x(edge + 12.0)
             .with_max_x(header.right() - 32.0),
-        "プレビュー",
+        tr("プレビュー"),
         p.text,
         14.0,
     );
@@ -1357,8 +1381,8 @@ fn preview_pane(
         other => {
             let message = match other {
                 Content::Note(s) => s.as_str(),
-                Content::Loading => "読み込み中…",
-                _ => "プレビューはありません",
+                Content::Loading => tr("読み込み中…"),
+                _ => tr("プレビューはありません"),
             };
             sub.centered_and_justified(|ui| {
                 ui.add(egui::Label::new(egui::RichText::new(message).color(p.muted)).wrap())
@@ -1386,10 +1410,10 @@ fn command_bar(
     if t.history.is_home() {
         if !app.library.files.is_empty() || !app.library.folders.is_empty() {
             child(ui, field.shrink2(vec2(0., 4.)), "manage-history").menu_button(
-                "履歴の管理",
+                tr("履歴の管理"),
                 |ui| {
                     if ui
-                        .button("アプリ内のファイル・フォルダー履歴を消去")
+                        .button(tr("アプリ内のファイル・フォルダー履歴を消去"))
                         .clicked()
                     {
                         out.push(Message::FavoriteEdit(crate::library::Edit::ClearRecent));
@@ -1425,7 +1449,7 @@ fn command_bar(
                 p,
                 rect(field.right() - 29.0, y + 2.0, 27.0, 28.0),
                 '\u{e711}',
-                "絞り込みを解除",
+                tr("絞り込みを解除"),
                 app.edit.is_none(),
             ) {
                 out.push(Message::ClearFilter);
@@ -1433,16 +1457,16 @@ fn command_bar(
         }
         let value = if t.filter.is_empty() {
             if text.width() < 150. {
-                "検索"
+                tr("検索")
             } else {
-                "この一覧を絞り込む"
+                tr("この一覧を絞り込む")
             }
         } else {
             &t.filter
         };
         label(ui, text, value, p.muted, 13.0);
         if hit(ui, text, ui.scope_id().with("filter"), value)
-            .on_hover_text("絞り込み（Ctrl+F）")
+            .on_hover_text(tr("絞り込み（Ctrl+F）"))
             .clicked()
         {
             out.push(Message::Filter);
@@ -1464,6 +1488,14 @@ pub fn shared_nav(ui: &mut Ui, app: &Explorer) -> (Rect, Vec<Message>) {
     let mut out = Vec::new();
     navigation(ui, app, p, side, &mut out);
     (side, out)
+}
+
+fn place_name(place: &fast_explorer::shell::Place) -> &str {
+    if place.cloud {
+        &place.label
+    } else {
+        crate::language::tr(&place.label)
+    }
 }
 
 fn place_glyph(place: &fast_explorer::shell::Place) -> char {
@@ -1507,7 +1539,7 @@ fn navigation(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Me
         p,
         icon(r.top() + 2.0),
         '\u{e700}',
-        "ナビゲーションペイン",
+        tr("ナビゲーションペイン"),
         true,
     ) {
         out.push(Message::Pane(!app.pane));
@@ -1519,7 +1551,7 @@ fn navigation(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Me
             .hline(r.left() + 8.0..=r.right() - 8.0, y, (1.0, p.stroke));
     }
     let settings = r.with_min_y(bottom + 4.0).shrink2(vec2(6.0, 2.0));
-    let response = hit(ui, settings, ui.scope_id().with("nav-settings"), "設定");
+    let response = hit(ui, settings, ui.scope_id().with("nav-settings"), tr("設定"));
     if response.hovered() {
         ui.painter().rect_filled(settings, 5, p.hover);
     }
@@ -1528,12 +1560,12 @@ fn navigation(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Me
         label(
             ui,
             settings.with_min_x(settings.left() + 44.0),
-            "設定",
+            tr("設定"),
             p.text,
             14.0,
         );
     }
-    if response.on_hover_text("設定と操作ガイド").clicked() {
+    if response.on_hover_text(tr("設定と操作ガイド")).clicked() {
         out.push(Message::Settings);
     }
     let middle = r.with_min_y(top + 2.0).with_max_y(bottom - 2.0);
@@ -1560,22 +1592,22 @@ fn navigation(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Me
                 b.on_hover_text(name)
             };
             let current = &app.tabs[app.active].history;
-            let home = row('\u{e80f}', "ホーム", current.is_home());
+            let home = row('\u{e80f}', tr("ホーム"), current.is_home());
             if home.clicked() {
                 out.push(Message::Home);
             }
             if home.middle_clicked() {
                 out.push(Message::OpenInTab(PathBuf::new()));
             }
-            if row('\u{e734}', "お気に入り", false).clicked() && app.library_ready {
+            if row('\u{e734}', tr("お気に入り"), false).clicked() && app.library_ready {
                 out.push(Message::Favorites(None));
             }
-            if row('\u{e8ec}', "タグ", false).clicked() {
+            if row('\u{e8ec}', tr("タグ"), false).clicked() {
                 out.push(Message::ShowTags);
             }
             let bin = row(
                 '\u{e74d}',
-                "ごみ箱",
+                tr("ごみ箱"),
                 current.special() == Some(fast_explorer::navigation::Virtual::RecycleBin),
             );
             if bin.middle_clicked() {
@@ -1631,7 +1663,7 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
         .id_salt("navigation")
         .show(&mut sub, |ui| {
             let (_, line) = ui.allocate_space(vec2(ui.available_width(), 39.0));
-            let response = hit(ui, line, ui.scope_id().with("nav-home"), "ホーム");
+            let response = hit(ui, line, ui.scope_id().with("nav-home"), tr("ホーム"));
             if app.tabs[app.active].history.is_home() {
                 ui.painter().rect_filled(line, 5, p.selection);
             } else if response.hovered() {
@@ -1647,7 +1679,7 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
             label(
                 ui,
                 line.with_min_x(line.left() + 43.0),
-                "ホーム",
+                tr("ホーム"),
                 p.text,
                 14.0,
             );
@@ -1663,7 +1695,12 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
                 }
                 let icon = place_glyph(place);
                 let (_, line) = ui.allocate_space(vec2(ui.available_width(), 39.0));
-                let resp = hit(ui, line, ui.scope_id().with(("place", i)), &place.label);
+                let resp = hit(
+                    ui,
+                    line,
+                    ui.scope_id().with(("place", i)),
+                    place_name(place),
+                );
                 if app.tabs[app.active].history.current() == Some(&place.path) {
                     ui.painter().rect_filled(line, 5, p.selection);
                     ui.painter().rect_filled(
@@ -1689,7 +1726,7 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
                         line.width() - 45.0,
                         line.height(),
                     ),
-                    &place.label,
+                    place_name(place),
                     p.text,
                     14.0,
                 );
@@ -1698,7 +1735,12 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
                 }
             }
             let (_, line) = ui.allocate_space(vec2(ui.available_width(), 39.0));
-            let response = hit(ui, line, ui.scope_id().with("show-favorites"), "お気に入り");
+            let response = hit(
+                ui,
+                line,
+                ui.scope_id().with("show-favorites"),
+                tr("お気に入り"),
+            );
             if response.hovered() {
                 ui.painter().rect_filled(line, 5, p.hover);
             }
@@ -1712,7 +1754,7 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
             label(
                 ui,
                 line.with_min_x(line.left() + 43.0),
-                "お気に入り",
+                tr("お気に入り"),
                 p.text,
                 14.0,
             );
@@ -1720,7 +1762,7 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
                 out.push(Message::Favorites(None));
             }
             let (_, line) = ui.allocate_space(vec2(ui.available_width(), 39.0));
-            let response = hit(ui, line, ui.scope_id().with("tags"), "タグ");
+            let response = hit(ui, line, ui.scope_id().with("tags"), tr("タグ"));
             if response.hovered() {
                 ui.painter().rect_filled(line, 5, p.hover);
             }
@@ -1734,7 +1776,7 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
             label(
                 ui,
                 line.with_min_x(line.left() + 43.0),
-                "タグ",
+                tr("タグ"),
                 p.text,
                 14.0,
             );
@@ -1742,7 +1784,7 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
                 out.push(Message::ShowTags);
             }
             let (_, line) = ui.allocate_space(vec2(ui.available_width(), 39.));
-            let response = hit(ui, line, ui.scope_id().with("recycle-bin"), "ごみ箱");
+            let response = hit(ui, line, ui.scope_id().with("recycle-bin"), tr("ごみ箱"));
             if response.hovered() {
                 ui.painter().rect_filled(line, 5, p.hover);
             }
@@ -1756,7 +1798,7 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
             label(
                 ui,
                 line.with_min_x(line.left() + 43.),
-                "ごみ箱",
+                tr("ごみ箱"),
                 p.text,
                 14.,
             );
@@ -1801,7 +1843,13 @@ fn sidebar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messa
             }
             ui.add_space(10.0);
             let (_, line) = ui.allocate_space(vec2(ui.available_width(), 31.0));
-            label(ui, line.shrink2(vec2(10.0, 0.0)), "ドライブ", p.muted, 13.0);
+            label(
+                ui,
+                line.shrink2(vec2(10.0, 0.0)),
+                tr("ドライブ"),
+                p.muted,
+                13.0,
+            );
             for place in &app.places.1 {
                 tree(ui, app, p, &place.path, 0, out);
             }
@@ -1875,7 +1923,7 @@ fn tree(
                     ui,
                     line.shrink2(vec2(16.0, 0.0)),
                     if state.is_none() {
-                        "読み込み中…"
+                        tr("読み込み中…")
                     } else {
                         "読み込めません"
                     },
@@ -2434,10 +2482,15 @@ impl ListView<'_> {
         }
         if !item.folded {
             let select = line.with_min_x(area.right());
-            label(ui, select, "すべて選択", p.accent, 12.0);
-            if hit(ui, select, id.with("select"), "このグループをすべて選択")
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
+            label(ui, select, tr("すべて選択"), p.accent, 12.0);
+            if hit(
+                ui,
+                select,
+                id.with("select"),
+                tr("このグループをすべて選択"),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
             {
                 out.push(Message::Section(tab.id, tab.order_revision, index, true));
             }
@@ -2791,7 +2844,7 @@ fn archive_progress(ui: &Ui, job: &crate::archive::Job) {
         let speed = bytes as f64 / elapsed.max(0.01);
         let pending = job.cancelled.load(Relaxed);
         if pending {
-            ui.label("中止しています…");
+            ui.label(tr("中止しています…"));
         } else if job.finishing.load(Relaxed) {
             ui.label("出力を確定しています…");
         } else if job.split_total.load(Relaxed) != 0 {
@@ -2840,7 +2893,7 @@ fn archive_progress(ui: &Ui, job: &crate::archive::Job) {
         if ui
             .add_enabled(
                 !pending && !job.finishing.load(Relaxed),
-                egui::Button::new("キャンセル"),
+                egui::Button::new(tr("キャンセル")),
             )
             .clicked()
         {
@@ -2860,20 +2913,25 @@ fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messag
     let status = if let Some(error) = &t.error {
         error.clone()
     } else if t.loading {
-        "読み込み中…".into()
+        tr("読み込み中…").into()
     } else if t.filtering() {
-        "絞り込み中…".into()
+        tr("絞り込み中…").into()
     } else if app.busy {
-        "処理中…".into()
+        tr("処理中…").into()
     } else if !app.note.is_empty() {
         app.note.clone()
     } else if app.restoring_tab() {
         "閉じたタブを読み込み中…".into()
     } else {
         let text = if t.filter.trim().is_empty() {
-            format!("{} 項目", t.entries.len())
+            format!("{} {}", t.entries.len(), crate::language::tr("項目"))
         } else {
-            format!("{} 件 / {} 項目", t.order.visible.len(), t.entries.len())
+            format!(
+                "{} / {} {}",
+                t.order.visible.len(),
+                t.entries.len(),
+                crate::language::tr("項目")
+            )
         };
         let n = t.selection.count(t.order.visible.len());
         let font = FontId::proportional(13.0);
@@ -2888,7 +2946,7 @@ fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messag
         if let Some(bytes) = t.selection.file_bytes() {
             let size = status_size(bytes);
             let value = if n > 1 {
-                format!("合計 {size}")
+                crate::language::fill("合計 {0}", size)
             } else {
                 size
             };
@@ -2927,7 +2985,7 @@ fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messag
         if n == 0 {
             return;
         }
-        format!("{n} 個の項目を選択")
+        crate::language::fill("{0} 個の項目を選択", n)
     };
     label(ui, area, &status, p.muted, 13.0);
 }

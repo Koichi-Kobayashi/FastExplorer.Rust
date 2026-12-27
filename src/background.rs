@@ -1,5 +1,6 @@
 //! WPF版の背景画像設定。画像を1枚だけ読み込み、ウィンドウ全体を基準にして
 //! 各ペインの背景部分だけを切り抜く。文字や選択色には不透明度を掛けない。
+use crate::language::tr;
 use eframe::egui::{self, Color32, Rect, TextureHandle, Ui, Vec2, vec2};
 use std::{cell::RefCell, path::Path, rc::Rc, sync::mpsc};
 
@@ -81,7 +82,7 @@ impl Picker {
             }
         }
         if ui
-            .add_enabled(self.pending.is_none(), egui::Button::new("参照…"))
+            .add_enabled(self.pending.is_none(), egui::Button::new(tr("参照…")))
             .clicked()
         {
             self.error.clear();
@@ -149,7 +150,7 @@ impl Design {
 
     pub fn edit(&mut self, ui: &mut Ui, picker: &mut Picker) {
         ui.separator();
-        ui.strong("背景画像");
+        ui.strong(tr("背景画像"));
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 132.).max(120.);
             ui.add(
@@ -158,7 +159,7 @@ impl Design {
                     .desired_width(width),
             );
             picker.button(ui, &mut self.path);
-            if ui.button("解除").clicked() {
+            if ui.button(tr("解除")).clicked() {
                 self.path.clear();
             }
         });
@@ -169,16 +170,16 @@ impl Design {
         ui.add(
             egui::Slider::new(&mut self.opacity, 0..=100)
                 .suffix(" %")
-                .text("不透明度"),
+                .text(tr("不透明度")),
         );
         ui.horizontal_wrapped(|ui| {
             for &(mode, label) in MODES {
-                ui.selectable_value(&mut self.mode, mode, label);
+                ui.selectable_value(&mut self.mode, mode, tr(label));
             }
         });
         for (axis, labels) in [
-            (&mut self.x, ["左", "中央", "右"]),
-            (&mut self.y, ["上", "中央", "下"]),
+            (&mut self.x, [tr("左"), tr("中央"), tr("右")]),
+            (&mut self.y, [tr("上"), tr("中央"), tr("下")]),
         ] {
             ui.horizontal(|ui| {
                 for (value, label) in [Alignment::Start, Alignment::Center, Alignment::End]

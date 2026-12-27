@@ -1,5 +1,6 @@
 //! 一覧の右クリックと閉じたタブの履歴で使うWindowsのポップアップメニュー。
 
+use crate::language::tr;
 mod symbol;
 pub(crate) mod theme;
 use crate::app::Action;
@@ -62,7 +63,7 @@ fn tag_menu<T>(
     path: Option<&Path>,
     wrap: fn(TagCommand) -> T,
 ) -> Result<()> {
-    menu.submenu("タグ", |child| {
+    menu.submenu(tr("タグ"), |child| {
         for (&id, tag) in tags.ordered() {
             let label = tag.name.replace('&', "&&");
             if let Some(path) = path {
@@ -75,16 +76,16 @@ fn tag_menu<T>(
                 )?;
             } else {
                 child.submenu(&label, |choice| {
-                    choice.add("選択項目に付ける", wrap(TagCommand::Assign(id, true)))?;
-                    choice.add("選択項目から外す", wrap(TagCommand::Assign(id, false)))
+                    choice.add(tr("選択項目に付ける"), wrap(TagCommand::Assign(id, true)))?;
+                    choice.add(tr("選択項目から外す"), wrap(TagCommand::Assign(id, false)))
                 })?;
             }
         }
         if !tags.definitions.is_empty() {
             child.separator()?;
         }
-        child.add("新しいタグを作成…", wrap(TagCommand::Add))?;
-        child.add("タグの管理…", wrap(TagCommand::Manage))
+        child.add(tr("新しいタグを作成…"), wrap(TagCommand::Add))?;
+        child.add(tr("タグの管理…"), wrap(TagCommand::Manage))
     })?;
     menu.icon('\u{e8ec}');
     Ok(())
@@ -129,7 +130,7 @@ fn frequent<T: Clone>(
         .items()
         .any(|item| submenus.contains(&item) || find(item).is_some())
     {
-        menu.submenu("★ よく使う操作", |child| {
+        menu.submenu(tr("★ よく使う操作"), |child| {
             for item in prefs.menu.items() {
                 if submenus.contains(&item) {
                     submenu(child, item)?;
@@ -156,35 +157,35 @@ fn row_submenu(
     match item {
         Item::Tag => return tag_menu(menu, tags, path, RowCommand::Tag),
         Item::Compress => {
-            menu.submenu("圧縮", |sub| {
+            menu.submenu(tr("圧縮"), |sub| {
                 for (label, level) in [
-                    ("ZIP（標準）", 6),
-                    ("ZIP（速度優先）", 1),
-                    ("ZIP（サイズ優先）", 9),
+                    (tr("ZIP（標準）"), 6),
+                    (tr("ZIP（速度優先）"), 1),
+                    (tr("ZIP（サイズ優先）"), 9),
                 ] {
                     sub.add(label, RowCommand::Archive(Mode::Zip(level)))?;
                 }
-                sub.add("7z（標準）", RowCommand::Archive(Mode::Seven(5)))?;
+                sub.add(tr("7z（標準）"), RowCommand::Archive(Mode::Seven(5)))?;
                 sub.separator()?;
                 sub.add(
-                    "圧縮の設定・パスワード…",
+                    tr("圧縮の設定・パスワード…"),
                     RowCommand::ArchiveOptions(Mode::Zip(6)),
                 )
             })?;
         }
         Item::Extract => {
-            menu.submenu("展開", |sub| {
+            menu.submenu(tr("展開"), |sub| {
                 sub.option(
-                    "ファイルを展開…\tCtrl+E",
+                    tr("ファイルを展開…\tCtrl+E"),
                     RowCommand::Archive(Mode::Choose),
                     single,
                     false,
                 )?;
                 sub.add(
-                    "ここに展開（スマート）\tCtrl+Shift+E",
+                    tr("ここに展開（スマート）\tCtrl+Shift+E"),
                     RowCommand::Archive(Mode::Smart),
                 )?;
-                sub.add("ここに展開", RowCommand::Archive(Mode::Here))?;
+                sub.add(tr("ここに展開"), RowCommand::Archive(Mode::Here))?;
                 let stem = path
                     .map(crate::archive::archive_path)
                     .as_deref()
@@ -192,11 +193,11 @@ fn row_submenu(
                     .map(|s| s.to_string_lossy().replace('&', "&&"))
                     .unwrap_or_else(|| "*".into());
                 sub.add(
-                    &format!("{stem} へ展開"),
+                    &crate::language::fill("{0} へ展開", stem),
                     RowCommand::Archive(Mode::Extract),
                 )?;
                 sub.add(
-                    "パスワードを指定して展開…",
+                    tr("パスワードを指定して展開…"),
                     RowCommand::ArchiveOptions(Mode::Extract),
                 )
             })?;
@@ -226,7 +227,7 @@ pub fn choose(
         {
             menu.submenu(item.title(), |child| {
                 apps = Some((child.handle, extension.to_owned()));
-                child.add("別のアプリを選択…", cmd)
+                child.add(tr("別のアプリを選択…"), cmd)
             })?;
             menu.icon(symbol::glyph(item));
             continue;
@@ -252,7 +253,7 @@ pub fn choose(
     }
     if !prefs.hide_legacy {
         menu.separator()?;
-        menu.add("従来のWindowsメニューを表示", RowCommand::Classic)?;
+        menu.add(tr("従来のWindowsメニューを表示"), RowCommand::Classic)?;
     }
     menu.show_extensions(
         point,
@@ -291,12 +292,12 @@ pub enum TabCommand {
 pub fn group(point: POINT, id: u64) -> Result<Option<crate::app::groups::GroupAction>> {
     use crate::app::groups::GroupAction::*;
     let mut menu = PopupMenu::new()?;
-    menu.add("グループ名と色を編集…", Edit(id))?;
+    menu.add(tr("グループ名と色を編集…"), Edit(id))?;
     menu.icon('\u{e70f}');
-    menu.add("グループに新しいタブを追加", AddTab(id))?;
+    menu.add(tr("グループに新しいタブを追加"), AddTab(id))?;
     menu.icon('\u{e710}');
-    menu.add("グループを反対側のペインへ移動", OtherPane(id))?;
-    menu.add("グループを解除", Ungroup(id))?;
+    menu.add(tr("グループを反対側のペインへ移動"), OtherPane(id))?;
+    menu.add(tr("グループを解除"), Ungroup(id))?;
     menu.icon('\u{e711}');
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
@@ -308,52 +309,52 @@ pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Opt
     use TabCommand::*;
     let mut menu = PopupMenu::new()?;
     menu.option(
-        "閉じたタブを開き直す\tCtrl+Shift+T",
+        tr("閉じたタブを開き直す\tCtrl+Shift+T"),
         Restore,
         restore,
         false,
     )?;
     menu.add(
         if locked {
-            "タブのロックを解除"
+            tr("タブのロックを解除")
         } else {
-            "タブをロック"
+            tr("タブをロック")
         },
         ToggleLock,
     )?;
     menu.icon(if locked { '\u{e785}' } else { '\u{e72e}' });
     menu.separator()?;
-    menu.add("タブを複製", Duplicate)?;
+    menu.add(tr("タブを複製"), Duplicate)?;
     menu.icon('\u{e8c8}');
     menu.option(
-        "新しいウィンドウにタブを複製",
+        tr("新しいウィンドウにタブを複製"),
         NewWindow,
         !tab.loading && !app.busy,
         false,
     )?;
     menu.icon('\u{e8a7}');
     menu.option(
-        "反対側のペインへ移動",
+        tr("反対側のペインへ移動"),
         OtherPane,
         !locked && !tab.loading && !tab.filtering() && !app.busy,
         false,
     )?;
     menu.option(
-        "新しいウィンドウへ移動",
+        tr("新しいウィンドウへ移動"),
         MoveWindow,
         count > 1 && !locked && !tab.loading && !app.busy,
         false,
     )?;
     let peers = crate::window_transfer::peer::targets();
     if !peers.is_empty() && !tab.loading && !tab.filtering() && !app.busy {
-        menu.submenu("開いているウィンドウへ", |sub| {
+        menu.submenu(tr("開いているウィンドウへ"), |sub| {
             for peer in peers {
                 sub.add(
-                    &format!("ウィンドウ #{} に複製", peer.number),
+                    &crate::language::fill("ウィンドウ #{0} に複製", peer.number),
                     Existing(peer, false),
                 )?;
                 sub.option(
-                    &format!("ウィンドウ #{} に移動", peer.number),
+                    &crate::language::fill("ウィンドウ #{0} に移動", peer.number),
                     Existing(peer, true),
                     count > 1 && !locked,
                     false,
@@ -365,9 +366,9 @@ pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Opt
     menu.separator()?;
     menu.option(
         if vertical {
-            "これより上のタブを閉じる"
+            tr("これより上のタブを閉じる")
         } else {
-            "これより左のタブを閉じる"
+            tr("これより左のタブを閉じる")
         },
         CloseBefore,
         app.tabs[..index].iter().any(|t| !t.locked),
@@ -375,42 +376,42 @@ pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Opt
     )?;
     menu.option(
         if vertical {
-            "これより下のタブを閉じる"
+            tr("これより下のタブを閉じる")
         } else {
-            "これより右のタブを閉じる"
+            tr("これより右のタブを閉じる")
         },
         CloseAfter,
         app.tabs[index + 1..].iter().any(|t| !t.locked),
         false,
     )?;
     menu.option(
-        "他のタブをすべて閉じる",
+        tr("他のタブをすべて閉じる"),
         CloseOthers,
         app.tabs.iter().any(|t| t.id != tab.id && !t.locked),
         false,
     )?;
-    menu.option("タブを閉じる", Close, count > 1, false)?;
+    menu.option(tr("タブを閉じる"), Close, count > 1, false)?;
     menu.icon('\u{e711}');
     menu.separator()?;
     if let Some(path) = tab.history.current().filter(|_| !tab.loading) {
         tag_menu(&mut menu, &app.tags, Some(path), Tag)?;
     }
-    menu.submenu("タブ表示方式", |child| {
-        child.option("横タブ", Vertical(false), true, !vertical)?;
-        child.option("縦タブ", Vertical(true), true, vertical)
+    menu.submenu(tr("タブ表示方式"), |child| {
+        child.option(tr("横タブ"), Vertical(false), true, !vertical)?;
+        child.option(tr("縦タブ"), Vertical(true), true, vertical)
     })?;
-    menu.submenu("タブグループ", |child| {
-        child.add("新しいグループを作成…", CreateGroup)?;
+    menu.submenu(tr("タブグループ"), |child| {
+        child.add(tr("新しいグループを作成…"), CreateGroup)?;
         for (&id, group) in &app.groups {
             if tab.group != Some(id) && app.group_visible(id) {
                 child.add(
-                    &format!("「{}」に追加", group.name.replace('&', "&&")),
+                    &crate::language::fill("「{0}」に追加", group.name.replace('&', "&&")),
                     Assign(Some(id)),
                 )?;
             }
         }
         if tab.group.is_some() {
-            child.add("グループから外す", Assign(None))?;
+            child.add(tr("グループから外す"), Assign(None))?;
         }
         Ok(())
     })?;
@@ -422,13 +423,13 @@ fn grouping_menu<T>(
     by: crate::app::sections::By,
     wrap: impl Fn(Action) -> T,
 ) -> Result<()> {
-    menu.submenu("グループで表示", |sub| {
+    menu.submenu(tr("グループで表示"), |sub| {
         use crate::app::sections::By;
         for (key, name) in [
-            (By::None, "なし"),
-            (By::Name, "名前"),
-            (By::Kind, "種類"),
-            (By::Date, "更新日時"),
+            (By::None, tr("なし")),
+            (By::Name, tr("名前")),
+            (By::Kind, tr("種類")),
+            (By::Date, tr("更新日時")),
         ] {
             sub.option(name, wrap(Action::GroupBy(key)), true, by == key)?;
         }
@@ -444,7 +445,7 @@ pub fn view_mode(
     let mut menu = PopupMenu::new()?;
     for (mode, label) in crate::view::grid::Mode::CHOICES {
         menu.option(
-            label,
+            crate::language::tr(label),
             crate::app::Message::ViewMode(mode),
             true,
             mode == active,
@@ -476,14 +477,17 @@ pub fn columns(point: POINT, layout: Layout, key: u64) -> Result<Option<Change>>
     unsafe {
         AppendMenuW(menu.handle, MF_SEPARATOR, 0, None)?;
     }
-    menu.add("このフォルダーの列幅を元に戻す", Change::ResetWidths(key))?;
-    menu.add("表示列と順序を元に戻す", Change::ResetLayout)?;
+    menu.add(
+        tr("このフォルダーの列幅を元に戻す"),
+        Change::ResetWidths(key),
+    )?;
+    menu.add(tr("表示列と順序を元に戻す"), Change::ResetLayout)?;
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
 pub fn status_path(point: POINT) -> Result<Option<()>> {
     let mut menu = PopupMenu::new()?;
-    menu.add("フルパスをコピー", ())?;
+    menu.add(tr("フルパスをコピー"), ())?;
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
@@ -506,14 +510,19 @@ pub fn background(
         (Item::PinToSidebar, Action::Pin),
         (Item::Properties, Action::Properties),
     ];
-    menu.submenu("表示", |sub| {
+    menu.submenu(tr("表示"), |sub| {
         for (choice, label) in crate::view::grid::Mode::CHOICES {
-            sub.option(label, Action::Layout(choice), true, mode == choice)?;
+            sub.option(
+                crate::language::tr(label),
+                Action::Layout(choice),
+                true,
+                mode == choice,
+            )?;
         }
         Ok(())
     })?;
     menu.icon('\u{e8a9}');
-    menu.submenu("並べ替え", |sub| {
+    menu.submenu(tr("並べ替え"), |sub| {
         for column in [
             Column::Name,
             Column::Modified,
@@ -529,7 +538,7 @@ pub fn background(
             )?;
         }
         sub.separator()?;
-        for (descending, label) in [(false, "昇順"), (true, "降順")] {
+        for (descending, label) in [(false, tr("昇順")), (true, tr("降順"))] {
             sub.option(
                 label,
                 Action::Order(Sort { descending, ..sort }),
@@ -543,28 +552,28 @@ pub fn background(
     grouping_menu(&mut menu, by, |a| a)?;
     menu.icon('\u{e902}');
     menu.separator()?;
-    menu.add("最新の情報に更新\tF5", Action::Refresh)?;
+    menu.add(tr("最新の情報に更新\tF5"), Action::Refresh)?;
     menu.icon('\u{e72c}');
     menu.separator()?;
-    menu.submenu("新規作成", |sub| {
-        sub.add("フォルダー\tCtrl+N", Action::Create(NewItem::Folder))?;
+    menu.submenu(tr("新規作成"), |sub| {
+        sub.add(tr("フォルダー\tCtrl+N"), Action::Create(NewItem::Folder))?;
         sub.icon('\u{e8f4}');
         sub.add(
-            "テキスト ドキュメント\tCtrl+Shift+N",
+            tr("テキスト ドキュメント\tCtrl+Shift+N"),
             Action::Create(NewItem::TextFile),
         )?;
         sub.icon('\u{e7c3}');
-        sub.add("ショートカット…", Action::NewShortcut)?;
+        sub.add(tr("ショートカット…"), Action::NewShortcut)?;
         sub.icon('\u{e71b}');
         Ok(())
     })?;
     menu.icon('\u{e710}');
     menu.separator()?;
-    menu.add("貼り付け\tCtrl+V", Action::Paste)?;
+    menu.add(tr("貼り付け\tCtrl+V"), Action::Paste)?;
     menu.icon('\u{e77f}');
     menu.add(Item::PasteShortcut.title(), Action::PasteShortcut)?;
     menu.icon(symbol::glyph(Item::PasteShortcut));
-    menu.add("現在のパスをコピー", Action::CopyPath)?;
+    menu.add(tr("現在のパスをコピー"), Action::CopyPath)?;
     menu.icon('\u{e71b}');
     menu.separator()?;
     menu.add(Item::OpenTerminal.title(), Action::Terminal)?;
@@ -582,7 +591,7 @@ pub fn background(
     if !prefs.hide_legacy {
         menu.separator()?;
         menu.add(
-            "従来のWindowsメニューを表示",
+            tr("従来のWindowsメニューを表示"),
             Action::ClassicBackground(point),
         )?;
     }
@@ -611,14 +620,14 @@ pub fn closed_tabs<'a>(
         menu.add(&label, HistoryCommand::Restore(id))?;
     }
     unsafe { AppendMenuW(menu.handle, MF_SEPARATOR, 0, None)? };
-    menu.add("閉じたタブの履歴を消去", HistoryCommand::Clear)?;
+    menu.add(tr("閉じたタブの履歴を消去"), HistoryCommand::Clear)?;
     // 時計ボタンは右端にあるので、ウィンドウの内側に向かって開く。
     Ok(menu.show(point, TPM_RIGHTALIGN))
 }
 
 fn history_label(path: &Path) -> String {
     if path.as_os_str().is_empty() {
-        return "ホーム".into();
+        return tr("ホーム").into();
     }
     // 長いパスは先頭と末尾を残す。日本語や絵文字の途中で切らないよう文字単位で数える。
     let path = path.to_string_lossy();
@@ -712,7 +721,7 @@ impl<T> PopupMenu<T> {
         let mut child = HMENU::default();
         self.submenu("Shell extensions", |sub| {
             child = sub.handle;
-            unsafe { AppendMenuW(child, MF_GRAYED, 0, &HSTRING::from("準備中…")) }
+            unsafe { AppendMenuW(child, MF_GRAYED, 0, &HSTRING::from(tr("準備中…"))) }
         })?;
         Ok(child)
     }

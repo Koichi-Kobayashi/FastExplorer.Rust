@@ -21,7 +21,7 @@ fn section(
         .default_open(true)
         .show(ui, |ui| {
             if items.is_empty() {
-                ui.weak("項目はありません");
+                ui.weak(tr("項目はありません"));
                 return;
             }
             let pitch = if quick { 110.0 } else { 242.0 };
@@ -152,7 +152,7 @@ pub(super) fn network(ui: &mut Ui, browser: &crate::network::Browser, out: &mut 
         }
         Some(Err(e)) => {
             ui.label(e);
-            if ui.button("再試行").clicked() {
+            if ui.button(tr("再試行")).clicked() {
                 out.push(Message::Refresh);
             }
         }
@@ -214,7 +214,7 @@ pub fn draw(
                 for place in &app.places.0 {
                     if !quick.iter().any(|t| t.path == place.path) {
                         quick.push(Tile {
-                            name: &place.label,
+                            name: place_name(place),
                             path: &place.path,
                             icon: place_glyph(place),
                             file: false,
@@ -233,11 +233,11 @@ pub fn draw(
                         });
                     }
                 }
-                section(ui, p, "クイック アクセス", quick, true, out);
+                section(ui, p, tr("クイック アクセス"), quick, true, out);
             }
             for (network, title, icon) in [
                 (false, "PC", '\u{eda2}'),
-                (true, "ネットワークの場所", '\u{e968}'),
+                (true, tr("ネットワークの場所"), '\u{e968}'),
             ] {
                 if (network && prefs.hide_network) || (!network && prefs.hide_pc) {
                     continue;
@@ -259,7 +259,7 @@ pub fn draw(
                     drives.insert(
                         0,
                         Tile {
-                            name: "ネットワーク",
+                            name: tr("ネットワーク"),
                             path: Path::new(fast_explorer::navigation::NETWORK),
                             icon,
                             file: false,
@@ -283,16 +283,16 @@ pub fn draw(
                     capacity: None,
                 })
                 .collect();
-            section(ui, p, "最近使用したファイル", files, false, out);
+            section(ui, p, tr("最近使用したファイル"), files, false, out);
         });
     let text = if tab.loading {
-        "読み込み中…"
+        tr("読み込み中…")
     } else if app.busy {
-        "処理中…"
+        tr("処理中…")
     } else if !app.note.is_empty() {
         &app.note
     } else {
-        tab.error.as_deref().unwrap_or("ホーム")
+        tab.error.as_deref().unwrap_or(tr("ホーム"))
     };
     label(ui, status.shrink2(vec2(12.0, 0.0)), text, p.text, 13.0);
 }

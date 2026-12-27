@@ -12,6 +12,7 @@ mod desktop;
 mod file_drop;
 mod journal;
 mod keyboard;
+mod language;
 mod library;
 mod network;
 mod overlay;

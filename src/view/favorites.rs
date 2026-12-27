@@ -49,9 +49,9 @@ impl Dialog {
             if let Some(f) = &mut self.draft {
                 let exists = app.library.find(&f.path).is_some();
                 ui.heading(if exists {
-                    "お気に入りの編集"
+                    tr("お気に入りの編集")
                 } else {
-                    "お気に入りに追加"
+                    tr("お気に入りに追加")
                 });
                 ui.add(egui::Label::new(f.path.to_string_lossy()).truncate())
                     .on_hover_text(f.path.display().to_string());
@@ -64,13 +64,13 @@ impl Dialog {
                 if std::mem::take(&mut self.focus) {
                     name.request_focus()
                 }
-                ui.checkbox(&mut f.pinned, "ナビゲーションにピン留め");
+                ui.checkbox(&mut f.pinned, tr("ナビゲーションにピン留め"));
                 ui.horizontal(|ui| {
                     let valid = !f.name.trim().is_empty() && !f.name.contains(char::is_control);
                     if ui
                         .add_enabled(
                             valid,
-                            egui::Button::new(if exists { "保存" } else { "追加" }),
+                            egui::Button::new(if exists { tr("保存") } else { tr("追加") }),
                         )
                         .clicked()
                         || (valid && enter && name.lost_focus())
@@ -78,10 +78,10 @@ impl Dialog {
                         out.push(Message::FavoriteEdit(ChangeFavorite::Save(f.clone())));
                         close = true;
                     }
-                    if ui.button("キャンセル").clicked() {
+                    if ui.button(tr("キャンセル")).clicked() {
                         close = true
                     }
-                    if exists && ui.button("お気に入りから削除").clicked() {
+                    if exists && ui.button(tr("お気に入りから削除")).clicked() {
                         out.push(Message::FavoriteEdit(ChangeFavorite::Remove(
                             f.path.clone(),
                         )));
@@ -91,27 +91,27 @@ impl Dialog {
                 return;
             }
             ui.horizontal(|ui| {
-                ui.heading("お気に入り");
+                ui.heading(tr("お気に入り"));
                 if let Some(path) = app.tabs[app.active].history.current()
                     && ui
                         .button(if app.library.find(path).is_some() {
-                            "現在の登録を編集"
+                            tr("現在の登録を編集")
                         } else {
-                            "現在のフォルダーを追加"
+                            tr("現在のフォルダーを追加")
                         })
                         .clicked()
                 {
                     out.push(Message::Favorites(Some(path.into())));
                     close = true;
                 }
-                if ui.button("閉じる").clicked() {
+                if ui.button(tr("閉じる")).clicked() {
                     close = true
                 }
             });
             let query = ui.add(
                 TextEdit::singleline(&mut self.query)
                     .id_salt("favorite-search")
-                    .hint_text("名前またはパスで検索")
+                    .hint_text(tr("名前またはパスで検索"))
                     .desired_width(f32::INFINITY),
             );
             if std::mem::take(&mut self.focus) {
@@ -127,9 +127,9 @@ impl Dialog {
                 .min(items.len().saturating_sub(1));
             if items.is_empty() {
                 ui.label(if app.library.favorites.is_empty() {
-                    "お気に入りはありません"
+                    tr("お気に入りはありません")
                 } else {
-                    "一致する項目はありません"
+                    tr("一致する項目はありません")
                 });
             }
             ScrollArea::vertical().max_height(height).show(ui, |ui| {
@@ -137,9 +137,9 @@ impl Dialog {
                 for (index, f) in items.iter().enumerate() {
                     if group != Some(f.pinned) {
                         ui.strong(if f.pinned {
-                            "ピン留め済み"
+                            tr("ピン留め済み")
                         } else {
-                            "その他"
+                            tr("その他")
                         });
                         group = Some(f.pinned);
                     }
@@ -185,9 +185,9 @@ impl Dialog {
                             button(0.0),
                             if f.pinned { '\u{e77a}' } else { '\u{e718}' },
                             if f.pinned {
-                                "ピン留めを外す"
+                                tr("ピン留めを外す")
                             } else {
-                                "ピン留め"
+                                tr("ピン留め")
                             },
                             true,
                         ) {
@@ -196,7 +196,7 @@ impl Dialog {
                             out.push(Message::FavoriteEdit(ChangeFavorite::Save(edited)));
                             self.focus = true;
                         }
-                        if tool(ui, p, button(1.0), '\u{e8f1}', "新しいタブで開く", true)
+                        if tool(ui, p, button(1.0), '\u{e8f1}', tr("新しいタブで開く"), true)
                             || response.middle_clicked()
                         {
                             out.push(Message::OpenInTab(f.path.clone()));

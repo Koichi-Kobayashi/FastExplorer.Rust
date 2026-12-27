@@ -1,4 +1,5 @@
 //! 単一項目のプロパティ。内容を読まず、同じハンドルで属性の照合と更新を行う。
+use crate::language::tr;
 use crate::{app::Message, dates, journal::Version, worker::Workers};
 use eframe::egui;
 use std::{
@@ -168,7 +169,7 @@ impl Dialog {
         let dialog = egui::Modal::new(egui::Id::unique("item-properties")).show(ui.ctx(), |ui| {
             ui.set_width(520.);
             ui.spacing_mut().item_spacing = egui::vec2(10., 10.);
-            ui.weak("プロパティ");
+            ui.weak(tr("プロパティ"));
             let name = self
                 .path
                 .file_name()
@@ -179,8 +180,8 @@ impl Dialog {
             )
             .on_hover_text(name.as_ref());
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.details, false, "全般");
-                ui.selectable_value(&mut self.details, true, "詳細");
+                ui.selectable_value(&mut self.details, false, tr("全般"));
+                ui.selectable_value(&mut self.details, true, tr("詳細"));
             });
             ui.separator();
             // 遅れて届くメタデータやタブ切り替えで、見出しとボタンを上下させない。
@@ -199,7 +200,7 @@ impl Dialog {
                 };
                 if self.details {
                     let clock = dates::Clock::new(dates::Format::Universal);
-                    for (label, time) in ["作成日時", "更新日時", "アクセス日時"]
+                    for (label, time) in [tr("作成日時"), tr("更新日時"), tr("アクセス日時")]
                         .into_iter()
                         .zip(data.times)
                     {
@@ -213,18 +214,18 @@ impl Dialog {
                     } else if let Some(ext) = self.path.extension() {
                         format!("{} ファイル", ext.to_string_lossy().to_uppercase())
                     } else {
-                        "ファイル".into()
+                        tr("ファイル").into()
                     };
-                    line(ui, "種類", &kind);
+                    line(ui, tr("種類"), &kind);
                     let parent = self.path.parent().unwrap_or(&self.path).to_string_lossy();
-                    line(ui, "場所", &parent);
+                    line(ui, tr("場所"), &parent);
                     if !directory {
                         let size = format!(
                             "{}（{} バイト）",
                             crate::view::status_size(data.size.into()),
                             data.size
                         );
-                        line(ui, "サイズ", &size);
+                        line(ui, tr("サイズ"), &size);
                     }
                 }
                 if !self.details {
@@ -233,10 +234,10 @@ impl Dialog {
                     ui.add_enabled_ui(editable && !self.saving, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             for (label, flag) in [
-                                ("読み取り専用", FILE_ATTRIBUTE_READONLY),
-                                ("隠しファイル", FILE_ATTRIBUTE_HIDDEN),
-                                ("システム", FILE_ATTRIBUTE_SYSTEM),
-                                ("アーカイブ", FILE_ATTRIBUTE_ARCHIVE),
+                                (tr("読み取り専用"), FILE_ATTRIBUTE_READONLY),
+                                (tr("隠しファイル"), FILE_ATTRIBUTE_HIDDEN),
+                                (tr("システム"), FILE_ATTRIBUTE_SYSTEM),
+                                (tr("アーカイブ"), FILE_ATTRIBUTE_ARCHIVE),
                             ] {
                                 let mut checked = self.flags & flag.0 != 0;
                                 if ui.checkbox(&mut checked, label).changed() {
@@ -250,7 +251,7 @@ impl Dialog {
                     }
                 }
             } else if self.error.is_empty() {
-                ui.label("情報を読み込んでいます…");
+                ui.label(tr("情報を読み込んでいます…"));
             }
             ui.add_space((body_bottom - ui.cursor().top()).max(0.));
             if !self.error.is_empty() {
@@ -263,7 +264,7 @@ impl Dialog {
                         action = Some(Action::Windows);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("閉じる").clicked() {
+                        if ui.button(tr("閉じる")).clicked() {
                             action = Some(Action::Close);
                         }
                         let changed = self

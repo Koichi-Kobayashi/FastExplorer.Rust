@@ -83,15 +83,15 @@ impl Dialog {
             .max(vec2(520., 325.));
         let (_, area) = ui.allocate_space(size);
         let pages = [
-            ('\u{e713}', "全般"),
-            ('\u{e790}', "外観"),
-            ('\u{e8a5}', "一覧とタブ"),
-            ('\u{e80f}', "ホーム"),
-            ('\u{e712}', "右クリックメニュー"),
-            ('\u{e8ec}', "タグ"),
-            ('\u{e8a5}', "操作ガイド"),
-            ('\u{e81c}', "更新履歴"),
-            ('\u{e946}', "Fast Explorer について"),
+            ('\u{e713}', tr("全般")),
+            ('\u{e790}', tr("外観")),
+            ('\u{e8a5}', tr("一覧とタブ")),
+            ('\u{e80f}', tr("ホーム")),
+            ('\u{e712}', tr("右クリックメニュー")),
+            ('\u{e8ec}', tr("タグ")),
+            ('\u{e8a5}', tr("操作ガイド")),
+            ('\u{e81c}', tr("更新履歴")),
+            ('\u{e946}', tr("Fast Explorer について")),
         ];
         let w = (size.x * 0.225).clamp(186., 248.);
         let head = strip(area, area.top(), 48.);
@@ -102,13 +102,19 @@ impl Dialog {
             p.text,
             15.,
         );
-        label(ui, head.with_min_x(head.left() + 46.), "設定", p.text, 13.);
+        label(
+            ui,
+            head.with_min_x(head.left() + 46.),
+            tr("設定"),
+            p.text,
+            13.,
+        );
         close |= tool(
             ui,
             p,
             rect(head.right() - 46., head.top() + 3., 42., 34.),
             '\u{e8bb}',
-            "閉じる",
+            tr("閉じる"),
             true,
         );
         let panel = area.with_min_x(area.left() + w).with_min_y(head.bottom());
@@ -199,7 +205,8 @@ impl Dialog {
         if ui
             .place(
                 button(body.left(), 125.),
-                egui::Button::new(egui::RichText::new("既定値に戻す").color(p.text)).fill(p.bar),
+                egui::Button::new(egui::RichText::new(tr("既定値に戻す")).color(p.text))
+                    .fill(p.bar),
             )
             .clicked()
         {
@@ -209,7 +216,7 @@ impl Dialog {
         if ui
             .place(
                 button(body.right() - 204., 94.),
-                egui::Button::new(egui::RichText::new("保存").color(if dark {
+                egui::Button::new(egui::RichText::new(tr("保存")).color(if dark {
                     Color::BLACK
                 } else {
                     Color::WHITE
@@ -224,7 +231,7 @@ impl Dialog {
         close |= ui
             .place(
                 button(body.right() - 100., 100.),
-                egui::Button::new(egui::RichText::new("キャンセル").color(p.text)).fill(p.bar),
+                egui::Button::new(egui::RichText::new(tr("キャンセル")).color(p.text)).fill(p.bar),
             )
             .clicked();
         close
@@ -239,56 +246,75 @@ impl Dialog {
     ) {
         match self.section {
             0 => {
-                heading(ui, "高速な再起動");
+                heading(ui, tr("言語"));
+                egui::ComboBox::from_id_salt("settings-language")
+                    .width(220.)
+                    .selected_text(self.draft.language.name())
+                    .show_ui(ui, |ui| {
+                        for language in crate::language::Language::all() {
+                            ui.selectable_value(
+                                &mut self.draft.language,
+                                language,
+                                language.name(),
+                            );
+                        }
+                    });
+                rule(ui);
+                heading(ui, tr("高速な再起動"));
                 toggle(
                     ui,
                     p,
                     &mut self.draft.resident,
-                    "閉じた後もバックグラウンドで待機する",
+                    tr("閉じた後もバックグラウンドで待機する"),
                 );
-                ui.colored_label(p.muted,"タブとウィンドウを保持して次回の起動を速くします。待機中もメモリを使用します。通知領域から完全に終了できます。");
+                ui.colored_label(p.muted,tr("タブとウィンドウを保持して次回の起動を速くします。待機中もメモリを使用します。通知領域から完全に終了できます。"));
                 rule(ui);
                 use crate::preferences::BackgroundRefresh::*;
-                heading(ui, "非表示タブの自動更新");
+                heading(ui, tr("非表示タブの自動更新"));
                 let policy = &mut self.draft.refresh;
-                ui.radio_value(&mut policy.mode, AlwaysUpdate, "常に更新する");
+                ui.radio_value(&mut policy.mode, AlwaysUpdate, tr("常に更新する"));
                 ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(&mut policy.mode, WhenManyTabs, "タブの合計が");
+                    ui.radio_value(&mut policy.mode, WhenManyTabs, tr("タブの合計が"));
                     ui.add_enabled(
                         policy.mode == WhenManyTabs,
                         egui::DragValue::new(&mut policy.threshold).range(2..=100),
                     );
-                    ui.label("枚以上のときに停止する");
+                    ui.label(tr("枚以上のときに停止する"));
                 });
-                ui.radio_value(&mut policy.mode, AlwaysPause, "常に停止する");
+                ui.radio_value(&mut policy.mode, AlwaysPause, tr("常に停止する"));
                 ui.colored_label(
                     p.muted,
-                    "停止中の変更はタブを再表示したときに読み込みます。",
+                    tr("停止中の変更はタブを再表示したときに読み込みます。"),
                 );
                 rule(ui);
-                heading(ui, "サイドバー");
+                heading(ui, tr("サイドバー"));
                 toggle(
                     ui,
                     p,
                     &mut self.draft.toggle_blank,
-                    "余白をクリックしてサイドバーを開閉する",
+                    tr("余白をクリックしてサイドバーを開閉する"),
                 );
                 rule(ui);
-                heading(ui, "マウス");
+                heading(ui, tr("マウス"));
                 toggle(
                     ui,
                     p,
                     &mut self.draft.mouse_history,
-                    "戻るボタンでフォルダーの履歴を戻る",
+                    tr("戻るボタンでフォルダーの履歴を戻る"),
                 );
                 ui.colored_label(
                     p.muted,
-                    "オフの場合は親フォルダーへ移動します。進むボタンは履歴を進みます。",
+                    tr("オフの場合は親フォルダーへ移動します。進むボタンは履歴を進みます。"),
                 );
                 rule(ui);
-                heading(ui, "タッチパッド");
-                toggle(ui, p, &mut self.draft.swipe, "2本指スワイプで戻る・進む");
-                ui.colored_label(p.muted,"Windows 11 24H2以降の高精度タッチパッドで、右にスワイプすると戻り、左にスワイプすると進みます。");
+                heading(ui, tr("タッチパッド"));
+                toggle(
+                    ui,
+                    p,
+                    &mut self.draft.swipe,
+                    tr("2本指スワイプで戻る・進む"),
+                );
+                ui.colored_label(p.muted,tr("Windows 11 24H2以降の高精度タッチパッドで、右にスワイプすると戻り、左にスワイプすると進みます。"));
             }
             1 => {
                 appearance(ui, &mut self.draft, p);
@@ -296,30 +322,30 @@ impl Dialog {
                     ui,
                     p,
                     &mut self.design.border,
-                    "複数のウィンドウを開いたときに識別枠を表示",
+                    tr("複数のウィンドウを開いたときに識別枠を表示"),
                 );
                 self.design.edit(ui, &mut self.picker);
             }
             2 => list_settings(ui, &mut self.draft),
             3 => {
-                heading(ui, "ホームに表示する");
+                heading(ui, tr("ホームに表示する"));
                 for (hidden, name) in [
-                    (&mut self.draft.hide_quick, "クイック アクセス"),
+                    (&mut self.draft.hide_quick, tr("クイック アクセス")),
                     (&mut self.draft.hide_pc, "PC"),
-                    (&mut self.draft.hide_network, "ネットワークの場所"),
-                    (&mut self.draft.hide_recent, "最近使用したファイル"),
+                    (&mut self.draft.hide_network, tr("ネットワークの場所")),
+                    (&mut self.draft.hide_recent, tr("最近使用したファイル")),
                 ] {
                     let mut show = !*hidden;
                     toggle(ui, p, &mut show, name);
                     *hidden = !show;
                 }
                 rule(ui);
-                heading(ui, "最近使用したファイル");
+                heading(ui, tr("最近使用したファイル"));
                 toggle(
                     ui,
                     p,
                     &mut self.draft.hide_windows_history,
-                    "アプリ内の履歴に限定する",
+                    tr("アプリ内の履歴に限定する"),
                 );
             }
             4 => menu_settings(ui, &mut self.draft),
@@ -378,16 +404,16 @@ fn toggle(ui: &mut Ui, p: Palette, on: &mut bool, text: &str) {
 }
 
 fn appearance(ui: &mut Ui, draft: &mut Preferences, p: Palette) {
-    heading(ui, "テーマ");
+    heading(ui, tr("テーマ"));
     for (value, label) in [
-        (ThemePreference::System, "システムに合わせる"),
-        (ThemePreference::Light, "ライト"),
-        (ThemePreference::Dark, "ダーク"),
+        (ThemePreference::System, tr("システムに合わせる")),
+        (ThemePreference::Light, tr("ライト")),
+        (ThemePreference::Dark, tr("ダーク")),
     ] {
         ui.radio_value(&mut draft.theme, value, label);
     }
     rule(ui);
-    heading(ui, "テーマカラー");
+    heading(ui, tr("テーマカラー"));
     ui.colored_label(
         p.muted,
         format!(
@@ -422,7 +448,12 @@ fn appearance(ui: &mut Ui, draft: &mut Preferences, p: Palette) {
     });
     rule(ui);
     let mut visible = !draft.hide_command;
-    toggle(ui, p, &mut visible, "タイトルバーにコマンド入力欄を表示");
+    toggle(
+        ui,
+        p,
+        &mut visible,
+        tr("タイトルバーにコマンド入力欄を表示"),
+    );
     draft.hide_command = !visible;
 }
 
@@ -462,60 +493,60 @@ fn list_settings(ui: &mut Ui, draft: &mut Preferences) {
             draft.toolbar = Default::default();
         }
     });
-    ui.strong("詳細一覧");
+    ui.strong(tr("詳細一覧"));
     ui.horizontal(|ui| {
         for (value, label) in [
-            (Density::Compact, "コンパクト"),
-            (Density::Standard, "標準"),
-            (Density::Comfortable, "ゆったり"),
+            (Density::Compact, tr("コンパクト")),
+            (Density::Standard, tr("標準")),
+            (Density::Comfortable, tr("ゆったり")),
         ] {
             ui.radio_value(&mut draft.density, value, label);
         }
     });
     ui.horizontal(|ui| {
-        ui.checkbox(&mut draft.horizontal_lines, "横罫線を表示");
-        ui.checkbox(&mut draft.vertical_lines, "縦罫線を表示");
+        ui.checkbox(&mut draft.horizontal_lines, tr("横罫線を表示"));
+        ui.checkbox(&mut draft.vertical_lines, tr("縦罫線を表示"));
     });
 
     rule(ui);
-    heading(ui, "フォルダーの並び順");
+    heading(ui, tr("フォルダーの並び順"));
     ui.radio_value(
         &mut draft.explorer_order,
         false,
-        "常にフォルダーを先頭に表示（既定）",
+        tr("常にフォルダーを先頭に表示（既定）"),
     );
     ui.radio_value(
         &mut draft.explorer_order,
         true,
-        "エクスプローラーと同じ順序にする",
+        tr("エクスプローラーと同じ順序にする"),
     );
     ui.weak(if draft.explorer_order {
-        "昇順ではフォルダーを先頭、降順ではファイルを先頭に表示します。"
+        tr("昇順ではフォルダーを先頭、降順ではファイルを先頭に表示します。")
     } else {
-        "昇順・降順に関係なく、フォルダーを先頭に表示します。"
+        tr("昇順・降順に関係なく、フォルダーを先頭に表示します。")
     });
     rule(ui);
-    ui.strong("選択する列");
+    ui.strong(tr("選択する列"));
     ui.horizontal(|ui| {
-        ui.radio_value(&mut draft.full_row, false, "先頭列のみ");
-        ui.radio_value(&mut draft.full_row, true, "行全体");
+        ui.radio_value(&mut draft.full_row, false, tr("先頭列のみ"));
+        ui.radio_value(&mut draft.full_row, true, tr("行全体"));
     });
     ui.label("行全体を選ぶと、サイズや日時の列でも項目を開いたりドラッグしたりできます。");
-    ui.strong("日時の表示形式");
+    ui.strong(tr("日時の表示形式"));
     ui.horizontal(|ui| {
         use crate::dates::Format::*;
         for (mode, label) in [
-            (App, "アプリ"),
-            (System, "システム"),
-            (Universal, "汎用（秒付き）"),
+            (App, tr("アプリ")),
+            (System, tr("システム")),
+            (Universal, tr("汎用（秒付き）")),
         ] {
             ui.radio_value(&mut draft.dates, mode, label);
         }
     });
-    ui.strong("縦タブ");
+    ui.strong(tr("縦タブ"));
     ui.checkbox(
         &mut draft.after_selected,
-        "新規タブを選択中のタブの直後に追加",
+        tr("新規タブを選択中のタブの直後に追加"),
     );
 }
 
@@ -523,17 +554,17 @@ fn menu_settings(ui: &mut Ui, draft: &mut Preferences) {
     use crate::preferences::menu::Item;
     let mut classic = !draft.hide_legacy;
     if ui
-        .checkbox(&mut classic, "従来のWindowsメニューを表示")
+        .checkbox(&mut classic, tr("従来のWindowsメニューを表示"))
         .changed()
     {
         draft.hide_legacy = !classic;
     }
     ui.separator();
-    ui.strong("よく使う操作");
+    ui.strong(tr("よく使う操作"));
     ui.label("右クリックした場所で使える操作だけを表示します。");
     let current = draft.menu;
     egui::ComboBox::from_id_salt("add-menu")
-        .selected_text("操作を追加…")
+        .selected_text(tr("操作を追加…"))
         .width(240.0)
         .show_ui(ui, |ui| {
             for &item in Item::ALL {
@@ -548,7 +579,7 @@ fn menu_settings(ui: &mut Ui, draft: &mut Preferences) {
         ui.horizontal(|ui| {
             ui.add_sized([210.0, 26.0], egui::Label::new(item.title()));
             if ui
-                .add_enabled(index > 0, egui::Button::new("上へ"))
+                .add_enabled(index > 0, egui::Button::new(tr("上へ")))
                 .clicked()
             {
                 draft.menu.move_up(index);
@@ -556,13 +587,13 @@ fn menu_settings(ui: &mut Ui, draft: &mut Preferences) {
             if ui
                 .add_enabled(
                     index + 1 < current.items().count(),
-                    egui::Button::new("下へ"),
+                    egui::Button::new(tr("下へ")),
                 )
                 .clicked()
             {
                 draft.menu.move_up(index + 1);
             }
-            if ui.button("外す").clicked() {
+            if ui.button(tr("外す")).clicked() {
                 draft.menu.remove(index);
             }
         });
@@ -628,4 +659,39 @@ fn guide(ui: &mut Ui) {
     ui.label("Ctrl+Z  名前変更・移動の取り消し　　Ctrl+Y  やり直し");
     ui.label("Ctrl+ホイール  拡大・縮小　　Ctrl+0  標準倍率に戻す");
     ui.label("名前列からドラッグで転送。Ctrlでコピー、Shiftで移動。");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_languages_render_general_settings_without_writing_preferences() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut app = Explorer::create(None);
+        for language in crate::language::Language::all() {
+            app.preferences.language = language;
+            let mut dialog = Dialog::new(app.preferences, Default::default());
+            let mut out = Vec::new();
+            for frame in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(rect(0., 0., 970., 620.)),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    apply_theme(ui, &app);
+                    dialog.show(ui, &app.tags, &mut out);
+                });
+                output.textures_delta.clear();
+                if frame != 0 {
+                    for key in ["全般", "言語", "保存", "キャンセル"] {
+                        assert!(output.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text() == tr(key))),"{} {key}", language.code());
+                    }
+                }
+            }
+            assert!(out.is_empty());
+        }
+        crate::language::Language::default().activate();
+    }
 }

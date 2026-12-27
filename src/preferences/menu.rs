@@ -1,4 +1,5 @@
 //! WPF版 ContextCommandCatalog と同じ識別子で、よく使う操作の順番を保存する。
+use crate::language::tr;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     Open,
@@ -47,25 +48,25 @@ impl Item {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::Open => "開く",
-            Self::OpenWith => "アプリを指定して開く",
-            Self::OpenInNewTab => "新しいタブで開く",
-            Self::OpenInNewWindow => "新しいウィンドウで開く",
-            Self::Cut => "切り取り",
-            Self::Copy => "コピー",
-            Self::CopyPath => "パスをコピー",
-            Self::Rename => "名前の変更",
-            Self::Tag => "タグ",
-            Self::Compress => "圧縮",
-            Self::Extract => "展開",
-            Self::Delete => "削除",
-            Self::Properties => "プロパティ",
-            Self::Refresh => "最新の情報に更新",
-            Self::Paste => "貼り付け",
-            Self::PasteShortcut => "ショートカットを貼り付け",
-            Self::PinToStart => "スタートメニューにショートカットを作る",
-            Self::OpenTerminal => "ターミナルで開く",
-            Self::PinToSidebar => "サイドバーにピン留め",
+            Self::Open => tr("開く"),
+            Self::OpenWith => tr("アプリを指定して開く"),
+            Self::OpenInNewTab => tr("新しいタブで開く"),
+            Self::OpenInNewWindow => tr("新しいウィンドウで開く"),
+            Self::Cut => tr("切り取り"),
+            Self::Copy => tr("コピー"),
+            Self::CopyPath => tr("パスをコピー"),
+            Self::Rename => tr("名前の変更"),
+            Self::Tag => tr("タグ"),
+            Self::Compress => tr("圧縮"),
+            Self::Extract => tr("展開"),
+            Self::Delete => tr("削除"),
+            Self::Properties => tr("プロパティ"),
+            Self::Refresh => tr("最新の情報に更新"),
+            Self::Paste => tr("貼り付け"),
+            Self::PasteShortcut => tr("ショートカットを貼り付け"),
+            Self::PinToStart => tr("スタートメニューにショートカットを作る"),
+            Self::OpenTerminal => tr("ターミナルで開く"),
+            Self::PinToSidebar => tr("サイドバーにピン留め"),
         }
     }
 }

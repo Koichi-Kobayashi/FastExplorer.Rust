@@ -74,6 +74,7 @@ pub struct Preferences {
     pub menu: menu::Favorites,
     pub hide_legacy: bool,
     pub scheme: colors::Scheme,
+    pub language: crate::language::Language,
     pub theme: ThemePreference,
     pub density: Density,
     pub horizontal_lines: bool,
@@ -94,6 +95,7 @@ impl Preferences {
                 continue;
             };
             match key {
+                "language" => value.language = crate::language::Language::parse(v),
                 "resident" => value.resident = v == "true",
                 "toolbar" => value.toolbar = toolbar::Toolbar::parse(v),
                 "hide_command" => value.hide_command = v == "true",
@@ -164,7 +166,8 @@ impl Preferences {
 
     fn encode(self) -> String {
         format!(
-            "background_refresh={:?}\nrefresh_threshold={}\ntoolbar={}\nhide_command={}\nswipe={}\nmouse_history={}\nresident={}\ndates={:?}\nfull_row={}\nexplorer_order={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_quick={}\nhide_pc={}\nhide_network={}\nhide_recent={}\nhide_windows_history={}\n",
+            "language={}\nbackground_refresh={:?}\nrefresh_threshold={}\ntoolbar={}\nhide_command={}\nswipe={}\nmouse_history={}\nresident={}\ndates={:?}\nfull_row={}\nexplorer_order={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_quick={}\nhide_pc={}\nhide_network={}\nhide_recent={}\nhide_windows_history={}\n",
+            self.language.code(),
             self.refresh.mode,
             self.refresh.threshold,
             self.toolbar.encode(),
@@ -203,6 +206,21 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn language_uses_a_stable_code_and_falls_back_to_japanese() {
+        for language in crate::language::Language::all() {
+            let value = Preferences {
+                language,
+                ..Default::default()
+            };
+            assert_eq!(Preferences::parse(&value.encode()), value);
+        }
+        assert_eq!(
+            Preferences::parse("language=other").language.code(),
+            "ja-JP"
+        );
+    }
+
     #[test]
     fn theme_colors_round_trip_by_name() {
         for &scheme in colors::COLORS {

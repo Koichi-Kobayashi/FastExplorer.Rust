@@ -193,7 +193,7 @@ impl ListView<'_> {
                 .with_max_x(line.right() - 5.0);
             if tab.mode == Mode::Tiles {
                 let detail = if entry.directory {
-                    "フォルダー".into()
+                    tr("フォルダー").into()
                 } else {
                     format!("{}   {}", entry.kind(), display_size(entry))
                 };
