@@ -556,7 +556,18 @@ impl Explorer {
 pub fn guide(ui: &mut egui::Ui) {
     ui.strong(tr("コマンド（/ で入力）"));
     for (name, description) in COMMANDS {
-        ui.label(format!("/{name}    {}", tr(description)));
+        ui.horizontal_top(|ui| {
+            // コマンドの長さにかかわらず説明の左端を揃える。
+            ui.allocate_ui_with_layout(
+                egui::vec2(108., 18.),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_min_width(108.);
+                    ui.label(format!("/{}", name.trim_end()));
+                },
+            );
+            ui.add(egui::Label::new(tr(description)).wrap());
+        });
     }
     ui.add_space(6.);
     ui.label(format!(

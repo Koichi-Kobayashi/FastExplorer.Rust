@@ -480,12 +480,12 @@ mod tests {
         assert_ne!(original, numbered);
         assert_eq!(std::fs::read(&numbered)?, b"moved");
         let undo = crate::journal::replay(&outcome.history, false);
-        assert_eq!(undo.done.len(), 1, "{}", undo.note);
+        assert_eq!(undo.done.len(), 1, "{}", undo.note());
         assert!(undo.affected[temp.path()].contains(source.file_name().unwrap()));
         assert_eq!(std::fs::read(&source)?, b"moved");
         assert_eq!(std::fs::read(&original)?, b"existing");
         let redo = crate::journal::replay(&undo.done, true);
-        assert_eq!(redo.done.len(), 1, "{}", redo.note);
+        assert_eq!(redo.done.len(), 1, "{}", redo.note());
         assert_eq!(std::fs::read(numbered)?, b"moved");
         assert_eq!(std::fs::read(original)?, b"existing");
         Ok(())
@@ -565,12 +565,12 @@ mod tests {
         assert!(done.created.contains(std::ffi::OsStr::new("資料")));
         assert_eq!(done.history.len(), 1);
         let undo = crate::journal::replay(&done.history, false);
-        assert_eq!(undo.done.len(), 1, "{}", undo.note);
+        assert_eq!(undo.done.len(), 1, "{}", undo.note());
         assert_eq!(fs::read(from.join("追加.txt"))?, b"extra");
         assert_eq!(fs::read(target.join("同名.txt"))?, b"old");
         assert_eq!(fs::read(from.join("同名.txt"))?, b"new");
         let redo = crate::journal::replay(&undo.done, true);
-        assert_eq!(redo.done.len(), 1, "{}", redo.note);
+        assert_eq!(redo.done.len(), 1, "{}", redo.note());
         assert_eq!(fs::read(target.join("追加.txt"))?, b"extra");
         let plan = Plan::new(vec![source.clone()], root.clone(), true, None);
         let conflict = &plan.conflicts[0];

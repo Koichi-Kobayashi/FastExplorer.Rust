@@ -301,7 +301,7 @@ mod tests {
         assert!(outcome.result.is_ok(), "{:?}", outcome.result);
         assert_eq!(std::fs::read(dest)?, b"example");
         let undo = crate::journal::replay(&outcome.history, false);
-        assert_eq!(undo.done.len(), 1, "{}", undo.note);
+        assert_eq!(undo.done.len(), 1, "{}", undo.note());
         assert_eq!(std::fs::read(source)?, b"example");
         Ok(())
     }

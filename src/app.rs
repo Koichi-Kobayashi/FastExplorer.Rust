@@ -2522,11 +2522,11 @@ impl Explorer {
             Message::Replayed(redo, id, generation, result) => {
                 self.busy = false;
                 let Some(report) = result else {
-                    self.note = "履歴の操作を完了できませんでした".into();
+                    self.note = crate::language::tr("履歴の操作を完了できませんでした").into();
                     return;
                 };
                 self.journal.finish(redo, &report);
-                self.note.clone_from(&report.note);
+                self.note = report.note();
                 if !report.done.is_empty() && !self.tags.empty() {
                     self.save_tags(tags::Edit::Moved(report.done.clone(), redo));
                 }
@@ -2796,12 +2796,14 @@ impl Explorer {
                     ));
                 }
                 self.note = match &outcome.result {
-                    Ok(()) if outcome.skipped > 0 => format!(
-                        "転送処理が終了しました。{} 件をスキップしました",
-                        outcome.skipped
+                    Ok(()) if outcome.skipped > 0 => crate::language::fill(
+                        "転送処理が終了しました。{0} 件をスキップしました",
+                        outcome.skipped,
                     ),
-                    Ok(()) if outcome.source.is_some() => "移動しました".into(),
-                    Ok(()) => "コピーしました".into(),
+                    Ok(()) if outcome.source.is_some() => {
+                        crate::language::tr("移動しました").into()
+                    }
+                    Ok(()) => crate::language::tr("コピーしました").into(),
                     Err(error) => error.clone(),
                 };
                 let target = self.transfer_target.take();
@@ -3010,9 +3012,9 @@ impl Explorer {
                 let redo = matches!(key, Key::Redo);
                 let Some(group) = self.journal.next(redo) else {
                     self.note = if redo {
-                        "やり直せる操作はありません"
+                        crate::language::tr("やり直せる操作はありません")
                     } else {
-                        "元に戻せる操作はありません"
+                        crate::language::tr("元に戻せる操作はありません")
                     }
                     .into();
                     return;

@@ -914,6 +914,26 @@ mod tests {
                     });
                     output.textures_delta.clear();
                     if frame != 0 {
+                        if page == 6 {
+                            let left = |label| {
+                                output
+                                    .shapes
+                                    .iter()
+                                    .find_map(|shape| match &shape.shape {
+                                        egui::Shape::Text(t) if t.galley.text() == tr(label) => {
+                                            Some(t.pos.x)
+                                        }
+                                        _ => None,
+                                    })
+                                    .expect("コマンド説明")
+                            };
+                            assert_eq!(
+                                left("ファイルを既定のアプリで開く"),
+                                left("フォルダーへ移動"),
+                                "{}",
+                                language.code()
+                            );
+                        }
                         for key in ["全般", key, "保存", "キャンセル"] {
                             assert!(output.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text() == tr(key))),"{} {key}", language.code());
                         }

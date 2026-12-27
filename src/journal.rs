@@ -223,7 +223,28 @@ pub struct Report {
     // 空集合は移動元だけが該当することを示す。移動先には成功した名前を入れる。
     pub affected: HashMap<PathBuf, Arc<HashSet<OsString>>>,
     failed: Group,
-    pub note: String,
+    redo: bool,
+    first_error: Option<(PathBuf, String)>,
+}
+
+impl Report {
+    /// バックグラウンドでの完了後、表示時の言語で件数と最初のエラーを組み立てる。
+    pub fn note(&self) -> String {
+        use crate::language::{fill, tr};
+        if let Some((path, reason)) = &self.first_error {
+            format!(
+                "{} / {}  {} ({})",
+                fill("{0} 件完了", self.done.len()),
+                fill("{0} 件失敗", self.failed.len()),
+                path.display(),
+                tr(reason)
+            )
+        } else if self.redo {
+            fill("{0} 件をやり直しました", self.done.len())
+        } else {
+            fill("{0} 件を元に戻しました", self.done.len())
+        }
+    }
 }
 
 pub fn replay(group: &[Step], redo: bool) -> Report {
@@ -236,7 +257,7 @@ pub fn replay(group: &[Step], redo: bool) -> Report {
         match step.execute(redo, &mut guards) {
             Ok(()) => done.push(step.clone()),
             Err(e) => {
-                error.get_or_insert_with(|| format!("{}（{e}）", step.paths(redo).0.display()));
+                error.get_or_insert_with(|| (step.paths(redo).0.to_owned(), e.to_string()));
                 failed.push(step.clone());
             }
         }
@@ -245,13 +266,6 @@ pub fn replay(group: &[Step], redo: bool) -> Report {
         done.reverse();
         failed.reverse();
     }
-    let note = if let Some(first) = error {
-        format!("{} 件完了、{} 件失敗　{first}", done.len(), failed.len())
-    } else if redo {
-        format!("{} 件をやり直しました", done.len())
-    } else {
-        format!("{} 件を元に戻しました", done.len())
-    };
     // 大量の取り消しでも、パスを整理する作業はここで完了させてから画面へ返す。
     let mut affected: HashMap<PathBuf, Arc<HashSet<OsString>>> = HashMap::new();
     for step in &done {
@@ -267,7 +281,8 @@ pub fn replay(group: &[Step], redo: bool) -> Report {
         affected,
         done: Arc::new(done),
         failed: Arc::new(failed),
-        note,
+        redo,
+        first_error: error,
     }
 }
 
@@ -372,6 +387,22 @@ mod tests {
     }
 
     #[test]
+    fn replay_message_follows_the_display_language_without_translating_the_path() -> io::Result<()>
+    {
+        use crate::language::Language;
+        let root = tempfile::tempdir()?;
+        let step = renamed(root.path(), "元", "コピー")?;
+        let undo = replay(std::slice::from_ref(&step), false);
+        let blocked = replay(&[step], false);
+        let previous = Language::parse("en-US").activate();
+        assert_eq!(undo.note(), "Undo completed (1)");
+        assert!(blocked.note().contains("Failed (1)"));
+        assert!(blocked.note().contains("コピー"));
+        previous.activate();
+        Ok(())
+    }
+
+    #[test]
     fn only_successful_items_can_be_redone() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -385,7 +416,7 @@ mod tests {
         std::fs::write(root.join("d"), b"changed after rename")?;
         history.record(Arc::new(steps));
         let undo = replay(&history.next(false).unwrap(), false);
-        assert_eq!(undo.done.len(), 1, "{}", undo.note);
+        assert_eq!(undo.done.len(), 1, "{}", undo.note());
         assert_eq!(
             *undo.affected[root],
             HashSet::from([OsString::from("前📁.txt")])
