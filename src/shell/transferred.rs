@@ -15,13 +15,17 @@ pub struct Receipt {
     pub moves: Vec<(PathBuf, PathBuf)>,
     pub track_moves: bool,
     pub copies: Vec<(PathBuf, PathBuf)>,
+    pub recycled: Vec<(PathBuf, super::recycle::Row)>,
 }
+
+pub(super) type Check = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 #[implement(IFileOperationProgressSink)]
 pub(super) struct Completed {
     pub(super) destination: Arc<Path>,
     pub(super) receipt: Arc<Mutex<Receipt>>,
     pub(super) original: Option<PathBuf>,
+    pub(super) check_delete: Option<Check>,
 }
 
 impl Completed_Impl {
@@ -56,6 +60,25 @@ impl Completed_Impl {
             }
         }
     }
+}
+
+fn allow_recycle(
+    flags: u32,
+    source: Option<&Path>,
+    actual: Option<&Path>,
+    check: &dyn Fn(&Path) -> bool,
+) -> bool {
+    use windows::Win32::UI::Shell::TSF_DELETE_RECYCLE_IF_POSSIBLE;
+    flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0
+        && matching_source(source, actual).is_some_and(check)
+}
+
+fn matching_source<'a>(source: Option<&'a Path>, actual: Option<&Path>) -> Option<&'a Path> {
+    let source = source?;
+    source
+        .as_os_str()
+        .eq_ignore_ascii_case(actual?.as_os_str())
+        .then_some(source)
 }
 
 // Shellの確認や進捗画面はWindowsに任せ、移動・コピー完了時の通知だけ利用する。
@@ -127,16 +150,37 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
         self.record(result, created, self.original.clone(), true);
         Ok(())
     }
-    fn PreDeleteItem(&self, _dwflags: u32, _psiitem: Ref<'_, IShellItem>) -> Result<()> {
+    fn PreDeleteItem(&self, flags: u32, item: Ref<'_, IShellItem>) -> Result<()> {
+        if let Some(check) = &self.check_delete {
+            let path = item.as_ref().and_then(item_path);
+            if !allow_recycle(
+                flags,
+                self.original.as_deref(),
+                path.as_deref(),
+                check.as_ref(),
+            ) {
+                // 対象が違う場合や、ごみ箱を使うフラグが消えた場合は実行前に中止する。
+                return Err(windows::Win32::Foundation::E_ABORT.into());
+            }
+        }
         Ok(())
     }
     fn PostDeleteItem(
         &self,
         _dwflags: u32,
         _psiitem: Ref<'_, IShellItem>,
-        _hrdelete: HRESULT,
-        _psinewlycreated: Ref<'_, IShellItem>,
+        result: HRESULT,
+        created: Ref<'_, IShellItem>,
     ) -> Result<()> {
+        // 中止や完全削除ではごみ箱の項目が返らない。時刻や同名の候補から推測しない。
+        if result.is_ok()
+            && let Some(source) = self.original.as_ref()
+            && let Some(item) = created.as_ref()
+            && let Ok(row) = super::recycle::from_notice(item)
+            && let Ok(mut receipt) = self.receipt.lock()
+        {
+            receipt.recycled.push((source.clone(), row));
+        }
         Ok(())
     }
     fn PreNewItem(
@@ -171,6 +215,23 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
     fn ResumeTimer(&self) -> Result<()> {
         Ok(())
     }
+}
+
+#[test]
+fn delete_guard_rejects_permanent_or_unverified_targets() {
+    let file = Path::new(r"C:\original");
+    let good = Some(file);
+    let check = |p: &Path| p == file;
+    assert!(allow_recycle(128, good, good, &check));
+    assert!(!allow_recycle(0, good, good, &check));
+    assert!(!allow_recycle(128, good, None, &check));
+    assert!(!allow_recycle(
+        128,
+        good,
+        Some(Path::new(r"C:\other")),
+        &check
+    ));
+    assert!(!allow_recycle(128, good, good, &|_| false));
 }
 
 #[test]

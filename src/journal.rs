@@ -4,9 +4,11 @@ pub(crate) mod copies;
 mod created;
 use created::changed;
 mod parents;
+mod recycled;
 pub(crate) use parents::Guards;
 use parents::Location;
 pub use parents::ParentCache;
+pub use recycled::{Recycled, recycle_items};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
@@ -140,6 +142,7 @@ enum Kind {
     Move,
     Created,
     Copy(Arc<copies::Snapshot>),
+    Recycled(Arc<fast_explorer::shell::recycle::Row>),
 }
 
 #[derive(Clone)]
@@ -153,6 +156,10 @@ pub struct Step {
 }
 
 impl Step {
+    pub fn changes_bin(&self) -> bool {
+        matches!(self.kind, Kind::Recycled(_))
+    }
+
     pub fn moves_tags(&self) -> bool {
         matches!(self.kind, Kind::Move)
     }
@@ -203,6 +210,7 @@ impl Step {
         match &self.kind {
             Kind::Created => return self.replay_creation(redo),
             Kind::Copy(snapshot) => return self.replay_copy(redo, snapshot),
+            Kind::Recycled(row) => return self.replay_recycle(redo, row),
             Kind::Move => {}
         }
         let (source, dest) = self.paths(redo);
@@ -315,13 +323,14 @@ fn replay_steps(group: &[Step], redo: bool, mut following: VecDeque<Group>) -> R
     let mut affected: HashMap<PathBuf, Arc<HashSet<OsString>>> = HashMap::new();
     for step in &done {
         let (from, to) = step.paths(redo);
-        if let Some(parent) = from.parent()
-            && (step.moves_tags() || !redo)
+        // ごみ箱から戻すのはUndo側。新規作成やコピーではRedo側に項目が現れる。
+        let disappears = step.changes_bin() == redo;
+        if (step.moves_tags() || disappears)
+            && let Some(parent) = from.parent()
         {
             affected.entry(parent.to_owned()).or_default();
         }
-        if !step.moves_tags() && !redo {
-            // 新規作成やコピーを取り消した時は一覧だけ更新し、消えた名前を再選択しない。
+        if !step.moves_tags() && disappears {
             continue;
         }
         if let (Some(parent), Some(name)) = (to.parent(), to.file_name()) {

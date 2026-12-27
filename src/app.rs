@@ -85,6 +85,7 @@ pub enum ItemChange {
     Published(OsString),
     Transferred(Arc<HashSet<OsString>>),
     Opened(PathBuf),
+    Recycled(Arc<crate::journal::Recycled>),
     Created {
         name: OsString,
         rename: bool,
@@ -2534,6 +2535,9 @@ impl Explorer {
                 };
                 self.journal.finish(redo, &report);
                 self.note = report.note();
+                if report.done.iter().any(|step| step.changes_bin()) {
+                    self.refresh_bin_tabs(context);
+                }
                 if !self.tags.empty() && report.done.iter().any(|step| step.moves_tags()) {
                     self.save_tags(tags::Edit::Moved(report.done.clone(), redo));
                 }
@@ -2577,8 +2581,30 @@ impl Explorer {
                     .take()
                     .is_none_or(|job| job.finishing.load(std::sync::atomic::Ordering::Relaxed));
                 let refresh = refresh && published;
-                if refresh && result.is_ok() {
+                if refresh
+                    && result.is_ok()
+                    && !matches!(result.as_ref(), Ok(Some(ItemChange::Recycled(_))))
+                {
                     self.journal.invalidate_redo();
+                }
+                if let Ok(Some(ItemChange::Recycled(done))) = result.as_ref() {
+                    if !done.record.is_empty() || done.unrecorded != 0 {
+                        self.journal.record(done.record.clone());
+                    }
+                    self.note = done.failure.clone().unwrap_or_else(|| {
+                        crate::language::fill(
+                            "ごみ箱へ {0} 件移動しました",
+                            done.record.len() + done.unrecorded,
+                        )
+                    });
+                    if done.unrecorded > 0 {
+                        self.note.push_str("  ");
+                        self.note.push_str(&crate::language::fill(
+                            "履歴に記録できなかった項目が {0} 件あります",
+                            done.unrecorded,
+                        ));
+                    }
+                    self.refresh_bin_tabs(context);
                 }
                 if let Ok(Some(ItemChange::Created { record, .. })) = result.as_ref() {
                     self.journal.record(record.clone());
@@ -3239,7 +3265,11 @@ impl Explorer {
                 self.rename(path, edit.text, context);
             }
             EditKind::Recycle(paths) => self.run_background(
-                move || Operation::Recycle(paths.collect()).run().map(|()| None),
+                move || {
+                    Ok(Some(ItemChange::Recycled(Arc::new(
+                        crate::journal::recycle_items(paths.collect()),
+                    ))))
+                },
                 true,
                 context,
             ),
@@ -3517,6 +3547,12 @@ impl Explorer {
             refresh,
             context,
         );
+    }
+
+    fn refresh_bin_tabs(&mut self, context: &Workers) {
+        for dialog in self.tabs.iter_mut().filter_map(|tab| tab.bin.as_mut()) {
+            dialog.start(context, false);
+        }
     }
 
     fn run_background(

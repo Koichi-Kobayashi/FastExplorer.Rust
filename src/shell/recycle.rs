@@ -107,6 +107,12 @@ fn describe(item: &IShellItem, keys: &Keys) -> Result<(Row, Id)> {
     }
 }
 
+// PostDeleteItemのShell項目はコールバックの中だけ有効。
+// 一覧と同じ方法で識別子と属性をコピーし、COMオブジェクトは保持しない。
+pub(super) fn from_notice(item: &IShellItem) -> Result<Row> {
+    describe(item, &Keys::get()?).map(|(row, _)| row)
+}
+
 fn enumerate(cancel: &impl Fn() -> bool, mut visit: impl FnMut(Row, Id)) -> Result<usize> {
     let keys = Keys::get()?;
     let mut skipped = 0;

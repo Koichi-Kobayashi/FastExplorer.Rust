@@ -684,6 +684,7 @@ fn transfer_items(
                 destination: destination.clone(),
                 receipt: created.clone(),
                 original,
+                check_delete: None,
             }
             .into()
         };
@@ -725,6 +726,38 @@ fn transfer_items(
         receipt.moves.extend(moved);
     }
     result
+}
+
+/// 項目ごとの通知で、実際にごみ箱に入ったものと移動前のパスを対応付ける。
+/// Windowsによる警告を維持し、直前の照合に失敗したら処理を中止する。
+pub fn recycle_recorded(
+    paths: &[PathBuf],
+    check: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    receipt: &mut Receipt,
+) -> std::result::Result<(), String> {
+    use std::sync::{Arc, Mutex};
+    let result = Arc::new(Mutex::new(Receipt::default()));
+    let check: transferred::Check = Arc::new(check);
+    let status = with_file_operation(
+        FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_WANTNUKEWARNING,
+        |operation| unsafe {
+            for path in paths {
+                let observer: IFileOperationProgressSink = transferred::Completed {
+                    destination: Arc::from(Path::new("")),
+                    receipt: result.clone(),
+                    original: Some(path.clone()),
+                    check_delete: Some(check.clone()),
+                }
+                .into();
+                operation.DeleteItem(&item(path)?, &observer)?;
+            }
+            Ok(())
+        },
+    );
+    if let Ok(mut completed) = result.lock() {
+        receipt.recycled.append(&mut completed.recycled);
+    }
+    status
 }
 
 fn with_file_operation(
