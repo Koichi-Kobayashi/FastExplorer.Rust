@@ -2959,7 +2959,7 @@ fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messag
     } else if !app.note.is_empty() {
         app.note.clone()
     } else if app.restoring_tab() {
-        "閉じたタブを読み込み中…".into()
+        tr("閉じたタブを読み込み中…").into()
     } else {
         let text = if t.filter.trim().is_empty() {
             crate::language::item_count(t.entries.len())

@@ -136,6 +136,31 @@ mod tests {
     }
 
     #[test]
+    fn theme_and_confirmation_labels_cover_all_languages() {
+        let previous = current();
+        for lang in Language::all() {
+            lang.activate();
+            for &color in crate::preferences::colors::COLORS {
+                assert!(table().contains_key(color.name));
+                if lang.code() == "en-US" {
+                    assert_eq!(color.display_name(), color.key);
+                } else if lang != Language::default() {
+                    assert_ne!(color.display_name(), color.name);
+                }
+            }
+            for key in [
+                "選択した項目を元の場所に復元しますか？",
+                "選択した項目を完全に削除しますか？ この操作は取り消せません。",
+                "操作が完了しました",
+                "復元された項目を確認できません",
+            ] {
+                assert!(table().contains_key(key));
+            }
+        }
+        previous.activate();
+    }
+
+    #[test]
     fn localized_controls_leave_substitutions_untouched() {
         let previous = Language::parse("en-US").activate();
         assert_eq!(tr("設定"), "Settings");

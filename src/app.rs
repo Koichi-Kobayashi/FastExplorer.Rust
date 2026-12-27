@@ -1358,7 +1358,7 @@ impl Explorer {
             .as_ref()
             .is_some_and(|s| s.save(Save::Tags(edit)))
         {
-            self.note = "タグを保存できません".into();
+            self.note = crate::language::tr("タグを保存できません").into();
         }
     }
 
@@ -1838,7 +1838,7 @@ impl Explorer {
                     .as_ref()
                     .is_some_and(|s| s.save(Save::Library(edit)))
                 {
-                    self.note = "お気に入りを保存できません".into();
+                    self.note = crate::language::tr("お気に入りを保存できません").into();
                 }
             }
             Message::Home => self.navigate(PathBuf::new(), context),
@@ -1930,7 +1930,7 @@ impl Explorer {
                     .as_ref()
                     .is_some_and(|s| s.save(Save::Preferences(prefs, design)))
                 {
-                    self.note = "表示設定を保存できません".into();
+                    self.note = crate::language::tr("表示設定を保存できません").into();
                 }
             }
             Message::Group(action) => self.group_action(action, context),
@@ -2630,7 +2630,7 @@ impl Explorer {
                     return;
                 };
                 if index == self.active && matches!(result.as_ref(), Ok(None)) {
-                    self.note = "操作が完了しました".into();
+                    self.note = crate::language::tr("操作が完了しました").into();
                 }
                 if refresh {
                     let target = match result.as_ref() {
@@ -2785,7 +2785,7 @@ impl Explorer {
                 {
                     let path = dialog.path.clone();
                     self.properties = None;
-                    self.note = "属性を保存しました".into();
+                    self.note = crate::language::tr("属性を保存しました").into();
                     let tab = self.current();
                     let action = if path.parent() == tab.history.current()
                         && let Some(name) = path.file_name()
@@ -2812,7 +2812,7 @@ impl Explorer {
                         review.submit(context);
                     } else {
                         self.transfer_target = None;
-                        self.note = "転送をキャンセルしました".into();
+                        self.note = crate::language::tr("転送をキャンセルしました").into();
                     }
                 }
             }

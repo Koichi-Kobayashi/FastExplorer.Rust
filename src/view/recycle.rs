@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     dates,
+    language::{fill, item_count, selected_count},
     worker::{Task, Workers},
 };
 use fast_explorer::shell::recycle::{self, Command, Snapshot};
@@ -25,8 +26,9 @@ pub struct Dialog {
 pub struct Update {
     data: Arc<Snapshot>,
     selection: Arc<BTreeSet<usize>>,
-    notice: String,
-    reveal: bool,
+    command: Option<Command>,
+    selected: usize,
+    error: Option<String>,
 }
 
 fn outcome_notice(
@@ -40,21 +42,24 @@ fn outcome_notice(
         return String::new();
     };
     let label = match command {
-        Command::Restore => "復元",
-        Command::PermanentDelete => "完全削除",
+        Command::Restore => tr("復元"),
+        Command::PermanentDelete => tr("完全削除"),
     };
     // スキップや別のアプリによる操作もあるので、消えた件数を成功数と断定しない。
-    let mut message = format!(
-        "{label}の対象 {selected} 件のうち、ごみ箱に残っていることを確認した {remaining} 件を選択しました。"
-    );
-    if remaining == 0 {
-        message = format!("{label}の対象 {selected} 件は、再取得した一覧にありません。");
-    }
+    let result = if remaining == 0 {
+        tr("再取得した一覧に対象はありません。").to_owned()
+    } else {
+        fill("ごみ箱に残っている {0} 件を選択しました。", remaining)
+    };
+    let mut message = format!("{label}  {}  {result}", fill("対象 {0} 件", selected));
     if skipped != 0 {
-        message.push_str("一部の項目を読み取れなかったため、結果を確認できない場合があります。");
+        message.push(' ');
+        message.push_str(tr(
+            "一部の項目を読み取れなかったため、結果を確認できない場合があります。",
+        ));
     }
     if let Some(reason) = error {
-        return format!("{label}を完了できませんでした。{message} {reason}");
+        return format!("{} {message} {reason}", tr("操作を完了できませんでした。"));
     }
     message
 }
@@ -88,11 +93,11 @@ impl Dialog {
         let request = Arc::new(());
         self.request = request.clone();
         self.running = command.is_some();
-        self.notice = if self.running {
+        self.notice = tr(if self.running {
             "Windowsで操作中…"
         } else {
             "ごみ箱を読み込み中…"
-        }
+        })
         .into();
         self.pending = Some(ctx.submit(
             move |task| {
@@ -108,22 +113,14 @@ impl Dialog {
                         None
                     };
                     // Shellの受付成功だけでは、競合ダイアログでスキップした項目を判別できない。
-                    let next = recycle::list(|| task.is_cancelled()).map_err(|e| {
-                        format!("ごみ箱を取得できませんでした。更新して確認してください。{e}")
-                    })?;
+                    let next = recycle::list(|| task.is_cancelled()).map_err(|e| e.to_string())?;
                     let remaining = next.remaining(&targets);
-                    let notice = outcome_notice(
-                        command,
-                        selected.len(),
-                        remaining.len(),
-                        next.skipped,
-                        error.map(|e| e.to_string()),
-                    );
                     Ok(Update {
                         data: Arc::new(next),
                         selection: Arc::new(remaining),
-                        reveal: command.is_some(),
-                        notice,
+                        command,
+                        selected: selected.len(),
+                        error: error.map(|e| e.to_string()),
                     })
                 };
                 Message::BinReady(request, Arc::new(work()))
@@ -151,13 +148,24 @@ impl Dialog {
                 self.data = done.data.clone();
                 self.selection = done.selection.clone();
                 self.anchor = self.selection.first().copied();
-                if done.reveal {
+                if done.command.is_some() {
                     self.reveal = self.anchor;
                 }
-                self.notice.clone_from(&done.notice);
+                // ワーカーは件数だけ返す。完了時点の画面の表示言語で結果を組み立てる。
+                self.notice = outcome_notice(
+                    done.command,
+                    done.selected,
+                    self.selection.len(),
+                    self.data.skipped,
+                    done.error.clone(),
+                );
             }
             Err(reason) => {
-                self.notice = format!("{reason} 復元・完全削除を行う前に一覧を更新してください。");
+                self.notice = format!(
+                    "{} {}",
+                    tr(reason),
+                    tr("復元・完全削除を行う前に一覧を更新してください。")
+                );
             }
         }
     }
@@ -199,12 +207,12 @@ impl Dialog {
             ui.heading(tr("ごみ箱"));
             ui.separator();
             if let Some(command) = self.confirm {
-                ui.strong(if command == Command::Restore {
+                ui.strong(tr(if command == Command::Restore {
                     "選択した項目を元の場所に復元しますか？"
                 } else {
                     "選択した項目を完全に削除しますか？ この操作は取り消せません。"
-                });
-                ui.label(format!("対象は {} 件です。", self.selection.len()));
+                }));
+                ui.label(fill("対象 {0} 件", self.selection.len()));
                 let clock = dates::Clock::new(dates::Format::Universal);
                 ScrollArea::vertical()
                     .id_salt("targets")
@@ -215,14 +223,15 @@ impl Dialog {
                                 continue;
                             };
                             ui.label(format!(
-                                "{}　（{}、削除日時 {}）",
+                                "{}  ({} · {} {})",
                                 row.display_name().to_string_lossy(),
                                 row.origin.to_string_lossy(),
+                                tr("削除日時"),
                                 clock.text(row.deleted)
                             ));
                         }
                         if self.selection.len() > 100 {
-                            ui.label(format!("ほか {} 件", self.selection.len() - 100));
+                            ui.label(fill("ほか {0} 件", self.selection.len() - 100));
                         }
                     });
                 ui.separator();
@@ -278,9 +287,9 @@ impl Dialog {
                 self.selection = Arc::new((0..self.data.rows.len()).collect());
             }
             ui.label(format!(
-                "{} 項目　{} 件選択",
-                self.data.rows.len(),
-                self.selection.len()
+                "{}  {}",
+                item_count(self.data.rows.len()),
+                selected_count(self.selection.len())
             ));
         });
         ScrollArea::horizontal()
@@ -379,9 +388,9 @@ impl Dialog {
                 });
             });
         if self.data.skipped > 0 {
-            ui.label(format!(
-                "詳細を取得できなかった{}件を除外しました。",
-                self.data.skipped
+            ui.label(fill(
+                "詳細を取得できなかった{0}件を除外しました。",
+                self.data.skipped,
             ));
         }
         ui.label(&self.notice);
@@ -402,6 +411,15 @@ mod tests {
     }
 
     #[test]
+    fn localized_result_keeps_system_error_and_counts() {
+        let previous = crate::language::Language::parse("en-US").activate();
+        let message = outcome_notice(Some(Command::Restore), 5, 2, 1, Some("OS エラー".into()));
+        previous.activate();
+        assert!(message.contains("Requested (5)") && message.contains("Recycle Bin (2)"));
+        assert!(message.contains("OS エラー") && message.contains("incomplete"));
+    }
+
+    #[test]
     fn failed_refresh_keeps_the_selection_but_prevents_reuse_until_verified() {
         let mut dialog = Dialog::default();
         dialog.select(7, false, false);
@@ -413,8 +431,9 @@ mod tests {
         let next = Update {
             data: Arc::default(),
             selection: Arc::new(BTreeSet::from([1, 4])),
-            notice: String::new(),
-            reveal: true,
+            command: Some(Command::Restore),
+            selected: 2,
+            error: None,
         };
         dialog.finish(dialog.request.clone(), &Ok(next));
         assert!(dialog.can_act());

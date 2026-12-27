@@ -56,13 +56,9 @@ pub const COLORS:&[Scheme]=&[
 ];
 
 impl Scheme {
-    /// 配色名はWPF版と同じ日本語名と、保存にも使う英語名を持つ。
+    /// 表示だけを翻訳する。保存キーはWPF版と同じ英名のままにする。
     pub fn display_name(self) -> &'static str {
-        if crate::language::current() == crate::language::Language::default() {
-            self.name
-        } else {
-            self.key
-        }
+        crate::language::tr(self.name)
     }
 }
 
