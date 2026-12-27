@@ -62,7 +62,7 @@ impl Dialog {
         self.restart = Some(State::Starting(rx));
     }
 
-    fn poll_restart(&mut self, app: &mut Explorer) {
+    pub(super) fn poll_restart(&mut self, app: &mut Explorer) {
         let Some(State::Saving(rx) | State::Starting(rx)) = &self.restart else {
             return;
         };
@@ -94,13 +94,16 @@ impl Dialog {
     pub(super) fn show_restart(
         &mut self,
         ui: &Ui,
-        app: &mut Explorer,
+        app: &Explorer,
         bounds: Rect,
         p: Palette,
         dark: bool,
     ) {
-        self.poll_restart(app);
         let Some(state) = &self.restart else { return };
+        // 元の言語に戻すときは確認自体が不要。保存中だけの小窓は表示しない。
+        if matches!(state, State::Saving(_)) {
+            return;
+        }
         let id = Id::unique("language-restart");
         let offset = bounds.center() - ui.ctx().content_rect().center();
         let dialog = egui::Modal::new(id)
@@ -129,11 +132,7 @@ impl Dialog {
                 if !matches!(state, State::Ask) {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(if matches!(state, State::Saving(_)) {
-                            tr("保存中…")
-                        } else {
-                            tr("再起動中…")
-                        });
+                        ui.label(tr("再起動中…"));
                     });
                     return None;
                 }
@@ -179,6 +178,47 @@ impl Dialog {
 mod tests {
     use super::*;
     use crate::language::Language;
+
+    #[test]
+    fn restoring_display_language_keeps_settings_visible_while_saving() {
+        let ctx = egui::Context::default();
+        let mut app = Explorer::create(None);
+        // 再起動で「いいえ」を選び、保存した言語と表示中の言語が異なる状態。
+        app.preferences.language = Language::parse("en-US");
+        let mut dialog = Dialog::new(app.preferences, app.background.design());
+        dialog.draft.language = app.display_language;
+        let mut draw = |dialog: &mut Dialog| {
+            let input = egui::RawInput {
+                screen_rect: Some(rect(0., 0., 970., 620.)),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                assert!(!dialog.show(ui, &mut app, &mut Vec::new()));
+            });
+            output.textures_delta.clear();
+            // 保存中ダイアログの出現と、操作の無効化による一瞬の減光を両方検出する。
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(r) if r.rect.width() >= 300. => Some(r.fill),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        draw(&mut dialog); // 初回はダイアログの大きさだけを計測する。
+        let normal = draw(&mut dialog);
+        assert!(!normal.is_empty());
+        let (tx, rx) = mpsc::channel();
+        dialog.restart = Some(State::Saving(rx));
+        for _ in 0..3 {
+            assert_eq!(draw(&mut dialog), normal);
+        }
+        tx.send(Ok(())).unwrap();
+        assert_eq!(draw(&mut dialog), normal);
+        assert!(dialog.restart.is_none());
+        assert_eq!(app.preferences.language, app.display_language);
+    }
 
     #[test]
     fn saving_the_language_does_not_apply_the_draft_or_switch_the_current_ui() {

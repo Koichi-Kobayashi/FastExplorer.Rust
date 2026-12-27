@@ -120,6 +120,8 @@ impl Dialog {
         self.draft != app.preferences || self.design != app.background.design()
     }
     pub fn show(&mut self, ui: &Ui, app: &mut Explorer, out: &mut Vec<Message>) -> bool {
+        // 描画後に保存結果を読むと、完了したフレームでも設定画面が無効表示になる。
+        self.poll_restart(app);
         let dark = match self.draft.theme {
             ThemePreference::Light => false,
             ThemePreference::Dark => true,
@@ -148,7 +150,12 @@ impl Dialog {
             .backdrop_color(Color::from_black_alpha(60))
             .show(ui.ctx(), |ui| {
                 if self.restart.is_some() {
+                    let opacity = ui.opacity();
                     ui.disable();
+                    if matches!(self.restart, Some(restart::State::Saving(_))) {
+                        // 言語の二重変更を防ぎつつ、保存待ちの間も見た目は変えない。
+                        ui.set_opacity(opacity);
+                    }
                 }
                 self.body(ui, &app.tags, out, p, dark)
             });
