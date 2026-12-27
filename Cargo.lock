@@ -1047,6 +1047,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "eframe",
+ "find-msvc-tools",
  "image",
  "raw-window-handle",
  "resvg",

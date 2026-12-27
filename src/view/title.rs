@@ -173,6 +173,20 @@ impl Screen {
                 egui::FontId::proportional(12.),
                 p.text,
             );
+        } else if let Some(icon) = crate::APP_ICON.as_ref() {
+            // 複数ウィンドウの識別番号が出ていないときだけ、アプリのアイコンを描く。
+            let texture = self.title_icon.get_or_insert_with(|| {
+                let size = [icon.width as usize, icon.height as usize];
+                let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
+                ui.ctx()
+                    .load_texture("app-icon", image, egui::TextureOptions::LINEAR)
+            });
+            ui.painter().image(
+                texture.id(),
+                Rect::from_center_size(pos2(24., r.center().y), vec2(22., 22.)),
+                Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.)),
+                Color::WHITE,
+            );
         } else {
             glyph(ui, rect(10., r.top(), 28., HEIGHT), '\u{e8b7}', p.text, 15.);
         }

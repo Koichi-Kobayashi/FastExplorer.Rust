@@ -285,6 +285,7 @@ fn child(ui: &mut Ui, r: Rect, id: &str) -> Ui {
 
 #[derive(Default)]
 pub struct Screen {
+    title_icon: Option<egui::TextureHandle>,
     pub swipe_area: Option<Rect>,
     pub split: bool,
     pub inactive: bool,

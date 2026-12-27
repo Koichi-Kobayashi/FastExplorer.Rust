@@ -32,7 +32,15 @@ mod worker;
 
 use app::{Explorer, Message};
 use eframe::egui;
+use std::sync::{Arc, LazyLock};
 use worker::Workers;
+
+// ウィンドウと独自タイトルバーで同じ小さな画像を共有する。補助プロセスでは読み込まない。
+static APP_ICON: LazyLock<Option<Arc<egui::IconData>>> = LazyLock::new(|| {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-64.png"))
+        .ok()
+        .map(Arc::new)
+});
 
 fn main() {
     let start = std::time::Instant::now();
@@ -84,7 +92,7 @@ fn main() {
         && std::env::var_os("FAST_EXPLORER_METRICS").is_some()
         && std::env::var_os("FAST_EXPLORER_SETTINGS_DIR").is_some()
         && std::env::var("FAST_EXPLORER_UNSYNCED").as_deref() == Ok("1");
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         glow_options: eframe::egui_glow::GlowConfiguration {
             vsync: !compare_vsync,
             ..Default::default()
@@ -98,6 +106,9 @@ fn main() {
         clipboard_shortcuts: false,
         ..Default::default()
     };
+    if let Some(icon) = APP_ICON.as_ref() {
+        options.viewport = options.viewport.with_icon(icon.clone());
+    }
     // GPU・ウィンドウの初期化と並行して、フォルダー列挙、設定読み込み、ドライブ取得を進める。
     let workers = Workers::prepare();
     let (mut explorer, incoming) = if let Some(session) = received {

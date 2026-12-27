@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="104" height="24" viewBox="0 0 104 24" role="img" aria-label="egui 0.38.1">
+  <title>egui 0.38.1</title>
+  <clipPath id="edge"><rect width="104" height="24" rx="6"/></clipPath>
+  <g clip-path="url(#edge)">
+    <rect width="104" height="24" fill="#192d48"/>
+    <rect x="46" width="58" height="24" fill="#365a8b"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana, Segoe UI, sans-serif" font-size="12">
+    <text x="23" y="16.5">egui</text>
+    <text x="75" y="16.5" font-weight="bold">0.38.1</text>
+  </g>
+</svg>
