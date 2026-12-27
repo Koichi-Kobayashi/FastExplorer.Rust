@@ -4,6 +4,7 @@ pub(crate) mod copies;
 mod created;
 use created::changed;
 mod parents;
+pub(crate) mod permanent;
 mod recycled;
 pub(crate) use parents::Guards;
 use parents::Location;
@@ -56,6 +57,11 @@ impl Version {
         Self::inspect(&handle(path, false)?)
     }
     pub(crate) fn inspect(file: &File) -> io::Result<Self> {
+        Self::inspect_entry(file, false)
+    }
+
+    // 完全削除だけはリンク自体も対象にする。取り消し履歴には従来どおり含めない。
+    fn inspect_entry(file: &File, allow_links: bool) -> io::Result<Self> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         unsafe {
             GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;
@@ -64,8 +70,9 @@ impl Version {
         let modified = info.ftLastWriteTime;
         let id = pair(info.nFileIndexHigh, info.nFileIndexLow);
         if id == 0
-            || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
-            || info.nNumberOfLinks > 1
+            || (!allow_links
+                && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+                    || info.nNumberOfLinks > 1))
         {
             return Err(io::Error::other("リンクまたは識別できない項目です"));
         }

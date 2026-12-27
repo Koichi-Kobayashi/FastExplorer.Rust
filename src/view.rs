@@ -1,6 +1,7 @@
 //! eguiの座標はDPI補正済み。見出しと各行は同じ列幅を使う。
 use crate::language::tr;
 mod archive_progress;
+mod delete;
 mod divider;
 pub mod favorites;
 mod file_drag;
@@ -406,6 +407,9 @@ impl Screen {
                 }
                 _ => {
                     if let Some(key) = keyboard::command(event, self.page.max(1), self.stride) {
+                        if self.tabs.focused && matches!(key, keyboard::Key::PermanentDelete) {
+                            return false;
+                        }
                         if matches!(
                             key,
                             keyboard::Key::MouseBack
@@ -453,59 +457,16 @@ impl Screen {
                 self.visible_rows.len()
             ));
         }
-        if let Some(edit) = app.edit.as_ref()
-            && matches!(edit.kind, EditKind::Recycle(_))
+        if let Some(edit) = &app.edit
+            && matches!(
+                edit.kind,
+                EditKind::Recycle(_) | EditKind::Permanent(_) | EditKind::DeleteFailure
+            )
         {
             let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
-            let tab = &app.tabs[app.active];
-            let name = tab
-                .single_path()
-                .and_then(|path| path.file_name().map(|s| s.to_string_lossy().into_owned()))
-                .unwrap_or_else(|| {
-                    crate::language::selected_count(tab.selection.count(tab.order.visible.len()))
-                });
-            let dialog = egui::Modal::new(Id::unique("recycle-question")).show(ui.ctx(), |ui| {
-                ui.set_width(424.);
-                ui.spacing_mut().item_spacing = vec2(8., 12.);
-                egui::Frame::NONE
-                    .fill(p.bar)
-                    .inner_margin(14.)
-                    .corner_radius(7)
-                    .show(ui, |ui| {
-                        ui.set_width(396.);
-                        ui.horizontal(|ui| {
-                            let (_, icon) = ui.allocate_space(vec2(25., 25.));
-                            glyph(ui, icon, '\u{e74d}', p.accent, 20.);
-                            ui.heading(tr("ごみ箱に移動"));
-                        });
-                    });
-                ui.add(
-                    egui::Label::new(crate::language::fill(
-                        "「{0}」をごみ箱に移動しますか？",
-                        name,
-                    ))
-                    .wrap(),
-                );
-                ui.separator();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_sized([116., 34.], egui::Button::new(tr("キャンセル")))
-                        .clicked()
-                    {
-                        out.push(Message::Cancel);
-                    }
-                    if ui
-                        .add_sized([132., 34.], egui::Button::new(tr("ごみ箱に移動")))
-                        .clicked()
-                    {
-                        out.push(Message::Submit);
-                    }
-                });
-            });
-            if dialog.should_close() {
-                return vec![Message::Cancel];
-            }
-            return out;
+            return delete::show(ui, edit, &app.tabs[app.active], p)
+                .into_iter()
+                .collect();
         }
         if let Some(review) = &mut app.review {
             review.show(ui, &mut out);

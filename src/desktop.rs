@@ -106,6 +106,7 @@ pub struct Desktop {
     tab_receipt: Option<(bool, u64, PathBuf, std::fs::File)>,
     split: bool,
     right_active: bool,
+    delete_held: bool,
     ratio: f32,
     resizing: bool,
     bounds: Option<[Rect; 2]>,
@@ -139,6 +140,7 @@ impl Desktop {
             tab_receipt: None,
             split: false,
             right_active: false,
+            delete_held: false,
             ratio: 0.5,
             resizing: false,
             bounds: None,
@@ -427,6 +429,23 @@ impl eframe::App for Desktop {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        // egui が repeat を判定する前に一覧のショートカットを取り出す。
+        // ダイアログを閉じても Delete を離すまでは次の削除を始めない。
+        for event in &mut input.events {
+            match event {
+                egui::Event::Key {
+                    key: egui::Key::Delete,
+                    pressed,
+                    repeat,
+                    ..
+                } => {
+                    *repeat |= *pressed && self.delete_held;
+                    self.delete_held = *pressed;
+                }
+                egui::Event::WindowFocused(false) => self.delete_held = false,
+                _ => {}
+            }
+        }
         if let Some(right) = self.modal_owner() {
             self.pane(right).input(ctx, input);
             return;
@@ -450,6 +469,16 @@ impl eframe::App for Desktop {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let closing = ui.ctx().input(|i| i.viewport().close_requested());
+        // 独自の確認画面での Alt+F4 は「いいえ」と同じ。背後の本体を閉じない。
+        if closing && let Some(right) = self.modal_owner() {
+            let pane = self.pane(right);
+            if pane.explorer.cancel_permanent() {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ui.ctx().request_repaint();
+                return;
+            }
+        }
         // 設定は本体と同じネイティブウィンドウ内にある。Alt+F4 は手前の画面だけに渡す。
         let closing_settings = closing && self.active().explorer.options.is_some();
         if let Some(tray) = &self.tray
@@ -689,6 +718,7 @@ impl eframe::App for Desktop {
 
 #[cfg(test)]
 mod tests {
+    mod permanent;
     use super::*;
     use eframe::App;
     use egui::{Event, PointerButton, pos2};

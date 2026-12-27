@@ -9,13 +9,21 @@ struct Identity {
     created: u64,
 }
 
-fn directory(path: &Path, follow: bool, lock: bool) -> io::Result<(File, Identity, bool)> {
+fn directory(
+    path: &Path,
+    follow: bool,
+    lock: bool,
+    pin_link: bool,
+) -> io::Result<(File, Identity, bool)> {
     let mut options = OpenOptions::new();
     let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
     if !follow {
         flags |= FILE_FLAG_OPEN_REPARSE_POINT;
     }
-    if lock && path.parent().is_some() {
+    if pin_link {
+        // 照合後にジャンクションの行き先を書き換えられないようにする。
+        options.share_mode(FILE_SHARE_READ.0);
+    } else if lock && path.parent().is_some() {
         // 取り消しの照合中だけ親自体の削除・移動を止める。子の読み書きは妨げない。
         options.share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0);
     }
@@ -49,14 +57,14 @@ struct Parent {
     target: Option<Identity>,
 }
 
-fn inspect(path: &Path, mut leases: Option<&mut Vec<File>>) -> io::Result<Parent> {
-    let (file, entry, link) = directory(path, false, leases.is_some())?;
+fn inspect(path: &Path, mut leases: Option<&mut Vec<File>>, pin_link: bool) -> io::Result<Parent> {
+    let (file, entry, link) = directory(path, false, leases.is_some(), pin_link)?;
     if let Some(leases) = leases.as_mut() {
         leases.push(file);
     }
     // ジャンクションなどの場合は、リンク自体とリンク先の両方を比較する。
     let target = if link {
-        let (file, target, _) = directory(path, true, leases.is_some())?;
+        let (file, target, _) = directory(path, true, leases.is_some(), false)?;
         if let Some(leases) = leases {
             leases.push(file);
         }
@@ -78,12 +86,12 @@ pub(super) struct Location(Arc<[Parent]>);
 pub struct ParentCache(HashMap<PathBuf, Option<Location>>);
 impl ParentCache {
     // 同じ場所からの一括移動では、親を開く回数と履歴のメモリが件数倍にならないよう共有する。
-    fn capture(&mut self, folder: &Path) -> Option<Location> {
+    pub(super) fn capture(&mut self, folder: &Path) -> Option<Location> {
         if let Some(saved) = self.0.get(folder) {
             return saved.clone();
         }
         let parents = chain(folder)
-            .map(|p| inspect(p, None))
+            .map(|p| inspect(p, None, false))
             .collect::<io::Result<Vec<_>>>();
         let saved = parents.ok().map(|parents| Location(parents.into()));
         self.0.insert(folder.into(), saved.clone());
@@ -182,10 +190,19 @@ impl Location {
     }
 
     fn guard(&self, path: &Path, leases: &mut Vec<File>) -> io::Result<()> {
+        self.guard_folder(
+            path.parent()
+                .ok_or_else(|| io::Error::other("親フォルダーがありません"))?,
+            leases,
+        )
+    }
+
+    pub(super) fn guard_folder(&self, folder: &Path, leases: &mut Vec<File>) -> io::Result<()> {
         let changed = || io::Error::other("親フォルダーが入れ替わりました");
         let mut expected = self.0.iter();
-        for parent in chain(path.parent().ok_or_else(changed)?) {
-            if Some(&inspect(parent, Some(leases))?) != expected.next() {
+        for parent in chain(folder) {
+            let saved = expected.next().ok_or_else(changed)?;
+            if inspect(parent, Some(leases), saved.target.is_some())? != *saved {
                 return Err(changed());
             }
         }

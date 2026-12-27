@@ -36,6 +36,7 @@ pub enum Key {
     Forward,
     Up,
     Recycle,
+    PermanentDelete,
     Move(Movement, bool),
     Zoom(i8),
 }
@@ -116,6 +117,7 @@ pub fn command(event: &Event, page: isize, stride: isize) -> Option<Key> {
         (false, true, false, K::ArrowRight) => Key::Forward,
         (false, true, false, K::ArrowUp) => Key::Up,
         (false, false, false, K::Delete) => Key::Recycle,
+        (false, false, true, K::Delete) if !m.mac_cmd => Key::PermanentDelete,
         (false, false, false, K::F2) => Key::Rename,
         (false, false, false, K::Enter) => Key::Enter,
         (false, true, false, K::Enter) => Key::Properties,

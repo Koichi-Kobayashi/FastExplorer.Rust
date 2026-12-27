@@ -86,6 +86,19 @@ impl Dialog {
     fn can_act(&self) -> bool {
         !self.stale && self.pending.is_none() && !self.selection.is_empty()
     }
+    pub(crate) fn ask_permanent(&mut self) {
+        if self.can_act() && self.confirm.is_none() {
+            self.confirm = Some(Command::PermanentDelete);
+        }
+    }
+
+    pub(crate) fn cancel_permanent(&mut self) -> bool {
+        if self.confirm == Some(Command::PermanentDelete) {
+            self.confirm = None;
+            return true;
+        }
+        false
+    }
 
     pub fn start(&mut self, ctx: &Workers, confirmed: bool) {
         if self.pending.is_some()
@@ -242,19 +255,22 @@ impl Dialog {
                         }
                     });
                 ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button(tr("キャンセル")).clicked() {
-                        self.confirm = None;
+                if command == Command::PermanentDelete {
+                    match delete::choice(ui, true) {
+                        Some(true) => out.push(Message::BinRead(true)),
+                        Some(false) => self.confirm = None,
+                        None => {}
                     }
-                    let label = if command == Command::Restore {
-                        tr("復元する")
-                    } else {
-                        tr("完全に削除する")
-                    };
-                    if ui.button(label).clicked() {
-                        out.push(Message::BinRead(true));
-                    }
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui.button(tr("キャンセル")).clicked() {
+                            self.confirm = None;
+                        }
+                        if ui.button(tr("復元する")).clicked() {
+                            out.push(Message::BinRead(true));
+                        }
+                    });
+                }
             }
         });
         if response.should_close() {
@@ -407,6 +423,21 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn permanent_delete_only_confirms_a_current_bin_selection() {
+        let mut dialog = Dialog::default();
+        dialog.ask_permanent();
+        assert!(!dialog.blocked());
+        dialog.select(0, false, false);
+        dialog.ask_permanent();
+        assert_eq!(dialog.confirm, Some(Command::PermanentDelete));
+        assert!(dialog.cancel_permanent());
+        assert!(dialog.selection.contains(&0) && !dialog.blocked());
+        dialog.stale = true;
+        dialog.ask_permanent();
+        assert!(!dialog.blocked());
+    }
+
     #[test]
     fn partial_results_do_not_claim_that_unreadable_items_succeeded() {
         let message = outcome_notice(Some(Command::Restore), 5, 2, 1, Some("中断".into()));

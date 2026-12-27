@@ -7,6 +7,7 @@ pub mod commands;
 pub mod cut;
 pub mod groups;
 mod panes;
+mod permanent;
 pub mod sections;
 mod startup;
 mod tabs;
@@ -76,6 +77,7 @@ enum Destination {
     Address(PathBuf),
     Step(Direction),
     Refresh,
+    Reconcile,
     Reveal(ItemChange),
 }
 
@@ -120,6 +122,18 @@ fn double_click_delay() -> Duration {
 /// 画面の操作や、バックグラウンド処理から返ってきた結果。
 #[derive(Clone)]
 pub enum Message {
+    DeleteReady(
+        u64,
+        Generation,
+        Arc<Selection>,
+        Option<Arc<crate::journal::permanent::Plan>>,
+    ),
+    ConfirmPermanent(u64),
+    Deleted(
+        u64,
+        Generation,
+        Option<Arc<crate::journal::permanent::Report>>,
+    ),
     Replayed(bool, u64, Generation, Option<Arc<crate::journal::Report>>),
     ShowBin,
     BinRead(bool),
@@ -480,6 +494,8 @@ pub enum EditKind {
     Address,
     Rename(PathBuf),
     Recycle(SelectedPaths),
+    Permanent(Arc<crate::journal::permanent::Plan>),
+    DeleteFailure,
 }
 
 pub struct Edit {
@@ -747,12 +763,17 @@ impl SelectedPaths {
         let count = self.selection.count(self.order.len());
         count > 0 && self.selection.totals.archives == count
     }
-    pub fn collect(self) -> Vec<PathBuf> {
+    fn rows(&self) -> impl Iterator<Item = &Entry> {
         // 全選択でも絞り込みで隠れた項目にはファイル操作を行わない。
         self.order
             .iter()
             .filter(|&&index| self.selection.contains(index))
-            .map(|&index| self.parent.join(&self.entries[index].name))
+            .map(|&index| &self.entries[index])
+    }
+
+    pub fn collect(self) -> Vec<PathBuf> {
+        self.rows()
+            .map(|entry| self.parent.join(&entry.name))
             .collect()
     }
 }
@@ -831,7 +852,9 @@ impl Tab {
             Destination::Visit(path) | Destination::Address(path) => Some(path.as_path()),
             Destination::Step(Direction::Back) => self.history.back(),
             Destination::Step(Direction::Forward) => self.history.forward(),
-            Destination::Refresh | Destination::Reveal(_) => self.history.location(),
+            Destination::Refresh | Destination::Reconcile | Destination::Reveal(_) => {
+                self.history.location()
+            }
         };
         let Some(path) = path.map(Path::to_path_buf) else {
             return;
@@ -847,6 +870,9 @@ impl Tab {
         let hide_hidden = self.grouping.hide_hidden;
         let address = matches!(target, Destination::Address(_));
         let reveal = matches!(target, Destination::Reveal(_));
+        // 完全削除中にユーザーが選び直した行や、削除できずに残った行を名前で引き継ぐ。
+        let preserve =
+            matches!(target, Destination::Reconcile).then(|| self.selected_paths(path.clone()));
         let transferred = match &target {
             Destination::Reveal(ItemChange::Transferred(names)) => Some(names.clone()),
             _ => None,
@@ -955,9 +981,15 @@ impl Tab {
                         let reselect =
                             reselect.filter(|&i| !grouping.hide_hidden || !entries[i].hidden);
                         order.group(&entries, grouping, reselect, || token.is_cancelled());
-                        let transferred = transferred.and_then(|names| {
-                            TransferredRows::find(&entries, &order, &names, &token)
-                        });
+                        let transferred = transferred
+                            .or_else(|| {
+                                preserve.map(|old| {
+                                    Arc::new(old.rows().map(|entry| entry.name.clone()).collect())
+                                })
+                            })
+                            .and_then(|names| {
+                                TransferredRows::find(&entries, &order, &names, &token)
+                            });
                         Loaded {
                             transferred,
                             address_file,
@@ -1023,7 +1055,7 @@ impl Tab {
                         self.history.step(direction);
                         true
                     }
-                    Destination::Refresh | Destination::Reveal(_) => false,
+                    Destination::Refresh | Destination::Reconcile | Destination::Reveal(_) => false,
                 };
                 if moved {
                     self.watch = Default::default();
@@ -1450,7 +1482,7 @@ impl Explorer {
     pub fn modal_open(&self) -> bool {
         matches!(
             self.edit.as_ref().map(|e| &e.kind),
-            Some(EditKind::Recycle(_))
+            Some(EditKind::Recycle(_) | EditKind::Permanent(_) | EditKind::DeleteFailure)
         ) || self.favorites.is_some()
             || self
                 .tabs
@@ -1716,6 +1748,8 @@ impl Explorer {
                 | Message::Loaded(..)
                 | Message::Sorted(..)
                 | Message::OperationDone(..)
+                | Message::DeleteReady(..)
+                | Message::Deleted(..)
                 | Message::RenameRejected(..)
                 | Message::Replayed(..)
                 | Message::CommandRows(..)
@@ -2398,6 +2432,13 @@ impl Explorer {
                         tab.request_order(context);
                     }
                 }
+            }
+            Message::DeleteReady(id, generation, selection, plan) => {
+                self.delete_ready(id, generation, &selection, plan)
+            }
+            Message::ConfirmPermanent(id) => self.confirm_permanent(id, context),
+            Message::Deleted(id, generation, report) => {
+                self.deleted(id, generation, report.as_deref(), context)
             }
             Message::Submit => self.submit(context),
             Message::Cancel if self.editing_filter() => self.update(Message::ClearFilter, context),
@@ -3207,6 +3248,10 @@ impl Explorer {
             Key::Back => Message::History(Direction::Back),
             Key::Forward => Message::History(Direction::Forward),
             Key::Up => Message::Up,
+            Key::PermanentDelete => {
+                self.prepare_permanent(context);
+                return;
+            }
             Key::Recycle => Message::Action(Action::Recycle),
             Key::SelectAll if self.current().bin.is_some() => {
                 if let Some(bin) = self.current().bin.as_mut() {
@@ -3302,6 +3347,8 @@ impl Explorer {
             }
             EditKind::Address => self.address(&edit.text, context),
             EditKind::Command => self.execute(&edit.text, context),
+            // 通常の入力確定では完全削除しない。確認画面の「はい」だけが実行できる。
+            EditKind::Permanent(_) | EditKind::DeleteFailure => {}
             EditKind::Rename(path) => {
                 self.note.clear();
                 if path.file_name() == Some(edit.text.as_ref()) {

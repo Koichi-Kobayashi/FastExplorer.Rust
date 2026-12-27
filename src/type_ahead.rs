@@ -46,7 +46,7 @@ impl TypeAhead {
         match key {
             Key::Enter | Key::Rename | Key::Copy | Key::Cut => self.after_match = Some(key),
             // まだ選択を確認できない項目の削除は予約しない。
-            Key::Recycle => self.after_match = None,
+            Key::Recycle | Key::PermanentDelete => self.after_match = None,
             _ => return false,
         }
         true

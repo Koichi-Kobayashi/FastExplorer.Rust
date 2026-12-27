@@ -375,7 +375,7 @@ fn win32_error(error: windows::core::Error) -> io::Error {
 }
 
 // ローカルドライブとネットワーク共有それぞれに、Windowsの長いパス用の接頭辞を付ける。
-fn extended(path: &Path) -> PathBuf {
+pub fn extended(path: &Path) -> PathBuf {
     match path.components().next() {
         Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
             std::path::Prefix::Disk(_) => {

@@ -119,6 +119,14 @@ pub(super) struct Subscription {
 }
 
 impl Subscription {
+    // これから再列挙するので、操作中にまとめて届いた通知はここまでで処理済みとする。
+    pub(super) fn acknowledge(&mut self) {
+        self.due = None;
+        if let Some(dirty) = &self.dirty {
+            dirty.store(false, Ordering::Release);
+        }
+    }
+
     pub(super) fn pause(&mut self) {
         self.dirty = None;
         self.due = None;
