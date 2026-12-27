@@ -35,6 +35,12 @@ use worker::Workers;
 
 fn main() {
     let start = std::time::Instant::now();
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(network::ARG)) {
+        if network::serve().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(overlay::ARG)) {
         let _ = overlay::serve();
         return;

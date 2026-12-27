@@ -312,3 +312,10 @@ ZIP（速度優先）|ZIP · Fastest|ZIP · 最快|ZIP · Más rápido|ZIP · Am
 1分前|1 minute ago|1分钟前|hace 1 minuto|vor 1 Minute|il y a 1 minute|1분 전|1 मिनट पहले
 1 項目|1 item|1 个项目|1 elemento|1 Element|1 élément|1개 항목|1 आइटम
 1 個の項目を選択|1 item selected|已选择 1 个项目|1 elemento seleccionado|1 Element ausgewählt|1 élément sélectionné|1개 항목 선택됨|1 आइटम चुना गया
+コンピューターと共有フォルダー|Computers and shared folders|计算机和共享文件夹|Equipos y carpetas compartidas|Computer und Freigaben|Ordinateurs et dossiers partagés|컴퓨터 및 공유 폴더|कंप्यूटर और साझा फ़ोल्डर
+Windowsのネットワークの場所を取得しています…|Looking for network locations…|正在查找网络位置…|Buscando ubicaciones de red…|Netzwerkadressen werden gesucht…|Recherche des emplacements réseau…|네트워크 위치 검색 중…|नेटवर्क स्थान खोजे जा रहे हैं…
+利用できるコンピューターまたは共有フォルダーがありません。|No computers or shared folders are available.|没有可用的计算机或共享文件夹。|No hay equipos ni carpetas compartidas disponibles.|Keine Computer oder Freigaben verfügbar.|Aucun ordinateur ni dossier partagé disponible.|사용할 수 있는 컴퓨터 또는 공유 폴더가 없습니다.|कोई कंप्यूटर या साझा फ़ोल्डर उपलब्ध नहीं है।
+「設定」の「ホーム」で表示する項目を選べます。|Choose what appears here in Settings > Home.|在“设置”中的“主页”选择显示项目。|Elige qué mostrar en Configuración > Inicio.|Wählen Sie die Elemente unter Einstellungen > Start aus.|Choisissez les éléments dans Paramètres > Accueil.|설정 > 홈에서 표시할 항목을 선택하세요.|सेटिंग > होम में दिखने वाले आइटम चुनें।
+Windowsで共有中|Shared in Windows|已在 Windows 中共享|Compartido en Windows|In Windows freigegeben|Partagé dans Windows|Windows에서 공유 중|Windows में साझा किया गया
+空き領域|Free space|可用空间|Espacio libre|Freier Speicherplatz|Espace libre|여유 공간|खाली स्थान
+ユーザーフォルダー|User folder|用户文件夹|Carpeta personal|Benutzerordner|Dossier personnel|사용자 폴더|उपयोगकर्ता फ़ोल्डर

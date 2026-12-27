@@ -486,7 +486,7 @@ pub fn network_items(folder: &Path, expired: impl Fn() -> bool) -> Result<Vec<Pa
     Ok(found)
 }
 
-fn is_share(server: &Path, path: &Path) -> bool {
+pub fn is_share(server: &Path, path: &Path) -> bool {
     let (Some(host), Some(item)) = (server.to_str(), path.to_str()) else {
         return false;
     };
@@ -496,6 +496,7 @@ fn is_share(server: &Path, path: &Path) -> bool {
     pc.eq_ignore_ascii_case(host.trim_end_matches('\\'))
         && !matches!(share, "" | "." | "..")
         && !share.contains(['/', ':'])
+        && !share.chars().any(char::is_control)
 }
 
 #[test]

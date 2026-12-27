@@ -634,14 +634,6 @@ fn title(tab: &Tab) -> std::borrow::Cow<'_, str> {
     tab.pending_path
         .as_deref()
         .or_else(|| tab.history.location())
-        .map(|path| {
-            use fast_explorer::navigation::{Virtual, location_name, virtual_place};
-            // 「ごみ箱」と名付けられた通常のフォルダーは翻訳しない。
-            match virtual_place(path) {
-                Some(Virtual::Network) => tr("ネットワーク").into(),
-                Some(Virtual::RecycleBin) => tr("ごみ箱").into(),
-                _ => location_name(path),
-            }
-        })
+        .map(location_label)
         .unwrap_or_else(|| tr("ホーム").into())
 }

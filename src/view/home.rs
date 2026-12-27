@@ -104,12 +104,13 @@ fn section(
                                     },
                                 );
                                 format!(
-                                    "空き {} / {}",
+                                    "{} {} / {}",
+                                    tr("空き領域"),
                                     status_size(free.into()),
                                     status_size(total.into())
                                 )
                             } else if item.path == Path::new(fast_explorer::navigation::NETWORK) {
-                                "コンピューターと共有フォルダー".into()
+                                tr("コンピューターと共有フォルダー").into()
                             } else {
                                 item.path
                                     .parent()
@@ -146,7 +147,7 @@ pub(super) fn network(ui: &mut Ui, browser: &crate::network::Browser, out: &mut 
     match browser.poll() {
         None => {
             ui.spinner();
-            ui.label("Windowsのネットワークの場所を取得しています…");
+            ui.label(tr("Windowsのネットワークの場所を取得しています…"));
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(120));
         }
@@ -157,7 +158,9 @@ pub(super) fn network(ui: &mut Ui, browser: &crate::network::Browser, out: &mut 
             }
         }
         Some(Ok([])) => {
-            ui.label("利用できるコンピューターまたは共有フォルダーがありません。");
+            ui.label(tr(
+                "利用できるコンピューターまたは共有フォルダーがありません。",
+            ));
         }
         Some(Ok(paths)) => {
             ScrollArea::vertical().show_rows(ui, 32., paths.len(), |ui, range| {
@@ -198,7 +201,7 @@ pub fn draw(
         .show(&mut sub, |ui| {
             let prefs = &app.preferences;
             if prefs.hide_quick && prefs.hide_pc && prefs.hide_network && prefs.hide_recent {
-                ui.label("「設定」の「ホーム」で表示する項目を選べます。");
+                ui.label(tr("「設定」の「ホーム」で表示する項目を選べます。"));
             }
             if !prefs.hide_quick {
                 let mut quick = Vec::new();

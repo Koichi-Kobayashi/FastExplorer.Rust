@@ -1153,7 +1153,7 @@ fn address_bar(
             address_text(field),
             &tab.history
                 .location()
-                .map(fast_explorer::navigation::location_name)
+                .map(location_label)
                 .unwrap_or_else(|| tr("フォルダーのパスを入力").into()),
             p.muted,
             14.0,
@@ -1485,6 +1485,17 @@ pub fn shared_nav(ui: &mut Ui, app: &Explorer) -> (Rect, Vec<Message>) {
     let mut out = Vec::new();
     navigation(ui, app, p, side, &mut out);
     (side, out)
+}
+
+// タブとアドレスバーで同じ見出しを使う。実在する「ホーム」や「ごみ箱」は翻訳しない。
+fn location_label(path: &Path) -> std::borrow::Cow<'_, str> {
+    use fast_explorer::navigation::{Virtual, location_name, virtual_place};
+    match virtual_place(path) {
+        Some(Virtual::Network) => tr("ネットワーク").into(),
+        Some(Virtual::RecycleBin) => tr("ごみ箱").into(),
+        _ if path.as_os_str().is_empty() => tr("ホーム").into(),
+        _ => location_name(path),
+    }
 }
 
 fn place_name(place: &fast_explorer::shell::Place) -> &str {
@@ -2718,7 +2729,7 @@ impl ListView<'_> {
                 badge(0.0, ch, color, tip);
             }
             if state.shared() {
-                badge(next, '\u{e716}', p.muted, "Windowsで共有中");
+                badge(next, '\u{e716}', p.muted, tr("Windowsで共有中"));
             }
         }
         let size = self.columns.cell(line, Column::Size);
@@ -3132,6 +3143,21 @@ mod tests {
         );
         assert_eq!(columns.cell(area, Column::Size).width(), 92.0);
         assert_eq!(columns.cell(area, Column::Created).width(), 0.0);
+    }
+
+    #[test]
+    fn virtual_places_are_translated_without_renaming_real_folders() {
+        let previous = crate::language::Language::parse("en-US").activate();
+        assert_eq!(location_label(Path::new("")), "Home");
+        assert_eq!(
+            location_label(Path::new(fast_explorer::navigation::NETWORK)),
+            "Network"
+        );
+        assert_eq!(
+            location_label(Path::new(r"C:\ネットワーク")),
+            "ネットワーク"
+        );
+        previous.activate();
     }
 
     #[test]
