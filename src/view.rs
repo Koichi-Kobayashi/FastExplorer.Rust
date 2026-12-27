@@ -1776,7 +1776,7 @@ impl Columns {
             && area.contains(pos)
             && let Some(to) = self.target(r, pos, drag.column)
         {
-            out.push(Message::Columns(Change::Move(drag.column, to)));
+            out.push(Message::Columns(self.layout.move_request(drag.column, to)));
         }
     }
 

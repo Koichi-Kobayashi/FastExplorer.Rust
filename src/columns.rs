@@ -23,6 +23,8 @@ pub const COLUMNS: [Column; 7] = [
 ];
 pub type Widths = [u16; COLUMNS.len()]; // 0 はウィンドウ幅に合わせて自動調整する。
 const LIMIT: usize = 10_000;
+// columns-v1.txt の最上位ビット。未指定の旧設定では状態列を既定で有効にする。
+const CLOUD_CONFIGURED: u8 = 1 << 7;
 
 pub fn title(column: Column) -> &'static str {
     match column {
@@ -66,7 +68,11 @@ pub fn folder_key(path: &Path) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
     Show(Column, bool),
-    Move(Column, Column),
+    Move {
+        from: Column,
+        to: Column,
+        one_drive: bool,
+    },
     Width(u64, Column, u16),
     ResetWidths(u64),
     ResetLayout,
@@ -76,6 +82,8 @@ pub enum Change {
 pub struct Layout {
     pub order: [Column; COLUMNS.len()],
     visible: u8,
+    // この値は表示中のタブだけで使い、共有設定には保存しない。
+    one_drive: bool,
 }
 
 impl Default for Layout {
@@ -83,20 +91,36 @@ impl Default for Layout {
         Self {
             order: COLUMNS,
             visible: 0b01111,
+            one_drive: false,
         }
     }
 }
 
 impl Layout {
-    // 上位ビットは状態列を手動で切り替えた印。未設定時だけOneDrive配下で自動表示する。
-    pub fn for_cloud(mut self, cloud: bool) -> Self {
-        if cloud && self.visible & 128 == 0 {
-            self.visible |= 1 << Column::Cloud as u8;
-        }
-        self
+    pub fn for_cloud(self, one_drive: bool) -> Self {
+        Self { one_drive, ..self }
     }
+
+    // WPF版の CloudStatus.IsVisible は OneDrive 内で表示するかどうかを表す。
+    fn configured(self, column: Column) -> bool {
+        (column == Column::Cloud && self.visible & CLOUD_CONFIGURED == 0)
+            || self.visible & (1 << column as u8) != 0
+    }
+
+    pub fn available(self, column: Column) -> bool {
+        column != Column::Cloud || self.one_drive
+    }
+
     pub fn visible(self, column: Column) -> bool {
-        self.visible & (1 << column as u8) != 0
+        self.available(column) && self.configured(column)
+    }
+
+    pub fn move_request(self, from: Column, to: Column) -> Change {
+        Change::Move {
+            from,
+            to,
+            one_drive: self.one_drive,
+        }
     }
 
     fn move_column(&mut self, from: Column, to: Column) {
@@ -155,7 +179,7 @@ impl Settings {
         match change {
             Change::Show(c, show) if c != Column::Name => {
                 if c == Column::Cloud {
-                    self.layout.visible |= 128;
+                    self.layout.visible |= CLOUD_CONFIGURED;
                 }
                 let bit = 1 << c as u8;
                 if show {
@@ -165,11 +189,13 @@ impl Settings {
                 }
             }
             Change::Show(..) => {}
-            Change::Move(from, to) => {
-                // OneDrive内で自動表示された状態列も移動できる。ほかの場所での表示設定は維持する。
-                let mut layout = self
-                    .layout
-                    .for_cloud(from == Column::Cloud || to == Column::Cloud);
+            Change::Move {
+                from,
+                to,
+                one_drive,
+            } => {
+                // 列を移動したタブの表示対象を使う。状態列をまたいで移動する場合も同じ。
+                let mut layout = self.layout.for_cloud(one_drive);
                 layout.move_column(from, to);
                 self.layout.order = layout.order;
             }
@@ -276,11 +302,11 @@ mod tests {
     fn fixed_name_and_hidden_columns_keep_their_position() {
         let mut s = Settings::default();
         s.apply(Change::Show(Name, false));
-        s.apply(Change::Move(Size, Name));
+        s.apply(s.layout.move_request(Size, Name));
         assert!(s.layout.visible(Name));
         assert_eq!(s.layout.order, COLUMNS);
         s.apply(Change::Show(Kind, false));
-        s.apply(Change::Move(Modified, Size));
+        s.apply(s.layout.move_request(Modified, Size));
         assert_eq!(
             s.layout.order,
             [Name, Modified, Kind, Size, Created, Cloud, Tags]
@@ -289,6 +315,39 @@ mod tests {
         assert_eq!(s.layout.order, COLUMNS);
         assert!(!s.layout.visible(Created));
         assert!(s.layout.visible(Kind));
+    }
+
+    #[test]
+    fn moving_across_cloud_keeps_hidden_columns_in_place() {
+        let mut s = Settings::default();
+        s.apply(Change::Show(Cloud, true));
+        s.apply(s.layout.for_cloud(true).move_request(Cloud, Kind));
+        assert_eq!(&s.layout.order[..4], &[Name, Size, Cloud, Kind]);
+        s.apply(s.layout.for_cloud(false).move_request(Size, Kind));
+        assert_eq!(&s.layout.order[..4], &[Name, Kind, Cloud, Size]);
+        s.apply(s.layout.for_cloud(true).move_request(Size, Kind));
+        assert_eq!(&s.layout.order[..4], &[Name, Size, Kind, Cloud]);
+    }
+
+    #[test]
+    fn shared_cloud_setting_survives_edits_outside_one_drive() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("window_settings.json");
+        for (change, expected) in [
+            (Change::Show(Tags, true), true),
+            (Change::Show(Cloud, false), false),
+            (Change::Show(Tags, false), false),
+            (Change::Show(Cloud, true), true),
+            (Change::Show(Cloud, false), false),
+            (Change::ResetLayout, true),
+        ] {
+            shared::save_layout(dir.path(), change)?;
+            let mut columns = Settings::default();
+            columns.apply_shared(&serde_json::from_slice(&fs::read(&path)?)?);
+            assert!(!columns.layout.for_cloud(false).visible(Cloud));
+            assert_eq!(columns.layout.for_cloud(true).visible(Cloud), expected);
+        }
+        Ok(())
     }
 
     #[test]
@@ -310,7 +369,7 @@ mod tests {
             Change::Width(a, Name, 340),
             Change::Width(b, Name, 412),
             Change::Width(a, Kind, 5),
-            Change::Move(Kind, Size),
+            Layout::default().move_request(Kind, Size),
             Change::Show(Created, true),
         ] {
             Settings::save_change(&file, change)?;
@@ -340,7 +399,7 @@ mod tests {
             [Name, Modified, Kind, Size, Created, Cloud, Tags]
         );
         assert!(old.layout.for_cloud(true).visible(Cloud));
-        old.apply(Change::Move(Cloud, Modified));
+        old.apply(old.layout.for_cloud(true).move_request(Cloud, Modified));
         assert_eq!(old.layout.order[1], Cloud);
         assert!(!old.layout.for_cloud(false).visible(Cloud));
         old.apply(Change::Show(Cloud, false));

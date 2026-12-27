@@ -72,7 +72,8 @@ pub fn save_layout(root: &Path, change: Change) -> io::Result<()> {
                 rows.last_mut().ok_or_else(invalid)?
             };
             row["DisplayIndex"] = json!(index);
-            row["IsVisible"] = json!(current.layout.visible(c));
+            // 通常のフォルダーで他の列を変更しても、OneDrive の状態列設定は維持する。
+            row["IsVisible"] = json!(current.layout.configured(c));
         }
         d["DetailsColumns"] = json!(rows);
         Ok(())

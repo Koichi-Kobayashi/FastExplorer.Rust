@@ -464,11 +464,11 @@ pub fn columns(point: POINT, layout: Layout, key: u64) -> Result<Option<Change>>
         if visible {
             flags |= MF_CHECKED;
         }
-        if column == Column::Name {
+        // 名前列は常に表示し、状態列は OneDrive 内でのみ切り替えられる。
+        if column == Column::Name || !layout.available(column) {
             flags |= MF_GRAYED;
         }
         let label = HSTRING::from(title(column));
-        // 名前列は編集と選択に必要なので、チェックを外せないようにする。
         unsafe {
             AppendMenuW(menu.handle, flags, menu.commands.len() + 1, &label)?;
         }

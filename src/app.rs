@@ -3676,6 +3676,50 @@ mod tests {
     }
 
     #[test]
+    fn cloud_column_follows_the_open_folder_in_each_pane() {
+        let mut left = Explorer::create(None);
+        left.columns.apply_shared(&serde_json::json!({
+            "DetailsColumns": [{"Id":"CloudStatus", "IsVisible":true, "DisplayIndex":1}]
+        }));
+        left.current().history.visit(r"C:\OneDrive".into());
+        // 検出前は WPF の表示設定だけで状態列を出さない。
+        assert!(!left.current_layout().visible(Column::Cloud));
+        let root = |path: &str| Place {
+            label: "OneDrive".into(),
+            path: path.into(),
+            network: false,
+            capacity: None,
+            cloud: true,
+        };
+        left.replace_places(Arc::new((
+            vec![root(r"C:\OneDrive"), root(r"D:\OneDrive - 会社")],
+            vec![],
+        )));
+        let mut right = Explorer::create(None);
+        right.sync_library(&left);
+        right.columns = left.columns.clone();
+        for path in [
+            r"C:\",
+            r"C:\OneDriveBackup",
+            r"X:\OneDrive",
+            "",
+            fast_explorer::navigation::BIN,
+        ] {
+            right.current().history.visit(path.into());
+            assert!(!right.current_layout().available(Column::Cloud), "{path}");
+            assert!(!right.current_layout().visible(Column::Cloud), "{path}");
+            assert!(left.current_layout().visible(Column::Cloud));
+        }
+        for path in [r"c:\onedrive\資料", r"D:\OneDrive - 会社\共有\仕事"] {
+            right.current().history.visit(path.into());
+            assert!(right.current_layout().visible(Column::Cloud), "{path}");
+        }
+        right.columns.edit(Change::Show(Column::Cloud, false), None);
+        assert!(right.current_layout().available(Column::Cloud));
+        assert!(!right.current_layout().visible(Column::Cloud));
+    }
+
+    #[test]
     fn drive_removal_and_redirected_known_folders_reach_both_panes() {
         let mut left = Explorer::create(None);
         let mut right = Explorer::create(None);
