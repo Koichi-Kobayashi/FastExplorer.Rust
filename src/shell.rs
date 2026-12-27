@@ -1,5 +1,6 @@
 //! Windowsとの連携処理。既知のフォルダー、既定アプリ、ファイル操作、クリップボードを扱う。
 
+pub mod drop_data;
 pub mod menu;
 mod onedrive;
 pub mod picker;

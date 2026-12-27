@@ -2,7 +2,7 @@
 use crate::app::{SelectedPaths, Tab};
 use crate::{app::Message, transfer::Plan};
 use eframe::egui::{self, Pos2, Ui};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+pub mod ole;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use windows::Win32::{Foundation::HWND, Graphics::Gdi::ScreenToClient};
@@ -47,6 +47,7 @@ pub enum Items {
     Sort(PathBuf, bool),
     Selection(SelectedPaths),
     Paths(Vec<PathBuf>),
+    External(fast_explorer::shell::drop_data::Files),
 }
 
 #[derive(Clone)]
@@ -114,6 +115,7 @@ impl Transfer {
             Items::Command(path) | Items::Sort(path, _) => vec![path],
             Items::Selection(selection) => selection.collect(),
             Items::Paths(paths) => paths,
+            Items::External(files) => files.paths().collect(),
             Items::Clipboard => match fast_explorer::shell::clipboard_read() {
                 Ok((paths, cut, seq)) => {
                     moving = cut;
@@ -208,18 +210,6 @@ fn prepare_today(source: &Path, path: &Path) -> std::io::Result<()> {
         }
         other => other,
     }
-}
-
-// WindowsのOLEドラッグ中、eguiの通常のポインター座標は更新されない。
-// 外部からのファイルがあるときだけクライアント座標を取得し、DPI補正する。
-pub fn external_pointer(ui: &Ui, frame: &eframe::Frame) -> Option<Pos2> {
-    if !ui.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty()) {
-        return None;
-    }
-    let RawWindowHandle::Win32(handle) = frame.window_handle().ok()?.as_raw() else {
-        return None;
-    };
-    client_pointer(ui, HWND(handle.hwnd.get() as *mut _))
 }
 
 // Windowsの領域外へマウスが出た後、eguiから座標が取れない場合に使う。

@@ -135,6 +135,11 @@ impl Prepared {
         unsafe { SHCreateShellItemArrayFromIDLists(&self.0) }
     }
 
+    /// OLEを初期化したスレッドで、ファイル一覧を表すShellのデータを取得する。
+    pub fn drag_data(&self) -> Result<IDataObject> {
+        unsafe { self.items()?.BindToHandler(None, &BHID_DataObject) }
+    }
+
     // パスの解決は既にワーカー側で完了している。Windowsに渡すデータと
     // マウスの追跡は、ドラッグを開始したウィンドウのスレッドで構築する。
     pub fn drag(&self) -> Result<bool> {
@@ -144,13 +149,13 @@ impl Prepared {
                 GetActiveWindow, GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
             },
         };
-        // winitのドロップ受付がこのUIスレッドでOLEを初期化している。
+        // アプリのドロップ受付がこのUIスレッドでOLEを初期化している。
         unsafe {
             let owner = GetActiveWindow();
             if self.1 || owner.is_invalid() || owner != GetForegroundWindow() {
                 return Ok(false);
             }
-            let data: IDataObject = self.items()?.BindToHandler(None, &BHID_DataObject)?;
+            let data = self.drag_data()?;
             let button = if GetSystemMetrics(SM_SWAPBUTTON) == 0 {
                 VK_LBUTTON
             } else {

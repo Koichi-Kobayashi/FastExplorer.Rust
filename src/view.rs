@@ -287,7 +287,7 @@ pub struct Screen {
     pub swipe_area: Option<Rect>,
     pub split: bool,
     pub inactive: bool,
-    pub external_pointer: Option<egui::Pos2>,
+    pub external: Option<crate::file_drop::ole::Hover>,
     file_drag: file_drag::FileDrag,
     tabs: tabs::Strip,
     trail: Trail,
@@ -781,7 +781,15 @@ impl Screen {
             None
         };
         if !editing && !app.busy && !tab.loading && !tab.filtering() {
-            self.file_drag.scroll(ui, tab, list, self.external_pointer);
+            self.file_drag.scroll(
+                ui,
+                tab,
+                list,
+                self.external
+                    .as_ref()
+                    .filter(|h| !h.released)
+                    .map(|h| h.pos),
+            );
         }
         let clock = crate::dates::Clock::new(app.preferences.dates);
         let range = ListView {
@@ -887,7 +895,7 @@ impl Screen {
                 tabs: &self.tabs.areas,
                 list,
                 columns: &columns,
-                external: self.external_pointer,
+                external: self.external.as_ref(),
                 colors: p,
             },
             &mut out,

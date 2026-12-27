@@ -89,6 +89,8 @@ pub struct Desktop {
     identity: identity::Identity,
     cut: crate::app::cut::Monitor,
     swipe: swipe::Swipe,
+    drop_listener: Option<file_drop::ole::Listener>,
+    drop_failed: bool,
     tray: Option<tray::Tray>,
     interaction: Option<interaction::Run>,
     left: Pane,
@@ -112,6 +114,8 @@ impl Desktop {
             interaction: interaction::Run::enabled(&explorer).then(interaction::Run::default),
             tray: None,
             swipe: Default::default(),
+            drop_listener: None,
+            drop_failed: false,
             left: Pane {
                 explorer,
                 workers,
@@ -371,11 +375,27 @@ impl eframe::App for Desktop {
             }
         }
         view::apply_theme(ui, &self.left.explorer);
-        let pointer = file_drop::external_pointer(ui, frame);
+        if !self.drop_failed
+            && self.drop_listener.is_none()
+            && let Some(hwnd) = session::hwnd(frame)
+        {
+            match file_drop::ole::Listener::attach(hwnd, ui.ctx().clone()) {
+                Ok(listener) => self.drop_listener = Some(listener),
+                Err(e) => {
+                    self.drop_failed = true;
+                    self.left.explorer.note =
+                        format!("外部ファイルのドロップを開始できません。{e}");
+                }
+            }
+        }
+        let external = self
+            .drop_listener
+            .as_ref()
+            .and_then(|listener| listener.frame(ui.ctx().pixels_per_point()));
         if let Some(error) = self.left.explorer.background.receive() {
             self.left.explorer.note = error;
         }
-        self.left.view.external_pointer = pointer;
+        self.left.view.external = external.clone();
         // 左右で同じ既知フォルダーとドライブを使うため、更新要求を左側に集める。
         self.left.explorer.places_dirty |= self.caption.places_changed()
             || self
@@ -394,7 +414,7 @@ impl eframe::App for Desktop {
             right
                 .explorer
                 .sync_settings(&self.left.explorer, &right.workers);
-            right.view.external_pointer = pointer;
+            right.view.external = external;
             right.process();
         }
         let count = self.left.explorer.tabs.len()

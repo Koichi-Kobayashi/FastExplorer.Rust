@@ -80,7 +80,8 @@ fn main() {
             .with_decorations(false)
             .with_inner_size([1160.0, 760.0])
             .with_min_inner_size([770.0, 440.0])
-            .with_drag_and_drop(true),
+            // winitの固定コピーと重複登録しないよう、外部ドロップはDesktopで受け取る。
+            .with_drag_and_drop(false),
         clipboard_shortcuts: false,
         ..Default::default()
     };

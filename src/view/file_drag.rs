@@ -2,7 +2,7 @@
 use super::{Columns, Palette, grid, label, rect};
 use crate::{
     app::{Explorer, Message, Tab},
-    file_drop::{Effect, Items, Transfer, same_folder},
+    file_drop::{Effect, Transfer, ole::Hover, same_folder},
 };
 use eframe::egui::{self, Event, PointerButton, Pos2, Rect, Ui, vec2};
 use std::{
@@ -31,7 +31,7 @@ pub(super) struct Areas<'a> {
     pub tabs: &'a [(usize, Rect)],
     pub list: Rect,
     pub columns: &'a Columns,
-    pub external: Option<Pos2>,
+    pub external: Option<&'a Hover>,
     pub colors: Palette,
 }
 
@@ -120,7 +120,7 @@ impl FileDrag {
         let pos = if self.press.is_some_and(|press| press.moved) {
             ui.input(|i| i.pointer.latest_pos().filter(|_| i.pointer.primary_down()))
         } else {
-            external.filter(|_| ui.input(|i| i.raw.dropped_files.is_empty()))
+            external
         };
         if let Some(pos) = pos.filter(|pos| list.contains(*pos)) {
             super::scroll_at_edge(ui, tab, list, pos.y);
@@ -215,13 +215,13 @@ impl FileDrag {
             self.press = None;
             return;
         }
-        let (source, pos, modifiers, released) = if let Some(pos) = areas.external {
+        let (source, pos, modifiers, released) = if let Some(hover) = areas.external {
             self.press = None;
-            let dropped = ui.input(|i| !i.raw.dropped_files.is_empty());
+            let dropped = hover.released;
             if !dropped {
                 ui.ctx().request_repaint_after(Duration::from_millis(30));
             }
-            (None, pos, egui::Modifiers::NONE, dropped)
+            (None, hover.pos, egui::Modifiers::NONE, dropped)
         } else {
             let Some((press, pos, modifiers, released)) = self.pointer(ui, tab, &areas) else {
                 return;
@@ -300,25 +300,17 @@ impl FileDrag {
             }
             Effect::for_drag(parent, &target.folder, modifiers.ctrl, modifiers.shift)
         } else {
-            // winitが外部の送信元に通知する効果はコピーのみ。
-            Effect::Copy
+            let Some(action) = areas.external.and_then(|h| h.confirm(&target.folder)) else {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                return;
+            };
+            action
         };
         if released {
             let transfer = if let Some((tab, index)) = source {
                 Transfer::from_row(tab, index, target.folder, effect)
             } else {
-                let paths = ui.input(|i| {
-                    i.raw
-                        .dropped_files
-                        .iter()
-                        .map(|f| f.path().to_owned())
-                        .collect()
-                });
-                Some(Transfer {
-                    items: Items::Paths(paths),
-                    destination: target.folder,
-                    effect,
-                })
+                areas.external.and_then(|h| h.transfer(target.folder))
             };
             if let Some(transfer) = transfer {
                 out.push(Message::DropFiles(transfer));
@@ -337,7 +329,7 @@ impl FileDrag {
                 .file_name()
                 .unwrap_or(target.folder.as_os_str())
                 .to_string_lossy();
-            let text = format!("{verb} → {name}");
+            let text = format!("{} → {name}", super::tr(verb));
             let width = (ui
                 .painter()
                 .layout_no_wrap(text.clone(), egui::FontId::proportional(13.0), p.text)

@@ -3968,20 +3968,11 @@ mod tests {
     }
 
     #[test]
-    fn file_drag_scrolls_and_external_drop_copies_to_the_folder_under_the_pointer() {
-        #[derive(Debug)]
-        struct ExternalFile;
-        impl egui::DroppedFile for ExternalFile {
-            fn path(&self) -> &Path {
-                Path::new(r"C:\元\外部.txt")
-            }
-            fn bytes(&self) -> Result<Vec<u8>, String> {
-                panic!("ドロップ先の判定にファイルの内容は不要です")
-            }
-        }
+    fn file_drag_scrolls_and_external_drop_checks_the_highlighted_folder() {
         let (mut app, mut test) = list_screen(100_000);
         let tab = app.current();
-        tab.history.visit(PathBuf::from(r"C:\一覧"));
+        let root = tempfile::tempdir().unwrap();
+        tab.history.visit(root.path().into());
         Arc::get_mut(&mut tab.entries).unwrap()[0] = Entry::new("受取".into(), 0x10, 0, 0);
         test.draw(&mut app, vec![]);
         test.draw(
@@ -3995,18 +3986,43 @@ mod tests {
         assert!(app.current().offset > 0.0);
         test.draw(&mut app, vec![pointer(260.0, 730.0, false, false)]);
         app.current().offset = 0.0;
-        test.screen.external_pointer = Some(egui::pos2(251.0, 166.0));
-        let input = egui::RawInput {
-            dropped_files: vec![Arc::new(ExternalFile)],
-            ..Default::default()
-        };
-        let mut messages = Vec::new();
-        let mut frame = test
-            .ctx
-            .run_ui(input, |ui| messages = test.screen.draw(ui, &mut app));
-        frame.textures_delta.clear();
-        assert!(matches!(messages.as_slice(), [Message::DropFiles(t)]
-            if t.effect == file_drop::Effect::Copy && t.destination == Path::new(r"C:\一覧\受取")));
+        let target = root.path().join("受取");
+        std::fs::create_dir(&target).unwrap();
+        for moving in [false, true] {
+            let name = if moving {
+                "移動😀.txt"
+            } else {
+                "コピー😀.txt"
+            };
+            let file = root.path().join(name);
+            std::fs::write(&file, b"original").unwrap();
+            test.screen.external = Some(file_drop::ole::test_drop(
+                egui::pos2(251.0, 166.0),
+                &file,
+                &target,
+                moving,
+            ));
+            let messages = test.draw(&mut app, vec![]);
+            let [Message::DropFiles(t)] = messages.as_slice() else {
+                panic!("外部ドロップ")
+            };
+            assert_eq!(t.effect == file_drop::Effect::Move, moving);
+            assert_eq!(t.destination, target);
+            let Message::DropDone(result) = t.clone().run(true) else {
+                panic!("転送結果")
+            };
+            assert!(result.result.is_ok(), "{:?}", result.result);
+            assert_eq!(file.exists(), !moving);
+            assert_eq!(std::fs::read(target.join(name)).unwrap(), b"original");
+            assert_eq!(result.tag_paths.len(), usize::from(moving));
+        }
+        test.screen.external = Some(file_drop::ole::test_drop(
+            egui::pos2(251.0, 166.0),
+            &root.path().join("コピー😀.txt"),
+            &root.path().join("古い行"),
+            true,
+        ));
+        assert!(test.draw(&mut app, vec![]).is_empty());
     }
 
     #[test]
