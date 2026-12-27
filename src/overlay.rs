@@ -44,6 +44,38 @@ fn receive_blob(input: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// 追加アイコン列は1つでも欠けたら送らない。同期状態の表示がないまま
+// 独自アイコンだけが並ぶと、誤って「同期済み」と判断されるおそれがある。
+fn send_strip(
+    output: &mut impl Write,
+    badges: &[crate::cloud::Badge],
+    mut lookup: impl FnMut(&str) -> Option<Arc<[u8]>>,
+) -> io::Result<()> {
+    let icons = badges
+        .iter()
+        .map(|badge| lookup(&badge.reference))
+        .collect::<Option<Vec<_>>>();
+    let Some(icons) = icons.filter(|images| {
+        (2..=33).contains(&images.len())
+            && images.iter().all(|img| (1..=65536).contains(&img.len()))
+    }) else {
+        return output.write_all(&[0]);
+    };
+    output.write_all(&[icons.len() as u8])?;
+    let labels = badges
+        .iter()
+        .map(|b| b.label.as_str())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = labels.chars().take(4096).collect::<String>();
+    send_blob(output, text.as_bytes())?;
+    for image in icons {
+        send_blob(output, &image)?;
+    }
+    Ok(())
+}
+
 pub fn serve() -> io::Result<()> {
     // 拡張の初期化や問い合わせが停止した場合に備える。無通信時もプロセスを残し続けない。
     let (sender, watchdog) = mpsc::channel::<u64>();
@@ -79,10 +111,10 @@ pub fn serve() -> io::Result<()> {
         }
         let path = PathBuf::from(OsString::from_wide(&name));
         let _ = sender.send(4);
-        let status = if flags[0] & 1 != 0 && path.is_absolute() {
+        let (status, badges) = if flags[0] & 1 != 0 && path.is_absolute() {
             Status::read(&path)
         } else {
-            Status::default()
+            Default::default()
         };
         output.write_all(&[status.0])?;
         if let Some(picture) = reader.get(&path, flags[0] & 2 != 0) {
@@ -91,6 +123,9 @@ pub fn serve() -> io::Result<()> {
             send_blob(&mut output, picture.badge.as_deref().unwrap_or_default())?;
         } else {
             output.write_all(&[0; 9])?;
+        }
+        if flags[0] & 1 != 0 {
+            send_strip(&mut output, &badges, |reference| reader.resource(reference))?;
         }
         output.flush()?;
     }
@@ -128,12 +163,7 @@ impl Process {
         })
     }
 
-    fn fetch(
-        &mut self,
-        path: &Path,
-        cloud: bool,
-        large: bool,
-    ) -> io::Result<(Option<egui::ColorImage>, Status)> {
+    fn fetch(&mut self, path: &Path, cloud: bool, large: bool) -> io::Result<Decoded> {
         let bytes = path
             .as_os_str()
             .encode_wide()
@@ -147,7 +177,12 @@ impl Process {
         self.output.read_exact(&mut flags)?;
         let base = receive_blob(&mut self.output, 65536)?;
         let badge = receive_blob(&mut self.output, 65536)?;
-        Ok((composite(&base, &badge), Status(flags[0])))
+        let strip = if cloud {
+            receive_strip(&mut self.output)?
+        } else {
+            None
+        };
+        Ok((composite(&base, &badge), Status(flags[0]), strip))
     }
 }
 
@@ -174,23 +209,81 @@ fn composite(base: &[u8], badge: &[u8]) -> Option<egui::ColorImage> {
     ))
 }
 
-pub type Pictures = Vec<(usize, Option<egui::ColorImage>, Status)>;
+pub struct Strip<T> {
+    pub image: T,
+    pub count: usize,
+    pub labels: String,
+}
+
+impl<T> Strip<T> {
+    pub fn fits(&self, width: f32, shared: bool) -> bool {
+        self.count as f32 * 16. + if shared { 22. } else { 2. } <= width
+    }
+}
+
+type Decoded = (
+    Option<egui::ColorImage>,
+    Status,
+    Option<Strip<egui::ColorImage>>,
+);
+type Cached = (
+    Option<egui::TextureHandle>,
+    Status,
+    Option<Strip<egui::TextureHandle>>,
+);
+pub type Pictures = Vec<(usize, Decoded)>;
+
+fn receive_strip(input: &mut impl Read) -> io::Result<Option<Strip<egui::ColorImage>>> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let mut byte = [0u8; 1];
+    input.read_exact(&mut byte)?;
+    let count = usize::from(byte[0]);
+    if count == 0 {
+        return Ok(None);
+    }
+    if !(2..=33).contains(&count) {
+        return Err(invalid());
+    }
+    let labels = String::from_utf8(receive_blob(input, 16384)?).map_err(|_| invalid())?;
+    // 1行につき1枚のテクスチャを作り、GPUへの登録はUI側でまとめて行う。
+    let mut strip = image::RgbaImage::new(32 * count as u32, 32);
+    for i in 0..count {
+        use image::ImageReader;
+        let bytes = receive_blob(input, 65536)?;
+        let mut reader = ImageReader::with_format(io::Cursor::new(bytes), image::ImageFormat::Png);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(64);
+        limits.max_image_height = Some(64);
+        reader.limits(limits);
+        let icon = reader.decode().map_err(|_| invalid())?.resize_exact(
+            32,
+            32,
+            image::imageops::FilterType::Triangle,
+        );
+        image::imageops::replace(&mut strip, &icon, 32 * i as i64, 0);
+    }
+    Ok(Some(Strip {
+        image: egui::ColorImage::from_rgba_unmultiplied([32 * count, 32], &strip),
+        count,
+        labels,
+    }))
+}
 // 拡張機能がある1件で落ちても、同じ行を繰り返し問い合わせない。
 // 成功済みの画像を残し、その1件だけ通常アイコンに戻して次のバッチへ進む。
 fn fetch_rows(
     paths: Vec<(usize, PathBuf)>,
     task: &Task,
     pictures: &mut Pictures,
-    mut fetch: impl FnMut(&Path) -> io::Result<(Option<egui::ColorImage>, Status)>,
+    mut fetch: impl FnMut(&Path) -> io::Result<Decoded>,
 ) -> bool {
     for (idx, path) in paths {
         if task.is_cancelled() {
             break;
         }
         match fetch(&path) {
-            Ok((bitmap, status)) => pictures.push((idx, bitmap, status)),
+            Ok(row) => pictures.push((idx, row)),
             Err(_) => {
-                pictures.push((idx, None, Status::default()));
+                pictures.push((idx, Default::default()));
                 return false;
             }
         }
@@ -201,7 +294,7 @@ fn fetch_rows(
 #[derive(Default)]
 pub struct Cache {
     source: Option<(u64, Generation, bool, bool)>,
-    items: HashMap<usize, (Option<egui::TextureHandle>, Status)>,
+    items: HashMap<usize, Cached>,
     process: Arc<Mutex<Option<Process>>>,
     task: Option<Task>,
     ticket: Generation,
@@ -218,15 +311,13 @@ impl Cache {
         self.items.get(&index)?.0.as_ref().map(|image| image.id())
     }
 
-    pub fn status(&self, tab: &Tab, index: usize) -> Status {
-        if self.source == Some((tab.id, tab.request, true, tab.mode.large_shell_icon())) {
-            return self
-                .items
-                .get(&index)
-                .map(|item| item.1)
-                .unwrap_or_default();
+    pub fn status(&self, tab: &Tab, index: usize) -> (Status, Option<&Strip<egui::TextureHandle>>) {
+        if self.source == Some((tab.id, tab.request, true, tab.mode.large_shell_icon()))
+            && let Some((_, state, strip)) = self.items.get(&index)
+        {
+            return (*state, strip.as_ref());
         }
-        Status::default()
+        Default::default()
     }
 
     pub fn sync(
@@ -325,11 +416,20 @@ impl Cache {
         }
         self.task = None;
         self.retry = (!ok).then(|| Instant::now() + Duration::from_secs(30));
-        for (idx, image, status) in pictures {
+        for (idx, (image, status, strip)) in pictures {
             let texture = image.as_ref().map(|img| {
                 ctx.load_texture("shell-item", img.clone(), egui::TextureOptions::LINEAR)
             });
-            self.items.insert(*idx, (texture, *status));
+            let badges = strip.as_ref().map(|s| Strip {
+                image: ctx.load_texture(
+                    "cloud-badges",
+                    s.image.clone(),
+                    egui::TextureOptions::LINEAR,
+                ),
+                count: s.count,
+                labels: s.labels.clone(),
+            });
+            self.items.insert(*idx, (texture, *status, badges));
         }
     }
 }
@@ -337,6 +437,44 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cloud_strip_preserves_order_and_rejects_incomplete_images() -> io::Result<()> {
+        use crate::cloud::Badge;
+        let badges = [
+            Badge {
+                reference: "first".into(),
+                label: "共有中".into(),
+            },
+            Badge {
+                reference: "sync".into(),
+                label: String::new(),
+            },
+        ];
+        let png = |red| {
+            let mut bytes = io::Cursor::new(Vec::new());
+            let image = image::RgbaImage::from_pixel(32, 32, image::Rgba([red, 0, 0, 255]));
+            image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            Arc::<[u8]>::from(bytes.into_inner())
+        };
+        let mut data = Vec::new();
+        send_strip(&mut data, &badges, |id| {
+            Some(png(if id == "first" { 255 } else { 0 }))
+        })?;
+        let strip = receive_strip(&mut data.as_slice())?.unwrap();
+        assert_eq!(strip.labels, "共有中");
+        assert_eq!(strip.image.resolution(), [64, 32]);
+        assert_eq!(strip.image.pixels()[0], egui::Color32::RED);
+        assert_eq!(strip.image.pixels()[32], egui::Color32::BLACK);
+        assert!(strip.fits(34., false));
+        assert!(!strip.fits(34., true));
+        assert!(strip.fits(54., true));
+        data.clear();
+        send_strip(&mut data, &badges, |id| (id == "first").then(|| png(255)))?;
+        assert!(receive_strip(&mut data.as_slice())?.is_none());
+        assert!(receive_strip(&mut [34u8].as_slice()).is_err());
+        Ok(())
+    }
+
     #[test]
     fn worker_exit_does_not_block_the_following_rows() {
         let mut cache = Cache::default();
@@ -350,7 +488,7 @@ mod tests {
             if path == Path::new("1") {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            Ok((None, Status(3)))
+            Ok((None, Status(3), None))
         });
         assert!(!ok);
         let ctx = egui::Context::default();
@@ -361,7 +499,7 @@ mod tests {
         assert!(!cache.items.contains_key(&2));
         batch.clear();
         assert!(fetch_rows(paths(2), &Task::default(), &mut batch, |_| Ok(
-            (None, Status(1))
+            (None, Status(1), None)
         )));
         cache.receive(0, &batch, true, &ctx);
         assert_eq!(cache.items[&2].1.0, 1);
@@ -375,14 +513,14 @@ mod tests {
         cache.ticket.advance();
         cache.receive(
             0,
-            &vec![(7, None, Status(7))],
+            &vec![(7, (None, Status(7), None))],
             true,
             &egui::Context::default(),
         );
         assert!(cache.items.is_empty());
         cache.receive(
             1,
-            &vec![(7, None, Status(1))],
+            &vec![(7, (None, Status(1), None))],
             true,
             &egui::Context::default(),
         );

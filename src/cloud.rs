@@ -15,26 +15,37 @@ use windows::{
 #[derive(Clone, Copy, Default)]
 pub struct Status(pub u8);
 
+pub struct Badge {
+    pub reference: String,
+    pub label: String,
+}
+
 impl Status {
-    pub fn read(path: &Path) -> Self {
+    pub fn read(path: &Path) -> (Self, Vec<Badge>) {
         // アイコン用ReaderがこのスレッドのCOMを初期化済み。Shell項目は同じスレッドで解放する。
         let result: windows::core::Result<IShellItem2> =
             unsafe { SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None) };
         let Ok(item) = result else {
-            return Self::default();
+            return Default::default();
         };
         let state = unsafe { item.GetProperty(&PKEY_StorageProviderState) }
             .ok()
             .and_then(|raw| native::number(&raw));
         let shared = unsafe { item.GetBool(&PKEY_IsShared) }.is_ok_and(|b| b.as_bool());
-        // 通常の状態が未提供のときのみ、検証できたUIStatusから表示値を補う。
-        let display = state.or_else(|| native::presentation(&item));
+        let presentation = native::presentation(&item);
+        let display = state.or_else(|| presentation.as_ref().map(|p| p.0));
         let facts = if matches!(display, Some(2 | 3)) {
             native::facts(path)
         } else {
             None
         };
-        Self::from_shell(display, shared).checked(facts)
+        let status = Self::from_shell(display, shared).checked(facts);
+        // CFAPIと不整合な場合や、2種類の値が違う場合に独自バッジで状態を断定しない。
+        let badges = presentation
+            .filter(|(value, _)| *value == u32::from(status.0 & 127))
+            .map(|p| p.1)
+            .unwrap_or_default();
+        (status, badges)
     }
 
     fn checked(self, facts: Option<(bool, bool)>) -> Self {

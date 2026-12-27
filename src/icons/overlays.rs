@@ -25,6 +25,35 @@ impl Drop for Key {
     }
 }
 
+#[test]
+fn cloud_resources_are_local_fixed_drive_icons() -> Result<()> {
+    // テストプロセスではサードパーティのShell拡張を初期化しない。
+    let apartment = ComApartment::initialize()?;
+    let factory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+    let mut reader = Reader {
+        handlers: Vec::new(),
+        resources: Default::default(),
+        refreshed: std::time::Instant::now(),
+        factory,
+        _apartment: apartment,
+    };
+    let icon = r"%SystemRoot%\System32\shell32.dll,3";
+    let png = reader.resource(icon).expect("Windowsのフォルダーアイコン");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(Arc::ptr_eq(&png, &reader.resource(icon).unwrap()));
+    for invalid in [
+        r"\\server\icon.ico",
+        r"icons\test.dll,0",
+        r"C:\dir\..\icon.ico",
+        r"C:\data.txt:icon.ico",
+        r"C:\bad.txt",
+    ] {
+        assert!(reader.resource(invalid).is_none());
+    }
+    Ok(())
+}
+
 fn registered() -> Vec<GUID> {
     let mut ids = Vec::new();
     let mut raw = HKEY::default();
@@ -133,6 +162,8 @@ impl Handler {
 
 pub struct Reader {
     handlers: Vec<Handler>,
+    resources: std::collections::HashMap<String, Option<Arc<[u8]>>>,
+    refreshed: std::time::Instant,
     factory: IWICImagingFactory,
     // Rustのフィールドは宣言順に破棄される。COMの解放は必ず最後。
     _apartment: ComApartment,
@@ -142,6 +173,77 @@ pub struct Picture {
     pub base: Arc<[u8]>,
     pub badge: Option<Arc<[u8]>>,
     pub shell_overlay: bool,
+}
+
+// 状態プロパティの画像参照で共有先へのアクセスやクラウドのダウンロードを起こさない。
+// パスはローカル固定ドライブに限定し、親から順に再解析ポイントやプレースホルダーを除く。
+fn resource_icon(reference: &str) -> Option<Icon> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::*;
+    if reference.is_empty() || reference.contains(['\0', '\r', '\n']) {
+        return None;
+    }
+    let mut expanded = reference.to_owned();
+    for key in [
+        "SystemRoot",
+        "windir",
+        "SystemDrive",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "LocalAppData",
+        "ProgramData",
+    ] {
+        let name = format!("%{key}%");
+        if let Some(index) = expanded
+            .to_ascii_lowercase()
+            .find(&name.to_ascii_lowercase())
+        {
+            expanded.replace_range(index..index + name.len(), &std::env::var(key).ok()?);
+        }
+    }
+    let mut file = wide(OsStr::new(&expanded));
+    if file.len() > 260 || expanded.contains('%') {
+        return None;
+    }
+    let index = unsafe { PathParseIconLocationW(PWSTR(file.as_mut_ptr())) };
+    let path = std::path::PathBuf::from(OsString::from_wide(
+        &file[..file.iter().position(|&c| c == 0)?],
+    ));
+    let location = path.to_str()?;
+    if !path.is_absolute()
+        || !location.as_bytes().first()?.is_ascii_alphabetic()
+        || !location[1..].starts_with(":\\")
+        || location[2..].contains([':', '/'])
+        || !matches!(
+            path.extension()?.to_str()?.to_ascii_lowercase().as_str(),
+            "dll" | "exe" | "ico"
+        )
+    {
+        return None;
+    }
+    let mut parts = path.ancestors().collect::<Vec<_>>();
+    let root = wide(parts.pop()?.as_os_str());
+    if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != 3 {
+        return None;
+    }
+    let blocked = FILE_ATTRIBUTE_REPARSE_POINT.0
+        | FILE_ATTRIBUTE_OFFLINE.0
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
+    for parent in parts.into_iter().rev() {
+        if parent.file_name()?.to_str()?.ends_with(['.', ' '])
+            || parent.symlink_metadata().ok()?.file_attributes() & blocked != 0
+        {
+            return None;
+        }
+    }
+    let mut icon = HICON::default();
+    let hr =
+        unsafe { SHDefExtractIconW(PCWSTR(file.as_ptr()), index, 0, Some(&mut icon), None, 32) };
+    if icon.is_invalid() {
+        return None;
+    }
+    (hr == S_OK).then_some(Icon(icon))
 }
 
 impl Reader {
@@ -156,9 +258,25 @@ impl Reader {
         handlers.sort_by_key(|h| h.priority);
         Ok(Self {
             handlers,
+            resources: Default::default(),
+            refreshed: std::time::Instant::now(),
             factory,
             _apartment: apartment,
         })
+    }
+
+    /// クラウド状態欄の追加アイコン。参照が同じ行では再度ファイルを開かない。
+    pub fn resource(&mut self, reference: &str) -> Option<Arc<[u8]>> {
+        if self.refreshed.elapsed().as_secs() >= 60 || self.resources.len() >= 128 {
+            self.resources.clear();
+            self.refreshed = std::time::Instant::now();
+        }
+        if let Some(cached) = self.resources.get(reference) {
+            return cached.clone();
+        }
+        let image = resource_icon(reference).and_then(|icon| encode_icon(&self.factory, icon).ok());
+        self.resources.insert(reference.to_owned(), image.clone());
+        image
     }
 
     pub fn get(&mut self, path: &Path, large: bool) -> Option<Picture> {

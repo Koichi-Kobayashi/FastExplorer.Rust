@@ -8,8 +8,8 @@ use windows::{
         Foundation::{HANDLE, PROPERTYKEY},
         Storage::{CloudFilters::*, EnhancedStorage::*, FileSystem::*},
         System::{
-            Com::StructuredStorage::PROPVARIANT,
-            Variant::{VT_BLOB, VT_LPWSTR, VT_UI4},
+            Com::{CoTaskMemFree, StructuredStorage::PROPVARIANT},
+            Variant::{VT_BLOB, VT_EMPTY, VT_LPWSTR, VT_NULL, VT_UI1, VT_UI4, VT_VECTOR},
         },
         UI::Shell::{IShellItem2, PropertiesSystem::*},
     },
@@ -32,9 +32,16 @@ fn store(value: &PROPVARIANT) -> Option<IPropertyStore> {
     unsafe {
         // 型を確認済みのPROPVARIANTが呼び出し中ずっとデータを所有する。
         let blob = &value.Anonymous.Anonymous.Anonymous.blob;
-        if blob.pBlobData.is_null() || !(1..=1_048_576).contains(&blob.cbSize) {
-            return None;
-        }
+        decode_store(blob.pBlobData, blob.cbSize)
+    }
+}
+
+// 引数のポインターは、呼び出し中に解放されないPROPVARIANT内の連続したバイト列。
+unsafe fn decode_store(data: *const u8, len: u32) -> Option<IPropertyStore> {
+    if data.is_null() || !(1..=1_048_576).contains(&len) {
+        return None;
+    }
+    unsafe {
         let mut ptr = std::ptr::null_mut();
         PSCreateMemoryPropertyStore(&IPropertyStore::IID, &mut ptr).ok()?;
         if ptr.is_null() {
@@ -43,19 +50,16 @@ fn store(value: &PROPVARIANT) -> Option<IPropertyStore> {
         let store = IPropertyStore::from_raw(ptr);
         let persist: IPersistSerializedPropStorage2 = store.cast().ok()?;
         persist
-            .SetPropertyStorage(
-                PCUSERIALIZEDPROPSTORAGE(blob.pBlobData as isize),
-                blob.cbSize,
-            )
+            .SetPropertyStorage(PCUSERIALIZEDPROPSTORAGE(data as isize), len)
             .ok()?;
-        let mut copy = vec![0u8; blob.cbSize as usize];
+        let mut copy = vec![0u8; len as usize];
         let mut n = 0;
         persist
-            .GetPropertyStorageBuffer(copy.as_mut_ptr().cast(), blob.cbSize, &mut n)
+            .GetPropertyStorageBuffer(copy.as_mut_ptr().cast(), len, &mut n)
             .ok()?;
-        if n != blob.cbSize
+        if n != len
             || store.GetCount().ok()? > 128
-            || copy != std::slice::from_raw_parts(blob.pBlobData, copy.len())
+            || copy != std::slice::from_raw_parts(data, copy.len())
         {
             return None;
         }
@@ -84,7 +88,89 @@ fn validate(order: &str, flags: u32, state: u32) -> Option<u32> {
     }
 }
 
-pub(super) fn presentation(item: &IShellItem2) -> Option<u32> {
+fn strings(value: &PROPVARIANT, limit: usize) -> Option<Vec<String>> {
+    if value.vt().0 != (VT_VECTOR.0 | VT_LPWSTR.0) {
+        return None;
+    }
+    unsafe {
+        let array = &value.Anonymous.Anonymous.Anonymous.calpwstr;
+        if array.cElems == 0 {
+            return Some(Vec::new());
+        }
+        if array.cElems > 32 || array.pElems.is_null() {
+            return None;
+        }
+        // PROPVARIANTが所有する文字列をコピーする。要素単位の解放は不要。
+        std::slice::from_raw_parts(array.pElems, array.cElems as usize)
+            .iter()
+            .map(|raw| {
+                if raw.is_null() {
+                    return None;
+                }
+                let value = raw.as_wide();
+                (value.len() <= limit)
+                    .then(|| String::from_utf16(value).ok())
+                    .flatten()
+            })
+            .collect()
+    }
+}
+
+fn custom(props: &IPropertyStore) -> Option<Vec<super::Badge>> {
+    unsafe {
+        let data = props
+            .GetValue(&key(w!("System.StorageProviderCustomStates"))?)
+            .ok()?;
+        if matches!(data.vt(), VT_EMPTY | VT_NULL) {
+            return Some(Vec::new());
+        }
+        if data.vt().0 != (VT_VECTOR.0 | VT_UI1.0) {
+            return None;
+        }
+        let bytes = &data.Anonymous.Anonymous.Anonymous.caub;
+        let nested = decode_store(bytes.pElems, bytes.cElems)?;
+        let get = |name, max| strings(&nested.GetValue(&key(name)?).ok()?, max);
+        let ids = get(w!("System.ItemCustomState.StateList"), 256)?;
+        let values = get(w!("System.ItemCustomState.Values"), 4096)?;
+        let icons = get(w!("System.ItemCustomState.IconReferences"), 32700)?;
+        combine(ids, values, icons)
+    }
+}
+
+fn combine(ids: Vec<String>, values: Vec<String>, icons: Vec<String>) -> Option<Vec<super::Badge>> {
+    if ids.len() != values.len()
+        || ids.len() != icons.len()
+        || ids.len() > 32
+        || ids.iter().any(String::is_empty)
+        || icons
+            .iter()
+            .any(|s| s.trim().is_empty() || s.contains(['\r', '\n', '\0']))
+    {
+        return None;
+    }
+    Some(
+        icons
+            .into_iter()
+            .zip(values)
+            .map(|(reference, label)| super::Badge { reference, label })
+            .collect(),
+    )
+}
+
+fn sync_reference(state: u32) -> Option<String> {
+    unsafe {
+        let value = PROPVARIANT::from(state);
+        let raw = PSGetImageReferenceForValue(&PKEY_StorageProviderState, &value).ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let result = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0.cast()));
+        result
+    }
+}
+
+pub(super) fn presentation(item: &IShellItem2) -> Option<(u32, Vec<super::Badge>)> {
     unsafe {
         let value = item.GetProperty(&PKEY_StorageProviderUIStatus).ok()?;
         let props = store(&value)?;
@@ -99,7 +185,25 @@ pub(super) fn presentation(item: &IShellItem2) -> Option<u32> {
             .GetValue(&key(w!("System.PropList.StatusIconsDisplayFlag"))?)
             .ok()?;
         let state = props.GetValue(&PKEY_StorageProviderState).ok()?;
-        validate(&order, number(&flag)?, number(&state)?)
+        let state = validate(&order, number(&flag)?, number(&state)?)?;
+        // 独自アイコンがないときは既存の軽量な同期グリフを使う。
+        let mut badges = custom(&props).unwrap_or_default();
+        if !badges.is_empty() {
+            if let Some(reference) = sync_reference(state) {
+                let sync = super::Badge {
+                    reference,
+                    label: String::new(),
+                };
+                if order.starts_with("prop:System.StorageProviderState;") {
+                    badges.insert(0, sync);
+                } else {
+                    badges.push(sync);
+                }
+            } else {
+                badges.clear();
+            }
+        }
+        Some((state, badges))
     }
 }
 
@@ -142,6 +246,36 @@ pub(super) fn facts(path: &Path) -> Option<(bool, bool)> {
         buf.info.PinState == CF_PIN_STATE_PINNED,
         buf.info.InSyncState == CF_IN_SYNC_STATE_IN_SYNC,
     ))
+}
+
+#[test]
+fn custom_badges_require_aligned_bounded_string_vectors() {
+    use windows::Win32::System::Com::StructuredStorage::InitPropVariantFromStringVector;
+    let values =
+        unsafe { InitPropVariantFromStringVector(Some(&[w!("共有中"), w!("組織")])).unwrap() };
+    assert_eq!(strings(&values, 4).unwrap(), ["共有中", "組織"]);
+    assert!(strings(&values, 2).is_none());
+    assert!(strings(&PROPVARIANT::from(7u32), 4096).is_none());
+    let ids = vec!["a".into(), "b".into()];
+    let labels = strings(&values, 4096).unwrap();
+    let badges = combine(
+        ids.clone(),
+        labels.clone(),
+        vec!["a.ico".into(), "b.ico".into()],
+    )
+    .unwrap();
+    assert_eq!(badges[1].reference, "b.ico");
+    assert_eq!(badges[1].label, "組織");
+    assert!(combine(ids.clone(), labels.clone(), vec!["one".into()]).is_none());
+    assert!(combine(ids, labels, vec!["one".into(), "bad\n".into()]).is_none());
+    assert!(
+        combine(
+            vec!["a".into(); 33],
+            vec!["v".into(); 33],
+            vec!["ico".into(); 33]
+        )
+        .is_none()
+    );
 }
 
 #[test]
