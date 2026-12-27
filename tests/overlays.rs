@@ -6,6 +6,16 @@ use std::{
     process::{Command, Stdio},
 };
 
+fn read_blob(input: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
+    let mut size = [0; 4];
+    input.read_exact(&mut size)?;
+    let size = u32::from_le_bytes(size) as usize;
+    assert!(size <= max);
+    let mut bytes = vec![0; size];
+    input.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
 #[test]
 fn shell_worker_returns_images_and_survives_invalid_requests() -> io::Result<()> {
     let mut worker = Command::new(env!("CARGO_BIN_EXE_FastExplorer"))
@@ -47,19 +57,34 @@ fn shell_worker_returns_images_and_survives_invalid_requests() -> io::Result<()>
         output.read_exact(&mut flag)?;
         let mut badge = false;
         for part in 0..2 {
-            let mut size = [0; 4];
-            output.read_exact(&mut size)?;
-            let size = u32::from_le_bytes(size) as usize;
-            assert!(size <= 65536);
+            let png = read_blob(&mut output, 65536)?;
             if part == 0 {
-                assert_eq!(size != 0, valid);
+                assert_eq!(!png.is_empty(), valid);
             } else {
-                badge = size > 0;
+                badge = !png.is_empty();
             }
-            if size > 0 {
-                let mut png = vec![0; size];
-                output.read_exact(&mut png)?;
+            if !png.is_empty() {
                 assert!(image::load_from_memory_with_format(&png, image::ImageFormat::Png).is_ok());
+            }
+        }
+        // 状態を要求した応答には追加アイコンの個数が必ず続く。
+        // 0件を読み飛ばすと、次の画像の長さを誤って解釈してしまう。
+        if cloud {
+            let mut count = [0];
+            output.read_exact(&mut count)?;
+            if !valid {
+                assert_eq!(count, [0]);
+            }
+            if count[0] != 0 {
+                assert!((2..=33).contains(&count[0]));
+                let labels = read_blob(&mut output, 4096 * 4)?;
+                assert!(std::str::from_utf8(&labels).is_ok());
+                for _ in 0..count[0] {
+                    let png = read_blob(&mut output, 65536)?;
+                    assert!(
+                        image::load_from_memory_with_format(&png, image::ImageFormat::Png).is_ok()
+                    );
+                }
             }
         }
         // 拡張機能の有無はPCごとに違うため、検出数を合格条件にはしない。
