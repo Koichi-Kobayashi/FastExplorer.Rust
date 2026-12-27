@@ -4551,6 +4551,87 @@ mod tests {
     }
 
     #[test]
+    fn vertical_tab_divider_meets_both_headers_rows_and_status_bar() {
+        for (split, scale) in [(false, 1.), (true, 1.25), (true, 1.5), (false, 2.)] {
+            let (mut app, mut screen) = list_screen(3);
+            app.vertical = true;
+            app.preferences.horizontal_lines = true;
+            screen.screen.split = split;
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1160., 760.),
+                )),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut frame = screen.ctx.run_ui(input, |ui| {
+                screen.screen.draw(ui, &mut app);
+            });
+            frame.textures_delta.clear();
+            let list = screen.screen.swipe_area.unwrap();
+            let lines = frame
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::LineSegment { points, .. } => Some(*points),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            // 境界線の座標はドラッグ領域の幅を仮定せず、実際の描画結果から取得する。
+            let [top, _] = lines
+                .iter()
+                .find(|[a, b]| a.x == b.x && a.y > 0. && a.y < list.top() && b.y > list.bottom())
+                .expect("縦タブの境界線");
+            assert_eq!(top.x, list.left());
+            assert!(lines.iter().any(|[a, b]| a.x < top.x && *b == *top));
+            for y in [
+                top.y,
+                list.top(),
+                list.top() + app.current().row_height(),
+                list.bottom(),
+            ] {
+                // スクロール領域での物理ピクセルへの丸めだけ許容する。
+                assert!(
+                    lines.iter().any(|[a, b]| {
+                        a.y == b.y
+                            && (a.y - y).abs() <= 1. / scale
+                            && (a.x - top.x).abs() <= 1. / scale
+                            && b.x > top.x
+                    }),
+                    "scale={scale}, y={y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_tab_divider_double_click_never_opens_a_row_or_parent() {
+        for y in [128., 450.] {
+            let (mut app, mut screen) = list_screen(3);
+            app.vertical = true;
+            app.tab_width = 220;
+            // 線の右側で、一覧の先頭行または余白と重なる位置をダブルクリックする。
+            let x = view::PANE + 218.;
+            screen.draw(&mut app, vec![egui::Event::PointerMoved(egui::pos2(x, y))]);
+            for _ in 0..2 {
+                for pressed in [true, false] {
+                    assert!(
+                        screen
+                            .draw(&mut app, vec![pointer(x, y, pressed, false)])
+                            .is_empty()
+                    );
+                }
+            }
+            assert_eq!(app.tab_width, 180);
+        }
+    }
+
+    #[test]
     fn first_drag_from_inside_vertical_tab_divider_can_widen_either_pane() {
         // 以前はマウスが強調表示の左寄りにあると、押してもドラッグを開始しなかった。
         for split in [false, true] {

@@ -421,7 +421,10 @@ impl Screen {
     }
 
     pub fn draw(&mut self, ui: &mut Ui, app: &mut Explorer) -> Vec<Message> {
-        let mut out = self.draw_main(ui, app);
+        let (mut out, tab_grip) = self.draw_main(ui, app);
+        if let Some(grip) = tab_grip {
+            grip.draw(ui);
+        }
         // 一覧の公開時間だけでは初回レイアウトに間に合ったか区別できない。
         // 計測起動だけ、最初の描画を組み立てた直後にナビゲーションと行の数を残す。
         if app.probe.benchmark && !self.first_layout_logged {
@@ -565,7 +568,11 @@ impl Screen {
         out
     }
 
-    fn draw_main(&mut self, ui: &mut Ui, app: &mut Explorer) -> Vec<Message> {
+    fn draw_main(
+        &mut self,
+        ui: &mut Ui,
+        app: &mut Explorer,
+    ) -> (Vec<Message>, Option<divider::Grip>) {
         let mut out = Vec::new();
         let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
         let area = ui.max_rect();
@@ -583,9 +590,9 @@ impl Screen {
         let address = strip(main, tabs.bottom(), ADDRESS);
         let commands = strip(main, address.bottom(), COMMANDS);
         // 縦タブは一覧と並べる。アドレスバーとツールバーは幅いっぱいに使える。
-        let vertical = if app.vertical {
+        let (vertical, tab_grip) = if app.vertical {
             let body = main.with_min_y(commands.bottom());
-            let (bar, width) = self.tab_divider.draw(
+            let (grip, width) = self.tab_divider.layout(
                 ui,
                 body,
                 divider::Kind::Tabs,
@@ -596,15 +603,17 @@ impl Screen {
             if let Some(width) = width {
                 app.tab_width = width;
             }
-            let r = body.with_max_x(bar.left());
+            // 背景と横罫線は境界線まで描き、タブのボタンとスクロールバーだけを操作範囲の外に置く。
+            let edge = grip.rect.center().x;
+            let r = body.with_max_x(edge);
             ui.painter().rect_filled(r, 0, p.bar);
             app.background.paint(ui, r);
             ui.painter().hline(r.x_range(), r.top(), (1.0, p.stroke));
-            main.min.x = bar.right();
-            Some(r)
+            main.min.x = edge;
+            (Some(r.with_max_x(grip.rect.left())), Some(grip))
         } else {
             self.tab_divider = Default::default();
-            None
+            (None, None)
         };
         let status = strip(main, area.bottom() - STATUS, STATUS);
         if app.tabs[app.active].preview.is_some()
@@ -741,7 +750,7 @@ impl Screen {
             });
             label(ui, status.shrink(6.), info, p.muted, 13.);
             out.extend(finish);
-            return out;
+            return (out, tab_grip);
         }
         if app.tabs[app.active].history.is_home() {
             self.visible_rows = 0..0;
@@ -750,7 +759,7 @@ impl Screen {
             self.file_drag = Default::default();
             home::draw(ui, app, p, header.union(list), status, &mut out);
             out.extend(finish);
-            return out;
+            return (out, tab_grip);
         }
         let layout = app.current_layout();
         let tab = &mut app.tabs[app.active];
@@ -893,7 +902,7 @@ impl Screen {
             self.file_drag = Default::default();
             self.marquee = Default::default();
             self.column_drag = None;
-            return out;
+            return (out, tab_grip);
         }
         self.file_drag.update(
             ui,
@@ -907,7 +916,7 @@ impl Screen {
             },
             &mut out,
         );
-        out
+        (out, tab_grip)
     }
 }
 
@@ -1509,7 +1518,7 @@ impl Screen {
         let area = ui.max_rect();
         let mut out = Vec::new();
         let (side, content, resized) = if app.pane {
-            let (bar, width) = self.sidebar_divider.draw(
+            let (grip, width) = self.sidebar_divider.layout(
                 ui,
                 area,
                 divider::Kind::Sidebar { split },
@@ -1517,6 +1526,12 @@ impl Screen {
                 !app.modal_open() && app.edit.is_none(),
                 p,
             );
+            let bar = grip.rect;
+            ui.painter()
+                .rect_filled(bar.with_max_x(bar.center().x), 0, p.window);
+            ui.painter()
+                .rect_filled(bar.with_min_x(bar.center().x), 0, p.bar);
+            grip.draw(ui);
             (
                 area.with_max_x(bar.right()),
                 area.with_max_x(bar.left()),

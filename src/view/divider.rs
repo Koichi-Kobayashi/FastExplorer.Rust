@@ -19,10 +19,26 @@ pub(super) enum Kind {
     Tabs,
 }
 
+pub(super) struct Grip {
+    pub rect: Rect,
+    id: Id,
+    stroke: egui::Stroke,
+}
+
+impl Grip {
+    pub fn draw(self, ui: &Ui) {
+        // 重なるウィジェットは最後に登録したものが優先される。
+        // 境界線のすぐ横をダブルクリックしても、背面の行や余白には渡さない。
+        ui.interact(self.rect, self.id, Sense::click_and_drag());
+        ui.painter()
+            .vline(self.rect.center().x, self.rect.y_range(), self.stroke);
+    }
+}
+
 impl Divider {
-    // 境界線の左右に6ポイントずつ専用の余白を取り、隣の項目とは重ねない。
+    // 境界線の左右6ポイントは操作範囲。背景や罫線の余白には使わない。
     // ドラッグ中は表示幅だけを変え、ボタンを離したときに確定値を返す。
-    pub(super) fn draw(
+    pub(super) fn layout(
         &mut self,
         ui: &Ui,
         area: Rect,
@@ -30,18 +46,18 @@ impl Divider {
         saved: u16,
         enabled: bool,
         p: Palette,
-    ) -> (Rect, Option<u16>) {
-        let (id, default, min, max, reserve, fill) = match kind {
-            Kind::Tabs => ("tab-width", 180, 96., 320., 180., p.bar),
+    ) -> (Grip, Option<u16>) {
+        let (id, default, min, max, reserve) = match kind {
+            Kind::Tabs => ("tab-width", 180, 96., 320., 180.),
             Kind::Sidebar { split } => (
                 "sidebar-width",
                 PANE as u16,
                 SIDEBAR_MIN as f32,
                 SIDEBAR_MAX as f32,
                 if split { 560. } else { 360. },
-                p.window,
             ),
         };
+        let id = ui.scope_id().with(id);
         let limit = (area.width() - reserve).clamp(min, max);
         let grip = |width: f32| {
             rect(
@@ -54,7 +70,6 @@ impl Divider {
         let width = self.drag.as_ref().map_or(saved as f32, |drag| drag.width);
         let bar = grip(width);
         let hit = bar.intersect(ui.clip_rect());
-        let response = ui.interact(bar, ui.scope_id().with(id), Sense::click_and_drag());
         let mut commit = None;
         if !enabled {
             self.drag = None;
@@ -109,8 +124,11 @@ impl Divider {
         }
         // egui は細い部品の外側にもホバー判定を広げる。線の強調とドラッグの
         // 開始位置を同じ矩形で判定し、カーソルだけが変わる領域を作らない。
-        let hover = enabled && response.hovered() && ui.rect_contains_pointer(hit);
-        if hover && response.double_clicked() {
+        let response = ui.ctx().read_response(id);
+        let hover = enabled
+            && response.as_ref().is_some_and(Response::hovered)
+            && ui.rect_contains_pointer(hit);
+        if hover && response.is_some_and(|r| r.double_clicked()) {
             commit = Some(default);
         }
         let active = hover || self.drag.is_some();
@@ -122,24 +140,18 @@ impl Divider {
                 .as_ref()
                 .map_or(commit.unwrap_or(saved) as f32, |drag| drag.width),
         );
-        // 背景色が切り替わる位置と、ドラッグできる帯の中心を一致させる。
-        ui.painter()
-            .rect_filled(bar.with_max_x(bar.center().x), 0, fill);
-        let right = match kind {
-            Kind::Tabs => p.list,
-            Kind::Sidebar { .. } => p.bar,
+        let stroke = if active {
+            egui::Stroke::new(2., p.accent)
+        } else {
+            egui::Stroke::new(1., p.stroke)
         };
-        ui.painter()
-            .rect_filled(bar.with_min_x(bar.center().x), 0, right);
-        ui.painter().vline(
-            bar.center().x,
-            bar.y_range(),
-            if active {
-                (2., p.accent)
-            } else {
-                (1., p.stroke)
+        (
+            Grip {
+                rect: bar,
+                id,
+                stroke,
             },
-        );
-        (bar, commit.filter(|&width| width != saved))
+            commit.filter(|&width| width != saved),
+        )
     }
 }
