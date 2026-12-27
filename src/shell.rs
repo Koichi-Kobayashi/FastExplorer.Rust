@@ -272,13 +272,68 @@ pub fn publish_unique(
                 .ok_or_else(|| io::Error::other("出力名を変換できません"))?,
         )?;
         let target = parent.join(&name);
-        match move_without_replace(source, &target) {
-            Ok(()) => return Ok(name),
-            Err(_) if target.try_exists()? => continue,
-            Err(e) => return Err(io::Error::other(e)),
+        if publish_staged(&target, || move_without_replace(source, &target))? {
+            return Ok(name);
         }
     }
     Err(io::Error::other("空いている出力名が見つかりません"))
+}
+
+// 展開直後など、一時ファイルを他のプロセスが短時間開いている場合に備える。
+// 呼び出し元はワーカーのみ。移動は毎回上書き禁止とし、衝突したら次の候補に進む。
+fn publish_staged(target: &Path, mut attempt: impl FnMut() -> Result<()>) -> io::Result<bool> {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+
+    let mut delays = [10, 30, 60, 100].into_iter();
+    loop {
+        let Err(error) = attempt() else {
+            return Ok(true);
+        };
+        if target.try_exists()? {
+            return Ok(false);
+        }
+        let code = error.code();
+        if (code == ERROR_ACCESS_DENIED.to_hresult()
+            || code == ERROR_SHARING_VIOLATION.to_hresult())
+            && let Some(ms) = delays.next()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            continue;
+        }
+        return Err(io::Error::other(error));
+    }
+}
+
+#[test]
+fn retry_publish_respects_new_collision() -> io::Result<()> {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+    let dir = tempfile::tempdir()?;
+    let target = dir.path().join("output");
+    let mut attempts = 0;
+    assert!(publish_staged(&target, || {
+        attempts += 1;
+        match attempts {
+            1 => Err(ERROR_ACCESS_DENIED.to_hresult().into()),
+            2 => Err(ERROR_SHARING_VIOLATION.to_hresult().into()),
+            _ => Ok(()),
+        }
+    })?);
+    assert_eq!(attempts, 3);
+    let source = dir.path().join("source");
+    fs::write(&source, "NEW")?;
+    attempts = 0;
+    assert!(!publish_staged(&target, || {
+        attempts += 1;
+        if attempts == 1 {
+            return Err(ERROR_SHARING_VIOLATION.to_hresult().into());
+        }
+        fs::write(&target, "KEEP").unwrap();
+        move_without_replace(&source, &target)
+    })?);
+    assert_eq!(attempts, 2);
+    assert_eq!(fs::read(&target)?, b"KEEP");
+    assert_eq!(fs::read(&source)?, b"NEW");
+    Ok(())
 }
 
 pub fn validate_name(name: &str) -> io::Result<()> {
