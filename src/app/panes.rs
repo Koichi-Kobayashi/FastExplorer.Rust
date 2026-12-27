@@ -16,6 +16,7 @@ impl Explorer {
 
     pub fn sync_settings(&mut self, other: &Self, ctx: &Workers) {
         self.pane = other.pane;
+        self.display_language = other.display_language;
         if self.preferences != other.preferences {
             self.apply_preferences(other.preferences, ctx);
         }

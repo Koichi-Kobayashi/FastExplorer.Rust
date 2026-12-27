@@ -98,7 +98,7 @@ pub struct Desktop {
     interaction: Option<interaction::Run>,
     left: Pane,
     right: Option<Pane>,
-    incoming: Option<PathBuf>,
+    incoming: Option<window_transfer::Incoming>,
     tab_inbox: window_transfer::peer::Inbox,
     tab_receipt: Option<(bool, u64, PathBuf, std::fs::File)>,
     split: bool,
@@ -112,7 +112,7 @@ impl Desktop {
     pub fn new(
         explorer: Explorer,
         workers: Workers,
-        incoming: Option<PathBuf>,
+        incoming: Option<window_transfer::Incoming>,
         launch: Option<Launch>,
     ) -> Self {
         Self {
@@ -163,6 +163,31 @@ impl Desktop {
             return right;
         }
         &mut self.left
+    }
+
+    fn working(&self) -> bool {
+        let working = |pane: &Pane| {
+            pane.explorer.busy
+                || pane.explorer.archive.is_some()
+                || pane
+                    .explorer
+                    .tabs
+                    .iter()
+                    .any(|t| t.bin.as_ref().is_some_and(|b| b.running()))
+        };
+        working(&self.left) || self.right.as_ref().is_some_and(working)
+    }
+
+    fn session(&self, frame: &eframe::Frame) -> session::Session {
+        let mut state =
+            session::Session::capture(&self.left.explorer, session::Window::capture(frame));
+        state.split = self.right.as_ref().map(|pane| session::Split {
+            visible: self.split,
+            right_active: self.right_active,
+            ratio: (self.ratio * 1000.0).round() as u16,
+            right: Box::new(session::Session::capture(&pane.explorer, None)),
+        });
+        state
     }
 
     fn action(&mut self, from_right: bool, action: PaneAction) {
@@ -369,13 +394,20 @@ impl eframe::App for Desktop {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let closing = ui.ctx().input(|i| i.viewport().close_requested());
-        let exiting_tray = self.tray.is_some() && closing;
-        if let Some(tray) = &self.tray {
-            if !closing && tray.hidden() {
+        // 設定は本体と同じネイティブウィンドウ内にある。Alt+F4 は手前の画面だけに渡す。
+        let closing_settings = closing && self.active().explorer.options.is_some();
+        if let Some(tray) = &self.tray
+            && !tray.pending()
+        {
+            // 待機中の終了は eframe にそのまま任せ、退避済みのセッションを上書きしない。
+            if closing || tray.hidden() {
                 return;
             }
             self.tray = None;
-            if !closing && let Some(path) = tray::request::take() {
+            // Win32 から復帰したことを winit にも伝え、次回も同じ手順で隠せるようにする。
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            if let Some(path) = tray::request::take() {
                 let active = self.active();
                 active
                     .explorer
@@ -492,10 +524,11 @@ impl eframe::App for Desktop {
                 run.after(&self.left, ui);
             }
         }
-        if self
-            .incoming
-            .as_ref()
-            .is_some_and(|path| window_transfer::acknowledge(&self.left.explorer, path))
+        if self.launch.is_none()
+            && self
+                .incoming
+                .as_ref()
+                .is_some_and(|incoming| window_transfer::acknowledge(&self.left.explorer, incoming))
         {
             self.incoming = None;
         }
@@ -548,49 +581,77 @@ impl eframe::App for Desktop {
                 ui.ctx().request_repaint_after(remaining);
             }
         }
+        use view::preferences::RestartAction;
+        let restart = self
+            .active()
+            .explorer
+            .options
+            .as_ref()
+            .map_or(RestartAction::None, |dialog| dialog.restart_action());
+        if restart == RestartAction::Start {
+            let session = (!self.working()).then(|| self.session(frame));
+            let primary = self.left.explorer.saves_session();
+            let app = &mut self.active().explorer;
+            if let Some(mut dialog) = app.options.take() {
+                dialog.restart(app, session, primary);
+                app.options = Some(dialog);
+            }
+            ui.ctx().request_repaint();
+        }
+        if restart == RestartAction::Exit {
+            // 新しいウィンドウが引き継いだ。旧画面をトレイに残したり再保存したりしない。
+            if !closing {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
         if closing {
             // ファイル操作と一時出力の片付けが完了するまで終了させない。
-            let working = |pane: &Pane| {
-                pane.explorer.busy
-                    || pane.explorer.archive.is_some()
-                    || pane
-                        .explorer
-                        .tabs
-                        .iter()
-                        .any(|t| t.bin.as_ref().is_some_and(|b| b.running()))
-            };
-            if working(&self.left) || self.right.as_ref().is_some_and(working) {
+            if closing_settings
+                || self.working()
+                || matches!(restart, RestartAction::Start | RestartAction::Wait)
+            {
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 return;
             }
             // 画面を隠す前に一度だけ保存。待機解除を伴わない終了時に再保存しない。
-            if !exiting_tray {
-                let split = self.right.as_ref().map(|pane| session::Split {
-                    visible: self.split,
-                    right_active: self.right_active,
-                    ratio: (self.ratio * 1000.0).round() as u16,
-                    right: Box::new(session::Session::capture(&pane.explorer, None)),
-                });
-                self.left
-                    .explorer
-                    .save_session(session::Window::capture(frame), split);
+            if self.left.explorer.saves_session() {
+                self.left.explorer.save_session(self.session(frame));
             }
             let number = self.identity.number().unwrap_or(1);
-            if !exiting_tray
-                && self.left.explorer.preferences.resident
+            let tab_count = if self.split {
+                count
+            } else {
+                self.left.explorer.tabs.len()
+            };
+            if self.left.explorer.preferences.resident
                 && self.left.explorer.probe.path.is_none()
                 && let Some(hwnd) = session::hwnd(frame)
-                && let Some(tray) = tray::Tray::hide(hwnd, &self.active().explorer, number)
+                && let Some(tray) = tray::Tray::register(
+                    hwnd,
+                    number,
+                    tab_count,
+                    self.split,
+                    &self.active().explorer,
+                )
             {
-                tray.capture(ui.ctx(), number);
                 self.tray = Some(tray);
-                self.left.explorer.watch_folder(0, &self.left.workers);
-                if let Some(right) = &mut self.right {
-                    right.explorer.watch_folder(0, &right.workers);
-                }
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        }
+    }
+
+    fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
+        // 再レイアウトで最初の描画内容が破棄されても、最終結果にだけ撮影を追加する。
+        if let Some(tray) = &mut self.tray
+            && tray.pending()
+        {
+            tray.capture_and_hide(ctx, output);
+            self.left.explorer.watch_folder(0, &self.left.workers);
+            if let Some(right) = &mut self.right {
+                right.explorer.watch_folder(0, &right.workers);
             }
         }
     }

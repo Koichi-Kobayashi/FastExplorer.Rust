@@ -188,7 +188,7 @@ impl Palette {
 }
 
 pub fn apply_theme(ui: &Ui, app: &Explorer) {
-    let language = app.preferences.language;
+    let language = app.display_language;
     if language.activate().font() != language.font() {
         install_language_fonts(ui.ctx(), language);
     }
@@ -547,7 +547,7 @@ impl Screen {
         }
         if let Some(mut dialog) = app.options.take() {
             out.clear();
-            if !dialog.show(ui, &app.tags, &mut out) {
+            if !dialog.show(ui, app, &mut out) {
                 app.options = Some(dialog);
             } else {
                 ui.ctx().request_repaint();
@@ -1547,7 +1547,7 @@ impl Screen {
 }
 
 // タブとアドレスバーで同じ見出しを使う。実在する「ホーム」や「ごみ箱」は翻訳しない。
-fn location_label(path: &Path) -> std::borrow::Cow<'_, str> {
+pub(crate) fn location_label(path: &Path) -> std::borrow::Cow<'_, str> {
     use fast_explorer::navigation::{Virtual, location_name, virtual_place};
     match virtual_place(path) {
         Some(Virtual::Network) => tr("ネットワーク").into(),

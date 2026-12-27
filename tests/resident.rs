@@ -6,12 +6,62 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
+        Foundation::{HWND, LPARAM, RECT, WPARAM},
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        Graphics::Gdi::*,
         UI::{Shell::NIN_SELECT, WindowsAndMessaging::*},
     },
     core::BOOL,
 };
+
+// テスト用プロセスが作ったポップアップだけを対象にする。デスクトップの画素は読まない。
+fn tray_menu(pid: u32) -> Option<HWND> {
+    let mut after = None;
+    unsafe {
+        while let Ok(menu) = FindWindowExW(None, after, windows::core::w!("#32768"), None) {
+            let mut owner = 0;
+            GetWindowThreadProcessId(menu, Some(&mut owner));
+            if owner == pid && IsWindowVisible(menu).as_bool() {
+                return Some(menu);
+            }
+            after = Some(menu);
+        }
+    }
+    None
+}
+
+fn check_tray_preview(menu: HWND) {
+    // 枠・説明文・コマンドを除いた画像の内側が単色なら、空のフレームを撮っている。
+    // テスト対象のメニューだけをメモリ上に描き、色を確認したらその場で解放する。
+    unsafe {
+        let mut area = RECT::default();
+        GetClientRect(menu, &mut area).unwrap();
+        let (w, h) = (area.right, area.bottom);
+        assert!(w > 0 && h > w * 3 / 4, "プレビューがないメニュー {w}×{h}");
+        let source = GetDC(Some(menu));
+        assert!(!source.is_invalid());
+        let dc = CreateCompatibleDC(Some(source));
+        let bitmap = CreateCompatibleBitmap(source, w, h);
+        let old = SelectObject(dc, bitmap.into());
+        let copied = BitBlt(dc, 0, 0, w, h, Some(source), 0, 0, SRCCOPY);
+        ReleaseDC(Some(menu), source);
+        let mut colors = std::collections::HashSet::new();
+        for y in (h / 3..h * 2 / 3).step_by(3) {
+            for x in (w / 6..w * 5 / 6).step_by(3) {
+                colors.insert(GetPixel(dc, x, y).0);
+            }
+        }
+        let _ = SelectObject(dc, old);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(dc);
+        copied.unwrap();
+        assert!(
+            colors.len() > 8,
+            "縮小画像の中に {} 色しかありません",
+            colors.len()
+        );
+    }
+}
 
 struct TestWindow {
     pid: u32,
@@ -255,9 +305,28 @@ fn close_restore_and_exit() {
         wait("同じウィンドウの復帰", visible);
         std::thread::sleep(Duration::from_millis(300));
     }
-    post(WM_CLOSE, 0);
-    wait("待機状態からの完全終了", || {
-        child.0.try_wait().unwrap().is_some()
+    post(WM_APP + 0x4fe, (1 << 16) | WM_CONTEXTMENU as isize);
+    let mut menu = None;
+    wait("トレイの右クリックメニュー", || {
+        menu = tray_menu(child.0.id());
+        menu.is_some()
     });
+    assert!(!visible());
+    std::thread::sleep(Duration::from_millis(500));
+    check_tray_preview(menu.unwrap());
+    post(WM_CANCELMODE, 0);
+    wait("メニューを閉じる", || {
+        tray_menu(child.0.id()).is_none()
+    });
+    post(WM_CLOSE, 0);
+    let start = Instant::now();
+    while child.0.try_wait().unwrap().is_none() {
+        assert!(!visible(), "完全終了時に本体が再表示されました");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "待機状態からの完全終了"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert!(child.0.wait().unwrap().success());
 }

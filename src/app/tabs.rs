@@ -3,9 +3,14 @@ use super::*;
 use crate::context_menu::TabCommand;
 
 impl Explorer {
-    pub fn receive_tab(session: crate::session::Session, context: &Workers) -> Self {
+    pub fn receive_session(
+        session: crate::session::Session,
+        primary: bool,
+        context: &Workers,
+    ) -> Self {
         let mut app = Self::create(None);
         app.waiting_session = false;
+        app.save_session_on_close = primary;
         app.update(Message::Start, context);
         app.restore_session(session);
         app

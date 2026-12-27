@@ -408,6 +408,8 @@ pub struct Explorer {
     last_space: Option<(u64, PathBuf, Instant)>,
     pub favorites: Option<view::favorites::Dialog>,
     pub preferences: Preferences,
+    // 保存済みの次回起動言語と、このウィンドウで現在表示している言語を分ける。
+    pub display_language: crate::language::Language,
     pub background: crate::background::Background,
     pub options: Option<view::preferences::Dialog>,
     pub library_ready: bool,
@@ -1433,6 +1435,7 @@ impl Explorer {
             last_space: None,
             favorites: None,
             preferences: Preferences::default(),
+            display_language: Default::default(),
             background: Default::default(),
             options: None,
             library_ready: false,
@@ -1508,6 +1511,7 @@ impl Explorer {
             match result {
                 ResultMessage::Preferences(Ok((prefs, design))) => {
                     self.waiting_preferences = false;
+                    self.display_language = prefs.language;
                     self.background.configure(design, context.ctx());
                     self.apply_preferences(prefs, context);
                 }
@@ -1617,16 +1621,20 @@ impl Explorer {
         }
     }
 
-    pub fn save_session(
-        &self,
-        window: Option<crate::session::Window>,
-        split: Option<crate::session::Split>,
-    ) {
+    pub fn queue_setting(&self, change: Save) {
+        if let Some(store) = &self.store {
+            store.save(change);
+        }
+    }
+
+    pub fn saves_session(&self) -> bool {
+        self.save_session_on_close
+    }
+
+    pub fn save_session(&self, session: crate::session::Session) {
         if self.save_session_on_close
             && let Some(store) = &self.store
         {
-            let mut session = crate::session::Session::capture(self, window);
-            session.split = split;
             store.save(Save::Session(session));
         }
     }

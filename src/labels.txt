@@ -89,6 +89,10 @@ ZIP（速度優先）|ZIP · Fastest|ZIP · 最快|ZIP · Más rápido|ZIP · Am
 タグ名|Tag Name:|标签名称:|Nombre de etiqueta:|Tag-Name:|Nom de l'étiquette:|태그 이름:|टैग नाम:
 タッチパッド|Touchpad|触摸板|Panel táctil|Touchpad|Pavé tactile|터치패드|टचपैड
 タブ|Tabs|标签页|Pestañas|Tabs|Onglets|탭|टैब
+ウィンドウを開く|Open window|打开窗口|Abrir ventana|Fenster öffnen|Ouvrir la fenêtre|창 열기|विंडो खोलें
+このウィンドウを完全に終了|Exit this window completely|完全退出此窗口|Cerrar esta ventana por completo|Dieses Fenster vollständig beenden|Fermer complètement cette fenêtre|이 창 완전히 종료|इस विंडो को पूरी तरह बंद करें
+タブ {0} 件|{0} tabs|{0} 个标签页|{0} pestañas|{0} Registerkarten|{0} onglets|탭 {0}개|{0} टैब
+左右分割|Split panes|分栏视图|Paneles divididos|Geteilte Ansicht|Volets divisés|분할 창|विभाजित फलक
 タブとウィンドウを保持して次回の起動を速くします。待機中もメモリを使用します。通知領域から完全に終了できます。|Keeps tabs and windows in memory for a faster start. Exit fully from the system tray.|将标签页和窗口保留在内存中以加快启动。可从系统托盘完全退出。|Conserva pestañas y ventanas en memoria para acelerar el inicio. Sal desde la bandeja del sistema.|Tabs und Fenster bleiben für einen schnelleren Start im Speicher. Im Infobereich vollständig beenden.|Les onglets et fenêtres restent en mémoire pour accélérer le démarrage. Quittez depuis la zone de notification.|빠른 시작을 위해 탭과 창을 메모리에 유지합니다. 알림 영역에서 완전히 종료할 수 있습니다.|तेज़ शुरुआत के लिए टैब और विंडो मेमोरी में रहते हैं। सिस्टम ट्रे से पूरी तरह बंद करें।
 タブのロックを解除|Unlock tab|解锁标签页|Desbloquear pestaña|Tab entsperren|Déverrouiller l'onglet|탭 잠금 해제|टैब अनलॉक करें
 タブの合計が|Pause at|达到|Pausar a partir de|Pausieren ab|Suspendre à partir de|탭|रोकें जब
@@ -276,6 +280,15 @@ ZIP（速度優先）|ZIP · Fastest|ZIP · 最快|ZIP · Más rápido|ZIP · Am
 複数のウィンドウを開いたときに識別枠を表示|Show colored borders when multiple windows are open|打开多个窗口时显示彩色边框|Mostrar bordes de color cuando haya varias ventanas abiertas|Farbige Rahmen bei mehreren geöffneten Fenstern anzeigen|Afficher des bordures colorées lorsque plusieurs fenêtres sont ouvertes|여러 창이 열려 있을 때 색상 테두리 표시|कई विंडो खुली होने पर रंगीन बॉर्डर दिखाएँ
 解除|Clear background image|清除背景图片|Limpiar imagen de fondo|Hintergrundbild löschen|Effacer l'image d'arrière-plan|배경 이미지 지우기|पृष्ठभूमि छवि साफ़ करें
 言語|Language|语言|Idioma|Sprache|Langue|언어|भाषा
+言語設定が変更されました|Language setting changed|语言设置已更改|Configuración de idioma cambiada|Spracheinstellung geändert|Paramètre de langue modifié|언어 설정이 변경되었습니다|भाषा सेटिंग बदली गई
+今すぐ再起動しますか？|Restart now?|是否立即重启？|¿Reiniciar ahora?|Jetzt neu starten?|Redémarrer maintenant ?|지금 다시 시작하시겠습니까?|अभी पुनः आरंभ करें?
+はい|Yes|是|Sí|Ja|Oui|예|हाँ
+いいえ|No|否|No|Nein|Non|아니오|नहीं
+再起動すると、ほかの設定の変更も保存されます。|Restarting will also save your other changes to settings.|重启时也会保存其他设置更改。|Al reiniciar, se guardarán también los demás cambios de configuración.|Beim Neustart werden auch die anderen Änderungen an den Einstellungen gespeichert.|Le redémarrage enregistrera également les autres modifications des paramètres.|다시 시작하면 다른 설정 변경 사항도 저장됩니다.|पुनः आरंभ करने पर सेटिंग में किए गए अन्य बदलाव भी सहेजे जाएँगे।
+保存中…|Saving…|正在保存…|Guardando…|Wird gespeichert…|Enregistrement…|저장 중…|सहेजा जा रहा है…
+再起動中…|Restarting…|正在重启…|Reiniciando…|Neustart…|Redémarrage…|다시 시작하는 중…|पुनः आरंभ हो रहा है…
+再起動できませんでした|Could not restart|无法重启|No se pudo reiniciar|Neustart fehlgeschlagen|Impossible de redémarrer|다시 시작할 수 없습니다|पुनः आरंभ नहीं हो सका
+ファイル操作の完了後に再起動してください。|Please restart after file operations finish.|请在文件操作完成后重启。|Reinicia cuando terminen las operaciones de archivos.|Bitte nach Abschluss der Dateivorgänge neu starten.|Veuillez redémarrer une fois les opérations sur les fichiers terminées.|파일 작업이 완료된 후 다시 시작해 주세요.|फ़ाइल की कार्रवाइयाँ पूरी होने के बाद पुनः आरंभ करें।
 設定|Settings|设置|Configuración|Einstellungen|Paramètres|설정|सेटिंग्स
 設定と操作ガイド|Settings|设置|Configuración|Einstellungen|Paramètres|설정|सेटिंग्स
 詳細|Details|详细信息|Detalles|Details|Détails|자세히|विवरण

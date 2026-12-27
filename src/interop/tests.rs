@@ -6,6 +6,32 @@ use eframe::egui::ThemePreference;
 use std::time::{Duration, Instant};
 
 #[test]
+fn saving_only_language_preserves_other_settings_and_unknown_keys() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("window_settings.json");
+    let legacy = tmp.path().join("preferences-v1.txt");
+    fs::write(&legacy, "language=ja-JP\nresident=true\nfuture=keep\n")?;
+    fs::write(
+        &path,
+        r#"{"LanguageCode":"ja-JP","Theme":"Dark","Unknown":42}"#,
+    )?;
+    let mut shared = Shared::open(tmp.path().into());
+    shared.preferences(&legacy)?;
+    let english = crate::language::Language::parse("en-US");
+    shared.save_language(english)?;
+    Preferences::save_language(&legacy, english)?;
+    assert_eq!(
+        file::read(&path, json!({}))?,
+        json!({"LanguageCode":"en-US","Theme":"Dark","Unknown":42})
+    );
+    assert_eq!(
+        fs::read_to_string(&legacy)?,
+        "resident=true\nfuture=keep\nlanguage=en-US\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn wpf_bottom_right_background_overrides_local_settings_and_round_trips() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("window_settings.json");

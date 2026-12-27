@@ -54,17 +54,22 @@ fn main() {
         let _ = overlay::serve();
         return;
     }
-    let received = if std::env::args_os().nth(1).as_deref()
-        == Some(std::ffi::OsStr::new(window_transfer::ARG))
-    {
+    let arg = std::env::args_os().nth(1);
+    let received = if arg.as_deref() == Some(std::ffi::OsStr::new(window_transfer::ARG)) {
         let Ok(session) = window_transfer::decode(std::io::stdin().lock()) else {
             return;
         };
-        Some(session)
+        let source = window_transfer::Incoming::Tab(session.tabs[0].path.clone());
+        Some((session, source, false))
+    } else if arg.as_deref() == Some(std::ffi::OsStr::new(window_transfer::RESTART)) {
+        let Ok((session, primary)) = window_transfer::decode_restart(std::io::stdin().lock())
+        else {
+            return;
+        };
+        Some((session, window_transfer::Incoming::Restart, primary))
     } else {
         None
     };
-    let arg = std::env::args_os().nth(1);
     let (initial, new_window) = if arg.as_deref() == Some(std::ffi::OsStr::new("--fast-launch-v1"))
     {
         let Ok(req) = interop::resident::parse(std::env::args_os().skip(2).collect()) else {
@@ -111,9 +116,12 @@ fn main() {
     }
     // GPU・ウィンドウの初期化と並行して、フォルダー列挙、設定読み込み、ドライブ取得を進める。
     let workers = Workers::prepare();
-    let (mut explorer, incoming) = if let Some(session) = received {
-        let path = session.tabs[0].path.clone();
-        (Explorer::receive_tab(session, &workers), Some(path))
+    let restored_window = received.as_ref().and_then(|(session, _, _)| session.window);
+    let (mut explorer, incoming) = if let Some((session, source, primary)) = received {
+        (
+            Explorer::receive_session(session, primary, &workers),
+            Some(source),
+        )
     } else {
         let mut explorer = Explorer::create(initial);
         explorer.update(Message::Start, &workers);
@@ -127,10 +135,10 @@ fn main() {
             let ready = start.elapsed();
             let launch = desktop::Launch::begin(cc);
             // 先に届いた設定は、eguiが最初の描画領域とテーマを決める前に反映する。
-            if let Some(window) = explorer.poll_settings(&workers) {
+            if let Some(window) = explorer.poll_settings(&workers).or(restored_window) {
                 window.restore(cc);
             }
-            explorer.preferences.language.activate();
+            explorer.display_language.activate();
             view::install_fonts(&cc.egui_ctx);
             if explorer.probe.path.is_some() {
                 if let Some(gl) = cc.gl.as_ref() {

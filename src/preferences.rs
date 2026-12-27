@@ -238,13 +238,22 @@ impl Preferences {
 
     // ドラッグ完了時は、別の窓で変更された設定や背景を古い値で上書きしない。
     pub fn save_sidebar_width(file: &Path, width: u16) -> io::Result<()> {
+        Self::save_line(file, "sidebar_width", &width.to_string())
+    }
+
+    // 言語は選択時に保存する。他のページで編集中の項目は「保存」まで書き込まない。
+    pub fn save_language(file: &Path, language: crate::language::Language) -> io::Result<()> {
+        Self::save_line(file, "language", language.code())
+    }
+
+    fn save_line(file: &Path, key: &str, value: &str) -> io::Result<()> {
         let _lock = crate::settings::lock(file)?;
         let mut text = String::new();
         match fs::read_to_string(file) {
             Ok(current) => {
                 for line in current
                     .lines()
-                    .filter(|line| !line.starts_with("sidebar_width="))
+                    .filter(|line| line.split_once('=').is_none_or(|(name, _)| name != key))
                 {
                     text.push_str(line);
                     text.push('\n');
@@ -253,7 +262,7 @@ impl Preferences {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        text.push_str(&format!("sidebar_width={width}\n"));
+        text.push_str(&format!("{key}={value}\n"));
         Self::replace(file, &text)
     }
 

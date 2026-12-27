@@ -85,6 +85,16 @@ impl Shared {
         Ok(())
     }
 
+    pub fn save_language(&mut self, language: crate::language::Language) -> io::Result<()> {
+        self.data = file::update(&self.path()?, json!({}), |d| {
+            let object = d.as_object_mut().ok_or_else(invalid)?;
+            object.insert("LanguageCode".into(), json!(language.code()));
+            Ok(())
+        })?;
+        self.previous["LanguageCode"] = json!(language.code());
+        Ok(())
+    }
+
     pub fn restore(&self, legacy: &Path) -> io::Result<Option<Session>> {
         self.path()?;
         let local = Session::read(legacy);

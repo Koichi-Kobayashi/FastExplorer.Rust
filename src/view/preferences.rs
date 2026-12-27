@@ -1,7 +1,9 @@
-//! 保存を押すまでは一時的な設定だけを変更する。
+//! 言語は選択時に保存し、それ以外の表示設定は画面を閉じるときに全ページまとめて保存する。
+mod restart;
 use super::*;
 use crate::preferences::{Density, Preferences};
 use egui::ThemePreference;
+pub(crate) use restart::RestartAction;
 
 #[derive(Default)]
 pub struct Dialog {
@@ -11,6 +13,7 @@ pub struct Dialog {
     section: usize,
     tags: tags::Dialog,
     gesture: Option<Gesture>,
+    restart: Option<restart::State>,
 }
 
 /// 親ウィンドウの中央からのずれと幅・高さをDPI非依存の単位で記録する。
@@ -101,30 +104,22 @@ fn drag_bounds(
 impl Dialog {
     pub fn help(draft: Preferences, design: crate::background::Design) -> Self {
         Self {
-            draft,
-            design,
             section: 6,
-            tags: Default::default(),
-            picker: Default::default(),
-            gesture: None,
+            ..Self::new(draft, design)
         }
     }
     pub fn new(draft: Preferences, design: crate::background::Design) -> Self {
         Self {
             draft,
             design,
-            section: 0,
-            tags: Default::default(),
-            picker: Default::default(),
-            gesture: None,
+            ..Default::default()
         }
     }
-    pub fn show(
-        &mut self,
-        ui: &Ui,
-        tags: &std::sync::Arc<crate::tags::Tags>,
-        out: &mut Vec<Message>,
-    ) -> bool {
+
+    fn other_changes(&self, app: &Explorer) -> bool {
+        self.draft != app.preferences || self.design != app.background.design()
+    }
+    pub fn show(&mut self, ui: &Ui, app: &mut Explorer, out: &mut Vec<Message>) -> bool {
         let dark = match self.draft.theme {
             ThemePreference::Light => false,
             ThemePreference::Dark => true,
@@ -142,6 +137,7 @@ impl Dialog {
             .shadow(ui.visuals().window_shadow);
         let screen = ui.ctx().content_rect();
         let bounds = placement(screen, self.draft.dialog_bounds);
+        let before = self.draft.language;
         let response = egui::Modal::new(id)
             .frame(frame)
             .area(
@@ -150,8 +146,27 @@ impl Dialog {
                     .fade_in(false),
             )
             .backdrop_color(Color::from_black_alpha(60))
-            .show(ui.ctx(), |ui| self.body(ui, tags, out, p, dark));
-        response.inner || response.should_close()
+            .show(ui.ctx(), |ui| {
+                if self.restart.is_some() {
+                    ui.disable();
+                }
+                self.body(ui, &app.tags, out, p, dark)
+            });
+        if before != self.draft.language && self.draft.language != app.preferences.language {
+            self.save_language(app);
+        }
+        if self.restart.is_some() {
+            // Esc と背景クリックは一番手前の確認だけに渡す。
+            self.show_restart(ui, app, bounds, p, dark);
+            return false;
+        }
+        // 明示的な「閉じる」・×・Alt+F4 だけで全ページを保存する。
+        // Esc と画面外クリックは下書きを破棄する。保存済みの言語やタグには触れない。
+        let commit = response.inner || ui.input(|i| i.viewport().close_requested());
+        if commit && self.other_changes(app) {
+            out.push(Message::Preferences(self.draft, self.design.clone()));
+        }
+        commit || response.should_close()
     }
 
     fn body(
@@ -199,8 +214,9 @@ impl Dialog {
             self.draft.dialog_bounds = None;
             ui.ctx().request_repaint();
             self.gesture = None;
-        } else if let Some(bounds) =
-            ui.input(|input| drag_bounds(&mut self.gesture, screen, area, &input.events))
+        } else if self.restart.is_none()
+            && let Some(bounds) =
+                ui.input(|input| drag_bounds(&mut self.gesture, screen, area, &input.events))
         {
             self.draft.dialog_bounds = Some(bounds);
             ui.ctx().request_repaint();
@@ -351,8 +367,8 @@ impl Dialog {
         }
         if ui
             .place(
-                button(body.right() - 204., 94.),
-                egui::Button::new(egui::RichText::new(tr("保存")).color(if dark {
+                button(body.right() - 112., 112.),
+                egui::Button::new(egui::RichText::new(tr("閉じる")).color(if dark {
                     Color::BLACK
                 } else {
                     Color::WHITE
@@ -361,15 +377,8 @@ impl Dialog {
             )
             .clicked()
         {
-            out.push(Message::Preferences(self.draft, self.design.clone()));
             close = true;
         }
-        close |= ui
-            .place(
-                button(body.right() - 100., 100.),
-                egui::Button::new(egui::RichText::new(tr("キャンセル")).color(p.text)).fill(p.bar),
-            )
-            .clicked();
         close
     }
 
@@ -824,6 +833,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_close_saves_all_pages_but_escape_and_backdrop_discard_changes() {
+        let screen = rect(0., 0., 960., 620.);
+        let bounds = placement(screen, None);
+        let corner = bounds.right_top() + vec2(-24., 22.);
+        let footer = bounds.right_bottom() - vec2(80., 29.);
+        let outside = pos2(5., screen.center().y);
+        for (how, point, dirty, save) in [
+            ("×", Some(corner), true, true),
+            ("閉じる", Some(footer), true, true),
+            ("変更なし", Some(footer), false, false),
+            ("画面外", Some(outside), true, false),
+            ("Esc", None, true, false),
+            ("Alt+F4", None, true, true),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = Explorer::create(None);
+            let mut dialog = Dialog::new(app.preferences, app.background.design());
+            if dirty {
+                dialog.draft.resident = !app.preferences.resident;
+                dialog.draft.hide_command = !app.preferences.hide_command;
+                dialog.draft.hide_recent = !app.preferences.hide_recent;
+            }
+            dialog.section = 2;
+            let mut messages = Vec::new();
+            let mut closed = false;
+            for frame in 0..4 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                if let Some(pos) = point {
+                    input.events.push(egui::Event::PointerMoved(pos));
+                    if frame >= 2 {
+                        input.events.push(egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: frame == 2,
+                            modifiers: Default::default(),
+                        });
+                    }
+                } else if frame == 3 {
+                    if how == "Alt+F4" {
+                        input
+                            .viewports
+                            .get_mut(&input.viewport_id)
+                            .unwrap()
+                            .events
+                            .push(egui::ViewportEvent::Close);
+                    } else {
+                        input.events.push(egui::Event::Key {
+                            key: egui::Key::Escape,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: Default::default(),
+                        });
+                    }
+                }
+                ctx.run_ui(input, |ui| {
+                    closed |= dialog.show(ui, &mut app, &mut messages);
+                })
+                .textures_delta
+                .clear();
+            }
+            assert!(closed, "{how}");
+            if save {
+                assert!(
+                    matches!(messages.as_slice(), [Message::Preferences(p, _)] if p == &dialog.draft),
+                    "{how}"
+                );
+            } else {
+                assert!(messages.is_empty(), "{how}");
+            }
+        }
+    }
+
+    #[test]
     fn quick_drag_updates_both_position_and_size() {
         let screen = rect(0., 0., 1160., 760.);
         let bounds = placement(screen, Some([-45, 5, 870, 560]));
@@ -877,7 +963,7 @@ mod tests {
 
     #[test]
     fn radio_outlines_fit_inside_the_settings_clip_at_each_dpi() {
-        let app = Explorer::create(None);
+        let mut app = Explorer::create(None);
         let mut dialog = Dialog::new(app.preferences, Default::default());
         for scale in [1., 1.25, 1.5, 2.] {
             let ctx = egui::Context::default();
@@ -897,7 +983,7 @@ mod tests {
                 // モーダルの初回はサイズ計測なので、次のフレームで描画結果を確認する。
                 let mut draw = |ui: &mut Ui| {
                     apply_theme(ui, &app);
-                    dialog.show(ui, &app.tags, &mut Vec::new());
+                    dialog.show(ui, &mut app, &mut Vec::new());
                 };
                 ctx.run_ui(input.clone(), &mut draw).textures_delta.clear();
                 let mut output = ctx.run_ui(input, draw);
@@ -958,6 +1044,7 @@ mod tests {
             .expect("更新履歴の項目");
         for language in crate::language::Language::all() {
             app.preferences.language = language;
+            app.display_language = language;
             let mut dialog = Dialog::new(app.preferences, Default::default());
             let mut out = Vec::new();
             for (page, key) in [
@@ -979,7 +1066,7 @@ mod tests {
                     };
                     let mut output = ctx.run_ui(input, |ui| {
                         apply_theme(ui, &app);
-                        dialog.show(ui, &app.tags, &mut out);
+                        dialog.show(ui, &mut app, &mut out);
                     });
                     output.textures_delta.clear();
                     if frame != 0 {
@@ -1010,7 +1097,7 @@ mod tests {
                                 )
                             })
                         };
-                        for key in ["全般", key, "保存", "キャンセル"] {
+                        for key in ["全般", key, "閉じる"] {
                             assert!(visible(key), "{} {key}", language.code());
                         }
                         if page == 7 {

@@ -39,6 +39,13 @@ pub fn lock(path: &Path) -> io::Result<fs::File> {
 
 pub enum Save {
     SidebarWidth(u16),
+    Language(crate::language::Language, mpsc::Sender<io::Result<()>>),
+    Restart {
+        preferences: Option<(crate::preferences::Preferences, crate::background::Design)>,
+        session: crate::session::Session,
+        primary: bool,
+        done: mpsc::Sender<io::Result<()>>,
+    },
     Preferences(crate::preferences::Preferences, crate::background::Design),
     Columns(Change),
     Width(PathBuf, Change, i64),
@@ -119,6 +126,33 @@ impl Store {
                 ctx.request_repaint();
                 for edit in edits {
                     match edit {
+                        Save::Language(language, done) => {
+                            let result = shared.save_language(language).and_then(|()| {
+                                crate::preferences::Preferences::save_language(
+                                    &preferences,
+                                    language,
+                                )
+                            });
+                            let _ = done.send(result);
+                            ctx.request_repaint();
+                        }
+                        Save::Restart {
+                            preferences: draft,
+                            session,
+                            primary,
+                            done,
+                        } => {
+                            // 設定の書き込みと同じキューで、保存が完了した後に新しいプロセスを起動する。
+                            let result = (|| {
+                                if let Some((prefs, design)) = draft {
+                                    shared.save_preferences(&prefs, &design)?;
+                                    prefs.save(&preferences, &design)?;
+                                }
+                                crate::window_transfer::restart(session, primary)
+                            })();
+                            let _ = done.send(result);
+                            ctx.request_repaint();
+                        }
                         Save::SidebarWidth(width) => {
                             if let Err(e) = crate::preferences::Preferences::save_sidebar_width(
                                 &preferences,

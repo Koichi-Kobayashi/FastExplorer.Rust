@@ -54,8 +54,12 @@ pub fn update(scale: f32, colors: [Color32; 6]) {
     }));
 }
 
-pub(super) fn ink() -> Option<COLORREF> {
+pub(crate) fn ink() -> Option<COLORREF> {
     THEME.get().map(|t| t.text)
+}
+
+pub(crate) fn hint() -> Option<COLORREF> {
+    THEME.get().map(|t| t.hint)
 }
 
 struct Item {

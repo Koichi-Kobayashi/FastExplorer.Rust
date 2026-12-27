@@ -1,4 +1,5 @@
-//! 別ウィンドウには選んだタブ1件だけを渡す。セッションファイルは上書きしない。
+//! 別ウィンドウには選んだタブ1件、言語変更による再起動には現在のウィンドウ全体を渡す。
+//! どちらも親子間のパイプを使い、他のウィンドウのセッションファイルを上書きしない。
 pub mod peer;
 use crate::{app::Explorer, session::Session};
 use std::{
@@ -9,7 +10,25 @@ use std::{
 };
 
 pub const ARG: &str = "--receive-tab";
+pub const RESTART: &str = "--restart-window";
 const MAX: u64 = 1024 * 1024;
+const MAX_SESSION: u64 = 16 * MAX;
+
+pub enum Incoming {
+    Tab(std::path::PathBuf),
+    Restart,
+}
+
+pub fn decode_restart(input: impl Read) -> io::Result<(Session, bool)> {
+    let mut text = String::new();
+    input.take(MAX_SESSION + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_SESSION {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let (role, session) = text.split_once('\n').ok_or(io::ErrorKind::InvalidData)?;
+    let primary = role.parse().map_err(|_| io::ErrorKind::InvalidData)?;
+    Ok((Session::parse(session)?, primary))
+}
 
 pub fn decode(input: impl Read) -> io::Result<Session> {
     let mut text = String::new();
@@ -30,17 +49,24 @@ pub fn decode(input: impl Read) -> io::Result<Session> {
 }
 
 pub fn send(session: Session) -> Result<(), String> {
-    launch(session).map_err(|e| format!("新しいウィンドウで開けませんでした（{e}）"))
+    launch(session, None).map_err(|e| format!("新しいウィンドウで開けませんでした（{e}）"))
 }
 
-fn launch(session: Session) -> io::Result<()> {
+pub fn restart(session: Session, primary: bool) -> io::Result<()> {
+    launch(session, Some(primary))
+}
+
+fn launch(session: Session, restart: Option<bool>) -> io::Result<()> {
     // フィルターやパスをコマンドラインや一時ファイルに残さず、子プロセスに直接渡す。
     let mut child = Command::new(std::env::current_exe()?)
-        .arg(ARG)
+        .arg(if restart.is_some() { RESTART } else { ARG })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
     let mut input = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    if let Some(primary) = restart {
+        writeln!(input, "{primary}")?;
+    }
     session.write_to(&mut input)?;
     drop(input);
     let mut output = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
@@ -56,13 +82,19 @@ fn launch(session: Session) -> io::Result<()> {
     }
 }
 
-// 子ウィンドウで最初の一覧を描画した後、一度だけ親に返信する。
-pub fn acknowledge(app: &Explorer, expected: &std::path::Path) -> bool {
-    let tab = &app.tabs[app.active];
-    if tab.loading || tab.filtering() {
-        return false;
-    }
-    let ok = tab.error.is_none() && tab.history.location() == Some(expected);
+// 再起動時はウィンドウと設定の復元を確認する。ネットワーク上の一覧の完了までは待たない。
+pub fn acknowledge(app: &Explorer, incoming: &Incoming) -> bool {
+    let ok = match incoming {
+        Incoming::Tab(expected) => {
+            let tab = &app.tabs[app.active];
+            if tab.loading || tab.filtering() {
+                return false;
+            }
+            tab.error.is_none() && tab.history.location() == Some(expected.as_path())
+        }
+        Incoming::Restart if app.waiting_for_appearance() => return false,
+        Incoming::Restart => true,
+    };
     let mut pipe = io::stdout().lock();
     let _ = pipe.write_all(&[u8::from(ok)]).and_then(|_| pipe.flush());
     true
@@ -71,6 +103,21 @@ pub fn acknowledge(app: &Explorer, expected: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restart_preserves_both_panes_window_and_save_role() {
+        let text = "0 false true\n12 34 990 620 true\n0\tfalse\t13\t\t資料📁\nS\ttrue\ttrue\t420\n0 true false\n-\n0\tfalse\t13\t\t画像\n";
+        let session = Session::parse(text).unwrap();
+        for primary in [false, true] {
+            let mut data = format!("{primary}\n").into_bytes();
+            session.write_to(&mut data).unwrap();
+            let (new, role) = decode_restart(&data[..]).unwrap();
+            assert_eq!(new, session);
+            assert_eq!(primary, role);
+        }
+        assert!(decode(text.as_bytes()).is_err());
+        assert!(decode_restart(text.as_bytes()).is_err());
+    }
+
     #[test]
     fn only_one_tab_without_window_state_is_accepted() {
         let text = "0 false true\n-\n0\tfalse\t13\t\t資料📁\n";
