@@ -2,11 +2,7 @@
 //! 比較結果の届いていない行でもスキップやキャンセルを選べる。
 use crate::language::tr;
 mod merge;
-use crate::{
-    app::Message,
-    file_drop::Outcome,
-    journal::{Step, Version},
-};
+use crate::{app::Message, file_drop::Outcome, journal::Version};
 use eframe::egui::{self, Ui};
 use fast_explorer::shell;
 use std::{
@@ -52,6 +48,7 @@ impl Conflict {
 
 pub struct Plan {
     paths: Vec<PathBuf>,
+    source: Option<PathBuf>,
     destination: PathBuf,
     moving: bool,
     cut: Option<u32>,
@@ -62,6 +59,11 @@ pub struct Plan {
 impl Plan {
     pub fn new(paths: Vec<PathBuf>, destination: PathBuf, moving: bool, cut: Option<u32>) -> Self {
         let mut plan = Self {
+            source: paths
+                .first()
+                .filter(|_| moving)
+                .and_then(|p| p.parent())
+                .map(Path::to_owned),
             paths: Vec::with_capacity(paths.len()),
             destination,
             moving,
@@ -80,8 +82,7 @@ impl Plan {
             {
                 if existing.is_file() && source.symlink_metadata().is_ok_and(|m| m.is_file()) {
                     plan.conflict(target);
-                } else if !moving
-                    && merge::plain_dir(&existing)
+                } else if merge::plain_dir(&existing)
                     && source
                         .symlink_metadata()
                         .is_ok_and(|m| merge::plain_dir(&m))
@@ -130,7 +131,7 @@ impl Plan {
         if !self.ready(choices) {
             return Err("比較情報または選択が不足しています".into());
         }
-        self.layout.validate()?;
+        self.layout.validate(self.moving)?;
         let mut normal = Vec::new();
         let mut both = Vec::new();
         let mut conflicts = self.conflicts.iter().zip(choices).peekable();
@@ -158,70 +159,39 @@ impl Plan {
     }
 
     fn execute(&self, choices: &[Choice]) -> Message {
-        let source = self
-            .moving
-            .then(|| self.paths.first()?.parent().map(Path::to_owned))
-            .flatten();
-        let mut history = Vec::new();
-        let mut created = std::collections::HashSet::new();
+        let mut completed = merge::Completed::default();
         let skipped = choices.iter().filter(|&&c| c == Choice::Skip).count();
         let result = (|| {
             let (normal, both) = self.batches(choices)?;
-            // 置換で失われる旧ファイルは復元できないため履歴に残さない。
-            let mut track = Vec::new();
-            if self.moving {
-                for path in &normal {
-                    let Some(name) = path.file_name() else {
-                        continue;
-                    };
-                    let target = self.destination.join(name);
-                    if matches!(target.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
-                        && let Ok(version) = Version::read(path)
-                    {
-                        track.push((path, target, version));
-                    }
-                }
+            self.layout.transfer(
+                &normal,
+                &self.destination,
+                self.moving,
+                false,
+                &mut completed,
+            )?;
+            self.layout
+                .transfer(&both, &self.destination, self.moving, true, &mut completed)?;
+            if self.moving && !(normal.is_empty() && both.is_empty()) {
+                self.layout.finish_move(&mut completed)?;
             }
-            let mut renamed = Vec::new();
-            if self.moving {
-                for path in &both {
-                    if let Ok(version) = Version::read(path) {
-                        renamed.push((path.clone(), version));
-                    }
-                }
-            }
-            let mut numbered = std::collections::HashSet::new();
-            let transfer = self
-                .layout
-                .transfer(&normal, &self.destination, self.moving, false, &mut created)
-                .and_then(|()| {
-                    self.layout
-                        .transfer(&both, &self.destination, self.moving, true, &mut numbered)
-                });
-            if !renamed.is_empty() {
-                history.extend(Step::renamed_moves(renamed, &self.destination, &numbered));
-            }
-            created.extend(numbered);
-            // Shell側で中断された場合も、移動済みのものだけを記録する。
-            for (path, target, version) in track {
-                if matches!(path.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
-                    && let Some(step) = Step::recorded(path.clone(), target, Some(version))
-                {
-                    history.push(step);
-                }
-            }
-            transfer?;
-            if skipped==0 && let Some(sequence)=self.cut && self.paths.iter().all(|p|matches!(p.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)){
+            let removed = |p: &PathBuf| matches!(p.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+            if skipped == 0
+                && let Some(sequence) = self.cut
+                && self.paths.iter().all(removed)
+                && self.layout.sources_absent()
+            {
                 shell::complete_cut(sequence);
             }
             Ok(())
         })();
         Message::DropDone(Arc::new(Outcome {
-            source,
+            source: self.source.clone(),
             destination: self.destination.clone(),
             result,
-            history: Arc::new(history),
-            created: Arc::new(created),
+            history: Arc::new(completed.history),
+            merged: Arc::new(completed.merged),
+            created: Arc::new(completed.created),
             skipped,
         }))
     }
@@ -543,13 +513,93 @@ mod tests {
         assert_eq!(std::fs::read(output.join("新規/表.txt"))?, b"nested");
         assert_eq!(std::fs::read(input.join("競合.txt"))?, b"new");
         let moving = Plan::new(vec![source.clone()], root.clone(), true, None);
-        assert_eq!(moving.paths, std::slice::from_ref(&source));
+        // 直前にコピーした「新規/表.txt」も次の移動では競合する。
+        assert_eq!(moving.conflicts.len(), 2);
+        assert!(
+            moving
+                .conflicts
+                .iter()
+                .any(|c| c.target == output.join("新規/表.txt"))
+        );
         let plan = Plan::new(vec![source], root, false, None);
         std::fs::create_dir(output.join("別の作業"))?;
         assert!(
             plan.batches(&vec![Choice::Skip; plan.conflicts.len()])
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_move_keeps_skipped_source_and_numbers_collisions() -> std::io::Result<()> {
+        use std::fs;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("先");
+        let source = temp.path().join("資料");
+        let from = source.join("月別");
+        let target = root.join("資料/月別");
+        fs::create_dir_all(&from)?;
+        fs::create_dir_all(&target)?;
+        fs::write(from.join("同名.txt"), b"new")?;
+        fs::write(from.join("追加.txt"), b"extra")?;
+        fs::write(target.join("同名.txt"), b"old")?;
+        let plan = Plan::new(vec![source.clone()], root.clone(), true, None);
+        assert_eq!(plan.conflicts.len(), 1);
+        let Message::DropDone(done) = plan.execute(&[Choice::Skip]) else {
+            panic!()
+        };
+        assert!(done.result.is_ok(), "{:?}", done.result);
+        assert_eq!(done.source.as_deref(), Some(temp.path()));
+        assert_eq!(done.skipped, 1);
+        assert_eq!(fs::read(from.join("同名.txt"))?, b"new");
+        assert_eq!(fs::read(target.join("同名.txt"))?, b"old");
+        assert_eq!(fs::read(target.join("追加.txt"))?, b"extra");
+        assert!(!from.join("追加.txt").exists());
+        assert!(done.created.contains(std::ffi::OsStr::new("資料")));
+        let plan = Plan::new(vec![source.clone()], root.clone(), true, None);
+        let conflict = &plan.conflicts[0];
+        conflict
+            .details
+            .set(conflict.read(&from.join("同名.txt")))
+            .unwrap();
+        let Message::DropDone(done) = plan.execute(&[Choice::Both]) else {
+            panic!()
+        };
+        assert!(done.result.is_ok(), "{:?}", done.result);
+        assert!(done.history.is_empty());
+        let numbered = done
+            .merged
+            .iter()
+            .find(|(old, _)| old == &from.join("同名.txt"))
+            .unwrap();
+        assert_eq!(numbered.1.parent(), Some(target.as_path()));
+        assert_eq!(fs::read(&numbered.1)?, b"new");
+        assert_eq!(fs::read(target.join("同名.txt"))?, b"old");
+        assert!(!source.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn merge_cleanup_never_removes_replaced_or_nonempty_directories() -> std::io::Result<()> {
+        use crate::journal::inspect_merge_folder;
+        use std::fs;
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("元");
+        fs::create_dir(&folder)?;
+        let expected = Version::read(&folder)?;
+        fs::write(folder.join("追加.txt"), b"more")?;
+        assert!(inspect_merge_folder(&folder, expected, true).is_err());
+        assert_eq!(fs::read(folder.join("追加.txt"))?, b"more");
+        fs::rename(&folder, dir.path().join("退避"))?;
+        fs::create_dir(&folder)?;
+        assert!(inspect_merge_folder(&folder, expected, true).is_err());
+        assert!(folder.is_dir());
+        let stream = dir.path().join("元:補足");
+        fs::write(&stream, b"keep")?;
+        let expected = Version::read(&folder)?;
+        assert!(inspect_merge_folder(&folder, expected, false).is_err());
+        assert!(inspect_merge_folder(&folder, expected, true).is_err());
+        assert_eq!(fs::read(&stream)?, b"keep");
         Ok(())
     }
 

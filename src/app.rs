@@ -2786,6 +2786,9 @@ impl Explorer {
                 } else if outcome.result.is_ok() {
                     self.journal.invalidate_redo();
                 }
+                if !outcome.merged.is_empty() && !self.tags.empty() {
+                    self.save_tags(tags::Edit::Merged(outcome.merged.clone()));
+                }
                 self.note = match &outcome.result {
                     Ok(()) if outcome.skipped > 0 => format!(
                         "転送処理が終了しました。{} 件をスキップしました",

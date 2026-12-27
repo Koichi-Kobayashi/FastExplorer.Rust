@@ -53,6 +53,7 @@ pub enum Edit {
     Set(PathBuf, BTreeMap<u64, bool>),
     Rename(PathBuf, PathBuf),
     Moved(Arc<Vec<crate::journal::Step>>, bool),
+    Merged(Arc<Vec<(PathBuf, PathBuf)>>),
 }
 
 #[derive(Default)]
@@ -218,23 +219,15 @@ impl Tags {
                         (key(from), to)
                     })
                     .collect();
-                for (old, (path, ids)) in std::mem::take(&mut self.paths) {
-                    let target = old.ancestors().find_map(|ancestor| {
-                        let mut to = mapping.get(ancestor)?.to_path_buf();
-                        to.extend(path.components().skip(ancestor.components().count()));
-                        Some(to)
-                    });
-                    let (k, p) = if let Some(to) = target {
-                        (key(&to), to.into())
-                    } else {
-                        (old, path)
-                    };
-                    self.paths
-                        .entry(k)
-                        .or_insert_with(|| (p, BTreeSet::new()))
-                        .1
-                        .extend(ids);
-                }
+                self.relocate(mapping);
+            }
+            Edit::Merged(pairs) => {
+                self.relocate(
+                    pairs
+                        .iter()
+                        .map(|(from, to)| (key(from), to.as_path()))
+                        .collect(),
+                );
             }
             Edit::Rename(old, new) => {
                 let prefix = key(&old);
@@ -259,6 +252,26 @@ impl Tags {
             }
         }
         Ok(())
+    }
+
+    fn relocate(&mut self, mapping: std::collections::HashMap<PathBuf, &Path>) {
+        for (old, (path, ids)) in std::mem::take(&mut self.paths) {
+            let target = old.ancestors().find_map(|ancestor| {
+                let mut to = mapping.get(ancestor)?.to_path_buf();
+                to.extend(path.components().skip(ancestor.components().count()));
+                Some(to)
+            });
+            let (k, p) = if let Some(to) = target {
+                (key(&to), to.into())
+            } else {
+                (old, path)
+            };
+            self.paths
+                .entry(k)
+                .or_insert_with(|| (p, BTreeSet::new()))
+                .1
+                .extend(ids);
+        }
     }
 
     pub fn read(file: &Path) -> io::Result<Self> {
@@ -308,7 +321,7 @@ impl Tags {
     pub fn save(file: &Path, edit: Edit) -> io::Result<Self> {
         let _lock = crate::settings::lock(file)?;
         let mut tags = Self::read(file)?;
-        if matches!(edit, Edit::Rename(..) | Edit::Moved(..)) && tags.empty() {
+        if matches!(edit, Edit::Rename(..) | Edit::Moved(..) | Edit::Merged(..)) && tags.empty() {
             return Ok(tags);
         }
         tags.apply(edit)?;
@@ -366,6 +379,31 @@ mod tests {
         tags.apply(Edit::Remove(1))?;
         tags.apply(Edit::Assign(2, Targets::Single(new.into()), false))?;
         assert!(tags.empty());
+        Ok(())
+    }
+
+    #[test]
+    fn merge_uses_exact_numbered_name_before_folder_mapping() -> io::Result<()> {
+        let mut tags = Tags::default();
+        let file = PathBuf::from(r"C:\元\資料\項目.txt");
+        let folder = PathBuf::from(r"C:\元\資料");
+        let dest = PathBuf::from(r"C:\先\資料");
+        let numbered = dest.join("項目 (2).txt");
+        tags.apply(Edit::Add(
+            tag("ファイル"),
+            Some(Targets::Single(file.clone())),
+        ))?;
+        tags.apply(Edit::Add(
+            tag("フォルダー"),
+            Some(Targets::Single(folder.clone())),
+        ))?;
+        tags.apply(Edit::Merged(Arc::new(vec![
+            (folder, dest.clone()),
+            (file, numbered.clone()),
+        ])))?;
+        assert!(tags.has(&numbered, 1));
+        assert!(tags.has(&dest, 2));
+        assert!(!tags.has(&dest.join("項目.txt"), 1));
         Ok(())
     }
 

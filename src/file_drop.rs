@@ -62,6 +62,7 @@ pub struct Outcome {
     pub destination: PathBuf,
     pub result: Result<(), String>,
     pub history: Arc<Vec<crate::journal::Step>>,
+    pub merged: Arc<Vec<(PathBuf, PathBuf)>>,
     pub created: Arc<std::collections::HashSet<std::ffi::OsString>>,
     pub skipped: usize,
 }
@@ -73,6 +74,7 @@ impl Outcome {
             source: None,
             result: Err("ファイル転送を完了できませんでした".into()),
             history: Arc::default(),
+            merged: Arc::default(),
             created: Arc::default(),
             skipped: 0,
         }

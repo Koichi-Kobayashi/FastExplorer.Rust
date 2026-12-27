@@ -1,7 +1,6 @@
-//! 既に同名のフォルダーがあるコピーで、結合する部分だけを展開する。
-//! 新しいフォルダーの中は列挙しない。移動は空になった元のフォルダーも
-//! 正しく扱う必要があるため、フォルダー単位のままWindowsに渡す。
-use crate::journal::Version;
+//! 同名フォルダーを結合する部分だけを展開する。新しいフォルダーの中は列挙しない。
+//! 移動後は元のフォルダーの同一性を確認して空のものだけを子から順に片付ける。
+use crate::journal::{Step, Version, inspect_merge_folder};
 use fast_explorer::shell;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -20,9 +19,23 @@ const TIME_LIMIT: Duration = Duration::from_millis(150);
 #[derive(Default)]
 pub(super) struct Layout {
     targets: BTreeMap<PathBuf, PathBuf>,
-    folders: Vec<(PathBuf, Version)>,
+    folders: Vec<Folder>,
     started: Option<Instant>,
     visited: usize,
+}
+
+struct Folder {
+    source: PathBuf,
+    from: Version,
+    target: PathBuf,
+    to: Version,
+}
+
+#[derive(Default)]
+pub(super) struct Completed {
+    pub history: Vec<Step>,
+    pub merged: Vec<(PathBuf, PathBuf)>,
+    pub created: HashSet<OsString>,
 }
 
 pub(super) struct Item {
@@ -47,8 +60,17 @@ impl Layout {
                 return None;
             }
             self.visited += 1;
-            folders.push((from.clone(), Version::read(&from).ok()?));
-            folders.push((to.clone(), Version::read(&to).ok()?));
+            let source_version = Version::read(&from).ok()?;
+            let target_version = Version::read(&to).ok()?;
+            if source_version == target_version {
+                return None;
+            }
+            folders.push(Folder {
+                source: from.clone(),
+                from: source_version,
+                target: to.clone(),
+                to: target_version,
+            });
             for item in fs::read_dir(&from).ok()? {
                 if self.visited >= ENTRY_LIMIT || start.elapsed() >= TIME_LIMIT {
                     return None;
@@ -97,13 +119,56 @@ impl Layout {
         self.targets.get(path).map_or(root, PathBuf::as_path)
     }
 
-    pub(super) fn validate(&self) -> Result<(), String> {
-        for (path, expected) in &self.folders {
-            if Version::read(path).ok() != Some(*expected) {
-                return Err(format!(
-                    "確認中にフォルダーが変更されました。{}",
-                    path.display()
-                ));
+    pub(super) fn validate(&self, moving: bool) -> Result<(), String> {
+        for folder in &self.folders {
+            for (path, expected) in [(&folder.source, folder.from), (&folder.target, folder.to)] {
+                if Version::read(path).ok() != Some(expected) {
+                    return Err(format!(
+                        "確認中にフォルダーが変更されました。{}",
+                        path.display()
+                    ));
+                }
+            }
+            if moving {
+                inspect_merge_folder(&folder.source, folder.from, false).map_err(|e| {
+                    format!("移動を中止しました。{}（{e}）", folder.source.display())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn sources_absent(&self) -> bool {
+        self.folders.iter().all(|folder|matches!(folder.source.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound))
+    }
+
+    pub(super) fn finish_move(&self, completed: &mut Completed) -> Result<(), String> {
+        for folder in self.folders.iter().rev() {
+            // スキップしたファイル、転送中に追加されたファイルがある階層はそのまま残す。
+            let source = &folder.source;
+            let cleanup = || -> std::io::Result<bool> {
+                if fs::read_dir(source)?.next().transpose()?.is_some() {
+                    return Ok(false);
+                }
+                if !Version::read(&folder.target)?.same_directory(folder.to) {
+                    return Err(std::io::Error::other(
+                        "移動先のフォルダーが入れ替わりました",
+                    ));
+                }
+                inspect_merge_folder(source, folder.from, true)?;
+                Ok(true)
+            };
+            match cleanup() {
+                Ok(true) => completed
+                    .merged
+                    .push((source.clone(), folder.target.clone())),
+                Ok(false) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "中の項目は転送しましたが、元の空フォルダーを整理できませんでした。{}（{e}）",
+                        source.display()
+                    ));
+                }
             }
         }
         Ok(())
@@ -115,10 +180,10 @@ impl Layout {
         root: &Path,
         moving: bool,
         keep_both: bool,
-        created: &mut HashSet<OsString>,
+        completed: &mut Completed,
     ) -> Result<(), String> {
         if self.targets.is_empty() {
-            return shell::transfer_recorded(paths, root, moving, keep_both, created);
+            return completed.batch(paths, root, root, moving, keep_both);
         }
         let mut groups = BTreeMap::<&Path, Vec<PathBuf>>::new();
         for path in paths {
@@ -128,24 +193,62 @@ impl Layout {
                 .push(path.clone());
         }
         for (folder, group) in groups {
-            if folder == root {
-                shell::transfer_recorded(&group, root, false, keep_both, created)?;
-                continue;
+            completed.batch(&group, folder, root, moving, keep_both)?;
+        }
+        Ok(())
+    }
+}
+
+impl Completed {
+    fn batch(
+        &mut self,
+        paths: &[PathBuf],
+        folder: &Path,
+        root: &Path,
+        moving: bool,
+        keep_both: bool,
+    ) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut before = Vec::new();
+        if moving {
+            for path in paths {
+                let Some(name) = path.file_name() else {
+                    continue;
+                };
+                // 置換したファイルは元の内容を復元できないので履歴を作らない。
+                if (keep_both
+                    || matches!(folder.join(name).symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound))
+                    && let Ok(version) = Version::read(path)
+                {
+                    before.push((path.clone(), version));
+                }
             }
-            // 子ファイルを直下の同名ファイルと混同しない。結合先のフォルダーを選ぶ。
+        }
+        let mut names = HashSet::new();
+        let result = shell::transfer_recorded(paths, folder, moving, keep_both, &mut names);
+        // Shell側の一部成功でも、実際の出力と移動前のIDを照合できた項目だけを反映する。
+        let steps = if before.is_empty() {
+            Vec::new()
+        } else {
+            Step::renamed_moves(before, folder, &names)
+        };
+        if folder == root {
+            self.created.extend(names);
+            self.history.extend(steps);
+        } else if !names.is_empty() {
             let first = folder
                 .strip_prefix(root)
                 .ok()
                 .and_then(|p| p.iter().next())
-                .ok_or_else(|| "結合先を確認できませんでした".to_owned())?;
-            let mut nested = HashSet::new();
-            let result = shell::transfer_recorded(&group, folder, false, keep_both, &mut nested);
-            if !nested.is_empty() {
-                created.insert(first.to_owned());
-            }
-            result?;
+                .ok_or("結合先を確認できませんでした")?;
+            self.created.insert(first.to_owned());
+            // 結合で元の親がなくなる場合があるので、タグの移動と取り消し履歴を分ける。
+            self.merged
+                .extend(steps.into_iter().map(|step| (step.from, step.to)));
         }
-        Ok(())
+        result
     }
 }
 

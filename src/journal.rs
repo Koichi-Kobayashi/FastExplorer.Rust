@@ -36,6 +36,13 @@ fn pair(hi: u32, lo: u32) -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
 }
 impl Version {
+    pub(crate) fn same_directory(self, expected: Self) -> bool {
+        self.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+            && self.attrs == expected.attrs
+            && self.volume == expected.volume
+            && self.file == expected.file
+            && self.created == expected.created
+    }
     pub fn read(path: &Path) -> io::Result<Self> {
         Self::inspect(&handle(path, false)?)
     }
@@ -62,6 +69,53 @@ impl Version {
             attrs: info.dwFileAttributes,
         })
     }
+}
+
+// 移動元の子が増減するとフォルダーの更新日時は変わる。ID、作成日時、属性で
+// 同じフォルダーか確かめる。名付きストリームは空フォルダーでもデータを持つ。
+pub(crate) fn inspect_merge_folder(path: &Path, expected: Version, finish: bool) -> io::Result<()> {
+    use windows::Win32::Foundation::ERROR_HANDLE_EOF;
+
+    let directory = handle(path, finish)?;
+    let current = Version::inspect(&directory)?;
+    if !current.same_directory(expected) {
+        return Err(io::Error::other("移動元のフォルダーが入れ替わりました"));
+    }
+    let handle = HANDLE(directory.as_raw_handle());
+    // ディレクトリの通常の内容はファイルとして扱わない。ストリームの有無を
+    // 確認できないファイルシステムでは、このフォルダーを取り除かない。
+    let mut stream = FILE_STREAM_INFO::default();
+    let streams = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileStreamInfo,
+            std::ptr::from_mut(&mut stream).cast(),
+            size_of::<FILE_STREAM_INFO>() as u32,
+        )
+    };
+    match streams {
+        Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => {}
+        Ok(()) if stream.StreamNameLength == 0 && stream.NextEntryOffset == 0 => {}
+        _ => {
+            return Err(io::Error::other(
+                "フォルダーに別のデータがあるか確認できません",
+            ));
+        }
+    }
+    if finish {
+        // このハンドルが指す空ディレクトリだけを対象にする。子が1件でも
+        // 残っていればWindowsが失敗させる。再帰削除やパスでの再試行はしない。
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FileDispositionInfo,
+                std::ptr::from_ref(&disposition).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]

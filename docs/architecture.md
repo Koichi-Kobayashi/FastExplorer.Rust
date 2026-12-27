@@ -56,6 +56,8 @@
 
 従来のWindowsメニューはパスの識別子をワーカーで準備します。Escやクリックをメイン画面と同じ入力キューで受け取るため、メニューの表示とShell拡張の呼び出しはUIスレッドです。拡張機能の応答待ちと障害の分離は今後の課題です。
 
+同名フォルダーの転送は `transfer/merge.rs` で結合に必要な階層だけを調べます。移動では [GetFileInformationByHandleEx](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex) で名前付きストリームを調べ、元と先のフォルダーの識別情報を照合します。子が残るフォルダーは残し、空になった元フォルダーだけを下位から処理します。[SetFileInformationByHandle](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle) に渡すのは検証済みのディレクトリハンドルです。失敗してもパスを使った再帰削除はしません。
+
 ## 閉じたタブの復元
 
 `ClosedTabs` は閉じたタブのID、元の位置、移動履歴、並べ替えと絞り込みの条件を最大20件保持します。閉じるときに処理をキャンセルし、ファイル一覧、選択状態、画面部品は履歴に含めません。
