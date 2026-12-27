@@ -1,0 +1,88 @@
+#requires -Version 7
+# 通常のユーザーデータを使わず、両実装の実ウィンドウと非表示待機を交互に試す。
+param([ValidateRange(1,20)][int]$Repeats=3)
+$ErrorActionPreference='Stop'
+$base=(Resolve-Path "$PSScriptRoot/..").Path
+$root=Join-Path $base ('measurements/windows-'+[guid]::NewGuid().ToString('N'))
+$folder=Join-Path $root 'タブ😀'
+$null=[IO.Directory]::CreateDirectory($folder)
+[IO.File]::WriteAllText("$root/.interop-test",'windows')
+$settings=@{KeepRunningInBackground=$true;TabPaths=@($folder);TabLocks=@($true);Theme='Light';IsNetworkPlacesWidgetEnabled=$false}
+[IO.File]::WriteAllText("$root/window_settings.json",($settings | ConvertTo-Json))
+[IO.File]::WriteAllText("$root/favorites.json",'[]')
+Write-Host "検証ログ $root"
+$log=[Collections.Generic.List[object]]::new()
+function Start-TestExplorer([string]$engine,[string]$kind) {
+    $dir=if($engine -eq 'WPF') {'wpf-interop'} else {'release'}
+    $info=[Diagnostics.ProcessStartInfo]::new("$base/target/$dir/FastExplorer.exe")
+    $info.UseShellExecute=$false
+    $info.Environment['FAST_EXPLORER_SETTINGS_DIR']=$root
+    $null=$info.Environment.Remove('FAST_EXPLORER_METRICS')
+    $null=$info.Environment.Remove('FAST_EXPLORER_BENCHMARK')
+    foreach($part in @('--fast-launch-v1',$engine,[guid]::NewGuid().ToString('N'),$kind)) {$info.ArgumentList.Add($part)}
+    return [Diagnostics.Process]::Start($info)
+}
+function Wait-TestWindow($app,[bool]$visible) {
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        $app.Refresh()
+        if ($app.HasExited -or $clock.Elapsed.TotalSeconds -gt 15){throw "Unexpected state for $($app.Id), expected visible=$visible"}
+        # Rust の無題の補助ウィンドウが MainWindowHandle として列挙される場合がある。
+        $shown=$app.MainWindowHandle -ne [IntPtr]::Zero -and ![string]::IsNullOrEmpty($app.MainWindowTitle)
+        if ($shown -eq $visible) {return}
+        [Threading.Thread]::Sleep(10)
+    } while ($true)
+}
+function Hide-TestWindow($app) {
+    [Threading.Thread]::Sleep(1000)
+    if (!$app.CloseMainWindow()) {throw "close failed $($app.Id)"}
+    Wait-TestWindow $app $false
+    [Threading.Thread]::Sleep(600)
+    if ($app.HasExited) {throw "no standby $($app.Id)"}
+}
+function Confirm-TestExit($app) {
+    if (!$app.WaitForExit(12000) -or $app.ExitCode -ne 0) {throw "expected normal exit $($app.Id)"}
+    $app.Dispose()
+}
+function Test-Wake([string]$engine,$owner) {
+    for($i=1;$i -le $Repeats;$i++){
+        Wait-TestWindow $owner $true
+        $window=$owner.MainWindowHandle
+        Hide-TestWindow $owner
+        $owner.Refresh()
+        $ws=$owner.WorkingSet64
+        $privateBytes=$owner.PrivateMemorySize64
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        $caller=Start-TestExplorer $engine 'Open'
+        Wait-TestWindow $owner $true
+        $shown=$clock.Elapsed.TotalMilliseconds
+        if ($window -ne $owner.MainWindowHandle) {throw 'unexpected new window'}
+        Confirm-TestExit $caller
+        # プロセス終了の観測には、表示状態を確認するポーリングも含む。
+        $log.Add([pscustomobject]@{Engine=$engine;Run=$i;ShownMs=$shown;CallerExitObservedMs=$clock.Elapsed.TotalMilliseconds;
+            StandbyMiB=$ws/1MB;PrivateMiB=$privateBytes/1MB})
+    }
+    $log | Export-Csv -NoTypeInformation -LiteralPath "$root/samples.csv"
+    Hide-TestWindow $owner
+    Write-Host "PASS $engine wake"
+}
+$wpf=Start-TestExplorer WPF Open
+Test-Wake WPF $wpf
+$rust=Start-TestExplorer Rust Open
+Wait-TestWindow $rust $true
+Confirm-TestExit $wpf
+Write-Host 'PASS WPF -> Rust'
+Test-Wake Rust $rust
+# 最後の起動は待機を無効にし、テスト専用の両プロセスが通常終了できることを確認する。
+$settings=[IO.File]::ReadAllText("$root/window_settings.json") | ConvertFrom-Json -AsHashtable
+$settings.KeepRunningInBackground=$false
+[IO.File]::WriteAllText("$root/window_settings.json",($settings | ConvertTo-Json -Depth 30))
+$last=Start-TestExplorer WPF Open
+Wait-TestWindow $last $true
+Confirm-TestExit $rust
+[Threading.Thread]::Sleep(1000)
+if (!$last.CloseMainWindow()) {throw 'last close'}
+Confirm-TestExit $last
+Write-Host 'PASS Rust -> WPF'
+$log | Export-Csv -NoTypeInformation -LiteralPath "$root/samples.csv"
+$log

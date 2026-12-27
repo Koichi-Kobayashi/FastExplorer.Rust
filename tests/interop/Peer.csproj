@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows10.0.22621.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <WpfBin Condition="'$(WpfBin)' == ''">$(MSBuildThisFileDirectory)..\..\target\wpf-interop</WpfBin>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="FastExplorer" HintPath="$(WpfBin)\FastExplorer.dll" Private="false"/>
+    <Reference Include="Microsoft.Data.Sqlite" HintPath="$(WpfBin)\Microsoft.Data.Sqlite.dll" Private="false"/>
+  </ItemGroup>
+</Project>

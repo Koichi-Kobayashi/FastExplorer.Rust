@@ -1,6 +1,7 @@
 //! ウィンドウを閉じるときだけ通知領域に登録し、同じウィンドウを復帰させる。
 //! ネイティブのコールバックから Rust の画面状態を借りず、表示状態で復帰を伝える。
 mod preview;
+pub(super) mod request;
 use super::Explorer;
 use windows::{
     Win32::{
@@ -15,18 +16,21 @@ const RESTORE: u32 = WM_APP + 0x4fc;
 const ID: u32 = 1;
 
 // 通常起動で常駐中の同じ設定のウィンドウが見つかったときだけ再利用する。
-pub(crate) fn restore_existing() -> bool {
+pub(crate) fn restore_existing(path: Option<&std::path::Path>) -> bool {
     for (hwnd, _) in super::identity::windows() {
         if unsafe { IsWindowVisible(hwnd) }.as_bool() {
             continue;
         }
+        let Ok((_mapping, id)) = request::prepare(hwnd, path) else {
+            continue;
+        };
         let mut shown = 0;
         unsafe {
             let _ = SendMessageTimeoutW(
                 hwnd,
                 RESTORE,
-                WPARAM(0),
-                LPARAM(0),
+                WPARAM(std::process::id() as usize),
+                LPARAM(id as isize),
                 SMTO_ABORTIFHUNG | SMTO_BLOCK,
                 350,
                 Some(&mut shown),
@@ -44,6 +48,12 @@ const EXIT: i32 = 2;
 const KEY_SELECT: u32 = NIN_SELECT | 1;
 
 pub(super) struct Tray(NOTIFYICONDATAW);
+
+const CHECK_RETIRE: usize = 0x4658_7231;
+thread_local! {
+    // 1 UI スレッドにつきメインウィンドウは 1 個。生ポインターをサブクラスに渡さない。
+    static OWNER: std::cell::RefCell<Option<crate::interop::resident::Lease>> = const { std::cell::RefCell::new(None) };
+}
 
 fn tip(text: &str) -> [u16; 128] {
     // 終端の0を残し、絵文字のサロゲートペアを途中で切らない。
@@ -84,6 +94,7 @@ fn icon(id: usize) -> Option<HICON> {
 
 impl Tray {
     pub fn hide(hwnd: HWND, app: &Explorer, number: usize) -> Option<Self> {
+        let lease = crate::interop::resident::Lease::claim().ok()?;
         let current = app.tabs[app.active].history.current();
         let name = current
             .map(|path| {
@@ -114,6 +125,10 @@ impl Tray {
             // 途中で失敗したときも Drop がコールバックとアイコンを解除する。
             data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
             let mut tray = Self(data);
+            OWNER.set(Some(lease));
+            if SetTimer(Some(hwnd), CHECK_RETIRE, 500, None) == 0 {
+                return None;
+            }
             tray.0.hIcon = icon(number)?;
             if !Shell_NotifyIconW(NIM_ADD, &tray.0).as_bool()
                 || !Shell_NotifyIconW(NIM_SETVERSION, &tray.0).as_bool()
@@ -137,6 +152,8 @@ impl Drop for Tray {
     fn drop(&mut self) {
         preview::clear();
         unsafe {
+            let _ = KillTimer(Some(self.0.hWnd), CHECK_RETIRE);
+            OWNER.set(None);
             let _ = RemoveWindowSubclass(self.0.hWnd, Some(callback), CALLBACK as usize);
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.0);
             if !self.0.hIcon.is_invalid() {
@@ -200,7 +217,24 @@ unsafe extern "system" fn callback(
     if unsafe { preview::render(msg, l) } {
         return LRESULT(1);
     }
+    if msg == WM_TIMER && w.0 == CHECK_RETIRE {
+        // 非表示中の eframe は再描画要求だけでは動かない。待機中だけイベントを確認する。
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool()
+            && OWNER.with_borrow(|owner| owner.as_ref().is_some_and(|v| v.requested()))
+        {
+            // 復帰要求が割り込まないよう同じUIスレッドから通常の終了要求を同期的に渡す。
+            unsafe {
+                let _ = SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
+            }
+        }
+        return LRESULT(0);
+    }
     if msg == RESTORE {
+        if unsafe { IsWindowVisible(hwnd) }.as_bool()
+            || request::accept(w.0 as u32, l.0 as u64).is_err()
+        {
+            return LRESULT(0);
+        }
         show(hwnd);
         return LRESULT(1);
     }

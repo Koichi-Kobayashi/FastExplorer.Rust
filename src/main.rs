@@ -10,6 +10,7 @@ mod context_menu;
 mod dates;
 mod desktop;
 mod file_drop;
+mod interop;
 mod journal;
 mod keyboard;
 mod language;
@@ -55,14 +56,26 @@ fn main() {
     } else {
         None
     };
-    let initial = std::env::args_os()
-        .nth(1)
-        .map(|path| std::path::absolute(&path).unwrap_or_else(|_| path.into()));
-    // 引数付き起動、計測、選択タブだけを別窓で開く場合は独立したウィンドウを使う。
-    if initial.is_none()
+    let arg = std::env::args_os().nth(1);
+    let (initial, new_window) = if arg.as_deref() == Some(std::ffi::OsStr::new("--fast-launch-v1"))
+    {
+        let Ok(req) = interop::resident::parse(std::env::args_os().skip(2).collect()) else {
+            std::process::exit(2)
+        };
+        (req.path, req.new_window)
+    } else {
+        (
+            arg.map(|path| std::path::absolute(&path).unwrap_or_else(|_| path.into())),
+            false,
+        )
+    };
+    // 通常の起動要求だけが同じ実装の非表示ウィンドウを取得できる。
+    // タブを別窓へ移す操作・明示的な新規起動・計測は常に独立させる。
+    if !new_window
+        && received.is_none()
         && std::env::var_os("FAST_EXPLORER_METRICS").is_none()
         && std::env::var_os("FAST_EXPLORER_BENCHMARK").is_none()
-        && desktop::tray::restore_existing()
+        && desktop::tray::restore_existing(initial.as_deref())
     {
         return;
     }

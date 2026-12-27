@@ -40,6 +40,7 @@ pub fn lock(path: &Path) -> io::Result<fs::File> {
 pub enum Save {
     Preferences(crate::preferences::Preferences, crate::background::Design),
     Columns(Change),
+    Width(PathBuf, Change, i64),
     Library(Edit),
     Tags(crate::tags::Edit),
     RefreshTags,
@@ -48,6 +49,7 @@ pub enum Save {
 pub enum ResultMessage {
     Preferences(io::Result<(crate::preferences::Preferences, crate::background::Design)>),
     Columns(io::Result<Settings>),
+    Widths(Vec<(u64, crate::columns::Widths)>),
     Library(io::Result<Library>),
     Tags(io::Result<crate::tags::Tags>),
     Session(
@@ -73,6 +75,7 @@ impl Store {
             })
             .filter(|p| p.is_absolute())
             .ok_or_else(|| io::Error::other("設定フォルダーが見つかりません"))?;
+        let shared_dir = crate::interop::directory()?;
         let path = dir.join("columns-v1.txt");
         let preferences = dir.join("preferences-v1.txt");
         let library = dir.join("library-v1.txt");
@@ -83,12 +86,16 @@ impl Store {
         let thread = thread::Builder::new()
             .name("settings".into())
             .spawn(move || {
-                let _ = tx.send(ResultMessage::Columns(Settings::read(&path)));
-                let _ = tx.send(ResultMessage::Preferences(
-                    crate::preferences::Preferences::read(&preferences),
-                ));
+                let mut shared = crate::interop::Shared::open(shared_dir);
+                let _ = tx.send(ResultMessage::Columns(Settings::read(&path).map(
+                    |mut columns| {
+                        columns.apply_shared(&shared.data);
+                        columns
+                    },
+                )));
+                let _ = tx.send(ResultMessage::Preferences(shared.preferences(&preferences)));
                 if restore {
-                    let saved = crate::session::Session::read(&session);
+                    let saved = shared.restore(&session);
                     let pending = saved
                         .as_ref()
                         .ok()
@@ -97,37 +104,47 @@ impl Store {
                     let _ = tx.send(ResultMessage::Session(saved, pending));
                 }
                 ctx.request_repaint();
-                let _ = tx.send(ResultMessage::Library(Library::read(&library)));
-                let stamp = || {
-                    fs::metadata(&tags)
-                        .ok()
-                        .map(|m| (m.len(), m.modified().ok()))
-                };
-                let mut tag_stamp = Some(stamp());
-                let _ = tx.send(ResultMessage::Tags(crate::tags::Tags::read(&tags)));
+                let _ = tx.send(ResultMessage::Library(
+                    Library::read(&library).and_then(|l| shared.library(l)),
+                ));
+                if let Ok(widths) = crate::columns::shared::widths(&shared.root)
+                    && !widths.is_empty()
+                {
+                    let _ = tx.send(ResultMessage::Widths(widths));
+                }
+                let mut tag_db = crate::tags::sqlite::Database::default();
+                let mut tag_stamp = Some(shared.stamp());
+                let _ = tx.send(ResultMessage::Tags(tag_db.read(&shared.root, &tags)));
                 ctx.request_repaint();
                 for edit in edits {
                     match edit {
                         Save::Preferences(prefs, design) => {
-                            if let Err(e) = prefs.save(&preferences, &design) {
+                            if let Err(e) = shared
+                                .save_preferences(&prefs, &design)
+                                .and_then(|()| prefs.save(&preferences, &design))
+                            {
                                 let _ = tx.send(ResultMessage::Preferences(Err(e)));
                                 ctx.request_repaint();
                             }
                         }
                         Save::Session(state) => {
-                            if let Err(e) = state.save(&session) {
+                            if let Err(e) = shared
+                                .save_session(&state)
+                                .and_then(|()| state.save(&session))
+                            {
                                 eprintln!("セッションを保存できません（{e}）");
                             }
                         }
                         Save::Library(edit) => {
-                            let _ = tx.send(ResultMessage::Library(Library::save(&library, edit)));
+                            let _ = tx
+                                .send(ResultMessage::Library(shared.save_library(&library, edit)));
                             ctx.request_repaint();
                         }
                         Save::RefreshTags => {
                             // フォーカス復帰時だけ更新を確認。変化のない場合は検索結果も再利用する。
-                            let current = stamp();
+                            let current = shared.stamp();
                             if tag_stamp != Some(current) {
-                                let result = crate::tags::Tags::read(&tags);
+                                let result = tag_db.read(&shared.root, &tags);
                                 if result.is_ok() {
                                     tag_stamp = Some(current);
                                 }
@@ -138,12 +155,25 @@ impl Store {
                         Save::Tags(edit) => {
                             // 別窓で保存直後にさらに更新された可能性があるため、次の復帰時に読み直す。
                             tag_stamp = None;
-                            let _ =
-                                tx.send(ResultMessage::Tags(crate::tags::Tags::save(&tags, edit)));
+                            let _ = tx.send(ResultMessage::Tags(tag_db.save(&shared.root, edit)));
                             ctx.request_repaint();
                         }
+                        Save::Width(folder, change, stamp) => {
+                            if let Err(e) = crate::columns::shared::save_width(
+                                &shared.root,
+                                &folder,
+                                change,
+                                stamp,
+                            ) {
+                                let _ = tx.send(ResultMessage::Columns(Err(e)));
+                                ctx.request_repaint();
+                            }
+                        }
                         Save::Columns(change) => {
-                            if let Err(e) = Settings::save_change(&path, change) {
+                            if let Err(e) =
+                                crate::columns::shared::save_layout(&shared.root, change)
+                                    .and_then(|()| Settings::save_change(&path, change))
+                            {
                                 let _ = tx.send(ResultMessage::Columns(Err(e)));
                                 ctx.request_repaint();
                             }

@@ -1,0 +1,30 @@
+# Fast Explorer の WPF・Rust 相互運用
+
+ここが共通仕様の正本です。対象は Windows 11 x64、WPF `6dd0b8c` と Rust `7e6308f` を基点にした開発版です。
+
+**現段階は隔離プロファイルでの評価用です。** Rust 製品コードは通常起動時に既存 WPF 版の設定・DB を読み書きします。WPF 側の変更は FastExplorer リポジトリに反映済みです。[検証再現用の差分](wpf.patch) は基点のコミットから検証コピーを作るために使います。反映済みの作業ツリーへの再適用は不要です。修正前の WPF 版は共通の競合対策と待機管理に未参加です。実データでの同時利用を開始する前に [配布と切り戻し](compatibility-policy.md) を確認してください。
+
+|目的|参照先|
+|---|---|
+|対応済み・部分対応・未対応、計測結果、コミット案|[日本語の実装・検証報告書](report.md)|
+|保存先、プロパティ、既定値、未知項目、履歴、排他|[設定とお気に入り](settings-schema.md)|
+|タブ・グループ・分割と保存競合|[セッション](session-schema.md)|
+|テーブル、型、制約、シード|[SQLite](sqlite-schema.md)、[タグ DDL](data-v1.sql)、[列幅 DDL](widths-v1.sql)|
+|ロック、WAL、接続と移行|[同時利用](sqlite-concurrency.md)、[SQLite ビルド情報](sqlite-options.txt)|
+|実装選択、要求形式、IPC と失敗時の扱い|[起動](launch-protocol.md)|
+|待機所有権と状態遷移、Windows サインイン|[常駐](resident-process.md)|
+|テストの再現、未検証のケース|[試験一覧](test-matrix.md)|
+
+## 実データを使わない起動
+
+[ビルドと検証手順](test-matrix.md) で検証用の実行ファイルを準備してから、次のように新しいプロファイルを作ります。起動するのは手元の検証ビルドです。開発用ランチャーは設定画面や Windows スタートアップの登録を変更しません。
+
+```powershell
+$test = Join-Path (Get-Location) ("measurements/manual-" + [guid]::NewGuid().ToString("N"))
+$null = New-Item -ItemType Directory -Path "$test/files"
+$null = New-Item -ItemType File -Path "$test/.interop-test"
+./scripts/Start-Interop.ps1 -ProfilePath $test -Implementation WPF -Folder "$test/files"
+./scripts/Start-Interop.ps1 -ProfilePath $test -Implementation Rust -Folder "$test/files" -NewWindow
+```
+
+セッションの復元を確かめるときは -Folder を省略します。2つのプロセスは同じ FAST_EXPLORER_SETTINGS_DIR を使います。ファイル操作の対象は必ず検証フォルダーに限定してください。設定保存先の隔離は OS のファイルアクセス権を制限するものではありません。

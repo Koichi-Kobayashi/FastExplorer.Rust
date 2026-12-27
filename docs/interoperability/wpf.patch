@@ -1,0 +1,697 @@
+diff --git a/FastExplorer/App.Resident.cs b/FastExplorer/App.Resident.cs
+index 6d6bcf2..799e211 100644
+--- a/FastExplorer/App.Resident.cs
++++ b/FastExplorer/App.Resident.cs
+@@ -41,6 +41,13 @@ public partial class App
+     private void InitializeResident()
+     {
+         if (MainWindow is not MainWindow window) return;
++        window.ContentRendered += Ready;
++        void Ready(object? sender, EventArgs e)
++        {
++            if (!window.IsVisible || WaitingForFirstShow) return;
++            window.ContentRendered -= Ready;
++            StandbyLease.Ready();
++        }
+         var settings = (WindowSettingsService)Services.GetService(typeof(WindowSettingsService))!;
+         ExplorerPageViewModel Page() => (ExplorerPageViewModel)Services.GetService(typeof(ExplorerPageViewModel))!;
+         Resident = new ResidentWindowService(window, settings, paused => Page().SetWindowSuspended(paused), path => NavigateResident(window, Page(), path),
+diff --git a/FastExplorer/App.StoreRestart.cs b/FastExplorer/App.StoreRestart.cs
+index 86f60ec..133af3d 100644
+--- a/FastExplorer/App.StoreRestart.cs
++++ b/FastExplorer/App.StoreRestart.cs
+@@ -31,8 +31,7 @@ public partial class App
+         try
+         {
+             if (resuming && args.Length != 2) throw new ArgumentException("Invalid Store restart arguments.");
+-            string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+-                "FastExplorer", "restart");
++            string directory = Path.Combine(global::FastExplorer.Services.SharedPersistence.DirectoryPath, "restart");
+             if (resuming)
+             {
+                 _resumeTicket = new StoreRestartSession(directory, args[1]);
+diff --git a/FastExplorer/App.xaml.cs b/FastExplorer/App.xaml.cs
+index 8fd8e1a..e24c763 100644
+--- a/FastExplorer/App.xaml.cs
++++ b/FastExplorer/App.xaml.cs
+@@ -60,10 +60,7 @@ namespace FastExplorer
+ 
+                 // MSIX/Program Files 配下など、BaseDirectory は書き込み不可になり得るため、
+                 // ユーザーごとの LocalAppData 配下へ出力する。
+-                var logDir = Path.Combine(
+-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+-                    "FastExplorer",
+-                    "logs");
++                var logDir = Path.Combine(SharedPersistence.DirectoryPath, "logs");
+                 logging.AddProvider(new RollingFileLoggerProvider(new RollingFileLoggerOptions
+                 {
+                     LogDirectoryPath = logDir,
+@@ -397,8 +394,7 @@ namespace FastExplorer
+         {
+             try
+             {
+-                var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+-                settingsFilePath ??= Path.Combine(localAppData, "FastExplorer", "window_settings.json");
++                settingsFilePath ??= Path.Combine(SharedPersistence.DirectoryPath, "window_settings.json");
+                 var json = File.ReadAllText(settingsFilePath);
+                 return System.Text.Json.JsonSerializer.Deserialize<Services.WindowSettings>(json, WindowSettingsService.ReadOptions);
+             }
+@@ -1238,6 +1234,7 @@ namespace FastExplorer
+             StartupDirectoryPrefetch.Shared.Clear();
+             // 終了時に現在のテーマを保存
+             if (!WaitingForFirstShow) SaveCurrentTheme();
++            SharedPersistence.Flush();
+ 
+             await _host.StopAsync();
+ 
+@@ -1259,7 +1256,7 @@ namespace FastExplorer
+                 {
+                     var currentTheme = ApplicationThemeManager.GetAppTheme();
+                     var settings = windowSettingsService.GetSettings();
+-                    settings.Theme = currentTheme switch
++                    if (settings.Theme != "System") settings.Theme = currentTheme switch
+                     {
+                         ApplicationTheme.Light => "Light",
+                         ApplicationTheme.Dark => "Dark",
+diff --git a/FastExplorer/Data/DbInitializer.cs b/FastExplorer/Data/DbInitializer.cs
+index 2b47fc5..42f7ddb 100644
+--- a/FastExplorer/Data/DbInitializer.cs
++++ b/FastExplorer/Data/DbInitializer.cs
+@@ -11,10 +11,7 @@ namespace FastExplorer.Data
+     {
+         public static string GetDbPath()
+         {
+-            return Path.Combine(
+-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+-                "FastExplorer",
+-                "data.db");
++            return Path.Combine(Services.SharedPersistence.DirectoryPath, "data.db");
+         }
+ 
+         public static async Task EnsureDatabaseAsync(CancellationToken ct = default)
+@@ -22,7 +19,7 @@ namespace FastExplorer.Data
+             var dbPath = GetDbPath();
+             Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
+ 
+-            await using var conn = new SqliteConnection($"Data Source={dbPath}");
++            await using var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath }.ToString());
+             await conn.OpenAsync(ct).ConfigureAwait(false);
+ 
+             await DbBootstrapper.EnsureDatabaseAsync(
+@@ -70,6 +67,8 @@ namespace FastExplorer.Data
+             var schemaVersion =
+                 await GetMetaIntAsync(connection, "schema_version", tx, ct).ConfigureAwait(false);
+ 
++            if (schemaVersion is < 0 or > CurrentSchemaVersion)
++                throw new InvalidDataException("Unsupported Fast Explorer database version.");
+             if (schemaVersion == 0)
+             {
+                 await CreateSchemaV1Async(connection, tx, ct).ConfigureAwait(false);
+diff --git a/FastExplorer/Program.cs b/FastExplorer/Program.cs
+index 01d547e..57c91a5 100644
+--- a/FastExplorer/Program.cs
++++ b/FastExplorer/Program.cs
+@@ -11,6 +11,15 @@ internal static class Program
+     [STAThread]
+     public static void Main(string[] args)
+     {
++        bool newWindow = false;
++        if (args.Length > 0 && args[0] == "--fast-launch-v1")
++        {
++            if (args.Length is not (4 or 5) || args[1] != "WPF" || !Guid.TryParseExact(args[2], "N", out _) ||
++                args[3] is not ("Open" or "NewWindow") || (args.Length == 5 && !Path.IsPathFullyQualified(args[4])))
++            { Environment.ExitCode = 2; return; }
++            newWindow = args[3] == "NewWindow";
++            args = args[4..];
++        }
+         // Before resident forwarding, WPF resources, settings, and DI initialization.
+         if (args.Length == 3 && args[0] == "--shell-overlay-worker")
+         { IsolatedShellOverlay.RunWorker(args[1], args[2]); return; }
+@@ -21,7 +30,7 @@ internal static class Program
+             return;
+         }
+         // 常駐先へ渡せた場合は、WPFのリソースやDIを初期化する前に終了する。
+-        try { if (ResidentActivation.TryForwardAsync(args).GetAwaiter().GetResult()) return; }
++        try { if (!newWindow && ResidentActivation.TryForwardAsync(args).GetAwaiter().GetResult()) return; }
+         catch { /* 常駐先の検出に失敗しても通常起動できるようにする。 */ }
+         // WPF の初期化と並行して、前回の起動で使ったメソッドをコンパイルする。
+         StartStartupProfile();
+@@ -34,9 +43,7 @@ internal static class Program
+ 
+         try
+         {
+-            var localData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+-            if (string.IsNullOrEmpty(localData)) return;
+-            var directory = Path.Combine(localData, "FastExplorer", "startup");
++            var directory = Path.Combine(SharedPersistence.DirectoryPath, "startup");
+             Directory.CreateDirectory(directory);
+             ProfileOptimization.SetProfileRoot(directory);
+             ProfileOptimization.StartProfile($"gui-{RuntimeInformation.ProcessArchitecture}.prof");
+diff --git a/FastExplorer/Services/FavoriteService.cs b/FastExplorer/Services/FavoriteService.cs
+index b353e9a..99be31a 100644
+--- a/FastExplorer/Services/FavoriteService.cs
++++ b/FastExplorer/Services/FavoriteService.cs
+@@ -23,6 +23,7 @@ namespace FastExplorer.Services
+         #region フィールド
+ 
+         private readonly string _favoritesFilePath;
++        private System.Text.Json.Nodes.JsonArray _previous = new();
+         private List<FavoriteItem> _favorites = new();
+         private bool _preserveUnreadFavorites;
+ 
+@@ -49,11 +50,11 @@ namespace FastExplorer.Services
+                 RestoreFavorites(startupFile);
+             else
+                 LoadFavorites();
++            _previous = SharedPersistence.Favorites(_favorites);
+         }
+ 
+         private static string GetFavoritesFilePath() => Path.Combine(
+-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+-            "FastExplorer", "favorites.json");
++            SharedPersistence.DirectoryPath, "favorites.json");
+ 
+         internal static Task<StartupFile> ReadForStartupAsync()
+         {
+@@ -232,23 +233,15 @@ namespace FastExplorer.Services
+         private void SaveFavorites()
+         {
+             if (_preserveUnreadFavorites) return;
+-            string? tempPath = null;
+             try
+             {
+-                var json = JsonSerializer.Serialize(_favorites, new JsonSerializerOptions { WriteIndented = true });
+-                tempPath = _favoritesFilePath + ".tmp." + Guid.NewGuid().ToString("N");
+-                File.WriteAllText(tempPath, json);
+-                File.Move(tempPath, _favoritesFilePath, overwrite: true);
+-            }
+-            catch
+-            {
+-                // エラーハンドリング
+-            }
+-            finally
+-            {
+-                if (tempPath != null)
+-                    try { File.Delete(tempPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
++                var current = SharedPersistence.Favorites(_favorites);
++                var previous = _previous;
++                SharedPersistence.Submit(() => SharedPersistence.SaveFavorites(_favoritesFilePath, previous, current));
++                _previous = current;
+             }
++            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
++            { System.Diagnostics.Trace.WriteLine(e.Message); }
+         }
+ 
+         /// <summary>
+@@ -407,4 +400,3 @@ namespace FastExplorer.Services
+ 
+     }
+ }
+-
+diff --git a/FastExplorer/Services/HistoryDiagnostics.cs b/FastExplorer/Services/HistoryDiagnostics.cs
+index 65362fd..1ddf33c 100644
+--- a/FastExplorer/Services/HistoryDiagnostics.cs
++++ b/FastExplorer/Services/HistoryDiagnostics.cs
+@@ -47,8 +47,7 @@ internal sealed class HistoryDiagnostics : EventSource
+     private sealed class FileListener : EventListener
+     {
+         private readonly object _gate = new();
+-        private readonly string _path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+-            "FastExplorer", "logs", $"History-diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}-{Environment.ProcessId}.jsonl");
++        private readonly string _path = Path.Combine(global::FastExplorer.Services.SharedPersistence.DirectoryPath, "logs", $"History-diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}-{Environment.ProcessId}.jsonl");
+         private int _written;
+         internal FileListener() => EnableEvents(Log, EventLevel.Informational);
+         protected override void OnEventWritten(EventWrittenEventArgs args)
+diff --git a/FastExplorer/Services/ResidentActivation.cs b/FastExplorer/Services/ResidentActivation.cs
+index d1dd884..115e002 100644
+--- a/FastExplorer/Services/ResidentActivation.cs
++++ b/FastExplorer/Services/ResidentActivation.cs
+@@ -137,6 +137,8 @@ internal sealed class ResidentActivation : IDisposable
+         using var identity = WindowsIdentity.GetCurrent();
+         using var process = Process.GetCurrentProcess();
+         string key = identity.User?.Value + "|" + process.SessionId + "|" + Environment.ProcessPath?.ToUpperInvariant();
++        if (Environment.GetEnvironmentVariable("FAST_EXPLORER_SETTINGS_DIR") is { } profile)
++            key += "|" + Path.GetFullPath(profile).ToUpperInvariant();
+         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..24];
+     }
+     internal static IDisposable? ReservePrewarm()
+diff --git a/FastExplorer/Services/ResidentWindowService.cs b/FastExplorer/Services/ResidentWindowService.cs
+index 914101a..22ba133 100644
+--- a/FastExplorer/Services/ResidentWindowService.cs
++++ b/FastExplorer/Services/ResidentWindowService.cs
+@@ -22,6 +22,18 @@ internal sealed class ResidentWindowService : IDisposable
+     private Action<string?>? _firstShow;
+     private ResidentActivation? _activation;
+     private IResidentTray? _tray;
++    private StandbyLease? _lease;
++
++    private void Retire(StandbyLease owner)
++    {
++        if (_window.Dispatcher.HasShutdownStarted) return;
++        _ = _window.Dispatcher.InvokeAsync(() =>
++        {
++            // 要求が届くまでに復帰した、または次の待機に入った窓は終了しない。
++            if (_lease == owner && IsResident && !_window.IsVisible && !_updating && !_disposed && !_exitRequested)
++                RequestExit();
++        });
++    }
+     private HwndSource? _source;
+     private bool _exitRequested, _disposed, _updating;
+     internal bool IsResident { get; private set; }
+@@ -59,6 +71,9 @@ internal sealed class ResidentWindowService : IDisposable
+         if (_disposed || _exitRequested || _updating || !_settings.GetSettings().KeepRunningInBackground) return false;
+         try
+         {
++            if (IsResident) return true;
++            _lease = StandbyLease.Claim(Retire);
++            if (_lease == null) return false;
+             _tray ??= _createTray(_window, () => Restore(), RequestExit);
+             if (!_tray.IsRegistered) { ReleaseResources(); return false; }
+             _tray.RefreshPreview();
+@@ -99,6 +114,8 @@ internal sealed class ResidentWindowService : IDisposable
+     {
+         if (_disposed || _updating || _exitRequested || !IsResident) return;
+         _activation?.SetAvailable(false);
++        // 表示に戻ったら待機枠だけ返す。既存のトレイとプレビューは次回の非表示でも再利用する。
++        _lease?.Dispose(); _lease = null;
+         IsResident = false;
+         if (_firstShow is { } show)
+         {
+@@ -178,6 +195,7 @@ internal sealed class ResidentWindowService : IDisposable
+     private void WindowClosed(object? sender, EventArgs e) => Dispose();
+     private void ReleaseResources()
+     {
++        _lease?.Dispose(); _lease = null;
+         _activation?.Dispose(); _activation = null;
+         _tray?.Dispose(); _tray = null;
+         _source?.RemoveHook(WindowMessage); _source = null;
+diff --git b/FastExplorer/Services/SharedPersistence.cs b/FastExplorer/Services/SharedPersistence.cs
+new file mode 100644
+index 0000000..e6d16a6
+--- /dev/null
++++ b/FastExplorer/Services/SharedPersistence.cs
+@@ -0,0 +1,197 @@
++using System.IO;
++using System.Security.Cryptography;
++using System.Text;
++using System.Text.Json;
++using System.Text.Json.Nodes;
++
++namespace FastExplorer.Services;
++
++// 設定とお気に入りの「再読込→差分反映→置換」を両実装で同じ排他区間にする。
++internal static class SharedPersistence
++{
++    internal static string DirectoryPath => Environment.GetEnvironmentVariable("FAST_EXPLORER_SETTINGS_DIR") is { } path
++        ? Path.IsPathFullyQualified(path) ? path : throw new IOException("An absolute settings path is required.")
++        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FastExplorer");
++
++    internal static string Identity(string path) =>
++        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(path).ToUpperInvariant())));
++
++    internal static void Locked(string path, Action action)
++    {
++        using var gate = new Mutex(false, @"Local\FastExplorer.SettingsWrite." + Identity(path));
++        bool entered;
++        try { entered = gate.WaitOne(TimeSpan.FromSeconds(2)); }
++        catch (AbandonedMutexException) { entered = true; }
++        if (!entered) throw new IOException("Window settings are being saved by another window.");
++        try { action(); }
++        finally { gate.ReleaseMutex(); }
++    }
++
++    // 設定を UI スレッドでスナップショット化した後、再読込と Flush(true) は順番にワーカーで行う。
++    // アプリの外からサービスを利用する場合は、保存結果を呼び出し元が直ちに確認できるよう同期で行う。
++    private static readonly object QueueLock = new();
++    private static Task _tail = Task.CompletedTask;
++    internal static void Submit(Action save)
++    {
++        if (System.Windows.Application.Current is not App)
++        {
++            save();
++            return;
++        }
++        lock (QueueLock)
++        {
++            _tail = _tail.ContinueWith(_ =>
++            {
++                try { save(); }
++                catch (Exception ex) { System.Diagnostics.Trace.WriteLine(ex); }
++            }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
++        }
++    }
++    internal static void Flush()
++    {
++        Task pending;
++        lock (QueueLock) pending = _tail;
++        pending.GetAwaiter().GetResult();
++    }
++
++    private static T Retry<T>(Func<T> action)
++    {
++        for (int i = 0; ; i++)
++        {
++            try { return action(); }
++            catch (IOException error) when (i < 3 && (error.HResult & 0xffff) is 32 or 33)
++            { Thread.Sleep(i switch { 0 => 10, 1 => 30, _ => 60 }); }
++        }
++    }
++
++    private static readonly JsonDocumentOptions Read = new() { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip };
++    private static readonly JsonSerializerOptions Write = new(WindowSettingsService.ReadOptions) { WriteIndented = true };
++    internal static JsonObject Snapshot(WindowSettings value) => JsonNode.Parse(JsonSerializer.Serialize(value, Write))!.AsObject();
++    internal static JsonArray Favorites(IEnumerable<Models.FavoriteItem> value) => JsonNode.Parse(JsonSerializer.Serialize(value, Write))!.AsArray();
++
++    private static void Update(string file, Func<JsonNode?, JsonNode> edit) => Locked(file, () =>
++    {
++        JsonNode? disk;
++        try { disk = JsonNode.Parse(Retry(() => File.ReadAllText(file)), null, Read) ?? throw new JsonException(); }
++        catch (FileNotFoundException) { disk = null; }
++        var original = disk?.DeepClone();
++        var next = edit(disk);
++        if (JsonNode.DeepEquals(original, next)) return;
++        var tmp = file + ".tmp." + Guid.NewGuid().ToString("N");
++        try
++        {
++            using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
++            {
++                JsonSerializer.Serialize(stream, next, Write);
++                stream.Flush(true);
++            }
++            Retry(() =>
++            {
++                if (original == null) File.Move(tmp, file);
++                else File.Replace(tmp, file, null);
++                return true;
++            });
++        }
++        finally
++        {
++            try { File.Delete(tmp); }
++            catch (IOException) { }
++            catch (UnauthorizedAccessException) { }
++        }
++    });
++
++    // 型付きモデルから消える拡張プロパティは、ディスク上のノードを土台に残す。
++    private static JsonNode? Overlay(JsonNode? old, JsonNode? current, JsonNode? disk, string property)
++    {
++        if (current is JsonObject obj && disk is JsonObject result)
++        {
++            result = (JsonObject)result.DeepClone();
++            foreach (var (name, value) in obj)
++                if (old == null || !JsonNode.DeepEquals(old[name], value))
++                    result[name] = Overlay(old?[name], value, result[name], name);
++            return result;
++        }
++        if (current is JsonArray array && disk is JsonArray saved &&
++            (property.EndsWith("TabGroups", StringComparison.Ordinal) || property == "DetailsColumns"))
++        {
++            var before = old as JsonArray ?? new();
++            var next = new JsonArray();
++            foreach (var item in array.OfType<JsonObject>())
++            {
++                bool Same(JsonNode? node) => node is JsonObject row && JsonNode.DeepEquals(row["Id"], item["Id"]);
++                next.Add(Overlay(before.FirstOrDefault(Same), item, saved.FirstOrDefault(Same), ""));
++            }
++            if (property == "DetailsColumns")
++                foreach (var item in saved.OfType<JsonObject>())
++                    if (!array.OfType<JsonObject>().Any(x => JsonNode.DeepEquals(x["Id"], item["Id"])) && !Models.DetailsColumnSetting.Defaults().Any(c => c.Id == item["Id"]?.ToString()))
++                        next.Add(item.DeepClone());
++            return next;
++        }
++        return current?.DeepClone();
++    }
++
++    private static readonly string[] Session = [
++        "Width","Height","Left","Top","State","IsSplitPaneEnabled",
++        "TabPaths","TabLocks","TabGroupIds","TabGroups","SelectedTabIndex",
++        "LeftPaneTabPaths","LeftPaneTabLocks","LeftPaneTabGroupIds","LeftPaneTabGroups","SelectedLeftPaneTabIndex",
++        "RightPaneTabPaths","RightPaneTabLocks","RightPaneTabGroupIds","RightPaneTabGroups","SelectedRightPaneTabIndex",
++        "LeftSideTabWidth","RightSideTabWidth","LeftSideTabVerticalOffset","RightSideTabVerticalOffset"
++    ];
++
++    internal static void Save(string file, JsonObject old, JsonObject now, bool allowSession) => Update(file, node =>
++    {
++        var latest = node?.AsObject() ?? new JsonObject();
++        var model = latest.Deserialize<WindowSettings>(WindowSettingsService.ReadOptions) ?? throw new JsonException();
++        var disk = Snapshot(model);
++        bool Changed(string key) => !JsonNode.DeepEquals(now[key], old[key]);
++        var active = now["IsSplitPaneEnabled"]!.GetValue<bool>() ? "LeftPaneTabPaths" : "TabPaths";
++        bool replace = allowSession && Session.Any(Changed) && now[active] is JsonArray {Count: > 0}
++            && (active == "TabPaths" || now["RightPaneTabPaths"] is JsonArray {Count: > 0})
++            && (node == null || Session.All(k => JsonNode.DeepEquals(old[k], disk[k])));
++        foreach (var (key, value) in now)
++        {
++            if (key is "QuickAccessFolderUsages" or "QuickAccessRecentFolderPaths") continue;
++            if (Session.Contains(key) ? !replace && node != null : !Changed(key) && node != null) continue;
++            latest[key] = Overlay(old[key], value, latest[key], key);
++        }
++        if (node == null || Changed("QuickAccessFolderUsages"))
++        {
++            var usages = (latest["QuickAccessFolderUsages"] as JsonArray ?? new()).OfType<JsonObject>().Select(x => x.DeepClone().AsObject()).ToList();
++            foreach (var item in now["QuickAccessFolderUsages"]!.AsArray().OfType<JsonObject>())
++            {
++                bool Match(JsonNode? row) => string.Equals(row?["Path"]?.ToString(), item["Path"]?.ToString(), StringComparison.OrdinalIgnoreCase);
++                var previous = old["QuickAccessFolderUsages"]!.AsArray().FirstOrDefault(Match);
++                var found = usages.FirstOrDefault(Match);
++                if (found == null) { if (previous == null || node == null) usages.Add(item.DeepClone().AsObject()); continue; }
++                long delta = item["AccessCount"]!.GetValue<int>() - (previous?["AccessCount"]?.GetValue<int>() ?? 0);
++                found["AccessCount"] = Math.Clamp((found["AccessCount"]?.GetValue<int>() ?? 0) + Math.Max(0, delta), 0, int.MaxValue);
++                found["LastAccessedUtcTicks"] = Math.Max(found["LastAccessedUtcTicks"]?.GetValue<long>() ?? 0, item["LastAccessedUtcTicks"]!.GetValue<long>());
++            }
++            var ordered = usages.OrderByDescending(x => x["AccessCount"]?.GetValue<long>()).ThenByDescending(x => x["LastAccessedUtcTicks"]?.GetValue<long>())
++                .Take(Math.Max(1, latest["QuickAccessRecentFoldersMaxCount"]?.GetValue<int>() ?? 10)).ToArray();
++            latest["QuickAccessFolderUsages"] = new JsonArray(ordered);
++            latest["QuickAccessRecentFolderPaths"] = ordered.Length == 0 ? now["QuickAccessRecentFolderPaths"]?.DeepClone()
++                : new JsonArray(ordered.Select(row => row["Path"]?.DeepClone()).ToArray());
++        }
++        return latest;
++    });
++
++    internal static void SaveFavorites(string file, JsonArray old, JsonArray now) => Update(file, node =>
++    {
++        var latest = node?.AsArray() ?? new JsonArray();
++        static JsonNode? Find(JsonArray rows, JsonNode? item) => rows.FirstOrDefault(x => x?["Id"]?.ToString() == item?["Id"]?.ToString()
++            || string.Equals(x?["Path"]?.ToString(), item?["Path"]?.ToString(), StringComparison.OrdinalIgnoreCase));
++        foreach (var row in old)
++            if (Find(now, row) == null && Find(latest, row) is { } deleted) latest.Remove(deleted);
++        foreach (var row in now)
++        {
++            var before = Find(old, row);
++            if (Find(latest, row) is { } match)
++            {
++                if (!JsonNode.DeepEquals(before, row)) latest[latest.IndexOf(match)] = Overlay(before, row, match, "");
++            }
++            else if (before == null || node == null) latest.Add(row?.DeepClone());
++        }
++        return latest;
++    });
++}
+diff --git b/FastExplorer/Services/StandbyLease.cs b/FastExplorer/Services/StandbyLease.cs
+new file mode 100644
+index 0000000..ac230ed
+--- /dev/null
++++ b/FastExplorer/Services/StandbyLease.cs
+@@ -0,0 +1,55 @@
++using System.IO;
++using System.Security.Principal;
++
++namespace FastExplorer.Services;
++
++// この Mutex は通常起動には使わない。非表示で待機している間だけ UI スレッドが所有する。
++internal sealed class StandbyLease : IDisposable
++{
++    private readonly Mutex _gate;
++    private readonly EventWaitHandle _event;
++    private readonly RegisteredWaitHandle _wait;
++    private static string Scope()
++    {
++        using var identity = WindowsIdentity.GetCurrent();
++        var sid = identity.User ?? throw new UnauthorizedAccessException();
++        var bytes = new byte[sid.BinaryLength];
++        sid.GetBinaryForm(bytes, 0);
++        var path = Path.Combine(SharedPersistence.DirectoryPath, "window_settings.json");
++        return @"Local\FastExplorer.Standby.v1." + Convert.ToHexString(bytes) + "." + SharedPersistence.Identity(path);
++    }
++    private StandbyLease(Mutex gate, string scope, Action<StandbyLease> retire)
++    {
++        _gate = gate;
++        _event = new EventWaitHandle(false, EventResetMode.AutoReset, scope + ".Retire.WPF");
++        _wait = ThreadPool.RegisterWaitForSingleObject(_event, (_, _) => retire(this), null, Timeout.Infinite, false);
++    }
++    internal static StandbyLease? Claim(Action<StandbyLease> retire)
++    {
++        string scope = Scope();
++        var gate = new Mutex(false, scope);
++        bool entered;
++        try { entered = gate.WaitOne(0); }
++        catch (AbandonedMutexException) { entered = true; }
++        if (!entered) { gate.Dispose(); return null; }
++        try { return new StandbyLease(gate, scope, retire); }
++        catch { gate.ReleaseMutex(); gate.Dispose(); throw; }
++    }
++    internal static void Ready()
++    {
++        try
++        {
++            if (EventWaitHandle.TryOpenExisting(Scope() + ".Retire.Rust", out var peer))
++                using (peer) peer.Set();
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or WaitHandleCannotBeOpenedException)
++        { System.Diagnostics.Trace.WriteLine(ex.Message); }
++    }
++    public void Dispose()
++    {
++        _wait.Unregister(null);
++        _event.Dispose();
++        _gate.ReleaseMutex();
++        _gate.Dispose();
++    }
++}
+diff --git a/FastExplorer/Services/TagDatabaseService.cs b/FastExplorer/Services/TagDatabaseService.cs
+index df5f9fd..98434e4 100644
+--- a/FastExplorer/Services/TagDatabaseService.cs
++++ b/FastExplorer/Services/TagDatabaseService.cs
+@@ -14,7 +14,7 @@ public sealed class TagDatabaseService
+ 
+     private SqliteConnection Connection(SqliteOpenMode mode) => new(new SqliteConnectionStringBuilder
+     {
+-        DataSource = _path, Mode = mode, DefaultTimeout = _timeout
++        DataSource = _path, Mode = mode, DefaultTimeout = _timeout, ForeignKeys = true
+     }.ToString());
+ 
+     public Task<T> ReadAsync<T>(Func<SqliteConnection, CancellationToken, Task<T>> read, T missing,
+diff --git a/FastExplorer/Services/WindowSettingsService.cs b/FastExplorer/Services/WindowSettingsService.cs
+index 04af123..64f7c99 100644
+--- a/FastExplorer/Services/WindowSettingsService.cs
++++ b/FastExplorer/Services/WindowSettingsService.cs
+@@ -93,6 +93,7 @@ namespace FastExplorer.Services
+             Path.Combine(Path.GetDirectoryName(_settingsFilePath)!, "folder_column_widths.db"));
+         internal Task FlushFolderColumnWidthsAsync() => _folderColumnWidths?.FlushAsync() ?? Task.CompletedTask;
+         private WindowSettings _settings = new();
++        private System.Text.Json.Nodes.JsonObject _previous = new();
+         private bool _hasPersistedWindowSettings;
+         private bool _preserveUnreadSettings;
+ 
+@@ -113,8 +114,7 @@ namespace FastExplorer.Services
+         /// 必要性：起動前に App が読み込んだ設定を TakeStartupSettingsForService で受け取り、最初の GetSettings が即座に反映されるようにする。
+         /// </summary>
+         public WindowSettingsService()
+-            : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+-                "FastExplorer", "window_settings.json"), FastExplorer.App.TakeStartupSettingsForService())
++            : this(Path.Combine(SharedPersistence.DirectoryPath, "window_settings.json"), FastExplorer.App.TakeStartupSettingsForService())
+         {
+         }
+ 
+@@ -133,6 +133,7 @@ namespace FastExplorer.Services
+                 LoadSettings();
+             }
+             ValidateAndRepairSettings();
++            _previous = SharedPersistence.Snapshot(_settings);
+             // Legacy settings remain readable; the native menu is now an explicit escape hatch.
+             _settings.ContextMenuType = ContextMenuType.Custom;
+             _settings.ContextMenuFavorites ??= new();
+@@ -298,38 +299,18 @@ namespace FastExplorer.Services
+             if (System.Windows.Application.Current is App { WaitingForFirstShow: true }) return;
+             if (_preserveUnreadSettings)
+                 throw new IOException("Unread window settings could not be backed up; refusing to overwrite the original.");
+-            var identity = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+-                Path.GetFullPath(_settingsFilePath).ToUpperInvariant()));
+-            using var gate = new Mutex(false, @"Local\FastExplorer.SettingsWrite." + Convert.ToHexString(identity));
+-            bool entered;
+-            try { entered = gate.WaitOne(TimeSpan.FromSeconds(2)); }
+-            catch (AbandonedMutexException) { entered = true; }
+-            if (!entered) throw new IOException("Window settings are being saved by another window.");
+-            var tempPath = _settingsFilePath + ".tmp." + Guid.NewGuid().ToString("N");
+-            try
+-            {
+-                var options = new JsonSerializerOptions
+-                {
+-                    WriteIndented = true,
+-                    NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals
+-                };
+-                var json = JsonSerializer.Serialize(_settings, options);
+-                File.WriteAllText(tempPath, json);
+-                File.Move(tempPath, _settingsFilePath, overwrite: true);
+-            }
+-            finally
+-            {
+-                try { File.Delete(tempPath); }
+-                catch (IOException) { }
+-                catch (UnauthorizedAccessException) { }
+-                gate.ReleaseMutex();
+-            }
++            var current = SharedPersistence.Snapshot(_settings);
++            bool visible = System.Windows.Application.Current is not App app || app.Resident?.IsResident != true;
++            var previous = _previous;
++            SharedPersistence.Submit(() => SharedPersistence.Save(_settingsFilePath, previous, current, visible));
++            _previous = current;
+         }
+ 
+         internal void ReloadBeforeFirstShow()
+         {
+             LoadSettings();
+             ValidateAndRepairSettings();
++            _previous = SharedPersistence.Snapshot(_settings);
+             _settings.ContextMenuType = ContextMenuType.Custom;
+             _settings.ContextMenuFavorites ??= new();
+         }
+@@ -394,7 +375,16 @@ namespace FastExplorer.Services
+             try
+             {
+                 var backupPath = _settingsFilePath + ".bak." + DateTime.Now.ToString("yyyyMMdd_HHmmss") + "." + Guid.NewGuid().ToString("N");
+-                File.Move(_settingsFilePath, backupPath);
++                SharedPersistence.Locked(_settingsFilePath, () =>
++                {
++                    // 読み込み失敗からロック取得までに別プロセスが直した設定は退避しない。
++                    try
++                    {
++                        _ = JsonSerializer.Deserialize<WindowSettings>(File.ReadAllText(_settingsFilePath), ReadOptions);
++                        _preserveUnreadSettings = true;
++                    }
++                    catch (JsonException) { File.Move(_settingsFilePath, backupPath); }
++                });
+             }
+             catch
+             {
+diff --git a/FastExplorer/ShellContextMenu/FilesContextMenuWrapper.cs b/FastExplorer/ShellContextMenu/FilesContextMenuWrapper.cs
+index 668b3e0..a95f3e1 100644
+--- a/FastExplorer/ShellContextMenu/FilesContextMenuWrapper.cs
++++ b/FastExplorer/ShellContextMenu/FilesContextMenuWrapper.cs
+@@ -697,8 +697,7 @@ namespace FastExplorer.ShellContextMenu
+             try
+             {
+                 var appDataPath = Path.Combine(
+-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+-                    "FastExplorer");
++                    global::FastExplorer.Services.SharedPersistence.DirectoryPath);
+                 var settingsFilePath = Path.Combine(appDataPath, "window_settings.json");
+ 
+                 if (File.Exists(settingsFilePath))
+diff --git a/FastExplorer/Views/Windows/MainWindow.xaml.cs b/FastExplorer/Views/Windows/MainWindow.xaml.cs
+index 461e38a..66c6ce3 100644
+--- a/FastExplorer/Views/Windows/MainWindow.xaml.cs
++++ b/FastExplorer/Views/Windows/MainWindow.xaml.cs
+@@ -543,6 +543,12 @@ public partial class MainWindow : INavigationWindow
+             base.OnClosing(e);
+             return;
+         }
++        // 待機に入る直前に保存済み。別の実装に引き継ぐときは古い画面や履歴を再保存しない。
++        if (Application.Current is App { Resident.IsResident: true })
++        {
++            base.OnClosing(e);
++            return;
++        }
+         // ウィンドウサイズと位置、テーマを一度のGetSettings呼び出しで保存（最適化）
+         try
+         {
+@@ -563,7 +569,7 @@ public partial class MainWindow : INavigationWindow
+             
+             // 現在のテーマを保存（switch式で高速化）
+             var currentTheme = ApplicationThemeManager.GetAppTheme();
+-            settings.Theme = currentTheme switch
++            if (settings.Theme != "System") settings.Theme = currentTheme switch
+             {
+                 ApplicationTheme.Light => "Light",
+                 ApplicationTheme.Dark => "Dark",

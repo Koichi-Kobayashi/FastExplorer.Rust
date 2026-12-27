@@ -1,0 +1,315 @@
+//! 共有タグの正本は WPF の data.db。個人用 (owner IS NOT NULL) は更新しない。
+use super::{Edit, Tag, Tags};
+use crate::interop::{file::invalid, tabs::color};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::{collections::BTreeMap, io, path::Path, time::Duration};
+
+fn db(e: rusqlite::Error) -> io::Error {
+    io::Error::other(e)
+}
+const DDL: &str = include_str!("../../docs/interoperability/data-v1.sql");
+
+fn open(path: &Path) -> io::Result<Connection> {
+    std::fs::create_dir_all(path.parent().ok_or_else(invalid)?)?;
+    let c = Connection::open(path).map_err(db)?;
+    c.busy_timeout(Duration::from_secs(2)).map_err(db)?;
+    c.execute_batch("PRAGMA foreign_keys=ON;").map_err(db)?;
+    for name in ["WINDOWS_PATH", "ORDINAL_NOCASE"] {
+        c.create_collation(name, |a, b| {
+            let a: Vec<_> = a.encode_utf16().collect();
+            let b: Vec<_> = b.encode_utf16().collect();
+            // SQLite 組込み NOCASE では日本語を含む Windows パスの大小比較を表現できない。
+            let result =
+                unsafe { windows::Win32::Globalization::CompareStringOrdinal(&a, &b, true) };
+            result.0.cmp(&2)
+        })
+        .map_err(db)?;
+    }
+    Ok(c)
+}
+
+fn version(c: &Connection) -> io::Result<bool> {
+    // 2回の問い合わせの間に他方が初期化を完了すると、正しい DB も未知と誤判定してしまう。
+    let (meta, any): (bool, bool) = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'),
+                EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(db)?;
+    if !meta {
+        return if any { Err(invalid()) } else { Ok(false) };
+    }
+    let v: Option<String> = c
+        .query_row(
+            "SELECT value FROM meta WHERE key='schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db)?;
+    if v.as_deref() != Some("1") {
+        return Err(invalid());
+    }
+    Ok(true)
+}
+
+fn connect(path: &Path) -> io::Result<Connection> {
+    let mut c = open(path)?;
+    if !version(&c)? {
+        // WAL 切替はトランザクションの外。別プロセスが先に作成してもロック取得後に再確認。
+        for retry in 0..=3 {
+            match c.execute_batch("PRAGMA journal_mode=WAL;") {
+                Ok(()) => break,
+                Err(e)
+                    if retry < 3
+                        && matches!(
+                            e.sqlite_error_code(),
+                            Some(
+                                rusqlite::ErrorCode::DatabaseBusy
+                                    | rusqlite::ErrorCode::DatabaseLocked
+                            )
+                        ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(25))
+                }
+                Err(e) => return Err(db(e)),
+            }
+        }
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        if !version(&tx)? {
+            tx.execute_batch(DDL).map_err(db)?;
+            tx.execute_batch("INSERT INTO meta(key,value) VALUES ('schema_version','1'),('app_name','FastExplorer'),('app_version','1.0.0'),('created_utc',strftime('%Y-%m-%dT%H:%M:%f0000Z','now'));").map_err(db)?;
+        }
+        tx.commit().map_err(db)?;
+    }
+    Ok(c)
+}
+
+fn load(c: &Connection) -> io::Result<Tags> {
+    let mut tags = Tags::default();
+    let mut stmt = c.prepare(
+        "SELECT tag_key_id,display_name,color,sort_order FROM tag_keys ORDER BY sort_order,display_name",
+    ).map_err(db)?;
+    let mut rows = stmt.query([]).map_err(db)?;
+    while let Some(row) = rows.next().map_err(db)? {
+        let id = u64::try_from(row.get::<_, i64>(0).map_err(db)?).map_err(|_| invalid())?;
+        let tag = Tag {
+            name: row.get(1).map_err(db)?,
+            color: color(&row.get::<_, String>(2).map_err(db)?).unwrap_or([59, 130, 246]),
+            order: row.get::<_, i64>(3).map_err(db)?.clamp(0, u32::MAX as i64) as u32,
+        };
+        tags.last = tags.last.max(id);
+        tags.definitions.insert(id, tag);
+        tags.ordered.push(id);
+    }
+    let mut stmt = c.prepare(
+        "SELECT a.path,t.tag_key_id FROM tag_assignments a JOIN tags t USING(tag_id) WHERE t.owner IS NULL",
+    ).map_err(db)?;
+    let mut rows = stmt.query([]).map_err(db)?;
+    while let Some(row) = rows.next().map_err(db)? {
+        let path = std::path::PathBuf::from(row.get::<_, String>(0).map_err(db)?);
+        if path.is_absolute() {
+            tags.assign(
+                u64::try_from(row.get::<_, i64>(1).map_err(db)?).map_err(|_| invalid())?,
+                path,
+                true,
+            )?;
+        }
+    }
+    Ok(tags)
+}
+
+fn add(c: &Connection, id: u64, tag: &Tag) -> io::Result<()> {
+    let id = i64::try_from(id).map_err(|_| invalid())?;
+    let base = tag.name.to_lowercase().replace([' ', '-'], "_");
+    let mut key = base.clone();
+    let mut index = 0;
+    while c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM tag_keys WHERE key=? COLLATE ORDINAL_NOCASE)",
+            [&key],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(db)?
+    {
+        index += 1;
+        key = format!("{base}_{index}");
+    }
+    let [r, g, b] = tag.color;
+    c.execute("INSERT INTO tag_keys(tag_key_id,key,display_name,color,sort_order,is_system,created_utc) VALUES(?,?,?,?,?,0,CURRENT_TIMESTAMP)",params![id,key,tag.name,format!("#{r:02X}{g:02X}{b:02X}"),tag.order]).map_err(db)?;
+    c.execute("INSERT INTO tags(tag_key_id,owner) VALUES(?,NULL)", [id])
+        .map_err(db)?;
+    Ok(())
+}
+
+fn apply(c: &Connection, mut tags: Tags, edit: Edit) -> io::Result<Tags> {
+    // 配置を変えなかった関連付けの日時や owner 付きタグを残すため、差分だけを書き込む。
+    let old_paths = tags.paths.clone();
+    let old_defs = tags.definitions.clone();
+    tags.apply(edit)?;
+    for id in old_defs
+        .keys()
+        .filter(|id| !tags.definitions.contains_key(id))
+    {
+        let n=c.execute("DELETE FROM tag_keys WHERE tag_key_id=?1 AND is_system=0 AND NOT EXISTS(SELECT 1 FROM tags JOIN tag_assignments USING(tag_id) WHERE tag_key_id=?1)",[*id as i64]).map_err(db)?;
+        if n != 1 {
+            return Err(io::Error::other(
+                "システムタグまたは使用中のタグは削除できません",
+            ));
+        }
+    }
+    for (&id, tag) in &tags.definitions {
+        match old_defs.get(&id) {
+            None => add(c, id, tag)?,
+            Some(old) if tag != old => {
+                let [r, g, b] = tag.color;
+                c.execute(
+                    "UPDATE tag_keys SET display_name=?,color=?,sort_order=? WHERE tag_key_id=?",
+                    params![
+                        tag.name,
+                        format!("#{r:02X}{g:02X}{b:02X}"),
+                        tag.order,
+                        id as i64
+                    ],
+                )
+                .map_err(db)?;
+            }
+            _ => {}
+        }
+    }
+    let mut remove=c.prepare("DELETE FROM tag_assignments WHERE path=? AND tag_id IN (SELECT tag_id FROM tags WHERE tag_key_id=? AND owner IS NULL)").map_err(db)?;
+    for (k, (path, ids)) in &old_paths {
+        for id in ids {
+            if !tags
+                .paths
+                .get(k)
+                .is_some_and(|(p, v)| p == path && v.contains(id))
+            {
+                remove
+                    .execute(params![path.to_str().ok_or_else(invalid)?, *id as i64])
+                    .map_err(db)?;
+            }
+        }
+    }
+    let mut insert=c.prepare("INSERT INTO tag_assignments(path,tag_id,assigned_utc) SELECT ?,tag_id,CURRENT_TIMESTAMP FROM tags WHERE tag_key_id=? AND owner IS NULL LIMIT 1").map_err(db)?;
+    for (k, (path, ids)) in &tags.paths {
+        for id in ids {
+            if !old_paths
+                .get(k)
+                .is_some_and(|(p, v)| p == path && v.contains(id))
+                && insert
+                    .execute(params![path.to_str().ok_or_else(invalid)?, *id as i64])
+                    .map_err(db)?
+                    != 1
+            {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(tags)
+}
+
+// 設定スレッドだけが保持する。作業中のトランザクションを描画や通知待ちに持ち越さない。
+#[derive(Default)]
+pub struct Database(Option<Connection>);
+
+impl Database {
+    fn connection(&mut self, path: &Path) -> io::Result<&mut Connection> {
+        if self.0.is_none() {
+            self.0 = Some(connect(path)?);
+        }
+        self.0.as_mut().ok_or_else(invalid)
+    }
+
+    pub fn read(&mut self, root: &Path, legacy: &Path) -> io::Result<Tags> {
+        let path = root.join("data.db");
+        let import = legacy.try_exists()?;
+        if !import && !path.try_exists()? {
+            return Ok(Tags::default());
+        }
+        let c = self.connection(&path)?;
+        if import
+            && !c
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM meta WHERE key='rust_tags_v1')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(db)?
+        {
+            let prior = Tags::read(legacy)?;
+            let tx = c
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db)?;
+            if !version(&tx)? {
+                return Err(invalid());
+            }
+            if tx
+                .execute("INSERT OR IGNORE INTO meta VALUES('rust_tags_v1','1')", [])
+                .map_err(db)?
+                == 1
+            {
+                let mut current = load(&tx)?;
+                let mut ids = BTreeMap::new();
+                for (id, tag) in prior.definitions {
+                    let found = current
+                        .definitions
+                        .iter()
+                        .find(|(_, v)| v.name.eq_ignore_ascii_case(&tag.name))
+                        .map(|(&id, _)| id);
+                    let new_id = if let Some(n) = found {
+                        n
+                    } else {
+                        current.last = current.last.checked_add(1).ok_or_else(invalid)?;
+                        add(&tx, current.last, &tag)?;
+                        current.last
+                    };
+                    ids.insert(id, new_id);
+                }
+                for (_, (path, keys)) in prior.paths {
+                    for id in keys {
+                        let dest = ids.get(&id).ok_or_else(invalid)?;
+                        if !current.has(&path, *dest) {
+                            tx.execute("INSERT OR IGNORE INTO tag_assignments SELECT ?,tag_id,CURRENT_TIMESTAMP FROM tags WHERE tag_key_id=? AND owner IS NULL LIMIT 1",params![path.to_str().ok_or_else(invalid)?,*dest as i64]).map_err(db)?;
+                        }
+                    }
+                }
+            }
+            tx.commit().map_err(db)?;
+        }
+        let tx = c.transaction().map_err(db)?;
+        if !version(&tx)? {
+            return Err(invalid());
+        }
+        let result = load(&tx)?;
+        tx.commit().map_err(db)?;
+        Ok(result)
+    }
+
+    pub fn save(&mut self, root: &Path, edit: Edit) -> io::Result<Tags> {
+        let c = self.connection(&root.join("data.db"))?;
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        if !version(&tx)? {
+            return Err(invalid());
+        }
+        let tags = apply(&tx, load(&tx)?, edit)?;
+        tx.commit().map_err(db)?;
+        Ok(tags)
+    }
+}
+
+#[cfg(test)]
+pub fn read(root: &Path, legacy: &Path) -> io::Result<Tags> {
+    Database::default().read(root, legacy)
+}
+
+#[cfg(test)]
+pub fn save(root: &Path, edit: Edit) -> io::Result<Tags> {
+    Database::default().save(root, edit)
+}

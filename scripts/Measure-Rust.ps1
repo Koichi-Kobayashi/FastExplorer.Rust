@@ -3,11 +3,13 @@
 param(
     [Parameter(Mandatory)][string]$Folder,
     [ValidateRange(1,100)][int]$Repeats = 5,
-    [switch]$RestoreSession
+    [switch]$RestoreSession,
+    [switch]$BeforeInterop
 )
 
 $ErrorActionPreference = 'Stop'
-$exe = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\target\release\FastExplorer.exe')).Path
+$build = if ($BeforeInterop) { 'interop-before' } else { 'release' }
+$exe = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\target\$build\FastExplorer.exe")).Path
 $path = (Resolve-Path -LiteralPath $Folder).Path
 if (-not [IO.Directory]::Exists($path)) { throw 'フォルダーを指定してください' }
 $root = Join-Path $PSScriptRoot ('..\measurements\rust-' + [guid]::NewGuid().ToString('N'))

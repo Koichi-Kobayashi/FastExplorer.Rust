@@ -1,0 +1,312 @@
+//! 起動済みのアプリや本物のプロファイルに触れない相互運用テスト。
+use super::*;
+use crate::library::Favorite;
+use crate::tags::{Tag, Targets, sqlite};
+use eframe::egui::ThemePreference;
+use std::time::{Duration, Instant};
+
+#[test]
+fn legacy_and_unknown_json_survive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("window_settings.json");
+    fs::write(
+        &path,
+        r#"{/* old */"Theme":"Dark","Other":{"url":"//,]","value":18446744073709551619,},}"#,
+    )
+    .unwrap();
+    let mut shared = Shared::open(tmp.path().into());
+    let (mut p, d) = shared.preferences(&tmp.path().join("legacy")).unwrap();
+    assert_eq!(p.theme, ThemePreference::Dark);
+    p.swipe = true;
+    shared.save_preferences(&p, &d).unwrap();
+    let result = file::read(&path, json!({})).unwrap();
+    assert_eq!(result["Other"]["url"], "//,]");
+    assert_eq!(result["Other"]["value"].to_string(), "18446744073709551619");
+    fs::write(&path, b"{broken").unwrap();
+    assert!(shared.save_preferences(&p, &d).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"{broken");
+}
+
+#[test]
+fn stale_session_does_not_overwrite_split_or_unknown_fields() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("window_settings.json");
+    let dir = tmp.path().to_str().unwrap();
+    let initial = json!({"TabPaths":[dir,dir],"TabLocks":[true,false],"TabGroupIds":[null,"A"],
+        "TabGroups":[{"Id":"A","Header":"仕事","Color":"#FF123456","IsExpanded":false,"More":{"kind":3}}]});
+    fs::write(&path, initial.to_string()).unwrap();
+    let mut first = Shared::open(tmp.path().into());
+    let mut stale = Shared::open(tmp.path().into());
+    let mut s = first.restore(&tmp.path().join("none")).unwrap().unwrap();
+    let mut right = stale.restore(&tmp.path().join("none")).unwrap().unwrap();
+    right.tabs.remove(0);
+    s.split = Some(crate::session::Split {
+        visible: true,
+        right_active: true,
+        ratio: 650,
+        right: Box::new(right),
+    });
+    first.save_session(&s).unwrap();
+    s.split = None;
+    assert!(stale.save_session(&s).is_err());
+    let result = file::read(&path, json!({})).unwrap();
+    assert_eq!(result["IsSplitPaneEnabled"], true);
+    assert_eq!(result["LeftPaneTabGroups"][0]["More"]["kind"], 3);
+    assert_eq!(result["RightPaneTabPaths"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn unsupported_db_and_system_tags_are_protected() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
+    assert!(sqlite::save(path, crate::tags::Edit::Remove(1)).is_err());
+    let c = rusqlite::Connection::open(path.join("data.db")).unwrap();
+    c.execute("UPDATE meta SET value='99' WHERE key='schema_version'", [])
+        .unwrap();
+    assert!(sqlite::save(path, crate::tags::Edit::Add(Tag::default(), None)).is_err());
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM tag_keys", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
+}
+
+#[test]
+fn legacy_tags_import_once_without_replacing_existing_keys() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let old = root.join("tags-v1.txt");
+    let tag = Tag {
+        name: "仕事".into(),
+        ..Default::default()
+    };
+    let folder = root.join("取引先😀");
+    crate::tags::Tags::save(
+        &old,
+        crate::tags::Edit::Add(tag.clone(), Some(Targets::Single(folder.clone()))),
+    )
+    .unwrap();
+    let original = fs::read(&old).unwrap();
+    sqlite::save(root, crate::tags::Edit::Add(tag, None)).unwrap();
+    let data = sqlite::read(root, &old).unwrap();
+    assert_eq!(data.definitions.len(), 6);
+    assert!(data.has(&folder, 6));
+    sqlite::save(
+        root,
+        crate::tags::Edit::Assign(6, Targets::Single(folder.clone()), false),
+    )
+    .unwrap();
+    assert!(!sqlite::read(root, &old).unwrap().has(&folder, 6));
+    assert_eq!(fs::read(old).unwrap(), original);
+}
+
+#[test]
+fn launch_request_rejects_another_implementation_or_relative_path() {
+    let parse = |target: &str, kind: &str, path: &str| {
+        resident::parse(vec![
+            target.into(),
+            "ab".repeat(16).into(),
+            kind.into(),
+            path.into(),
+        ])
+    };
+    assert!(parse("WPF", "Open", r"C:\").is_err());
+    assert!(parse("Rust", "Open", "relative").is_err());
+    assert!(parse("Rust", "Other", r"C:\").is_err());
+    assert!(parse("Rust", "NewWindow", r"C:\").unwrap().new_window);
+}
+
+// scripts/Test-Interop.ps1 からだけ起動。親が発行した専用ディレクトリ以外は拒否する。
+#[test]
+#[ignore = "C# と同じ隔離プロファイルを使用"]
+fn peer() {
+    let root = directory().unwrap();
+    assert!(root.join(".interop-test").is_file());
+    let mode = std::env::var("FAST_INTEROP_CASE").unwrap();
+    let mut shared = Shared::open(root.clone());
+    let file = root.join("window_settings.json");
+    let legacy = root.join("session-v1.txt");
+    let (mut p, d) = shared
+        .preferences(&root.join("preferences-v1.txt"))
+        .unwrap();
+    let db = root.join("data.db");
+    let folder = root.join("日本語😀");
+    let label = Tag {
+        name: "Rust新規".into(),
+        order: 72,
+        color: [2, 3, 4],
+    };
+    let add = || crate::tags::Edit::Add(label.clone(), Some(Targets::Single(folder.clone())));
+    match mode.as_str() {
+        "from-csharp" => {
+            assert_eq!(p.theme, ThemePreference::Dark);
+            assert_eq!(p.density, crate::preferences::Density::Comfortable);
+            assert!(p.resident);
+            let mut s = shared.restore(&legacy).unwrap().unwrap();
+            assert!(s.vertical && s.tabs[0].locked && s.active == 1);
+            assert!(!s.groups[&1].expanded);
+            let right = s.split.as_mut().unwrap();
+            assert!(right.visible && right.right.tabs.len() == 2);
+            right.right.tabs.pop();
+            s.groups.get_mut(&1).unwrap().name = "Rust改名".into();
+            p.theme = ThemePreference::Light;
+            shared.save_preferences(&p, &d).unwrap();
+            shared.save_session(&s).unwrap();
+            let list = shared.library(Library::default()).unwrap();
+            assert_eq!(list.find(&folder).unwrap().name, "WPF");
+            shared
+                .save_library(
+                    &root.join("library-v1.txt"),
+                    Edit::Save(Favorite {
+                        path: folder.clone(),
+                        name: "Rust".into(),
+                        pinned: false,
+                    }),
+                )
+                .unwrap();
+            let tags = sqlite::read(&root, &root.join("tags-v1.txt")).unwrap();
+            let id = *tags
+                .definitions
+                .iter()
+                .find(|(_, t)| t.name == "CSharp")
+                .unwrap()
+                .0;
+            assert!(tags.has(&folder, id));
+            sqlite::save(
+                &root,
+                crate::tags::Edit::Update(
+                    id,
+                    Tag {
+                        name: "Rust更新".into(),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .unwrap();
+            sqlite::save(&root, add()).unwrap();
+            crate::columns::shared::save_width(
+                &root,
+                &folder,
+                crate::columns::Change::Width(0, fast_explorer::entries::Column::Name, 321),
+                ticks(),
+            )
+            .unwrap();
+        }
+        "create" => {
+            p.theme = ThemePreference::Dark;
+            shared.save_preferences(&p, &d).unwrap();
+            let s = Session::parse(&format!(
+                "0 true true\n-\nG\t1\t10\t20\t30\ttrue\t共同\n1:L0\tfalse\t13\t{}\t\n",
+                folder.display()
+            ))
+            .unwrap();
+            shared.save_session(&s).unwrap();
+            sqlite::save(&root, add()).unwrap();
+        }
+        "check" => {
+            assert_eq!(p.theme, ThemePreference::Light);
+            let s = shared.restore(&legacy).unwrap().unwrap();
+            assert_eq!(s.groups[&1].name, "C#再編集");
+            assert!(
+                sqlite::read(&root, &root.join("tags-v1.txt"))
+                    .unwrap()
+                    .definitions
+                    .values()
+                    .any(|t| t.name == "CSharp更新")
+            );
+        }
+        "race" => {
+            fs::write(root.join("rust.ready"), "").unwrap();
+            let t = Instant::now();
+            while !root.join("csharp.ready").exists() {
+                assert!(t.elapsed() < Duration::from_secs(15));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            p.swipe = true;
+            shared.save_preferences(&p, &d).unwrap();
+            shared
+                .save_library(&root.join("library-v1.txt"), Edit::Folder(folder.clone()))
+                .unwrap();
+            sqlite::save(&root, add()).unwrap();
+        }
+        "blocked" => {
+            // WAL 中の読み取りには未コミットの名前変更が見えてはいけない。
+            let tags = sqlite::read(&root, &root.join("tags-v1.txt")).unwrap();
+            assert_eq!(tags.definitions[&1].name, "Home");
+            let start = Instant::now();
+            let error = sqlite::save(&root, add())
+                .err()
+                .expect("write must be blocked");
+            assert_eq!(
+                error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<rusqlite::Error>())
+                    .and_then(|e| e.sqlite_error_code()),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            assert!(start.elapsed() >= Duration::from_millis(1500));
+        }
+        "recover" => {
+            p.swipe = true;
+            shared.save_preferences(&p, &d).unwrap();
+            sqlite::save(&root, add()).unwrap();
+        }
+        "claim" => {
+            let lease = resident::Lease::claim().unwrap();
+            fs::write(root.join("holding"), "").unwrap();
+            let t = Instant::now();
+            while !lease.requested() {
+                assert!(t.elapsed() < Duration::from_secs(12));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        "deny" => assert!(resident::Lease::claim().is_err()),
+        "ready" => resident::ready().unwrap(),
+        "bench" => {
+            let c = rusqlite::Connection::open(db).unwrap();
+            println!(
+                "SQLite {} {:?}",
+                rusqlite::version(),
+                c.prepare("PRAGMA compile_options")
+                    .unwrap()
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .flatten()
+                    .collect::<Vec<_>>()
+            );
+            let mut database = sqlite::Database::default();
+            for i in 0..11 {
+                let start = Instant::now();
+                let mut store = Shared::open(root.clone());
+                let (mut p, design) = store.preferences(&legacy).unwrap();
+                let loaded = start.elapsed();
+                let _ = store.restore(&legacy).unwrap();
+                let session = start.elapsed();
+                p.swipe = !p.swipe;
+                store.save_preferences(&p, &design).unwrap();
+                let saved = start.elapsed();
+                let _ = database.read(&root, &root.join("tags-v1.txt")).unwrap();
+                let read = start.elapsed();
+                database
+                    .save(
+                        &root,
+                        crate::tags::Edit::Assign(1, Targets::Single(folder.clone()), i % 2 == 0),
+                    )
+                    .unwrap();
+                let written = start.elapsed();
+                if i > 0 {
+                    println!(
+                        "sample,Rust,{},{},{},{},{}",
+                        loaded.as_micros(),
+                        (session - loaded).as_micros(),
+                        (saved - session).as_micros(),
+                        (read - saved).as_micros(),
+                        (written - read).as_micros()
+                    );
+                }
+            }
+        }
+        _ => panic!("unknown test case"),
+    }
+    assert!(file.is_file());
+}

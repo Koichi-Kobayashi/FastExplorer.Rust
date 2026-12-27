@@ -1,16 +1,15 @@
-//! タグはファイル本体に書き込まず、Rust版の設定フォルダーだけに記録する。
+//! 共有タグは data.db で管理し、既存の Rust 版のテキストは移行時に読む。
 //! 表示名を変更しても関連付けが切れないよう、作成時に連番のキーを割り当てる。
-use crate::{
-    app::SelectedPaths,
-    library::{decode, encode},
-};
+pub(crate) mod sqlite;
+use crate::{app::SelectedPaths, library::decode};
 use std::sync::Arc;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
 };
+#[cfg(test)]
+use {crate::library::encode, std::io::Write};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tag {
@@ -67,7 +66,7 @@ pub struct Tags {
 
 fn key(path: &Path) -> PathBuf {
     match path.to_str() {
-        Some(s) => PathBuf::from(s.to_lowercase()),
+        Some(s) => PathBuf::from(crate::interop::file::upper(s)),
         None => path.to_owned(),
     }
 }
@@ -321,6 +320,7 @@ impl Tags {
         Ok(tags)
     }
 
+    #[cfg(test)]
     pub fn save(file: &Path, edit: Edit) -> io::Result<Self> {
         let _lock = crate::settings::lock(file)?;
         let mut tags = Self::read(file)?;

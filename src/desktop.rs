@@ -334,6 +334,9 @@ impl eframe::App for Desktop {
             .is_some_and(|launch| launch.reveal(ctx))
         {
             self.launch = None;
+            if self.left.explorer.probe.path.is_none() {
+                let _ = crate::interop::resident::ready();
+            }
             let probe = &self.left.explorer.probe;
             if probe.path.is_some() {
                 probe.write(&format!(
@@ -372,6 +375,12 @@ impl eframe::App for Desktop {
                 return;
             }
             self.tray = None;
+            if !closing && let Some(path) = tray::request::take() {
+                let active = self.active();
+                active
+                    .explorer
+                    .update(Message::Navigate(path), &active.workers);
+            }
             // 休止中に外した監視は、次にペインを描くときに再開して差分を取り込む。
         }
         if ui.input(|i| {
@@ -555,6 +564,18 @@ impl eframe::App for Desktop {
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 return;
             }
+            // 画面を隠す前に一度だけ保存。待機解除を伴わない終了時に再保存しない。
+            if !exiting_tray {
+                let split = self.right.as_ref().map(|pane| session::Split {
+                    visible: self.split,
+                    right_active: self.right_active,
+                    ratio: (self.ratio * 1000.0).round() as u16,
+                    right: Box::new(session::Session::capture(&pane.explorer, None)),
+                });
+                self.left
+                    .explorer
+                    .save_session(session::Window::capture(frame), split);
+            }
             let number = self.identity.number().unwrap_or(1);
             if !exiting_tray
                 && self.left.explorer.preferences.resident
@@ -570,17 +591,7 @@ impl eframe::App for Desktop {
                 }
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                return;
             }
-            let split = self.right.as_ref().map(|pane| session::Split {
-                visible: self.split,
-                right_active: self.right_active,
-                ratio: (self.ratio * 1000.0).round() as u16,
-                right: Box::new(session::Session::capture(&pane.explorer, None)),
-            });
-            self.left
-                .explorer
-                .save_session(session::Window::capture(frame), split);
         }
     }
 }

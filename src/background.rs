@@ -117,6 +117,54 @@ impl Default for Design {
 }
 
 impl Design {
+    pub(crate) fn read_shared(&mut self, data: &serde_json::Value) {
+        if let Some(on) = data["ShowWindowBorder"].as_bool() {
+            self.border = on
+        }
+        if let Some(path) = data.get("BackgroundImagePath") {
+            self.path = path.as_str().unwrap_or_default().into()
+        }
+        if let Some(opacity) = data["BackgroundImageOpacity"].as_f64() {
+            self.opacity = (opacity.clamp(0., 1.) * 100.).round() as u8;
+        }
+        if let Some((mode, _)) = MODES
+            .iter()
+            .find(|(m, _)| data["BackgroundImageStretch"] == format!("{m:?}"))
+        {
+            self.mode = *mode;
+        }
+        for (key, align) in [
+            ("BackgroundImageHorizontalAlignment", &mut self.x),
+            ("BackgroundImageVerticalAlignment", &mut self.y),
+        ] {
+            if let Some(s) = data[key].as_str() {
+                *align = match s {
+                    "Top" | "Left" => Alignment::Start,
+                    "Bottom" | "Right" => Alignment::End,
+                    _ => Alignment::Center,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn write_shared(&self, data: &mut serde_json::Value) {
+        use serde_json::json;
+        data["ShowWindowBorder"] = json!(self.border);
+        data["BackgroundImagePath"] = json!((!self.path.is_empty()).then_some(&self.path));
+        data["BackgroundImageOpacity"] = json!(self.opacity as f64 / 100.);
+        data["BackgroundImageStretch"] = json!(format!("{:?}", self.mode));
+        data["BackgroundImageHorizontalAlignment"] = json!(match self.x {
+            Alignment::Start => "Left",
+            Alignment::Center => "Center",
+            Alignment::End => "Right",
+        });
+        data["BackgroundImageVerticalAlignment"] = json!(match self.y {
+            Alignment::Start => "Top",
+            Alignment::Center => "Center",
+            Alignment::End => "Bottom",
+        });
+    }
+
     pub fn parse(text: &str) -> Self {
         let mut design = Self::default();
         for (key, value) in text.lines().filter_map(|l| l.split_once('=')) {

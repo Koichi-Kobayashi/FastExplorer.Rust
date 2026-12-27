@@ -17,8 +17,8 @@ use windows::Win32::{
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Window {
-    bounds: [i32; 4],
-    maximized: bool,
+    pub(crate) bounds: [i32; 4],
+    pub(crate) maximized: bool,
 }
 
 pub(crate) fn hwnd(frame: &impl HasWindowHandle) -> Option<HWND> {

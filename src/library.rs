@@ -118,7 +118,7 @@ impl Library {
         items.truncate(20);
     }
 
-    fn apply(&mut self, edit: Edit) -> io::Result<()> {
+    pub(crate) fn apply(&mut self, edit: Edit) -> io::Result<()> {
         match edit {
             Edit::Save(mut f) => {
                 f.name = f.name.trim().to_owned();

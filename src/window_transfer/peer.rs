@@ -62,7 +62,7 @@ pub fn targets() -> Vec<Peer> {
 }
 
 // ユーザーが選んだウィンドウが既に閉じられ、別のアプリが同じ番号を使っていないか調べる。
-fn verify(pid: u32) -> io::Result<()> {
+pub(crate) fn verify(pid: u32) -> io::Result<()> {
     let mut path = vec![0u16; 32768];
     let mut len = path.len() as u32;
     unsafe {

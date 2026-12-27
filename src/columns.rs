@@ -1,4 +1,5 @@
 //! 詳細一覧の列設定。表示と順序は全タブで共有し、手動で変えた幅だけを場所別に記録する。
+pub(crate) mod shared;
 use crate::language::tr;
 use crate::settings::{self, Save, Store};
 use fast_explorer::entries::Column;

@@ -129,8 +129,81 @@ fn restored_window_appears_after_first_layout() {
 }
 
 #[test]
+#[ignore = "scripts/Test-Interop.ps1 の C# テストプログラムと Windows デスクトップが必要"]
+fn only_hidden_owner_yields_to_wpf() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path();
+    std::fs::write(profile.join(".interop-test"), "standby").unwrap();
+    std::fs::write(
+        profile.join("window_settings.json"),
+        r#"{"KeepRunningInBackground":true,"TabPaths":[""]}"#,
+    )
+    .unwrap();
+    let start = || {
+        TestApp(
+            Command::new(env!("CARGO_BIN_EXE_FastExplorer"))
+                .env("FAST_EXPLORER_SETTINGS_DIR", profile)
+                .env_remove("FAST_EXPLORER_METRICS")
+                .env_remove("FAST_EXPLORER_BENCHMARK")
+                .args([
+                    "--fast-launch-v1",
+                    "Rust",
+                    "1234567890abcdef1234567890abcdef",
+                    "NewWindow",
+                ])
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let notify = || {
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/wpf-interop");
+        let r = Command::new("dotnet")
+            .current_dir(out)
+            .env("FAST_EXPLORER_SETTINGS_DIR", profile)
+            .args([
+                "exec",
+                "--runtimeconfig",
+                "FastExplorer.runtimeconfig.json",
+                "--depsfile",
+                "FastExplorer.deps.json",
+                "Peer.dll",
+                "ready",
+            ])
+            .status()
+            .unwrap();
+        assert!(r.success());
+    };
+    let mut first = start();
+    let a = wait_for_window(first.0.id());
+    let mut second = start();
+    let b = wait_for_window(second.0.id());
+    assert_ne!(a, b);
+    let close = |hwnd| unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
+    close(a);
+    wait("最初のウィンドウだけ待機", || {
+        !unsafe { IsWindowVisible(a) }.as_bool()
+    });
+    notify();
+    wait("WPF 起動成功後に待機を解除して終了", || {
+        first.0.try_wait().unwrap().is_some()
+    });
+    assert!(first.0.wait().unwrap().success());
+    assert!(unsafe { IsWindowVisible(b) }.as_bool());
+    close(b);
+    wait("次のウィンドウが待機", || {
+        !unsafe { IsWindowVisible(b) }.as_bool()
+    });
+    notify();
+    wait("引き継いだ待機枠を返却", || {
+        second.0.try_wait().unwrap().is_some()
+    });
+    assert!(second.0.wait().unwrap().success());
+}
+
+#[test]
 #[ignore = "Windowsデスクトップにテスト用のRust版を起動する"]
 fn close_restore_and_exit() {
+    // 起動引数付きの独立したウィンドウで検証する。
     let profile = tempfile::tempdir().unwrap();
     std::fs::write(profile.path().join("preferences-v1.txt"), "resident=true\n").unwrap();
     let mut child = TestApp(
@@ -145,7 +218,7 @@ fn close_restore_and_exit() {
     let post = |msg, lp| unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(lp)).unwrap() };
     let visible = || unsafe { IsWindowVisible(hwnd) }.as_bool();
     std::thread::sleep(Duration::from_secs(1));
-    for i in 0..4 {
+    for i in 0..5 {
         post(WM_CLOSE, 0);
         wait("待機", || !visible());
         std::thread::sleep(Duration::from_millis(250));
@@ -157,12 +230,17 @@ fn close_restore_and_exit() {
                 unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) },
                 0,
             ),
-            2 => {
+            2 | 3 => {
+                let path = profile.path().join("再表示😀");
+                if i == 3 {
+                    std::fs::create_dir(&path).unwrap();
+                }
                 let mut next = TestApp(
                     Command::new(env!("CARGO_BIN_EXE_FastExplorer"))
                         .env("FAST_EXPLORER_SETTINGS_DIR", profile.path())
                         .env_remove("FAST_EXPLORER_METRICS")
                         .env_remove("FAST_EXPLORER_BENCHMARK")
+                        .args((i == 3).then_some(path))
                         .spawn()
                         .unwrap(),
                 );

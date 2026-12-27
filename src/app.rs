@@ -1526,6 +1526,12 @@ impl Explorer {
                     }
                     self.waiting_session = false;
                 }
+                ResultMessage::Widths(rows) => {
+                    for (key, widths) in rows {
+                        self.columns.import_widths(key, widths);
+                    }
+                    self.column_version += 1;
+                }
                 ResultMessage::Columns(result) => {
                     self.column_version += 1;
                     self.columns_loading = false;
@@ -2145,6 +2151,16 @@ impl Explorer {
                 self.column_version += 1;
                 let previous = self.columns.layout;
                 self.columns.edit(change, self.store.as_deref());
+                if matches!(change, Change::Width(..) | Change::ResetWidths(..))
+                    && let Some(store) = &self.store
+                    && let Some(folder) = self.tabs[self.active].history.current()
+                {
+                    store.save(Save::Width(
+                        folder.to_owned(),
+                        change,
+                        crate::interop::ticks(),
+                    ));
+                }
                 if !matches!(change, Change::Width(..)) {
                     self.current().horizontal_offset = 0.0;
                 }
