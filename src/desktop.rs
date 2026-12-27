@@ -165,6 +165,20 @@ impl Desktop {
                 self.bounds = None;
             }
             PaneAction::Toggle => self.enable_right(),
+            PaneAction::Command { right, input } => {
+                // 1画面では左右の指定があっても、隠れているペインに操作を送らない。
+                let target_right = right && self.split && self.right.is_some();
+                let pane = if target_right {
+                    self.right.as_mut().unwrap_or(&mut self.left)
+                } else {
+                    &mut self.left
+                };
+                pane.explorer.execute_here(&input, &pane.workers);
+                if pane.explorer.modal_open() || pane.explorer.edit.is_some() {
+                    self.right_active = target_right;
+                }
+                pane.workers.ctx().request_repaint();
+            }
             PaneAction::Move(id) => {
                 self.enable_right();
                 if let Some(right) = &mut self.right {

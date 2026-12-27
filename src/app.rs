@@ -137,6 +137,7 @@ pub enum Message {
     FavoriteEdit(library::Edit),
     ShowTags,
     TagEdit(tags::Edit),
+    CommandRows(Option<Arc<commands::Rows>>),
     Home,
     OpenRecent(PathBuf),
     RecentFiles(u64, Arc<Vec<PathBuf>>),
@@ -347,6 +348,7 @@ pub enum TabUnit {
 pub enum PaneAction {
     Toggle,
     Move(TabUnit),
+    Command { right: bool, input: String },
 }
 
 /// 1ペインの状態。タブの履歴と一覧は独立させ、保存先は左右で共有する。
@@ -833,6 +835,7 @@ impl Tab {
         let grouping = (!restoring && previous == Some(&path) && self.order_revision != 0)
             .then(|| self.grouping.clone());
         let details = self.mode == view::grid::Mode::Details;
+        let hide_hidden = self.grouping.hide_hidden;
         let address = matches!(target, Destination::Address(_));
         let reveal = matches!(target, Destination::Reveal(_));
         let transferred = match &target {
@@ -918,10 +921,11 @@ impl Tab {
                         let reselect = reselect.and_then(|name| {
                             order.find_item(&entries, &name, reveal || address_file)
                         });
-                        let grouping = grouping.unwrap_or_else(|| {
+                        let mut grouping = grouping.unwrap_or_else(|| {
                             let downloads = shell::is_downloads(&path);
                             sections::Settings {
                                 downloads,
+                                hide_hidden,
                                 by: if !details {
                                     sections::By::None
                                 } else {
@@ -934,6 +938,13 @@ impl Tab {
                                 ..Default::default()
                             }
                         });
+                        if reselect.is_some_and(|index| entries[index].hidden)
+                            && (reveal || address_file)
+                        {
+                            grouping.hide_hidden = false;
+                        }
+                        let reselect =
+                            reselect.filter(|&i| !grouping.hide_hidden || !entries[i].hidden);
                         order.group(&entries, grouping, reselect, || token.is_cancelled());
                         let transferred = transferred.and_then(|names| {
                             TransferredRows::find(&entries, &order, &names, &token)
@@ -1675,6 +1686,7 @@ impl Explorer {
                 | Message::OperationDone(..)
                 | Message::RenameRejected(..)
                 | Message::Replayed(..)
+                | Message::CommandRows(..)
                 | Message::WindowReady(..)
                 | Message::DragReady(..)
                 | Message::PropertyReady(..)
@@ -1806,6 +1818,7 @@ impl Explorer {
                 self.tag_dialog = Some(Default::default());
             }
             Message::TagEdit(edit) => self.save_tags(edit),
+            Message::CommandRows(rows) => self.command_rows(rows, context),
             Message::Favorites(path) => {
                 self.cancel_edit();
                 self.favorites = Some(view::favorites::Dialog::new(&self.library, path.as_deref()));
@@ -2682,7 +2695,14 @@ impl Explorer {
                 self.transfer_target = tab
                     .history
                     .current()
-                    .filter(|path| file_drop::same_folder(path, &transfer.destination))
+                    .filter(|path| {
+                        file_drop::same_folder(path, &transfer.destination)
+                            || (matches!(transfer.items, file_drop::Items::Command(_))
+                                && transfer
+                                    .destination
+                                    .parent()
+                                    .is_some_and(|parent| file_drop::same_folder(path, parent)))
+                    })
                     .map(|_| (tab.id, tab.request));
                 let failed = Outcome::failed(transfer.destination.clone());
                 _ = context.submit(move |_| transfer.run(), Message::DropDone(Arc::new(failed)));

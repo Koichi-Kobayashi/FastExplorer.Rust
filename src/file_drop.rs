@@ -43,6 +43,7 @@ pub type DragTicket = std::sync::OnceLock<()>;
 #[derive(Clone)]
 pub enum Items {
     Clipboard,
+    Command(PathBuf),
     Sort(PathBuf, bool),
     Selection(SelectedPaths),
     Paths(Vec<PathBuf>),
@@ -105,7 +106,10 @@ impl Transfer {
         let mut sequence = None;
         let mut failed = Outcome::failed(destination.clone());
         let paths = match self.items {
-            Items::Sort(path, _) => vec![path],
+            Items::Command(path) if !destination.is_dir() => {
+                return transfer_as(path, destination, moving);
+            }
+            Items::Command(path) | Items::Sort(path, _) => vec![path],
             Items::Selection(selection) => selection.collect(),
             Items::Paths(paths) => paths,
             Items::Clipboard => match fast_explorer::shell::clipboard_read() {
@@ -138,6 +142,45 @@ impl Transfer {
         }
         Message::DropDone(Arc::new(failed))
     }
+}
+
+// 指定先が既存のフォルダーなら通常の競合確認を使う。新しいパスなら最終名をShellに渡す。
+fn transfer_as(path: PathBuf, target: PathBuf, moving: bool) -> Message {
+    use crate::journal::{Step, Version};
+    let Some(parent) = target.parent() else {
+        return Message::DropDone(Arc::new(Outcome::failed(target)));
+    };
+    let mut outcome = Outcome::failed(parent.to_owned());
+    if !target.is_absolute()
+        || target
+            .ancestors()
+            .any(|ancestor| same_folder(&path, ancestor))
+    {
+        outcome.result = Err("元の項目やその配下を転送先にはできません".into());
+    } else if !matches!(target.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+    {
+        outcome.result = Err("同名の項目があるか、転送先を確認できません".into());
+    } else {
+        let before = if moving {
+            Version::read(&path).ok()
+        } else {
+            None
+        };
+        let mut created = std::collections::HashSet::new();
+        outcome.result = fast_explorer::shell::transfer_as(&path, &target, moving, &mut created);
+        if moving {
+            outcome.source = path.parent().map(Path::to_owned);
+            if let Some(version) = before {
+                outcome.history =
+                    Arc::new(Step::renamed_moves(vec![(path, version)], parent, &created));
+            }
+        }
+        if outcome.result.is_ok() && created.is_empty() {
+            outcome.skipped = 1;
+        }
+        outcome.created = Arc::new(created);
+    }
+    Message::DropDone(Arc::new(outcome))
 }
 
 fn prepare_today(source: &Path, path: &Path) -> std::io::Result<()> {

@@ -5,7 +5,7 @@ mod onedrive;
 pub mod picker;
 pub mod recycle;
 pub mod shortcut;
-mod terminal;
+pub mod terminal;
 mod transferred;
 use crate::entries::wide;
 use std::{
@@ -547,6 +547,36 @@ pub fn transfer_recorded(
     keep_both: bool,
     names: &mut std::collections::HashSet<OsString>,
 ) -> std::result::Result<(), String> {
+    transfer_items(paths, destination, cut, keep_both, None, names)
+}
+
+/// コマンド入力で名前まで指定された場合だけ使う。同名項目が発生しても上書きしない。
+pub fn transfer_as(
+    source: &Path,
+    destination: &Path,
+    cut: bool,
+    names: &mut std::collections::HashSet<OsString>,
+) -> std::result::Result<(), String> {
+    let parent = destination
+        .parent()
+        .ok_or("保存先のフォルダーを指定してください")?;
+    let name = destination
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or("保存する名前を指定してください")?;
+    validate_name(name).map_err(|e| e.to_string())?;
+    let name = windows::core::HSTRING::from(name);
+    transfer_items(&[source.to_owned()], parent, cut, true, Some(name), names)
+}
+
+fn transfer_items(
+    paths: &[PathBuf],
+    destination: &Path,
+    cut: bool,
+    keep_both: bool,
+    new_name: Option<windows::core::HSTRING>,
+    names: &mut std::collections::HashSet<OsString>,
+) -> std::result::Result<(), String> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -562,12 +592,15 @@ pub fn transfer_recorded(
             names: created.clone(),
         }
         .into();
+        let requested = new_name
+            .as_ref()
+            .map_or(PCWSTR::null(), |name| PCWSTR(name.as_ptr()));
         for path in paths {
             let source = item(path)?;
             if cut {
-                operation.MoveItem(&source, &target, PCWSTR::null(), &sink)?;
+                operation.MoveItem(&source, &target, requested, &sink)?;
             } else {
-                operation.CopyItem(&source, &target, PCWSTR::null(), &sink)?;
+                operation.CopyItem(&source, &target, requested, &sink)?;
             }
         }
         Ok(())

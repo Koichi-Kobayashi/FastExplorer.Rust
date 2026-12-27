@@ -4,8 +4,23 @@ use super::*;
 use std::{os::windows::process::CommandExt, process::Command};
 use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Program {
+    Default,
+    PowerShell,
+    Terminal,
+    Cmd,
+    Code,
+    Explorer,
+}
+
 pub(super) fn open(path: &Path) -> io::Result<()> {
+    open_with(Program::Default, path)
+}
+
+pub fn open_with(program: Program, path: &Path) -> io::Result<()> {
     launch(
+        program,
         path,
         |id| known_path(id).ok(),
         |mut cmd| cmd.spawn().map(drop),
@@ -13,11 +28,21 @@ pub(super) fn open(path: &Path) -> io::Result<()> {
 }
 
 fn launch(
+    program: Program,
     path: &Path,
     folder: impl Fn(&GUID) -> Option<PathBuf>,
     mut start: impl FnMut(Command) -> io::Result<()>,
 ) -> io::Result<()> {
-    if !path.is_absolute() || !path.metadata()?.is_dir() {
+    if !path.is_absolute()
+        || path
+            .as_os_str()
+            .to_string_lossy()
+            .contains(['"', '\r', '\n'])
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let directory = path.metadata()?.is_dir();
+    if !directory && !matches!(program, Program::Code | Program::Explorer) {
         return Err(io::Error::new(
             io::ErrorKind::NotADirectory,
             "作業フォルダーを確認してください",
@@ -25,31 +50,89 @@ fn launch(
     }
     let mut error = None;
     // 対象のフォルダー内に同名の実行ファイルがあっても検索されないよう、既知の場所に限定する。
-    for (id, relative, wt) in [
-        (FOLDERID_ProgramFiles, r"PowerShell\7\pwsh.exe", false),
-        (FOLDERID_ProgramFilesX86, r"PowerShell\7\pwsh.exe", false),
+    let candidates = [
         (
+            Program::PowerShell,
+            FOLDERID_ProgramFiles,
+            r"PowerShell\7\pwsh.exe",
+        ),
+        (
+            Program::PowerShell,
+            FOLDERID_ProgramFilesX86,
+            r"PowerShell\7\pwsh.exe",
+        ),
+        (
+            Program::PowerShell,
             FOLDERID_LocalAppData,
             r"Microsoft\WindowsApps\pwsh.exe",
-            false,
         ),
         (
+            Program::PowerShell,
             FOLDERID_System,
             r"WindowsPowerShell\v1.0\powershell.exe",
-            false,
         ),
-        (FOLDERID_LocalAppData, r"Microsoft\WindowsApps\wt.exe", true),
-    ] {
+        (
+            Program::Terminal,
+            FOLDERID_LocalAppData,
+            r"Microsoft\WindowsApps\wt.exe",
+        ),
+        (Program::Cmd, FOLDERID_System, "cmd.exe"),
+        (
+            Program::Code,
+            FOLDERID_LocalAppData,
+            r"Programs\Microsoft VS Code\Code.exe",
+        ),
+        (
+            Program::Code,
+            FOLDERID_ProgramFiles,
+            r"Microsoft VS Code\Code.exe",
+        ),
+        (Program::Explorer, FOLDERID_Windows, "explorer.exe"),
+    ];
+    for (kind, id, relative) in candidates {
+        let allowed = if program == Program::Default {
+            matches!(kind, Program::PowerShell | Program::Terminal)
+        } else {
+            kind == program
+        };
+        if !allowed {
+            continue;
+        }
         let Some(dir) = folder(&id).filter(|d| d.is_absolute()) else {
             continue;
         };
-        // パスに空白・&・% などが含まれてもコマンドや引数として展開されない。
         let mut cmd = Command::new(dir.join(relative));
-        cmd.current_dir(path);
-        if wt {
-            cmd.args(["-d", "."]);
-        } else {
-            cmd.arg("-NoProfile").creation_flags(CREATE_NEW_CONSOLE.0);
+        match kind {
+            Program::Default => continue,
+            Program::Terminal => {
+                cmd.args(["-d", "."]).current_dir(path);
+            }
+            Program::PowerShell => {
+                cmd.arg("-NoProfile")
+                    .current_dir(path)
+                    .creation_flags(CREATE_NEW_CONSOLE.0);
+            }
+            Program::Cmd => {
+                cmd.args(["/D", "/V:OFF"])
+                    .creation_flags(CREATE_NEW_CONSOLE.0);
+                if path.as_os_str().to_string_lossy().starts_with(r"\\") {
+                    // cmd の作業ディレクトリにはUNCを直接渡せない。固定のpushdに環境変数で渡す。
+                    cmd.current_dir(&dir)
+                        .env("FASTEXPLORER_START_DIRECTORY", path)
+                        .raw_arg(r#"/E:ON /K pushd "%FASTEXPLORER_START_DIRECTORY%""#);
+                } else {
+                    cmd.current_dir(path);
+                }
+            }
+            Program::Code => {
+                cmd.arg(path);
+            }
+            Program::Explorer => {
+                if !directory {
+                    cmd.arg("/select,");
+                }
+                cmd.arg(path);
+            }
         }
         match start(cmd) {
             Ok(()) => return Ok(()),
@@ -60,7 +143,7 @@ fn launch(
     Err(error.unwrap_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "PowerShell または Windows Terminal が見つかりません",
+            "指定したアプリを既知のインストール先で見つけられません",
         )
     }))
 }
@@ -68,6 +151,33 @@ fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_program_never_falls_back_to_another_program() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        for (kind, exe) in [
+            (Program::Cmd, "cmd.exe"),
+            (Program::PowerShell, "pwsh.exe"),
+            (Program::Terminal, "wt.exe"),
+            (Program::Code, "Code.exe"),
+            (Program::Explorer, "explorer.exe"),
+        ] {
+            launch(
+                kind,
+                temp.path(),
+                |_| Some(temp.path().into()),
+                |cmd| {
+                    assert!(Path::new(cmd.get_program()).ends_with(exe));
+                    if matches!(kind, Program::Code | Program::Explorer) {
+                        assert_eq!(cmd.get_args().last(), Some(temp.path().as_os_str()));
+                    } else {
+                        assert_eq!(cmd.get_current_dir(), Some(temp.path()));
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
     #[test]
     fn prefers_pwsh_and_never_interprets_the_directory_as_a_command() -> io::Result<()> {
         let root = tempfile::tempdir()?;
@@ -83,7 +193,7 @@ mod tests {
                 None
             }
         };
-        launch(&dir, lookup, |cmd| {
+        launch(Program::Default, &dir, lookup, |cmd| {
             attempts += 1;
             assert_eq!(cmd.get_current_dir(), Some(dir.as_path()));
             assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-NoProfile"]);
@@ -103,7 +213,7 @@ mod tests {
         })?;
         assert_eq!(attempts, 2);
         assert!(
-            launch(&dir.join("missing"), lookup, |_| panic!(
+            launch(Program::Default, &dir.join("missing"), lookup, |_| panic!(
                 "存在しない場所で起動"
             ))
             .is_err()

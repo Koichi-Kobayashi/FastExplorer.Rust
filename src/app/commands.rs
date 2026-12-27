@@ -1,5 +1,7 @@
 //! アドレスバーと「/」コマンドの補完。編集中の文字列はOSのシェルに渡さない。
 use super::*;
+mod files;
+pub use files::Rows;
 
 const COMMANDS: &[(&str, &str)] = &[
     ("open ", "ファイルを既定のアプリで開く"),
@@ -7,6 +9,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("..", "親フォルダー"),
     ("~", "ユーザーフォルダー"),
     ("newtab ", "新しいタブ"),
+    ("mkdir ", "フォルダーを新規作成"),
+    ("touch ", "空のファイルを新規作成"),
+    ("ren ", "名前を変更（旧名 新名）"),
+    ("copy ", "コピー（元の名前 転送先）"),
+    ("move ", "移動（元の名前 転送先）"),
+    ("del ", "ごみ箱へ移動する前に確認"),
+    ("select ", "一覧から名前やパターンで選択"),
+    ("hidden", "隠しファイルの表示を切り替え"),
     ("refresh", "一覧を更新"),
     ("filter ", "絞り込み"),
     ("find ", "絞り込み"),
@@ -15,7 +25,11 @@ const COMMANDS: &[(&str, &str)] = &[
         "view ",
         "表示形式（details / list / tiles / large / medium / small）",
     ),
-    ("terminal", "ターミナルで開く"),
+    ("cmd", "コマンドプロンプトで開く"),
+    ("powershell", "PowerShell で開く"),
+    ("terminal", "Windows Terminal で開く"),
+    ("code", "Visual Studio Code で開く"),
+    ("explorer", "エクスプローラーで表示"),
     ("split", "左右の分割を切り替え"),
     ("settings", "設定"),
     ("help", "コマンド一覧"),
@@ -168,7 +182,59 @@ fn paths(base: Option<&Path>, text: &str, prefix: &str, task: &Task) -> Vec<Choi
     found.into_iter().map(|(_, c)| c).collect()
 }
 
+// /R cd 資料、/cd /R 資料、/cd 資料 /R の3形式。引用符の中はパスの一部。
+// 複数の指定は実行先を決められないので、先勝ちにせずエラーにする。
+fn pane_option(input: &str) -> Result<Option<(bool, String)>, &'static str> {
+    let mut quote = None;
+    let mut start = 0;
+    let mut option = None;
+    for (index, ch) in input.char_indices().chain([(input.len(), ' ')]) {
+        if let Some(mark) = quote {
+            if ch == mark {
+                quote = None;
+            }
+        } else if ch == '"' || (ch == '\'' && index == start) {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            let word = &input[start..index];
+            let flag = if start == 0 {
+                word.trim_start_matches('/')
+            } else {
+                word.strip_prefix('/').unwrap_or_default()
+            };
+            if flag.eq_ignore_ascii_case("L") || flag.eq_ignore_ascii_case("R") {
+                if option.is_some() {
+                    return Err("操作するペインは1つだけ指定してください");
+                }
+                option = Some((flag.eq_ignore_ascii_case("R"), start, index));
+            }
+            start = index + ch.len_utf8();
+        }
+    }
+    if quote.is_some() {
+        return Err("引用符を閉じてください");
+    }
+    Ok(option.map(|(right, start, end)| {
+        let mut value = input.to_owned();
+        value.replace_range(start..end, "");
+        (right, value.trim().to_owned())
+    }))
+}
+
 fn options(text: &str) -> Vec<Choice> {
+    if let Some((prefix, rest)) = text.split_once(char::is_whitespace)
+        && matches!(prefix.to_ascii_lowercase().as_str(), "/l" | "/r")
+    {
+        let mut rows = command_options(rest.trim_start());
+        for choice in &mut rows {
+            choice.text = format!("{prefix} {}", choice.text.trim_start_matches('/'));
+        }
+        return rows;
+    }
+    command_options(text)
+}
+
+fn command_options(text: &str) -> Vec<Choice> {
     let key = text.trim_start_matches('/').to_ascii_lowercase();
     if let Some(part) = key.strip_prefix("sort ") {
         return ["name", "date", "type", "size"]
@@ -209,7 +275,10 @@ impl Completion {
                 .trim_start_matches('/')
                 .split_once(' ')
                 .map(|(c, _)| c.to_ascii_lowercase());
-            if !matches!(command.as_deref(), Some("cd" | "newtab" | "open")) {
+            if !matches!(
+                command.as_deref(),
+                Some("cd" | "newtab" | "open" | "code" | "explorer")
+            ) {
                 return;
             }
         }
@@ -319,10 +388,35 @@ impl Explorer {
     }
 
     pub(super) fn execute(&mut self, text: &str, ctx: &Workers) {
+        match pane_option(text.trim()) {
+            Ok(Some((right, input))) => {
+                self.pane_action = Some(PaneAction::Command { right, input })
+            }
+            Ok(None) => self.execute_here(text, ctx),
+            Err(message) => self.note = message.into(),
+        }
+    }
+
+    pub(crate) fn execute_here(&mut self, text: &str, ctx: &Workers) {
+        if self.busy || self.modal_open() || self.edit.is_some() {
+            self.note = "操作が終わってから実行してください".into();
+            return;
+        }
         let text = text.trim().trim_start_matches('/');
-        let (name, args) = text.split_once(' ').unwrap_or((text, ""));
+        let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let args = args.trim_start();
+        let name = name.to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "mkdir" | "touch" | "del" | "ren" | "copy" | "move" | "hidden" | "select"
+        ) {
+            if let Err(error) = self.file_command(&name, args.trim(), ctx) {
+                self.note = error;
+            }
+            return;
+        }
         let args = unquote(args);
-        let message = match name.to_ascii_lowercase().as_str() {
+        let message = match name.as_str() {
             "open" => {
                 let Some(path) = resolve(self.current().history.current(), args) else {
                     self.note = "開くファイルを指定してください".into();
@@ -347,7 +441,38 @@ impl Explorer {
                 }
             }
             "refresh" => Message::Refresh,
-            "terminal" => Message::Action(Action::Terminal),
+            "cmd" | "powershell" | "terminal" | "code" | "explorer" => {
+                use shell::terminal::{Program, open_with};
+                let program = match name.as_str() {
+                    "cmd" => Program::Cmd,
+                    "powershell" => Program::PowerShell,
+                    "code" => Program::Code,
+                    "explorer" => Program::Explorer,
+                    _ => Program::Terminal,
+                };
+                let base = self.current().history.current();
+                let path = if args.is_empty() {
+                    base.map(Path::to_owned)
+                } else if matches!(program, Program::Code | Program::Explorer) {
+                    resolve(base, args)
+                } else {
+                    None
+                };
+                let Some(path) = path else {
+                    self.note = "作業フォルダーと引数を確認してください".into();
+                    return;
+                };
+                self.run_background(
+                    move || {
+                        open_with(program, &path)
+                            .map(|_| None)
+                            .map_err(|e| format!("アプリを起動できませんでした（{e}）"))
+                    },
+                    false,
+                    ctx,
+                );
+                return;
+            }
             "settings" => Message::Settings,
             "split" => Message::ToggleSplit,
             "filter" | "find" => {
@@ -407,12 +532,34 @@ pub fn guide(ui: &mut egui::Ui) {
     for (name, description) in COMMANDS {
         ui.label(format!("/{name}    {description}"));
     }
+    ui.label("/L または /R で左・右を指定します。例　/R sort date");
     ui.label("sort は name / date / type / size を指定します。");
+    ui.label("空白入りの名前は二重引用符で囲みます。例　/ren \"旧 名.txt\" \"新 名.txt\"");
+    ui.label("select は * と ? が使えます。del はごみ箱への移動を確認します。");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn command_options_route_only_unquoted_flags() {
+        for text in ["/R cd 資料", "/cd /r 資料", "/cd 資料 /R"] {
+            let (right, rest) = pane_option(text).unwrap().unwrap();
+            assert!(right);
+            assert_eq!(rest.trim_start_matches('/').replace("  ", " "), "cd 資料");
+        }
+        assert_eq!(pane_option(r#"/cd "C:\foo /R bar""#), Ok(None));
+        assert!(pane_option("/L del a /r").is_err());
+        assert!(pane_option(r#"/del "資料 /R"#).is_err());
+        assert_eq!(options("/L sort da")[0].text, "/L sort date");
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        app.execute("/R refresh", &workers);
+        assert!(
+            matches!(app.pane_action,Some(PaneAction::Command{right:true,ref input}) if input=="refresh")
+        );
+    }
+
     #[test]
     fn quoted_paths_are_resolved_in_the_active_pane() {
         let base = Path::new(r"C:\親\フォルダー");

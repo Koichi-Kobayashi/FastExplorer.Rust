@@ -19,6 +19,7 @@ pub enum By {
 pub struct Settings {
     pub by: By,
     pub downloads: bool,
+    pub hide_hidden: bool,
     pub folded: std::collections::BTreeSet<String>,
 }
 
@@ -120,6 +121,20 @@ impl ListOrder {
         reveal: Option<usize>,
         cancel: impl Fn() -> bool,
     ) {
+        // /hidden では元の整列済み配列を保持する。絞り込みやグループ化と併用できる。
+        if settings.hide_hidden {
+            let mut visible = Vec::with_capacity(self.visible.len());
+            for &index in self.visible.iter() {
+                if cancel() {
+                    return;
+                }
+                if !entries[index].hidden {
+                    visible.push(index);
+                }
+            }
+            self.totals = SelectionTotals::from_rows(entries, &visible, &cancel);
+            self.visible = Arc::new(visible);
+        }
         if settings.by == By::None {
             self.grouping = settings;
             return;
@@ -214,6 +229,7 @@ mod tests {
                 by: By::Name,
                 folded: ["0-9".into()].into(),
                 downloads: false,
+                hide_hidden: false,
             },
             None,
             || false,
