@@ -67,7 +67,7 @@
 履歴はペインごとに最大32操作を保持します。操作の種類は `src/journal.rs` の `Kind` にまとめています。ワーカーが項目を検証して成功分と失敗分を分け、UIは成功分だけを反対側の履歴へ送り、影響を受けた一覧を更新します。入力欄内のUndoはテキスト編集に任せます。
 
 - `created.rs` は空の項目の作成と取り消しを扱います。ファイルは通常の空ストリームだけを許し、ディレクトリは空の場合に限りWindowsが取り除きます。
-- `copies.rs` は新規コピーを転送先の一時領域で検査し、本文と名前付きストリームを記録します。取り消し時は対象を開いたままツリーを検査し、照合したハンドルに対して子から順に処理します。異常終了や外部プロセスとの競合を含む複数ファイルの操作全体を原子的には実行できません。
+- `copies.rs` は新規コピーを転送先の一時領域で検査し、本文と名前付きストリームを記録します。取り消し時は対象を開いたままツリーを検査し、照合したハンドルに対して子から順に処理します。異常終了や外部プロセスとの競合を含む複数ファイルの操作全体を原子的には実行できません。やり直しでは、移動元と移動先の親の照合記録を共有する連続したコピーを一括でShellに渡し、同名競合や失敗は項目ごとに扱います。
 - `recycled.rs` は [PostDeleteItem](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperationprogresssink-postdeleteitem) が返すごみ箱内の項目のPIDLとプロパティを使います。復元時は再列挙して照合し、やり直し時は [PreDeleteItem](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperationprogresssink-predeleteitem) でも対象とごみ箱フラグを確認します。
 
 `ClosedTabs` は閉じたタブのID、元の位置、移動履歴、並べ替えと絞り込みの条件を最大20件保持します。閉じるときに処理をキャンセルし、ファイル一覧、選択状態、画面部品は履歴に含めません。

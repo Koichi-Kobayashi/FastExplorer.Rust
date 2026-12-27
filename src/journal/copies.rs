@@ -199,27 +199,105 @@ impl Drop for Stage {
     }
 }
 
+// 同じ親の組を共有するコピーは、親の照合とShellの起動を1回にまとめる。
+// 戻り値を元の順に揃え、1件の衝突がほかの項目のやり直しを妨げないようにする。
+pub(super) fn redo_batch(steps: &[Step]) -> VecDeque<io::Result<Step>> {
+    let Some(first) = steps.first() else {
+        return VecDeque::new();
+    };
+    let count = steps
+        .iter()
+        .take_while(|step| {
+            matches!(step.kind, Kind::Copy(_))
+                && first.source.shared(&step.source)
+                && first.destination.shared(&step.destination)
+        })
+        .count();
+    let group = &steps[..count];
+    let mut guards = Guards::default();
+    let mut prepare = || -> io::Result<Stage> {
+        guards.check(first)?;
+        Stage::create(first.to.parent().ok_or_else(changed)?)
+    };
+    let stage = match prepare() {
+        Ok(stage) => stage,
+        Err(e) => {
+            return group
+                .iter()
+                .map(|_| Err(io::Error::other(e.to_string())))
+                .collect();
+        }
+    };
+    let mut paths = Vec::with_capacity(count);
+    let mut budget = Budget::default();
+    let checked: Vec<_> = group
+        .iter()
+        .map(|step| {
+            let Kind::Copy(saved) = &step.kind else {
+                return Err(changed());
+            };
+            if step.to.try_exists()? {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            let source = Snapshot::capture(&step.from, &mut budget)?;
+            if !saved.same_data(&source) {
+                return Err(changed());
+            }
+            paths.push(step.from.clone());
+            Ok(saved)
+        })
+        .collect();
+    let mut receipt = shell::Receipt::default();
+    let error = shell::stage_copies(&paths, &stage.0, &mut receipt).err();
+    let mut outputs: HashMap<_, _> = receipt.copies.into_iter().collect();
+    group
+        .iter()
+        .zip(checked)
+        .map(|(step, checked)| {
+            let saved = checked?;
+            let path = outputs.remove(&step.from).ok_or_else(|| {
+                error
+                    .as_ref()
+                    .map_or_else(changed, |msg| io::Error::other(msg.clone()))
+            })?;
+            step.publish_redo(saved, &path)
+        })
+        .collect()
+}
+
 impl Step {
-    pub(super) fn replay_copy(&self, redo: bool, saved: &Snapshot) -> io::Result<Self> {
-        if !redo {
-            saved.verify_and_remove(&self.to)?;
-            return Ok(self.clone());
-        }
-        // やり直しで「両方保持」の名前を再採番しない。コピー元の変更も検出する。
-        if self.to.try_exists()? {
-            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-        }
-        let source = Snapshot::capture(&self.from, &mut Budget::default())?;
-        if !saved.same_data(&source) {
-            return Err(changed());
-        }
-        let stage = Stage::create(self.to.parent().ok_or_else(changed)?)?;
-        let mut receipt = shell::Receipt::default();
-        shell::stage_copies(std::slice::from_ref(&self.from), &stage.0, &mut receipt)
-            .map_err(io::Error::other)?;
-        let [(_, path)] = receipt.copies.as_slice() else {
-            return Err(changed());
+    pub(super) fn undo_copy(&self, saved: &Snapshot) -> io::Result<Self> {
+        saved.verify_and_remove(&self.to)?;
+        Ok(self.clone())
+    }
+
+    // NTFSでは同じ名前を短時間で使い直すと、公開時に以前の作成日時を引き継ぐ。
+    // この瞬間に限り、同じボリューム・ID・更新日時・サイズ・属性を再確認して、
+    // ルートの作成日時だけを確定する。本文やストリームは公開前の記録を維持する。
+    fn confirm_publication(mut self) -> io::Result<Self> {
+        let current = Version::read(&self.to)?;
+        let expected = Version {
+            created: current.created,
+            ..self.version
         };
+        if current != expected {
+            return Err(changed());
+        }
+        if current != self.version {
+            let Kind::Copy(snapshot) = &mut self.kind else {
+                return Err(changed());
+            };
+            let root = Arc::get_mut(snapshot)
+                .and_then(|s| s.0.get_mut(Path::new("")))
+                .ok_or_else(changed)?;
+            root.version = current;
+            self.version = current;
+        }
+        Ok(self)
+    }
+
+    fn publish_redo(&self, saved: &Snapshot, path: &Path) -> io::Result<Self> {
+        // 最終名の再採番はしない。検査中に現れた同名ファイルも上書きしない。
         let snapshot = Snapshot::capture(path, &mut Budget::default())?;
         let publish = || -> io::Result<()> {
             if !saved.same_data(&snapshot) {
@@ -235,7 +313,7 @@ impl Step {
         let mut next = self.clone();
         next.version = snapshot.root()?;
         next.kind = Kind::Copy(Arc::new(snapshot));
-        Ok(next)
+        next.confirm_publication()
     }
 }
 
@@ -291,13 +369,10 @@ pub(crate) fn copy_new(
         };
         match publish() {
             Ok((name, step)) => {
-                if let Some(step) = step
-                    .map(|mut step| {
-                        step.to = parent.join(&name);
-                        step
-                    })
-                    .filter(Step::confirmed)
-                {
+                if let Some(step) = step.and_then(|mut step| {
+                    step.to = parent.join(&name);
+                    step.confirm_publication().ok()
+                }) {
                     history.push(step);
                 } else {
                     budget.unrecorded += 1;
@@ -452,6 +527,45 @@ mod tests {
             }
             println!("{case} shell_ms={plain:.3?} history_ms={recorded:.3?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_redo_keeps_successes_when_one_name_is_occupied() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let target = root.join("転送先");
+        fs::create_dir(&target)?;
+        let paths = ["先頭", "中間", "最後"].map(|name| root.join(name));
+        for (i, path) in paths.iter().enumerate() {
+            fs::write(path, [i as u8])?;
+        }
+        let mut steps = Vec::new();
+        copy_new(
+            &paths,
+            &target,
+            None,
+            &mut Budget::default(),
+            &mut steps,
+            &mut HashSet::new(),
+        )
+        .map_err(io::Error::other)?;
+        let undo = replay(&steps, false);
+        assert_eq!(undo.done.len(), 3, "{}", undo.note());
+        fs::write(target.join("中間"), "stay")?;
+        let redo = replay(&undo.done, true);
+        assert_eq!(redo.done.len(), 2, "{}", redo.note());
+        assert_eq!(redo.failed.len(), 1);
+        assert_eq!(fs::read(target.join("先頭"))?, [0]);
+        assert_eq!(fs::read(target.join("中間"))?, b"stay");
+        assert_eq!(fs::read(target.join("最後"))?, [2]);
+        assert_eq!(fs::read_dir(&target)?.count(), 3);
+        for step in redo.done.iter() {
+            assert_eq!(Version::read(&step.to)?, step.version);
+        }
+        let second = replay(&redo.done, false);
+        assert_eq!(second.done.len(), 2, "{}", second.note());
+        assert_eq!(fs::read_dir(&target)?.count(), 1);
         Ok(())
     }
 

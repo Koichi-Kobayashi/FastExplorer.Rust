@@ -176,6 +176,11 @@ pub(super) fn rebind(following: &mut VecDeque<Group>, rebound: &HashMap<Version,
 }
 
 impl Location {
+    // 同じ操作の準備時に取得した、同一の親と祖先の記録を共有しているか。
+    pub(super) fn shared(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     fn guard(&self, path: &Path, leases: &mut Vec<File>) -> io::Result<()> {
         let changed = || io::Error::other("親フォルダーが入れ替わりました");
         let mut expected = self.0.iter();
@@ -200,8 +205,8 @@ pub(crate) struct Guards {
 impl Guards {
     pub(crate) fn check(&mut self, step: &Step) -> io::Result<()> {
         if let Some((from, to)) = &self.locations
-            && Arc::ptr_eq(&from.0, &step.source.0)
-            && Arc::ptr_eq(&to.0, &step.destination.0)
+            && from.shared(&step.source)
+            && to.shared(&step.destination)
         {
             return Ok(());
         }
@@ -209,7 +214,7 @@ impl Guards {
         self.files.clear();
         let mut files = Vec::new();
         step.source.guard(&step.from, &mut files)?;
-        if !Arc::ptr_eq(&step.source.0, &step.destination.0) {
+        if !step.source.shared(&step.destination) {
             step.destination.guard(&step.to, &mut files)?;
         }
         self.files = files;

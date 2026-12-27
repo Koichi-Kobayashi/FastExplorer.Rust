@@ -217,7 +217,14 @@ impl Step {
         match &self.kind {
             Kind::Created => return self.replay_creation(redo),
             Kind::RemovedFolder => return self.replay_creation(!redo),
-            Kind::Copy(snapshot) => return self.replay_copy(redo, snapshot),
+            Kind::Copy(snapshot) => {
+                if redo {
+                    return copies::redo_batch(std::slice::from_ref(self))
+                        .pop_front()
+                        .ok_or_else(changed)?;
+                }
+                return self.undo_copy(snapshot);
+            }
             Kind::Recycled(row) => return self.replay_recycle(redo, row),
             Kind::Move => {}
         }
@@ -306,6 +313,7 @@ fn replay_steps(group: &[Step], redo: bool, mut following: VecDeque<Group>) -> R
     let mut failed = Vec::new();
     let mut error = None;
     let mut guards = Guards::default();
+    let mut copied = VecDeque::new();
     for i in 0..group.len() {
         let step = &group[if redo { i } else { group.len() - 1 - i }];
         let mut adjusted;
@@ -316,7 +324,13 @@ fn replay_steps(group: &[Step], redo: bool, mut following: VecDeque<Group>) -> R
         } else {
             step
         };
-        match step.execute(redo, &mut guards) {
+        if redo && copied.is_empty() && matches!(step.kind, Kind::Copy(_)) {
+            copied = copies::redo_batch(&group[i..]);
+        }
+        let result = copied
+            .pop_front()
+            .unwrap_or_else(|| step.execute(redo, &mut guards));
+        match result {
             Ok(next) => {
                 if matches!(step.kind, Kind::RemovedFolder) && !redo {
                     restored.remember(step.version, next.version);
