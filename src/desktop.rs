@@ -61,6 +61,9 @@ impl Pane {
     }
 
     fn input(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if let Some(settings) = &mut self.explorer.options {
+            settings.prepare_input(ctx, input);
+        }
         if input.events.iter().any(|event| {
             matches!(
                 event,
@@ -244,6 +247,11 @@ impl Desktop {
         let Some(right) = &mut self.right else {
             return;
         };
+        // 設定などは片方のペインが持つが、ウィンドウ全体を覆う。
+        // 左の描画中に閉じても、同じフレームの入力は右の一覧に渡さない。
+        if self.left.explorer.modal_open() || right.explorer.modal_open() {
+            view::disable_background(ui);
+        }
         let workspace = area.with_min_x(nav.right());
         let (panes, bar) = layout(workspace, self.ratio);
         self.bounds = Some(panes);
@@ -256,7 +264,7 @@ impl Desktop {
             .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
         let old = self.ratio;
         // 高速なドラッグでは、押す・移動・離すが同じフレームに到着する場合がある。
-        if !self.left.explorer.modal_open() && !right.explorer.modal_open() {
+        if ui.is_enabled() {
             ui.input(|input| {
                 resize(
                     &mut self.resizing,
@@ -266,11 +274,11 @@ impl Desktop {
                     &input.events,
                 )
             });
+            if drag.double_clicked() {
+                self.ratio = 0.5;
+            }
         } else {
             self.resizing = false;
-        }
-        if drag.double_clicked() {
-            self.ratio = 0.5;
         }
         if self.ratio != old {
             ui.ctx().request_repaint();
@@ -660,6 +668,80 @@ impl eframe::App for Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_drag_does_not_select_files_in_either_pane() {
+        use egui::{Event, PointerButton, pos2};
+        use fast_explorer::entries::Entry;
+        use std::sync::Arc;
+
+        let ctx = egui::Context::default();
+        view::install_fonts(&ctx);
+        let mut desktop = Desktop::new(
+            Explorer::create(None),
+            Workers::new(ctx.clone()),
+            None,
+            None,
+        );
+        desktop.enable_right();
+        let right = desktop.right.as_mut().unwrap();
+        for pane in [&mut desktop.left, right] {
+            pane.explorer.pane = false;
+            let tab = &mut pane.explorer.tabs[0];
+            tab.history.visit("テスト".into());
+            tab.entries = Arc::new(
+                (0..20)
+                    .map(|i| Entry::new(format!("{i}.txt").into(), 0, 1, 0))
+                    .collect(),
+            );
+            Arc::get_mut(&mut tab.order).unwrap().visible = Arc::new((0..20).collect());
+        }
+        let draw = |desktop: &mut Desktop, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1340., 760.),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| desktop.panes(ui))
+                .textures_delta
+                .clear();
+        };
+        let drag = |desktop: &mut Desktop, x| {
+            let button = |y, pressed| Event::PointerButton {
+                pos: pos2(x, y),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            draw(
+                desktop,
+                vec![Event::PointerMoved(pos2(x, 215.)), button(215., true)],
+            );
+            draw(desktop, vec![Event::PointerMoved(pos2(x, 305.))]);
+            draw(desktop, vec![button(305., false)]);
+        };
+        // どちらから設定を開いても、反対側の一覧の詳細列を覆う位置でドラッグする。
+        for (right_active, x) in [(true, 520.), (false, 1140.)] {
+            desktop.right_active = right_active;
+            let pane = desktop.active();
+            pane.explorer.update(Message::Settings, &pane.workers);
+            draw(&mut desktop, vec![]);
+            draw(&mut desktop, vec![]);
+            drag(&mut desktop, x);
+            assert!(desktop.active().explorer.options.take().is_some());
+            for pane in [&desktop.left, desktop.right.as_ref().unwrap()] {
+                assert_eq!(pane.explorer.tabs[0].selection.count(20), 0);
+            }
+        }
+        // 設定を閉じた後なら、同じ位置から通常の矩形選択ができる。
+        draw(&mut desktop, vec![]);
+        drag(&mut desktop, 520.);
+        assert!(desktop.left.explorer.tabs[0].selection.count(20) > 1);
+    }
+
     #[test]
     fn splitter_tracks_press_and_release_in_one_frame() {
         let area = Rect::from_min_size(egui::pos2(50.0, 0.0), egui::vec2(1000.0, 600.0));

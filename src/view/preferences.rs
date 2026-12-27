@@ -13,6 +13,8 @@ pub struct Dialog {
     section: usize,
     tags: tags::Dialog,
     gesture: Option<Gesture>,
+    text_area: Option<Rect>,
+    pending_selection: Vec<egui::Event>,
     restart: Option<restart::State>,
 }
 
@@ -113,6 +115,43 @@ impl Dialog {
             draft,
             design,
             ..Default::default()
+        }
+    }
+
+    // egui のラベルは押したフレームの最後の座標を文字選択の起点にする。
+    // 本文を素早くドラッグしたときだけ、押下の後の移動と解放を次の描画に回す。
+    pub(crate) fn prepare_input(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        use egui::{Event, PointerButton};
+        if !self.pending_selection.is_empty() {
+            input.events.splice(..0, self.pending_selection.drain(..));
+        }
+        let Some(area) = self.text_area else { return };
+        if !input.focused || input.viewport().close_requested() || self.restart.is_some() {
+            return;
+        }
+        let mut press = None;
+        for (index, event) in input.events.iter().enumerate() {
+            match *event {
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } if area.contains(pos) => press = Some((index, pos)),
+                Event::PointerMoved(pos) => {
+                    if let Some((start, origin)) = press
+                        && pos != origin
+                    {
+                        self.pending_selection = input.events.split_off(start + 1);
+                        ctx.request_repaint();
+                        break;
+                    }
+                }
+                Event::PointerButton { .. } | Event::PointerGone | Event::WindowFocused(false) => {
+                    press = None
+                }
+                _ => {}
+            }
         }
     }
 
@@ -334,6 +373,8 @@ impl Dialog {
         let content = body
             .with_min_y(title.bottom() + 14.)
             .with_max_y(footer.top() - 9.);
+        // 操作ガイドと更新履歴の本文に限る。タイトルバーや設定項目の操作は待たせない。
+        self.text_area = matches!(section, 6 | 7).then_some(content);
         let mut page = child(ui, content, "settings-content");
         // 行頭のラジオボタンは円の輪郭が配置枠の左に少しはみ出す。
         // 文字やクリック位置は動かさず、線とアンチエイリアスの分だけ左余白にも描画する。
@@ -1038,6 +1079,88 @@ mod tests {
             }
         }
         previous.activate();
+    }
+
+    #[test]
+    fn history_text_can_be_selected_and_copied_over_the_file_list() {
+        use egui::Event;
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut app = Explorer::create(None);
+        app.tabs[0].history.visit("テスト".into());
+        app.options = Some(Dialog {
+            section: 7,
+            ..Dialog::new(app.preferences, app.background.design())
+        });
+        let mut screen = Screen::default();
+        let mut draw = |events| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(rect(0., 0., 1240., 760.)),
+                events,
+                ..Default::default()
+            };
+            app.options
+                .as_mut()
+                .unwrap()
+                .prepare_input(&ctx, &mut input);
+            let mut output = ctx.run_ui(input, |ui| {
+                assert!(screen.draw(ui, &mut app).is_empty());
+            });
+            output.textures_delta.clear();
+            output
+        };
+        // フォントや履歴の内容が変わっても、実際に描画された本文の位置を使う。
+        draw(vec![]);
+        let frame = draw(vec![]);
+        let note = CHANGELOG
+            .lines()
+            .find_map(|line| line.strip_prefix("- "))
+            .unwrap();
+        let text = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == note => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        let line = text.galley.rows[0].rect().translate(text.pos.to_vec2());
+        let from = line.left_center() + vec2(line.width() * 0.2, 0.);
+        let to = line.left_center() + vec2(line.width() * 0.7, 0.);
+        // 空の選択でもラベル全体がコピーされるため、行の途中の文字列と照合する。
+        let range = egui::text::CCursorRange::two(
+            text.galley.cursor_from_pos(from - text.pos),
+            text.galley.cursor_from_pos(to - text.pos),
+        );
+        let expected = range.slice_str(note);
+        assert!(!expected.is_empty() && expected != note);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        for fast in [true, false] {
+            let mut events = vec![Event::PointerMoved(from), button(from, true)];
+            let drag = vec![Event::PointerMoved(to), button(to, false)];
+            if fast {
+                // 高速なドラッグでは、押下・移動・解放が同じフレームに届く。
+                events.extend(drag);
+                draw(events);
+                draw(vec![]);
+            } else {
+                draw(events);
+                draw(drag);
+            }
+            // OSのクリップボードには書き込まず、egui の出力だけを検証する。
+            let copy = draw(vec![Event::Copy]);
+            assert!(
+                copy.platform_output.commands.iter().any(|cmd| {
+                    matches!(cmd, egui::OutputCommand::CopyText(s) if s == expected)
+                }),
+                "fast={fast}"
+            );
+        }
     }
 
     #[test]

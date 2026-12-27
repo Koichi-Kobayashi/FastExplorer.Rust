@@ -284,6 +284,15 @@ fn child(ui: &mut Ui, r: Rect, id: &str) -> Ui {
     sub
 }
 
+// 背景はダイアログ側で暗くするので、ここでは操作だけを無効にする。
+// disable() 後も生のマウスイベントは読める。独自のドラッグ処理でも
+// is_enabled() を確認し、手前のダイアログにイベントを残す。
+pub(super) fn disable_background(ui: &mut Ui) {
+    let opacity = ui.opacity();
+    ui.disable();
+    ui.set_opacity(opacity);
+}
+
 #[derive(Default)]
 pub struct Screen {
     title_icon: Option<egui::TextureHandle>,
@@ -421,9 +430,15 @@ impl Screen {
     }
 
     pub fn draw(&mut self, ui: &mut Ui, app: &mut Explorer) -> Vec<Message> {
+        if ui.is_enabled() && app.modal_open() {
+            disable_background(ui);
+        }
         let (mut out, tab_grip) = self.draw_main(ui, app);
         if let Some(grip) = tab_grip {
             grip.draw(ui);
+        }
+        if !ui.is_enabled() {
+            out.clear();
         }
         // 一覧の公開時間だけでは初回レイアウトに間に合ったか区別できない。
         // 計測起動だけ、最初の描画を組み立てた直後にナビゲーションと行の数を残す。
@@ -448,7 +463,6 @@ impl Screen {
                 .unwrap_or_else(|| {
                     crate::language::selected_count(tab.selection.count(tab.order.visible.len()))
                 });
-            out.clear();
             let dialog = egui::Modal::new(Id::unique("recycle-question")).show(ui.ctx(), |ui| {
                 ui.set_width(424.);
                 ui.spacing_mut().item_spacing = vec2(8., 12.);
@@ -493,14 +507,12 @@ impl Screen {
             return out;
         }
         if let Some(review) = &mut app.review {
-            out.clear();
             review.show(ui, &mut out);
             return out;
         }
         if let Some(bin) = &mut app.tabs[app.active].bin
             && bin.blocked()
         {
-            out.clear();
             bin.confirm(ui, &mut out);
             return out;
         }
@@ -523,7 +535,6 @@ impl Screen {
             return Vec::new();
         }
         if let Some(mut dialog) = app.sort_dialog.take() {
-            out.clear();
             if !dialog.show(ui, &mut out) {
                 app.sort_dialog = Some(dialog);
             } else {
@@ -532,7 +543,6 @@ impl Screen {
             return out;
         }
         if let Some(mut dialog) = app.tag_dialog.take() {
-            out.clear();
             if !dialog.show(ui, &app.tags, &mut out) {
                 app.tag_dialog = Some(dialog);
             } else {
@@ -541,7 +551,6 @@ impl Screen {
             return out;
         }
         if let Some(mut editor) = app.group_editor.take() {
-            out.clear();
             if !editor.show(ui, &mut out) {
                 app.group_editor = Some(editor);
             } else {
@@ -556,7 +565,6 @@ impl Screen {
                 ui.ctx().request_repaint();
             }
         }
-        // ダイアログ内のクリックやキーは、背面にある一覧に渡さない。
         if let Some(mut dialog) = app.favorites.take() {
             out.clear();
             if !dialog.show(ui, app, &mut out) {
@@ -574,6 +582,7 @@ impl Screen {
         app: &mut Explorer,
     ) -> (Vec<Message>, Option<divider::Grip>) {
         let mut out = Vec::new();
+        let editing = app.edit.is_some() || !ui.is_enabled();
         let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
         let area = ui.max_rect();
         ui.painter().rect_filled(area, 0, p.window);
@@ -592,14 +601,9 @@ impl Screen {
         // 縦タブは一覧と並べる。アドレスバーとツールバーは幅いっぱいに使える。
         let (vertical, tab_grip) = if app.vertical {
             let body = main.with_min_y(commands.bottom());
-            let (grip, width) = self.tab_divider.layout(
-                ui,
-                body,
-                divider::Kind::Tabs,
-                app.tab_width,
-                !app.modal_open() && app.edit.is_none(),
-                p,
-            );
+            let (grip, width) =
+                self.tab_divider
+                    .layout(ui, body, divider::Kind::Tabs, app.tab_width, !editing, p);
             if let Some(width) = width {
                 app.tab_width = width;
             }
@@ -645,13 +649,12 @@ impl Screen {
         }
 
         // 編集中のキーはTextEditに任せ、変換中のEnterやEscでファイル操作を実行しない。
-        let editing = app.edit.is_some() || app.modal_open();
         let grid = grid::Grid::new(&app.tabs[app.active], list);
         self.stride = grid.map_or(0, |g| g.stride as isize);
         let row = grid.map_or_else(|| app.tabs[app.active].row_height(), |g| g.height);
         self.page = ((list.height() / row).floor() as isize - 1).max(1) * self.stride.max(1);
         out.append(&mut self.shortcuts);
-        if !app.completion.choices.is_empty() && !self.composing && !app.modal_open() {
+        if !app.completion.choices.is_empty() && !self.composing && ui.is_enabled() {
             ui.input_mut(|input| {
                 if input
                     .events
@@ -677,6 +680,9 @@ impl Screen {
         }
         let mut finish = None;
         ui.ctx().input(|i| {
+            if !ui.is_enabled() {
+                return;
+            }
             let mut ime = self.composing;
             for event in &i.events {
                 if !editing
@@ -713,7 +719,7 @@ impl Screen {
                 }
             }
         });
-        if !editing {
+        if app.edit.is_none() || !ui.is_enabled() {
             self.composing = false;
         }
         let focus = app
@@ -782,6 +788,7 @@ impl Screen {
         }
         // タブ移動やキー操作と同時に古い一覧の選択を確定しない。
         let preview = if details
+            && ui.is_enabled()
             && !app.busy
             && !tab.loading
             && !tab.filtering()
@@ -898,10 +905,8 @@ impl Screen {
         if let Some(message) = finish {
             out.push(message);
         }
-        if app.modal_open() {
+        if !ui.is_enabled() {
             self.file_drag = Default::default();
-            self.marquee = Default::default();
-            self.column_drag = None;
             return (out, tab_grip);
         }
         self.file_drag.update(
@@ -1295,6 +1300,10 @@ fn preview_pane(
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
     // 押してから離すまでが1フレーム内に収まる速いドラッグも扱う。
     ui.input(|input| {
+        if !ui.is_enabled() {
+            app.preview.grip_offset = None;
+            return;
+        }
         for event in &input.events {
             match *event {
                 egui::Event::PointerButton {
@@ -1327,7 +1336,7 @@ fn preview_pane(
             }
         }
     });
-    if grip.double_clicked() {
+    if ui.is_enabled() && grip.double_clicked() {
         *width = 350.0
     }
     // 押した時点の仕切りをこのフレームの一覧の外に保つ。
@@ -1897,7 +1906,8 @@ impl Columns {
             ui.painter().vline(x, r.y_range(), (2.0, p.accent));
         }
         if ui.input(|i| {
-            i.pointer.secondary_clicked()
+            ui.is_enabled()
+                && i.pointer.secondary_clicked()
                 && i.pointer
                     .interact_pos()
                     .is_some_and(|pos| area.contains(pos))

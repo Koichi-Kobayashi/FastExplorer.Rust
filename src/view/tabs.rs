@@ -298,7 +298,7 @@ impl Strip {
 
     // 押した位置がタブのときだけ並べ替えを開始し、ファイルのドロップとは区別する。
     fn reorder(&mut self, ui: &Ui, app: &Explorer, p: Palette, out: &mut Vec<Message>) {
-        if app.edit.is_some() || app.modal_open() {
+        if app.edit.is_some() || !ui.is_enabled() {
             self.drag = None;
             return;
         }
