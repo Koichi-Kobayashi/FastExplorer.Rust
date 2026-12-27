@@ -1,10 +1,36 @@
-//! Cargoがビルド時に実行する処理。Windows用のマニフェストとアイコンを実行ファイルに埋め込む。
-use std::{env, path::PathBuf, process::Command};
+//! Cargoがビルド時に実行する処理。Windows用のマニフェスト、アイコン、バージョンを埋め込む。
+use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
+    // Cargo.toml のバージョンを「設定」と Windows のプロパティで共有する。
+    // Windows の数値欄は 4 要素なので、末尾のリビジョンだけテンプレート側で 0 を補う。
+    let version = env!("CARGO_PKG_VERSION");
+    let numbers = [
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+    ];
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let manifest = out.join("FastExplorer.manifest");
+    let resource = out.join("FastExplorer.rc");
+    let compiled = out.join("FastExplorer.res");
+    println!("cargo:rerun-if-changed=src/FastExplorer.manifest.in");
+    println!("cargo:rerun-if-changed=assets/FastExplorer.rc.in");
+    fs::write(
+        &manifest,
+        include_str!("src/FastExplorer.manifest.in").replace("@VERSION@", &numbers.join(".")),
+    )
+    .expect("マニフェストを生成できません");
+    fs::write(
+        &resource,
+        include_str!("assets/FastExplorer.rc.in")
+            .replace("@NUMERIC_VERSION@", &numbers.join(","))
+            .replace("@VERSION@", version),
+    )
+    .expect("バージョン情報を生成できません");
+
     // Windowsのエクスプローラーはexe内のリソースから表示倍率に合う絵を選ぶ。
     println!("cargo:rerun-if-changed=assets/FastExplorer.ico");
-    println!("cargo:rerun-if-changed=assets/FastExplorer.rc");
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let sdk = find_msvc_tools::find_windows_sdk(&arch).expect("Windows SDK が必要です");
     let rc = sdk
@@ -12,21 +38,20 @@ fn main() {
         .map(|dir| dir.join("rc.exe"))
         .find(|path| path.is_file())
         .expect("Windows SDK の rc.exe が見つかりません");
-    let icon = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("FastExplorer.res");
     let status = Command::new(rc)
         .current_dir("assets")
         .args(["/nologo", "/fo"])
-        .arg(&icon)
-        .arg("FastExplorer.rc")
+        .arg(&compiled)
+        .arg(&resource)
         .status()
         .expect("リソースコンパイラを起動できません");
-    assert!(status.success(), "アイコンの埋め込みに失敗しました");
-    println!("cargo:rustc-link-arg-bin=FastExplorer={}", icon.display());
+    assert!(status.success(), "リソースのコンパイルに失敗しました");
+    println!(
+        "cargo:rustc-link-arg-bin=FastExplorer={}",
+        compiled.display()
+    );
 
     // マニフェストには、高DPIの画面や長いファイルパスへの対応をWindowsに伝える設定がある。
-    println!("cargo:rerun-if-changed=src/FastExplorer.manifest");
-    let manifest =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/FastExplorer.manifest");
     println!("cargo:rustc-link-arg-bin=FastExplorer=/MANIFEST:EMBED");
     println!(
         "cargo:rustc-link-arg-bin=FastExplorer=/MANIFESTINPUT:{}",

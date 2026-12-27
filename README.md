@@ -17,6 +17,7 @@
 <p align="center">
   <a href="#試してみる"><strong>ビルドして試す</strong></a>　·　
   <a href="docs/guide.md">操作ガイド</a>　·　
+  <a href="CHANGELOG.md">更新履歴</a>　·　
   <a href="#10万件のフォルダーを開く">性能計測</a>　·　
   <a href="docs/feature-matrix.md">WPF 版からの移植状況</a>
 </p>

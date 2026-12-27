@@ -1,0 +1,26 @@
+1 ICON "FastExplorer.ico"
+
+// Windows Explorer reads this resource in Properties > Details.
+1 VERSIONINFO
+FILEVERSION @NUMERIC_VERSION@,0
+PRODUCTVERSION @NUMERIC_VERSION@,0
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Fast Explorer"
+            VALUE "FileVersion", "@VERSION@"
+            VALUE "InternalName", "FastExplorer"
+            VALUE "OriginalFilename", "FastExplorer.exe"
+            VALUE "ProductName", "Fast Explorer"
+            VALUE "ProductVersion", "@VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

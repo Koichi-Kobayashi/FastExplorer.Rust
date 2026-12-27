@@ -491,8 +491,15 @@ impl Dialog {
             6 => guide(ui),
             7 => history(ui, p),
             _ => {
-                ui.heading(concat!("Fast Explorer  ", env!("CARGO_PKG_VERSION")));
-                ui.label("Rust  /  Windows 11");
+                ui.label(
+                    egui::RichText::new(concat!("Fast Explorer  ", env!("CARGO_PKG_VERSION")))
+                        .size(19.)
+                        .strong(),
+                );
+                ui.colored_label(p.muted, "Rust  /  Windows 11");
+                if ui.button(tr("更新履歴")).clicked() {
+                    self.section = 7;
+                }
             }
         }
     }
@@ -743,57 +750,39 @@ fn menu_settings(ui: &mut Ui, draft: &mut Preferences) {
     }
 }
 
-// Rust版で利用できるようになった機能を、追加した日ごとにまとめる。
+// 見出しと箇条書きは設定画面でも使う。補足の段落やリンクは GitHub だけに表示する。
+// ビルド時に埋め込むので、起動時に Markdown ファイルを探す必要はない。
+const CHANGELOG: &str = include_str!("../../CHANGELOG.md");
+
 fn history(ui: &mut Ui, p: Palette) {
-    ui.colored_label(
-        p.muted,
-        format!("Fast Explorer  /  {}", tr("Rust 版の主な変更")),
-    );
-    for (date, title, notes) in [
-        (
-            "2026年12月27日",
-            "タブと設定",
-            &[
-                "タイトルバーの矢印で、左右のペインごとにタブの選択履歴を移動できます。時計ボタンから閉じたタブを復元できます。",
-                "縦タブと横タブ、タブグループ、左右分割、前回のタブの復元に対応しました。",
-                "設定と右クリックメニューにテーマを反映しました。設定の「タグ」でタグを直接管理できます。",
-                "一覧の表示形式、フォルダーの並び順、背景画像を選べます。ZIPの圧縮・展開に対応しました。",
-            ][..],
-        ),
-        (
-            "2026年12月26日",
-            "ファイル一覧の操作",
-            &[
-                "矩形選択、名前の先頭一致検索、拡大・縮小、フォルダーごとの列幅の保存に対応しました。",
-            ][..],
-        ),
-        (
-            "2026年12月23日",
-            "一覧内での名前変更",
-            &[
-                "F2を押すと名前の位置で編集できます。タブごとの絞り込みと、閉じたタブの復元を追加しました。",
-            ][..],
-        ),
-        (
-            "2026年11月29日",
-            "Rust版の試作開始",
-            &[
-                "パンくずでの移動、一覧の余白のダブルクリックによる親フォルダーへの移動を追加しました。",
-            ][..],
-        ),
-    ] {
-        rule(ui);
-        let date = if crate::language::current() == Default::default() {
-            date.to_owned()
-        } else {
-            date.replace(['年', '月'], "-").replace('日', "")
-        };
-        ui.colored_label(p.muted, date);
-        heading(ui, tr(title));
-        for note in notes {
-            ui.label(tr(note));
+    let mut first = true;
+    for line in CHANGELOG.lines() {
+        if let Some(release) = line.strip_prefix("## ") {
+            if !first {
+                rule(ui);
+            }
+            first = false;
+            let (version, date) = release.split_once(" — ").unwrap_or((release, ""));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(version)
+                        .size(20.)
+                        .strong()
+                        .color(p.accent),
+                );
+                ui.colored_label(p.muted, date);
+            });
+        } else if let Some(title) = line.strip_prefix("### ") {
+            ui.add_space(5.);
+            heading(ui, tr(title));
+        } else if let Some(note) = line.strip_prefix("- ") {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                ui.colored_label(p.accent, "•");
+                ui.add(egui::Label::new(tr(note)).wrap());
+            });
         }
     }
+    ui.add_space(6.);
 }
 
 fn guide(ui: &mut Ui) {
@@ -935,10 +924,38 @@ mod tests {
     }
 
     #[test]
+    fn history_starts_with_package_version_and_has_all_translations() {
+        // 番号だけを上げて前の版の説明をそのまま表示する事故を防ぐ。
+        let latest = CHANGELOG
+            .lines()
+            .find_map(|line| line.strip_prefix("## "))
+            .and_then(|release| release.split_once(" — "))
+            .expect("更新履歴の見出しは「## バージョン — YYYY-MM-DD」");
+        assert_eq!(latest.0, env!("CARGO_PKG_VERSION"));
+        let previous = crate::language::current();
+        for language in crate::language::Language::all().skip(1) {
+            language.activate();
+            for line in CHANGELOG.lines() {
+                if let Some(key) = line
+                    .strip_prefix("### ")
+                    .or_else(|| line.strip_prefix("- "))
+                {
+                    assert_ne!(tr(key), key, "{} の翻訳がありません", language.code());
+                }
+            }
+        }
+        previous.activate();
+    }
+
+    #[test]
     fn all_languages_render_settings_guide_and_history_without_saving() {
         let ctx = egui::Context::default();
         install_fonts(&ctx);
         let mut app = Explorer::create(None);
+        let first_topic = CHANGELOG
+            .lines()
+            .find_map(|line| line.strip_prefix("### "))
+            .expect("更新履歴の項目");
         for language in crate::language::Language::all() {
             app.preferences.language = language;
             let mut dialog = Dialog::new(app.preferences, Default::default());
@@ -951,8 +968,8 @@ mod tests {
                 (4, "よく使う操作"),
                 (5, "＋ 新しいタグ"),
                 (6, "コマンド（/ で入力）"),
-                (7, "タブと設定"),
-                (8, "Rust  /  Windows 11"),
+                (7, first_topic),
+                (8, concat!("Fast Explorer  ", env!("CARGO_PKG_VERSION"))),
             ] {
                 dialog.section = page;
                 for frame in 0..2 {
@@ -986,8 +1003,18 @@ mod tests {
                                 language.code()
                             );
                         }
+                        let visible = |key: &str| {
+                            output.shapes.iter().any(|s| {
+                                matches!(
+                                    &s.shape, egui::Shape::Text(t) if t.galley.text() == tr(key)
+                                )
+                            })
+                        };
                         for key in ["全般", key, "保存", "キャンセル"] {
-                            assert!(output.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text() == tr(key))),"{} {key}", language.code());
+                            assert!(visible(key), "{} {key}", language.code());
+                        }
+                        if page == 7 {
+                            assert!(visible(env!("CARGO_PKG_VERSION")));
                         }
                     }
                 }

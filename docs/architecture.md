@@ -60,6 +60,12 @@
 
 同名フォルダーの転送は `transfer/merge.rs` で結合に必要な階層だけを調べます。移動では [GetFileInformationByHandleEx](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex) で名前付きストリームを調べ、元と先のフォルダーの識別情報を照合します。子が残るフォルダーは残し、空になった元フォルダーだけを下位から処理します。[SetFileInformationByHandle](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle) に渡すのは検証済みのディレクトリハンドルです。失敗してもパスを使った再帰削除はしません。
 
+## バージョンと更新履歴
+
+1. `Cargo.toml` の `[package]` にある `version` を変更し、`cargo check` で `Cargo.lock` を更新します。「Fast Explorer について」はこの番号を表示します。`build.rs` が実行ファイルのバージョン情報とマニフェストを生成し、Windows の数値欄には末尾に 0 を補います。
+2. [更新履歴](../CHANGELOG.md)の先頭の版より上に `## バージョン — YYYY-MM-DD` を追加します。`###` は機能別の見出し、`- ` は変更点です。それぞれ1行に書き、補足やリンクは通常の段落に分けます。設定の「更新履歴」には見出しと箇条書きだけをビルド時に埋め込んだ文書から表示します。
+3. 新しい機能見出しと変更点を `src/labels.txt` に8言語で登録します。`cargo test --locked --bin FastExplorer -- view::preferences::tests:: language::tests::` で先頭の版と Cargo の一致、訳文、設定画面の表示を確認できます。
+
 ## 閉じたタブの復元
 
 ファイル操作の取り消しには `journal::ParentCache` で移動前の両親フォルダーと各祖先のボリューム、ファイルID、作成時刻を記録します。再解析ポイントはリンクとリンク先を個別に確認します。取り消し・やり直しのワーカーでは同じ組の処理中だけ親のハンドルを保持し、別の組に移ったら解放します。フォルダーの更新日時は子の追加でも変わるため、この照合には使いません。結合中に移動した子の履歴は空フォルダーの整理後に確定します。元の親を整理した場合は、履歴に子、親の順で追加します。取り消し時はその逆順で処理し、再作成に成功した親の新しいIDを子の履歴に反映します。
