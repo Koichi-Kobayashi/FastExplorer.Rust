@@ -114,35 +114,63 @@ impl From<Version> for Identity {
     }
 }
 
+// 結合の取り消しでは、親を作り直した直後に子の移動が続く。
+// 当該操作で確認して再作成した親のIDだけを引き継ぎ、同名の別物は受け入れない。
+#[derive(Default)]
+pub(super) struct Recreated(HashMap<Identity, Version>);
+
+impl Recreated {
+    pub(super) fn remember(&mut self, old: Version, new: Version) {
+        if old.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+            self.0.insert(old.into(), new);
+        }
+    }
+
+    fn changed(&self, location: &Location) -> bool {
+        !self.0.is_empty() && location.0.iter().any(|p| self.0.contains_key(&p.entry))
+    }
+
+    pub(super) fn affects(&self, step: &Step) -> bool {
+        !self.0.is_empty()
+            && (self.0.contains_key(&step.version.into())
+                || self.changed(&step.source)
+                || self.changed(&step.destination))
+    }
+
+    pub(super) fn update(&self, step: &mut Step) {
+        // 子の増減でディレクトリの更新日時は変わるため、作成時のIDで照合する。
+        if let Some(&new) = self.0.get(&step.version.into()) {
+            step.version = new;
+        }
+        for location in [&mut step.source, &mut step.destination] {
+            if self.changed(location) {
+                for parent in Arc::make_mut(&mut location.0) {
+                    if let Some(&new) = self.0.get(&parent.entry) {
+                        parent.entry = new.into();
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn rebind(following: &mut VecDeque<Group>, rebound: &HashMap<Version, Version>) {
-    let dirs: HashMap<_, _> = rebound
-        .iter()
-        .filter(|(old, _)| old.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0)
-        .map(|(&old, &new)| (Identity::from(old), Identity::from(new)))
-        .collect();
+    let mut dirs = Recreated::default();
+    for (&old, &new) in rebound {
+        dirs.remember(old, new);
+    }
     for group in following {
-        let changed =
-            |loc: &Location| !dirs.is_empty() && loc.0.iter().any(|p| dirs.contains_key(&p.entry));
-        if !group.iter().any(|step| {
-            rebound.contains_key(&step.version)
-                || changed(&step.source)
-                || changed(&step.destination)
-        }) {
+        if !group
+            .iter()
+            .any(|step| rebound.contains_key(&step.version) || dirs.affects(step))
+        {
             continue;
         }
         for step in Arc::make_mut(group) {
             if let Some(&version) = rebound.get(&step.version) {
                 step.version = version;
             }
-            for location in [&mut step.source, &mut step.destination] {
-                if changed(location) {
-                    for parent in Arc::make_mut(&mut location.0) {
-                        if let Some(&id) = dirs.get(&parent.entry) {
-                            parent.entry = id;
-                        }
-                    }
-                }
-            }
+            dirs.update(step);
         }
     }
 }

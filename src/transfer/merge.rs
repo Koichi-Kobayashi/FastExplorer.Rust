@@ -36,6 +36,7 @@ pub(super) struct Completed {
     pub history: Vec<Step>,
     pub budget: crate::journal::copies::Budget,
     pub nested: Vec<Step>,
+    pub removed: Vec<Step>,
     pub track_moves: bool,
     pub tag_paths: Vec<(PathBuf, PathBuf)>,
     pub created: HashSet<OsString>,
@@ -161,10 +162,17 @@ impl Layout {
                 inspect_merge_folder(source, folder.from, true)?;
                 Ok(true)
             };
+            // フォルダー自身と親のIDを、空フォルダーの整理前に記録する。
+            let removal = Step::removed_folder(source, folder.from);
             match cleanup() {
-                Ok(true) => completed
-                    .tag_paths
-                    .push((source.clone(), folder.target.clone())),
+                Ok(true) => {
+                    if let Some(step) = removal {
+                        completed.removed.push(step);
+                    }
+                    completed
+                        .tag_paths
+                        .push((source.clone(), folder.target.clone()));
+                }
                 Ok(false) => {}
                 Err(e) => {
                     return Err(format!(
@@ -204,16 +212,24 @@ impl Layout {
 
 impl Completed {
     pub(super) fn finish_history(&mut self) {
-        // スキップなどで元の親が残れば、結合中に移動した中身も個別に元へ戻せる。
-        // 親が消えたり別物になった場合には再作成せず、タグの行き先だけを保存する。
+        // 移動した子 → 整理した親の順で記録する。Undoは逆順なので、
+        // 親を復元してから、その実体を確認して子を戻せる。
         let mut guards = crate::journal::Guards::default();
+        let removed: HashSet<_> = self
+            .removed
+            .iter()
+            .map(|step| step.from.as_path())
+            .collect();
         for step in self.nested.drain(..) {
-            if guards.check(&step).is_ok() {
+            if step.from.parent().is_some_and(|p| removed.contains(p))
+                || guards.check(&step).is_ok()
+            {
                 self.history.push(step);
             } else {
                 self.tag_paths.push((step.from, step.to));
             }
         }
+        self.history.append(&mut self.removed);
     }
 
     fn batch(

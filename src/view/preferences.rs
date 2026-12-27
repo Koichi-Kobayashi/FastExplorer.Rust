@@ -817,7 +817,7 @@ fn guide(ui: &mut Ui) {
     keys(ui, "F2", "名前の変更");
     keys(ui, "Ctrl+N", "新しいフォルダー");
     keys(ui, "Delete", "ごみ箱に移動");
-    keys(ui, "Ctrl+Z", "名前変更・移動の取り消し");
+    keys(ui, "Ctrl+Z", "ファイル操作を元に戻す");
     keys(ui, "Ctrl+Y", "やり直し");
     keys(ui, &format!("Ctrl+{}", tr("ホイール")), "拡大・縮小");
     keys(ui, "Ctrl+0", "標準倍率に戻す");

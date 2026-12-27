@@ -141,6 +141,7 @@ fn dispose(file: &File) -> io::Result<()> {
 enum Kind {
     Move,
     Created,
+    RemovedFolder,
     Copy(Arc<copies::Snapshot>),
     Recycled(Arc<fast_explorer::shell::recycle::Row>),
 }
@@ -156,6 +157,12 @@ pub struct Step {
 }
 
 impl Step {
+    pub(crate) fn removed_folder(path: &Path, version: Version) -> Option<Self> {
+        let mut step = ParentCache::default().prepare(path, path, version)?;
+        step.kind = Kind::RemovedFolder;
+        Some(step)
+    }
+
     pub fn changes_bin(&self) -> bool {
         matches!(self.kind, Kind::Recycled(_))
     }
@@ -209,6 +216,7 @@ impl Step {
         guards.check(self)?;
         match &self.kind {
             Kind::Created => return self.replay_creation(redo),
+            Kind::RemovedFolder => return self.replay_creation(!redo),
             Kind::Copy(snapshot) => return self.replay_copy(redo, snapshot),
             Kind::Recycled(row) => return self.replay_recycle(redo, row),
             Kind::Move => {}
@@ -293,15 +301,27 @@ pub fn replay(group: &[Step], redo: bool) -> Report {
 
 fn replay_steps(group: &[Step], redo: bool, mut following: VecDeque<Group>) -> Report {
     let mut rebound = HashMap::new();
+    let mut restored = parents::Recreated::default();
     let mut done = Vec::new();
     let mut failed = Vec::new();
     let mut error = None;
     let mut guards = Guards::default();
     for i in 0..group.len() {
         let step = &group[if redo { i } else { group.len() - 1 - i }];
+        let mut adjusted;
+        let step = if restored.affects(step) {
+            adjusted = step.clone();
+            restored.update(&mut adjusted);
+            &adjusted
+        } else {
+            step
+        };
         match step.execute(redo, &mut guards) {
             Ok(next) => {
-                if redo && next.version != step.version && !following.is_empty() {
+                if matches!(step.kind, Kind::RemovedFolder) && !redo {
+                    restored.remember(step.version, next.version);
+                }
+                if next.version != step.version && !following.is_empty() {
                     rebound.insert(step.version, next.version);
                     if let (Kind::Copy(before), Kind::Copy(after)) = (&step.kind, &next.kind) {
                         before.rebind_descendants(after, &mut rebound);
@@ -324,7 +344,8 @@ fn replay_steps(group: &[Step], redo: bool, mut following: VecDeque<Group>) -> R
     for step in &done {
         let (from, to) = step.paths(redo);
         // ごみ箱から戻すのはUndo側。新規作成やコピーではRedo側に項目が現れる。
-        let disappears = step.changes_bin() == redo;
+        let restored_by_undo = step.changes_bin() || matches!(step.kind, Kind::RemovedFolder);
+        let disappears = restored_by_undo == redo;
         if (step.moves_tags() || disappears)
             && let Some(parent) = from.parent()
         {
@@ -368,11 +389,12 @@ impl History {
     pub fn job(&self, redo: bool) -> Option<impl FnOnce() -> Report + use<>> {
         let group = self.next(redo)?;
         // UIスレッドは最大32個のArcを共有するだけ。後続の照合作業もワーカーで行う。
-        let mut following = VecDeque::new();
-        if redo {
-            following.clone_from(&self.redo);
-            following.pop_back();
-        }
+        let mut following = if redo {
+            self.redo.clone()
+        } else {
+            self.undo.clone()
+        };
+        following.pop_back();
         Some(move || replay_steps(&group, redo, following))
     }
     pub fn invalidate_redo(&mut self) {

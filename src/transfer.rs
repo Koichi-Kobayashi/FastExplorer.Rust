@@ -599,16 +599,40 @@ mod tests {
             panic!()
         };
         assert!(done.result.is_ok(), "{:?}", done.result);
-        assert!(done.history.is_empty());
+        // 「同名.txt」の移動と、整理した「月別」「資料」の2階層。
+        assert_eq!(done.history.len(), 3);
         let numbered = done
-            .tag_paths
+            .history
             .iter()
-            .find(|(old, _)| old == &from.join("同名.txt"))
+            .find(|step| step.moves_tags() && step.from == from.join("同名.txt"))
             .unwrap();
-        assert_eq!(numbered.1.parent(), Some(target.as_path()));
-        assert_eq!(fs::read(&numbered.1)?, b"new");
+        assert_eq!(numbered.to.parent(), Some(target.as_path()));
+        assert_eq!(fs::read(&numbered.to)?, b"new");
         assert_eq!(fs::read(target.join("同名.txt"))?, b"old");
         assert!(!source.exists());
+        // 同名の親が先に作られたら、その中には1件も戻さない。
+        fs::create_dir(&source)?;
+        fs::write(source.join("保持"), b"keep")?;
+        let conflict = crate::journal::replay(&done.history, false);
+        assert!(conflict.done.is_empty());
+        assert_eq!(fs::read(source.join("保持"))?, b"keep");
+        assert!(!from.try_exists()?);
+        fs::rename(&source, temp.path().join("別の場所"))?;
+        let mut steps = done.history.clone();
+        for redo in [false, true, false, true] {
+            let report = crate::journal::replay(&steps, redo);
+            assert_eq!(report.done.len(), 3, "{}", report.note());
+            assert_eq!(source.exists(), !redo);
+            if redo {
+                assert_eq!(fs::read(&numbered.to)?, b"new");
+            } else {
+                assert_eq!(fs::read(from.join("同名.txt"))?, b"new");
+                assert!(!numbered.to.try_exists()?);
+            }
+            assert_eq!(fs::read(target.join("同名.txt"))?, b"old");
+            assert_eq!(fs::read(target.join("追加.txt"))?, b"extra");
+            steps = report.done;
+        }
         Ok(())
     }
 

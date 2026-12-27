@@ -344,7 +344,7 @@ Windowsで共有中|Shared in Windows|已在 Windows 中共享|Compartido en Win
 パスを編集|Edit path|编辑路径|Editar ruta|Pfad bearbeiten|Modifier le chemin|경로 편집|पथ संपादित करें
 タブの右クリックでロック・複製。縦タブでは上下キーで選択。|Right-click a tab to lock or duplicate it. Use ↑ and ↓ to select vertical tabs.|右键单击标签页可锁定或复制。使用 ↑ 和 ↓ 选择垂直标签页。|Haga clic derecho para bloquear o duplicar una pestaña. Use ↑ y ↓ para elegir pestañas verticales.|Rechtsklick zum Sperren oder Duplizieren eines Tabs. Vertikale Tabs mit ↑ und ↓ auswählen.|Clic droit pour verrouiller ou dupliquer un onglet. Utilisez ↑ et ↓ pour choisir un onglet vertical.|탭을 마우스 오른쪽 단추로 클릭해 잠그거나 복제합니다. 세로 탭은 ↑, ↓로 선택합니다.|टैब लॉक करने या उसकी प्रतिलिपि बनाने के लिए दायाँ क्लिक करें। खड़े टैब ↑ और ↓ से चुनें।
 名前の先頭を入力して検索。|Type the start of a name to search.|输入名称开头即可搜索。|Escriba el inicio del nombre para buscar.|Zum Suchen den Namensanfang eingeben.|Saisissez le début du nom pour le rechercher.|이름의 첫 부분을 입력하여 검색합니다.|खोजने के लिए नाम की शुरुआत टाइप करें।
-名前変更・移動の取り消し|Undo rename or move|撤销重命名或移动|Deshacer cambio de nombre o traslado|Umbenennen oder Verschieben rückgängig machen|Annuler le renommage ou le déplacement|이름 변경 또는 이동 실행 취소|नाम या स्थान का बदलाव पूर्ववत करें
+ファイル操作を元に戻す|Undo file operation|撤销文件操作|Deshacer operación de archivos|Dateiaktion rückgängig machen|Annuler une opération sur les fichiers|파일 작업 실행 취소|फ़ाइल कार्रवाई पूर्ववत करें
 やり直し|Redo|重做|Rehacer|Wiederholen|Rétablir|다시 실행|फिर से करें
 ホイール|Wheel|滚轮|Rueda|Mausrad|Molette|휠|व्हील
 拡大・縮小|Zoom|缩放|Zoom|Zoom|Zoom|확대/축소|ज़ूम
