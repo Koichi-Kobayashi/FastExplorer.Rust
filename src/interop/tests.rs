@@ -6,6 +6,41 @@ use eframe::egui::ThemePreference;
 use std::time::{Duration, Instant};
 
 #[test]
+fn wpf_bottom_right_background_overrides_local_settings_and_round_trips() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("window_settings.json");
+    let legacy = tmp.path().join("preferences-v1.txt");
+    fs::write(&legacy, "align_x=Start\nalign_y=Center\n").unwrap();
+    let original = json!({
+        "BackgroundImagePath": r"C:\画像\背景.png",
+        "BackgroundImageStretch": "HalfSize",
+        "BackgroundImageOpacity": 0.09,
+        "BackgroundImageHorizontalAlignment": "End",
+        "BackgroundImageVerticalAlignment": "End"
+    });
+    fs::write(&path, original.to_string()).unwrap();
+    let mut shared = Shared::open(tmp.path().into());
+    let (prefs, design) = shared.preferences(&legacy).unwrap();
+    let expected = Design::parse(
+        "background=C:\\画像\\背景.png\nstretch=HalfSize\nopacity=9\nalign_x=End\nalign_y=End",
+    );
+    assert_eq!(design, expected);
+
+    // 左上に変更してから右下に戻し、差分保存を経たファイルをWPF版が解釈できることを確認。
+    let mut top_left = design.clone();
+    top_left.read_shared(&json!({
+        "BackgroundImageHorizontalAlignment": "Start",
+        "BackgroundImageVerticalAlignment": "Start"
+    }));
+    shared.save_preferences(&prefs, &top_left).unwrap();
+    let changed = file::read(&path, json!({})).unwrap();
+    assert_eq!(changed["BackgroundImageHorizontalAlignment"], "Start");
+    assert_eq!(changed["BackgroundImageVerticalAlignment"], "Start");
+    shared.save_preferences(&prefs, &design).unwrap();
+    assert_eq!(file::read(&path, json!({})).unwrap(), original);
+}
+
+#[test]
 fn pinned_recycle_bin_round_trips_without_allowing_arbitrary_shell_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let mut shared = Shared::open(tmp.path().into());

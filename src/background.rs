@@ -36,11 +36,20 @@ impl Alignment {
             Self::End => 1.,
         }
     }
+    // WPF版は縦横とも同じ列挙値を保存する。以前のRust版が出力した方向名も読み込む。
     fn parse(text: &str) -> Self {
         match text {
-            "Start" => Self::Start,
-            "End" => Self::End,
+            "Start" | "Left" | "Top" => Self::Start,
+            "End" | "Right" | "Bottom" => Self::End,
             _ => Self::Center,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "Start",
+            Self::Center => "Center",
+            Self::End => "End",
         }
     }
 }
@@ -138,11 +147,7 @@ impl Design {
             ("BackgroundImageVerticalAlignment", &mut self.y),
         ] {
             if let Some(s) = data[key].as_str() {
-                *align = match s {
-                    "Top" | "Left" => Alignment::Start,
-                    "Bottom" | "Right" => Alignment::End,
-                    _ => Alignment::Center,
-                }
+                *align = Alignment::parse(s);
             }
         }
     }
@@ -153,16 +158,8 @@ impl Design {
         data["BackgroundImagePath"] = json!((!self.path.is_empty()).then_some(&self.path));
         data["BackgroundImageOpacity"] = json!(self.opacity as f64 / 100.);
         data["BackgroundImageStretch"] = json!(format!("{:?}", self.mode));
-        data["BackgroundImageHorizontalAlignment"] = json!(match self.x {
-            Alignment::Start => "Left",
-            Alignment::Center => "Center",
-            Alignment::End => "Right",
-        });
-        data["BackgroundImageVerticalAlignment"] = json!(match self.y {
-            Alignment::Start => "Top",
-            Alignment::Center => "Center",
-            Alignment::End => "Bottom",
-        });
+        data["BackgroundImageHorizontalAlignment"] = json!(self.x.as_str());
+        data["BackgroundImageVerticalAlignment"] = json!(self.y.as_str());
     }
 
     pub fn parse(text: &str) -> Self {
@@ -186,13 +183,13 @@ impl Design {
     }
     pub fn encode(&self) -> String {
         format!(
-            "window_border={}\nbackground={}\nopacity={}\nstretch={:?}\nalign_x={:?}\nalign_y={:?}\n",
+            "window_border={}\nbackground={}\nopacity={}\nstretch={:?}\nalign_x={}\nalign_y={}\n",
             self.border,
             self.path.replace(['\r', '\n'], ""),
             self.opacity,
             self.mode,
-            self.x,
-            self.y
+            self.x.as_str(),
+            self.y.as_str()
         )
     }
 
@@ -365,6 +362,42 @@ impl Background {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn wpf_and_legacy_alignments_have_the_same_nine_positions() {
+        let horizontal = [
+            ("Start", "Left", 0.),
+            ("Center", "Center", 0.5),
+            ("End", "Right", 1.),
+        ];
+        let vertical = [
+            ("Start", "Top", 0.),
+            ("Center", "Center", 0.5),
+            ("End", "Bottom", 1.),
+        ];
+        let area = Rect::from_min_size(egui::pos2(12., 20.), vec2(1000., 600.));
+        for (x, old_x, fx) in horizontal {
+            for (y, old_y, fy) in vertical {
+                for (read_x, read_y) in [(x, y), (old_x, old_y)] {
+                    let mut d = Design::default();
+                    d.read_shared(&json!({
+                        "BackgroundImageStretch": "HalfSize",
+                        "BackgroundImageHorizontalAlignment": read_x,
+                        "BackgroundImageVerticalAlignment": read_y,
+                    }));
+                    // 縦横比2:1の画像を高さの半分で表示すると、余白は横400・縦300になる。
+                    let (rect, _) = d.placement(area, vec2(400., 200.));
+                    assert_eq!(rect.min, area.min + vec2(400. * fx, 300. * fy));
+                    let mut out = json!({});
+                    d.write_shared(&mut out);
+                    assert_eq!(out["BackgroundImageHorizontalAlignment"], x);
+                    assert_eq!(out["BackgroundImageVerticalAlignment"], y);
+                }
+            }
+        }
+    }
+
     #[test]
     fn fit_fill_half_and_tile_use_window_coordinates() {
         let area = Rect::from_min_size(egui::pos2(1., 2.), vec2(1000., 600.));

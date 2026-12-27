@@ -35,7 +35,7 @@ Rust は `%LOCALAPPDATA%\FastExplorer.Rust` の preferences-v1、library-v1、co
 |BackgroundTabRefreshMode, BackgroundTabRefreshThreshold|int 1, 5|常時 0、多数時 1、停止 2。閾値は 2～100|
 |BackgroundImagePath, BackgroundImageOpacity|string? null, double 1|パスと不透明度。Rust は 1% 刻み|
 |BackgroundImageStretch|string FitToWindow|FitToWindow, Fill, None, HalfSize, Tile|
-|BackgroundImageVerticalAlignment, BackgroundImageHorizontalAlignment|string Center|Top/Center/Bottom と Left/Center/Right|
+|BackgroundImageVerticalAlignment, BackgroundImageHorizontalAlignment|string Center|両軸とも Start（上・左）、Center（中央）、End（下・右）。右下は両方 End。旧 Rust 版の Top/Bottom、Left/Right も読み込み可能|
 |LanguageCode|string ja-JP|言語コード。未知の値は変更時以外保持|
 |ContextMenuType|int 2|WPF 固有。UseFastExplorerContextMenu は JsonIgnore|
 |ContextMenuFavorites|string[] 空|対応する BuiltIn 識別子、未対応の識別子は保持|
