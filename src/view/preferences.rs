@@ -10,6 +10,92 @@ pub struct Dialog {
     picker: crate::background::Picker,
     section: usize,
     tags: tags::Dialog,
+    gesture: Option<Gesture>,
+}
+
+/// 親ウィンドウの中央からのずれと幅・高さをDPI非依存の単位で記録する。
+/// 前回より小さなウィンドウで開いても、保存や閉じるボタンを画面内に残す。
+fn placement(screen: Rect, saved: Option<[i32; 4]>) -> Rect {
+    let max = (screen.size() - vec2(16., 16.)).max(vec2(1., 1.));
+    let requested = saved.map_or_else(
+        || (screen.size() - vec2(44., 44.)).min(vec2(1170., 900.)),
+        |[_, _, w, h]| vec2(w as f32, h as f32),
+    );
+    let size = requested.max(vec2(680., 345.)).min(max);
+    let offset = saved.map_or(egui::Vec2::ZERO, |[x, y, _, _]| vec2(x as f32, y as f32));
+    let limit = (max - size) * 0.5;
+    Rect::from_center_size(screen.center() + offset.clamp(-limit, limit), size)
+}
+
+fn remember(screen: Rect, area: Rect) -> [i32; 4] {
+    let offset = area.center() - screen.center();
+    [offset.x, offset.y, area.width(), area.height()].map(|v| v.round() as i32)
+}
+
+struct Gesture {
+    origin: egui::Pos2,
+    initial: Rect,
+    resize: bool,
+}
+
+// 1フレームに押下と解放が両方届く場合も、最後の座標まで処理する。
+// ドラッグ開始時の矩形を基準にし、フレームごとの丸め誤差を蓄積しない。
+fn drag_bounds(
+    gesture: &mut Option<Gesture>,
+    screen: Rect,
+    area: Rect,
+    events: &[egui::Event],
+) -> Option<[i32; 4]> {
+    let mut result = None;
+    for event in events {
+        match *event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                ..
+            } => {
+                let resize = Rect::from_min_max(area.max - vec2(18., 18.), area.max).contains(pos);
+                let title = strip(area, area.top(), 48.).with_max_x(area.right() - 50.);
+                *gesture = (resize || title.contains(pos)).then_some(Gesture {
+                    origin: pos,
+                    initial: area,
+                    resize,
+                });
+            }
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                ..
+            }
+            | egui::Event::PointerMoved(pos) => {
+                if let Some(g) = gesture.as_ref() {
+                    let delta = pos - g.origin;
+                    if delta.length_sq() >= 4. {
+                        let requested = if g.resize {
+                            let available =
+                                (screen.max - g.initial.min - vec2(8., 8.)).max(vec2(1., 1.));
+                            let size = (g.initial.size() + delta)
+                                .max(vec2(680., 345.))
+                                .min(available);
+                            Rect::from_min_size(g.initial.min, size)
+                        } else {
+                            g.initial.translate(delta)
+                        };
+                        let bounds = placement(screen, Some(remember(screen, requested)));
+                        result = Some(remember(screen, bounds));
+                    }
+                }
+                if matches!(event, egui::Event::PointerButton { .. }) {
+                    *gesture = None;
+                }
+            }
+            egui::Event::PointerGone | egui::Event::WindowFocused(false) => *gesture = None,
+            _ => {}
+        }
+    }
+    result
 }
 
 impl Dialog {
@@ -20,6 +106,7 @@ impl Dialog {
             section: 6,
             tags: Default::default(),
             picker: Default::default(),
+            gesture: None,
         }
     }
     pub fn new(draft: Preferences, design: crate::background::Design) -> Self {
@@ -29,6 +116,7 @@ impl Dialog {
             section: 0,
             tags: Default::default(),
             picker: Default::default(),
+            gesture: None,
         }
     }
     pub fn show(
@@ -52,9 +140,15 @@ impl Dialog {
             .corner_radius(9)
             .stroke((1., p.stroke))
             .shadow(ui.visuals().window_shadow);
+        let screen = ui.ctx().content_rect();
+        let bounds = placement(screen, self.draft.dialog_bounds);
         let response = egui::Modal::new(id)
             .frame(frame)
-            .area(egui::Modal::default_area(id).fade_in(false))
+            .area(
+                egui::Modal::default_area(id)
+                    .anchor(Align2::CENTER_CENTER, bounds.center() - screen.center())
+                    .fade_in(false),
+            )
             .backdrop_color(Color::from_black_alpha(60))
             .show(ui.ctx(), |ui| self.body(ui, tags, out, p, dark));
         response.inner || response.should_close()
@@ -78,9 +172,8 @@ impl Dialog {
             };
         }
         p.style(ui.style_mut());
-        let size = (ui.ctx().content_rect().size() - vec2(44., 44.))
-            .min(vec2(1170., 900.))
-            .max(vec2(520., 325.));
+        let screen = ui.ctx().content_rect();
+        let size = placement(screen, self.draft.dialog_bounds).size();
         let (_, area) = ui.allocate_space(size);
         let pages = [
             ('\u{e713}', tr("全般")),
@@ -95,6 +188,23 @@ impl Dialog {
         ];
         let w = (size.x * 0.225).clamp(186., 248.);
         let head = strip(area, area.top(), 48.);
+        let drag = ui
+            .interact(
+                head.with_max_x(head.right() - 50.),
+                ui.scope_id().with("move-settings"),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::Move);
+        if drag.double_clicked() {
+            self.draft.dialog_bounds = None;
+            ui.ctx().request_repaint();
+            self.gesture = None;
+        } else if let Some(bounds) =
+            ui.input(|input| drag_bounds(&mut self.gesture, screen, area, &input.events))
+        {
+            self.draft.dialog_bounds = Some(bounds);
+            ui.ctx().request_repaint();
+        }
         glyph(
             ui,
             rect(head.left() + 8., head.top(), 32., 48.),
@@ -136,8 +246,18 @@ impl Dialog {
             &mut child(ui, nav, "settings-nav"),
             |ui| {
                 for (i, &(icon, text)) in pages.iter().enumerate() {
-                    let (r, b) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::click());
+                    // 翻訳で長くなる項目は左ペイン内で折り返す。
+                    let width = ui.available_width();
+                    let title = ui.painter().layout(
+                        text.to_owned(),
+                        FontId::proportional(13.),
+                        p.text,
+                        (width - 46.).max(1.),
+                    );
+                    let (r, b) = ui.allocate_exact_size(
+                        vec2(width, (title.size().y + 12.).max(40.)),
+                        Sense::click(),
+                    );
                     b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
                     if b.clicked() {
                         self.section = i;
@@ -167,7 +287,11 @@ impl Dialog {
                         p.text,
                         15.,
                     );
-                    label(ui, r.with_min_x(r.left() + 39.), text, p.text, 13.);
+                    ui.painter().galley(
+                        pos2(r.left() + 39., r.center().y - title.size().y * 0.5),
+                        title,
+                        p.text,
+                    );
                 }
             },
         );
@@ -200,6 +324,14 @@ impl Dialog {
             });
         ui.painter()
             .hline(footer.x_range(), footer.top(), (1., p.stroke));
+        let corner = area.right_bottom();
+        let handle = Rect::from_min_max(corner - vec2(18., 18.), corner);
+        for n in [5., 9., 13.] {
+            ui.painter()
+                .line_segment([corner - vec2(n, 4.), corner - vec2(4., n)], (1., p.muted));
+        }
+        ui.interact(handle, ui.scope_id().with("resize-settings"), Sense::drag())
+            .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
         let y = footer.top() + 12.;
         let button = |x, w| rect(x, y, w, 34.);
         if ui
@@ -664,6 +796,58 @@ fn guide(ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_drag_updates_both_position_and_size() {
+        let screen = rect(0., 0., 1160., 760.);
+        let bounds = placement(screen, Some([-45, 5, 870, 560]));
+        let press = |x, y, pressed| egui::Event::PointerButton {
+            button: egui::PointerButton::Primary,
+            pressed,
+            pos: pos2(x, y),
+            modifiers: Default::default(),
+        };
+        let mut gesture = None;
+        let moved = drag_bounds(
+            &mut gesture,
+            screen,
+            bounds,
+            &[press(530., 130., true), press(605., 155., false)],
+        );
+        assert_eq!(moved, Some([30, 30, 870, 560]));
+        assert!(gesture.is_none());
+        let resized = drag_bounds(
+            &mut gesture,
+            screen,
+            bounds,
+            &[press(959., 655., true), press(1102., 725., false)],
+        );
+        assert_eq!(placement(screen, resized).size(), vec2(1013., 630.));
+        assert!(gesture.is_none());
+        assert!(
+            drag_bounds(
+                &mut gesture,
+                screen,
+                bounds,
+                &[press(600., 340., true), press(605., 155., false)]
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn saved_position_is_relative_to_parent_and_clamped_when_it_shrinks() {
+        let screen = rect(0., 0., 1600., 900.);
+        let saved = Some([-260, 95, 800, 520]);
+        assert_eq!(placement(screen, saved), rect(140., 285., 800., 520.));
+        let small = rect(50., 30., 770., 440.);
+        for bounds in [saved, Some([i32::MAX, i32::MIN, 100, 50000]), None] {
+            let area = placement(small, bounds);
+            assert!(small.shrink(7.).contains_rect(area));
+            assert_eq!(placement(small, Some(remember(small, area))), area);
+        }
+        assert_eq!(placement(small, None).center(), small.center());
+    }
 
     #[test]
     fn all_languages_render_general_settings_without_writing_preferences() {

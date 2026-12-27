@@ -75,6 +75,26 @@ fn table() -> &'static HashMap<&'static str, Row> {
     })
 }
 
+pub fn current() -> Language {
+    CURRENT.get()
+}
+
+pub fn item_count(n: usize) -> String {
+    if n == 1 {
+        tr("1 項目").to_owned()
+    } else {
+        format!("{n} {}", tr("項目"))
+    }
+}
+
+pub fn selected_count(n: usize) -> String {
+    if n == 1 {
+        tr("1 個の項目を選択").to_owned()
+    } else {
+        fill("{0} 個の項目を選択", n)
+    }
+}
+
 pub fn tr(label: &str) -> &str {
     let language = CURRENT.get();
     if language.0 == 0 {

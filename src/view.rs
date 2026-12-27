@@ -438,10 +438,7 @@ impl Screen {
                 .single_path()
                 .and_then(|path| path.file_name().map(|s| s.to_string_lossy().into_owned()))
                 .unwrap_or_else(|| {
-                    crate::language::fill(
-                        "{0} 個の項目を選択",
-                        tab.selection.count(tab.order.visible.len()),
-                    )
+                    crate::language::selected_count(tab.selection.count(tab.order.visible.len()))
                 });
             out.clear();
             let dialog = egui::Modal::new(Id::unique("recycle-question")).show(ui.ctx(), |ui| {
@@ -2924,13 +2921,12 @@ fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messag
         "閉じたタブを読み込み中…".into()
     } else {
         let text = if t.filter.trim().is_empty() {
-            format!("{} {}", t.entries.len(), crate::language::tr("項目"))
+            crate::language::item_count(t.entries.len())
         } else {
             format!(
-                "{} / {} {}",
+                "{} / {}",
                 t.order.visible.len(),
-                t.entries.len(),
-                crate::language::tr("項目")
+                crate::language::item_count(t.entries.len())
             )
         };
         let n = t.selection.count(t.order.visible.len());
@@ -2985,7 +2981,7 @@ fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messag
         if n == 0 {
             return;
         }
-        crate::language::fill("{0} 個の項目を選択", n)
+        crate::language::selected_count(n)
     };
     label(ui, area, &status, p.muted, 13.0);
 }

@@ -51,10 +51,20 @@ impl Clock {
             && let Some(age) = self.now.checked_sub(time)
         {
             if age < 60 * SECOND {
-                return format!("{}秒前", age / SECOND);
+                let seconds = age / SECOND;
+                return if seconds == 1 {
+                    crate::language::tr("1秒前").to_owned()
+                } else {
+                    crate::language::fill("{0}秒前", seconds)
+                };
             }
             if age < 3600 * SECOND {
-                return format!("{}分前", age / (60 * SECOND));
+                let minutes = age / (60 * SECOND);
+                return if minutes == 1 {
+                    crate::language::tr("1分前").to_owned()
+                } else {
+                    crate::language::fill("{0}分前", minutes)
+                };
             }
         }
         let Some(dt) = local_time(time) else {
@@ -70,7 +80,14 @@ impl Clock {
                 if (y, m, d) == (self.today.wYear, self.today.wMonth, self.today.wDay) {
                     clock
                 } else {
-                    format!("{y:04}年{m:02}月{d:02}日 {clock}")
+                    let date = match crate::language::current().code() {
+                        "en-US" => format!("{m:02}/{d:02}/{y:04}"),
+                        "ko-KR" => format!("{y:04}. {m:02}. {d:02}."),
+                        "de-DE" => format!("{d:02}.{m:02}.{y:04}"),
+                        "es-ES" | "fr-FR" | "hi-IN" => format!("{d:02}/{m:02}/{y:04}"),
+                        _ => format!("{y:04}年{m:02}月{d:02}日"),
+                    };
+                    format!("{date} {clock}")
                 }
             }
         }
@@ -115,6 +132,25 @@ fn short_time(dt: &SYSTEMTIME) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn english_uses_singular_counts_and_translates_relative_times() {
+        use crate::language::{Language, item_count, selected_count};
+        let old = Language::parse("en-US").activate();
+        let clock = Clock::new(Format::App);
+        for (seconds, text) in [
+            (1, "1 second ago"),
+            (12, "12 seconds ago"),
+            (60, "1 minute ago"),
+            (120, "2 minutes ago"),
+        ] {
+            assert_eq!(clock.text(clock.now - SECOND * seconds), text);
+        }
+        assert_eq!(item_count(1), "1 item");
+        assert_eq!(item_count(21), "21 items");
+        assert_eq!(selected_count(1), "1 item selected");
+        old.activate();
+    }
+
     #[test]
     fn recent_times_stop_at_one_hour_and_exclude_future() {
         let c = Clock::new(Format::App);

@@ -74,6 +74,7 @@ pub struct Preferences {
     pub menu: menu::Favorites,
     pub hide_legacy: bool,
     pub scheme: colors::Scheme,
+    pub dialog_bounds: Option<[i32; 4]>,
     pub language: crate::language::Language,
     pub theme: ThemePreference,
     pub density: Density,
@@ -87,6 +88,15 @@ pub struct Preferences {
     pub hide_windows_history: bool,
 }
 
+fn parse_dialog_bounds(value: &str) -> Option<[i32; 4]> {
+    let mut parts = value.split(',');
+    let mut bounds = [0; 4];
+    for coordinate in &mut bounds {
+        *coordinate = parts.next()?.parse().ok()?;
+    }
+    parts.next().is_none().then_some(bounds)
+}
+
 impl Preferences {
     fn parse(text: &str) -> Self {
         let mut value = Self::default();
@@ -95,6 +105,14 @@ impl Preferences {
                 continue;
             };
             match key {
+                "dialog_bounds" => {
+                    if let Some([x, y, w, h]) = parse_dialog_bounds(v)
+                        && w > 0
+                        && h > 0
+                    {
+                        value.dialog_bounds = Some([x, y, w, h]);
+                    }
+                }
                 "language" => value.language = crate::language::Language::parse(v),
                 "resident" => value.resident = v == "true",
                 "toolbar" => value.toolbar = toolbar::Toolbar::parse(v),
@@ -166,8 +184,11 @@ impl Preferences {
 
     fn encode(self) -> String {
         format!(
-            "language={}\nbackground_refresh={:?}\nrefresh_threshold={}\ntoolbar={}\nhide_command={}\nswipe={}\nmouse_history={}\nresident={}\ndates={:?}\nfull_row={}\nexplorer_order={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_quick={}\nhide_pc={}\nhide_network={}\nhide_recent={}\nhide_windows_history={}\n",
+            "language={}\ndialog_bounds={}\nbackground_refresh={:?}\nrefresh_threshold={}\ntoolbar={}\nhide_command={}\nswipe={}\nmouse_history={}\nresident={}\ndates={:?}\nfull_row={}\nexplorer_order={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_quick={}\nhide_pc={}\nhide_network={}\nhide_recent={}\nhide_windows_history={}\n",
             self.language.code(),
+            self.dialog_bounds
+                .map(|[x, y, w, h]| format!("{x},{y},{w},{h}"))
+                .unwrap_or_default(),
             self.refresh.mode,
             self.refresh.threshold,
             self.toolbar.encode(),
@@ -219,6 +240,21 @@ mod tests {
             Preferences::parse("language=other").language.code(),
             "ja-JP"
         );
+    }
+
+    #[test]
+    fn settings_dialog_placement_round_trip() {
+        let prefs = Preferences {
+            dialog_bounds: Some([-301, 72, 915, 580]),
+            ..Default::default()
+        };
+        assert_eq!(Preferences::parse(&prefs.encode()), prefs);
+        for bad in ["", "bad", "0,0,15", "1,2,3,4,5", "0,0,0,9", "1,2,3,-1"] {
+            assert_eq!(
+                Preferences::parse(&format!("dialog_bounds={bad}")).dialog_bounds,
+                None
+            );
+        }
     }
 
     #[test]
