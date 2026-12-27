@@ -191,6 +191,7 @@ impl Plan {
             }
             Ok(())
         })();
+        completed.finish_history();
         Message::DropDone(Arc::new(Outcome {
             source: self.source.clone(),
             destination: self.destination.clone(),
@@ -562,6 +563,15 @@ mod tests {
         assert_eq!(fs::read(target.join("追加.txt"))?, b"extra");
         assert!(!from.join("追加.txt").exists());
         assert!(done.created.contains(std::ffi::OsStr::new("資料")));
+        assert_eq!(done.history.len(), 1);
+        let undo = crate::journal::replay(&done.history, false);
+        assert_eq!(undo.done.len(), 1, "{}", undo.note);
+        assert_eq!(fs::read(from.join("追加.txt"))?, b"extra");
+        assert_eq!(fs::read(target.join("同名.txt"))?, b"old");
+        assert_eq!(fs::read(from.join("同名.txt"))?, b"new");
+        let redo = crate::journal::replay(&undo.done, true);
+        assert_eq!(redo.done.len(), 1, "{}", redo.note);
+        assert_eq!(fs::read(target.join("追加.txt"))?, b"extra");
         let plan = Plan::new(vec![source.clone()], root.clone(), true, None);
         let conflict = &plan.conflicts[0];
         conflict

@@ -1,0 +1,147 @@
+//! ファイルが元と同じでも、親が入れ替わると取り消し先が別の場所になる。
+//! ルートから直接の親までの識別子を保存し、実行直前に同じ順で確認する。
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    volume: u32,
+    file: u64,
+    created: u64,
+}
+
+fn directory(path: &Path, follow: bool, lock: bool) -> io::Result<(File, Identity, bool)> {
+    let mut options = OpenOptions::new();
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if !follow {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+    if lock && path.parent().is_some() {
+        // 取り消しの照合中だけ親自体の削除・移動を止める。子の読み書きは妨げない。
+        options.share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0);
+    }
+    let file = options
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(flags.0)
+        .open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)? };
+    let id = Identity {
+        volume: info.dwVolumeSerialNumber,
+        file: pair(info.nFileIndexHigh, info.nFileIndexLow),
+        created: pair(
+            info.ftCreationTime.dwHighDateTime,
+            info.ftCreationTime.dwLowDateTime,
+        ),
+    };
+    if id.file == 0 || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+        return Err(io::Error::other("親フォルダーの実体を確認できません"));
+    }
+    Ok((
+        file,
+        id,
+        info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0,
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Parent {
+    entry: Identity,
+    target: Option<Identity>,
+}
+
+fn inspect(path: &Path, mut leases: Option<&mut Vec<File>>) -> io::Result<Parent> {
+    let (file, entry, link) = directory(path, false, leases.is_some())?;
+    if let Some(leases) = leases.as_mut() {
+        leases.push(file);
+    }
+    // ジャンクションなどの場合は、リンク自体とリンク先の両方を比較する。
+    let target = if link {
+        let (file, target, _) = directory(path, true, leases.is_some())?;
+        if let Some(leases) = leases {
+            leases.push(file);
+        }
+        Some(target)
+    } else {
+        None
+    };
+    Ok(Parent { entry, target })
+}
+
+fn chain(folder: &Path) -> impl Iterator<Item = &Path> {
+    folder.ancestors().collect::<Vec<_>>().into_iter().rev()
+}
+
+#[derive(Clone)]
+pub(super) struct Location(Arc<[Parent]>);
+
+#[derive(Default)]
+pub struct ParentCache(HashMap<PathBuf, Option<Location>>);
+impl ParentCache {
+    // 同じ場所からの一括移動では、親を開く回数と履歴のメモリが件数倍にならないよう共有する。
+    fn capture(&mut self, folder: &Path) -> Option<Location> {
+        if let Some(saved) = self.0.get(folder) {
+            return saved.clone();
+        }
+        let parents = chain(folder)
+            .map(|p| inspect(p, None))
+            .collect::<io::Result<Vec<_>>>();
+        let saved = parents.ok().map(|parents| Location(parents.into()));
+        self.0.insert(folder.into(), saved.clone());
+        saved
+    }
+
+    pub fn prepare(&mut self, from: &Path, to: &Path, version: Version) -> Option<Step> {
+        let source = self.capture(from.parent()?)?;
+        let destination = self.capture(to.parent()?)?;
+        Some(Step {
+            from: from.into(),
+            to: to.into(),
+            version,
+            source,
+            destination,
+        })
+    }
+}
+
+impl Location {
+    fn guard(&self, path: &Path, leases: &mut Vec<File>) -> io::Result<()> {
+        let changed = || io::Error::other("親フォルダーが入れ替わりました");
+        let mut expected = self.0.iter();
+        for parent in chain(path.parent().ok_or_else(changed)?) {
+            if Some(&inspect(parent, Some(leases))?) != expected.next() {
+                return Err(changed());
+            }
+        }
+        if expected.next().is_some() {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+// 連続する同じ移動元・移動先の照合をまとめる。別の組に移る時点でハンドルを閉じる。
+#[derive(Default)]
+pub(crate) struct Guards {
+    locations: Option<(Location, Location)>,
+    files: Vec<File>,
+}
+impl Guards {
+    pub(crate) fn check(&mut self, step: &Step) -> io::Result<()> {
+        if let Some((from, to)) = &self.locations
+            && Arc::ptr_eq(&from.0, &step.source.0)
+            && Arc::ptr_eq(&to.0, &step.destination.0)
+        {
+            return Ok(());
+        }
+        self.locations = None;
+        self.files.clear();
+        let mut files = Vec::new();
+        step.source.guard(&step.from, &mut files)?;
+        if !Arc::ptr_eq(&step.source.0, &step.destination.0) {
+            step.destination.guard(&step.to, &mut files)?;
+        }
+        self.files = files;
+        self.locations = Some((step.source.clone(), step.destination.clone()));
+        Ok(())
+    }
+}

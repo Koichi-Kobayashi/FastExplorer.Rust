@@ -34,6 +34,7 @@ struct Folder {
 #[derive(Default)]
 pub(super) struct Completed {
     pub history: Vec<Step>,
+    pub nested: Vec<Step>,
     pub track_moves: bool,
     pub tag_paths: Vec<(PathBuf, PathBuf)>,
     pub created: HashSet<OsString>,
@@ -201,6 +202,19 @@ impl Layout {
 }
 
 impl Completed {
+    pub(super) fn finish_history(&mut self) {
+        // スキップなどで元の親が残れば、結合中に移動した中身も個別に元へ戻せる。
+        // 親が消えたり別物になった場合には再作成せず、タグの行き先だけを保存する。
+        let mut guards = crate::journal::Guards::default();
+        for step in self.nested.drain(..) {
+            if guards.check(&step).is_ok() {
+                self.history.push(step);
+            } else {
+                self.tag_paths.push((step.from, step.to));
+            }
+        }
+    }
+
     fn batch(
         &mut self,
         paths: &[PathBuf],
@@ -213,6 +227,7 @@ impl Completed {
             return Ok(());
         }
         let mut before = Vec::new();
+        let mut parents = crate::journal::ParentCache::default();
         if moving {
             for path in paths {
                 let Some(name) = path.file_name() else {
@@ -222,8 +237,9 @@ impl Completed {
                 if (keep_both
                     || matches!(folder.join(name).symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound))
                     && let Ok(version) = Version::read(path)
+                    && let Some(step) = parents.prepare(path, &folder.join(name), version)
                 {
-                    before.push((path.clone(), version));
+                    before.push(step);
                 }
             }
         }
@@ -250,9 +266,8 @@ impl Completed {
                 .and_then(|p| p.iter().next())
                 .ok_or("結合先を確認できませんでした")?;
             self.created.insert(first.to_owned());
-            // 結合で元の親がなくなる場合があるので、タグの移動と取り消し履歴を分ける。
-            self.tag_paths
-                .extend(steps.into_iter().map(|step| (step.from, step.to)));
+            // 元の空フォルダーの整理が終わるまでは、取り消せるか確定しない。
+            self.nested.extend(steps);
         }
         result
     }

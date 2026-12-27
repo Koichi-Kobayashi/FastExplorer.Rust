@@ -1,5 +1,9 @@
 //! 名前変更と同一ボリューム内の移動を取り消す履歴。操作の前後で同一のものと
 //! 確認できた項目だけを記録し、再実行の際も名前だけを信用しない。
+mod parents;
+pub(crate) use parents::Guards;
+use parents::Location;
+pub use parents::ParentCache;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
@@ -123,18 +127,19 @@ pub struct Step {
     pub from: PathBuf,
     pub to: PathBuf,
     version: Version,
+    source: Location,
+    destination: Location,
 }
 
 impl Step {
-    pub fn recorded(from: PathBuf, to: PathBuf, before: Option<Version>) -> Option<Self> {
-        let version = before?;
-        (Version::read(&to).ok() == Some(version)).then_some(Self { from, to, version })
+    pub fn confirmed(&self) -> bool {
+        Version::read(&self.to).ok() == Some(self.version)
     }
 
     // 「両方保持」の移動先はShellが決める。通知順も名前の採番規則も仮定せず、
     // 移動前のファイルIDと属性が一致したものだけを、元の選択順で記録する。
     pub fn renamed_moves(
-        before: Vec<(PathBuf, Version)>,
+        before: Vec<Self>,
         folder: &Path,
         created: &HashSet<OsString>,
     ) -> Vec<Self> {
@@ -147,13 +152,15 @@ impl Step {
         }
         before
             .into_iter()
-            .filter_map(|(from, version)| {
-                let to = targets.remove(&version)?;
-                if !matches!(from.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            .filter_map(|mut step| {
+                let to = targets.remove(&step.version)?;
+                if step.to.parent() != Some(folder)
+                    || !matches!(step.from.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
                 {
                     return None;
                 }
-                Some(Self { from, to, version })
+                step.to = to;
+                Some(step)
             })
             .collect()
     }
@@ -166,8 +173,9 @@ impl Step {
         }
     }
 
-    fn execute(&self, redo: bool) -> io::Result<()> {
+    fn execute(&self, redo: bool, guards: &mut Guards) -> io::Result<()> {
         let (source, dest) = self.paths(redo);
+        guards.check(self)?;
         let file = handle(source, true)?;
         if Version::inspect(&file)? != self.version {
             return Err(io::Error::other("操作後に項目が変更されました"));
@@ -222,9 +230,10 @@ pub fn replay(group: &[Step], redo: bool) -> Report {
     let mut done = Vec::new();
     let mut failed = Vec::new();
     let mut error = None;
+    let mut guards = Guards::default();
     for i in 0..group.len() {
         let step = &group[if redo { i } else { group.len() - 1 - i }];
-        match step.execute(redo) {
+        match step.execute(redo, &mut guards) {
             Ok(()) => done.push(step.clone()),
             Err(e) => {
                 error.get_or_insert_with(|| format!("{}（{e}）", step.paths(redo).0.display()));
@@ -306,8 +315,12 @@ mod tests {
         let b = root.join(to);
         std::fs::write(&a, b"original")?;
         let before = Version::read(&a)?;
+        let step = ParentCache::default()
+            .prepare(&a, &b, before)
+            .ok_or(io::Error::other("親を確認できません"))?;
         std::fs::rename(&a, &b)?;
-        Step::recorded(a, b, Some(before)).ok_or(io::Error::other("IDが変わりました"))
+        assert!(step.confirmed());
+        Ok(step)
     }
 
     #[test]
@@ -317,9 +330,44 @@ mod tests {
         let step = renamed(root, "old", "new")?;
         std::fs::rename(root.join("new"), root.join("other"))?;
         std::fs::write(root.join("new"), b"original")?;
-        assert!(step.execute(false).is_err());
+        assert!(step.execute(false, &mut Guards::default()).is_err());
         assert!(!root.join("old").exists());
         assert!(root.join("other").is_file() && root.join("new").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn undo_rejects_a_recreated_ancestor_even_when_the_original_parent_is_back() -> io::Result<()> {
+        use std::fs;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::create_dir_all(root.join(r"元\内側"))?;
+        fs::create_dir(root.join("先"))?;
+        let step = renamed(root, r"元\内側\a", r"先\b")?;
+        fs::rename(root.join("元"), root.join("退避"))?;
+        fs::create_dir(root.join("元"))?;
+        fs::rename(root.join(r"退避\内側"), root.join(r"元\内側"))?;
+        assert!(step.execute(false, &mut Guards::default()).is_err());
+        assert_eq!(fs::read(&step.to)?, b"original");
+        assert!(!step.from.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn redo_rejects_replaced_destination_but_allows_unrelated_siblings() -> io::Result<()> {
+        use std::fs;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::create_dir(root.join("先"))?;
+        let step = renamed(root, "a", r"先\b")?;
+        fs::write(root.join(r"先\隣"), b"other")?;
+        step.execute(false, &mut Guards::default())?;
+        fs::rename(root.join("先"), root.join("前"))?;
+        fs::create_dir(root.join("先"))?;
+        assert!(step.execute(true, &mut Guards::default()).is_err());
+        assert_eq!(fs::read(&step.from)?, b"original");
+        assert_eq!(fs::read(root.join(r"前\隣"))?, b"other");
+        assert!(!step.to.exists());
         Ok(())
     }
 

@@ -3243,8 +3243,11 @@ impl Explorer {
         let done = move |result| Message::OperationDone(id, generation, true, Arc::new(result));
         _ = context.submit(
             move |_| {
-                use crate::journal::{Step, Version};
+                use crate::journal::{ParentCache, Step, Version};
                 let before = Version::read(&path).ok();
+                let pending = before.and_then(|version| {
+                    ParentCache::default().prepare(&path, &path.with_file_name(&text), version)
+                });
                 if let Err(error) = Operation::Rename(path.clone(), text.clone()).run() {
                     // 対象の消失や差し替えが判明したら一覧から読み直す。
                     let unchanged = match before {
@@ -3256,7 +3259,7 @@ impl Explorer {
                     }
                     return done(Err(error));
                 }
-                let step = Step::recorded(path.clone(), path.with_file_name(&text), before);
+                let step = pending.filter(Step::confirmed);
                 done(Ok(Some(ItemChange::Renamed(
                     path,
                     text.into(),

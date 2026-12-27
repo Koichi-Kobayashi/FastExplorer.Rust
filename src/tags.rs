@@ -445,7 +445,7 @@ mod tests {
 
     #[test]
     fn assignment_changes_are_atomic_and_follow_move_undo_redo() -> io::Result<()> {
-        use crate::journal::{Step, Version};
+        use crate::journal::{ParentCache, Version};
         let temp = tempfile::tempdir()?;
         let file = temp.path().join("tags.txt");
         let from = temp.path().join("資料😀.txt");
@@ -474,8 +474,9 @@ mod tests {
         )?;
         assert!(!data.has(&from, 1) && data.has(&from, 2) && data.has(&from, 3));
         let version = Version::read(&from)?;
+        let step = ParentCache::default().prepare(&from, &to, version).unwrap();
         fs::rename(&from, &to)?;
-        let step = Step::recorded(from.clone(), to.clone(), Some(version)).unwrap();
+        assert!(step.confirmed());
         let steps = Arc::new(vec![step]);
         for forward in [true, false, true] {
             data.apply(Edit::Moved(steps.clone(), forward))?;

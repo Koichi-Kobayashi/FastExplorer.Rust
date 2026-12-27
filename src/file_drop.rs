@@ -166,7 +166,9 @@ fn transfer_as(path: PathBuf, target: PathBuf, moving: bool, track_moves: bool) 
         outcome.result = Err("同名の項目があるか、転送先を確認できません".into());
     } else {
         let before = if moving {
-            Version::read(&path).ok()
+            Version::read(&path).ok().and_then(|version| {
+                crate::journal::ParentCache::default().prepare(&path, &target, version)
+            })
         } else {
             None
         };
@@ -179,9 +181,8 @@ fn transfer_as(path: PathBuf, target: PathBuf, moving: bool, track_moves: bool) 
         outcome.tag_paths = Arc::new(receipt.moves);
         if moving {
             outcome.source = path.parent().map(Path::to_owned);
-            if let Some(version) = before {
-                outcome.history =
-                    Arc::new(Step::renamed_moves(vec![(path, version)], parent, &created));
+            if let Some(step) = before {
+                outcome.history = Arc::new(Step::renamed_moves(vec![step], parent, &created));
             }
         }
         if outcome.result.is_ok() && created.is_empty() {
