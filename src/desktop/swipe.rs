@@ -108,8 +108,7 @@ impl Desktop {
         };
         let mut surfaces = Surfaces::default();
         if !ui.ctx().egui_wants_keyboard_input()
-            && !self.left.explorer.modal_open()
-            && !(self.split && self.right.as_ref().is_some_and(|p| p.explorer.modal_open()))
+            && self.modal_owner().is_none()
             && ui.input(|i| i.focused && !i.pointer.any_down() && !i.modifiers.any())
         {
             surfaces.scale = ui.ctx().pixels_per_point();

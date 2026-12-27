@@ -1532,7 +1532,7 @@ impl Screen {
                 area,
                 divider::Kind::Sidebar { split },
                 app.preferences.sidebar_width.unwrap_or(PANE as u16),
-                !app.modal_open() && app.edit.is_none(),
+                ui.is_enabled() && app.edit.is_none(),
                 p,
             );
             let bar = grip.rect;

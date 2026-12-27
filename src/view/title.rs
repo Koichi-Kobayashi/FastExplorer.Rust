@@ -22,15 +22,15 @@ struct Layout {
     modal: bool,
 }
 impl Layout {
-    fn new(bar: Rect, app: &Explorer, dpi: f32) -> Self {
+    fn new(bar: Rect, app: &Explorer, ui: &Ui) -> Self {
         let w = (bar.width() - 484.).clamp(100., 448.);
         let field = (!app.preferences.hide_command)
             .then(|| Rect::from_center_size(bar.center(), vec2(w, 31.)));
         Self {
             bar,
             field,
-            dpi,
-            modal: app.modal_open(),
+            dpi: ui.pixels_per_point(),
+            modal: !ui.is_enabled(),
         }
     }
     fn hit_test(self, pos: egui::Pos2, height: f32, maximized: bool) -> u32 {
@@ -152,7 +152,7 @@ impl Screen {
     pub fn title(&mut self, ui: &mut Ui, app: &Explorer, number: Option<usize>) -> Vec<Message> {
         let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
         let r = strip(ui.max_rect(), ui.max_rect().top(), HEIGHT);
-        let layout = Layout::new(r, app, ui.pixels_per_point());
+        let layout = Layout::new(r, app, ui);
         LAYOUT.set(Some(layout));
         let mut out = Vec::new();
         ui.painter().rect_filled(r, 0, p.window);
@@ -318,7 +318,7 @@ impl Screen {
                 ui.ctx().send_viewport_cmd(cmd);
             }
         }
-        if app.modal_open() {
+        if !ui.is_enabled() {
             out.clear();
         }
         out
@@ -337,6 +337,11 @@ fn title_controls_do_not_drag_and_maximized_edges_are_not_resize_handles() {
         assert_eq!(layout.hit_test(pos2(x, 21.), 740., false), HTCLIENT);
     }
     assert_eq!(layout.hit_test(pos2(265., 21.), 740., false), HTCAPTION);
+    let blocked = Layout {
+        modal: true,
+        ..layout
+    };
+    assert_eq!(blocked.hit_test(pos2(265., 21.), 740., false), HTCLIENT);
     assert_eq!(
         layout.hit_test(pos2(1022., 739.), 740., false),
         HTBOTTOMRIGHT

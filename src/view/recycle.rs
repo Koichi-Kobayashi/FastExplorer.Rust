@@ -73,6 +73,13 @@ impl Drop for Dialog {
 }
 
 impl Dialog {
+    #[cfg(test)]
+    pub fn restore_prompt_for_test() -> Self {
+        let mut dialog = Self::default();
+        dialog.confirm = Some(Command::Restore);
+        dialog
+    }
+
     pub fn running(&self) -> bool {
         self.running
     }

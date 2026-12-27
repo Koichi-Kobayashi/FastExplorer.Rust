@@ -159,13 +159,29 @@ impl Desktop {
     }
 
     fn active(&mut self) -> &mut Pane {
-        if self.right_active
+        self.pane(self.right_active)
+    }
+
+    fn pane(&mut self, right: bool) -> &mut Pane {
+        if right
             && self.split
             && let Some(right) = self.right.as_mut()
         {
             return right;
         }
         &mut self.left
+    }
+
+    // 転送の確認などは、別のペインに移った後で届くことがある。
+    // 操作中のペインは変えず、表示中のダイアログの所有側（右なら true）を返す。
+    fn modal_owner(&self) -> Option<bool> {
+        let left = self.left.explorer.modal_open();
+        let right = self.split && self.right.as_ref().is_some_and(|p| p.explorer.modal_open());
+        match (left, right) {
+            (false, false) => None,
+            (true, true) => Some(self.right_active),
+            _ => Some(right),
+        }
     }
 
     fn working(&self) -> bool {
@@ -209,16 +225,12 @@ impl Desktop {
             PaneAction::Command { right, input } => {
                 // 1画面では左右の指定があっても、隠れているペインに操作を送らない。
                 let target_right = right && self.split && self.right.is_some();
-                let pane = if target_right {
-                    self.right.as_mut().unwrap_or(&mut self.left)
-                } else {
-                    &mut self.left
-                };
+                let pane = self.pane(target_right);
                 pane.explorer.execute_here(&input, &pane.workers);
+                pane.workers.ctx().request_repaint();
                 if pane.explorer.modal_open() || pane.explorer.edit.is_some() {
                     self.right_active = target_right;
                 }
-                pane.workers.ctx().request_repaint();
             }
             PaneAction::Move(id) => {
                 self.enable_right();
@@ -236,6 +248,41 @@ impl Desktop {
         }
     }
 
+    fn draw_content(&mut self, ui: &mut Ui) {
+        // ダイアログは左右共通のタイトルバーやサイドメニューも覆う。
+        // 描画中に閉じても、そのフレームの入力を背後へ渡さない。
+        if self.modal_owner().is_some() {
+            view::disable_background(ui);
+        }
+        let number = self.identity.visible_number();
+        let active = self.active();
+        for message in active.view.title(ui, &active.explorer, number) {
+            active.explorer.update(message, &active.workers);
+            ui.ctx().request_repaint();
+        }
+        let area = ui.max_rect();
+        let content = area.with_min_y(area.top() + view::title::HEIGHT);
+        let mut workspace = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(content)
+                .id_salt("workspace"),
+        );
+        workspace.set_clip_rect(content);
+        if self.split {
+            self.panes(&mut workspace);
+        } else {
+            self.left.view.split = false;
+            self.left.view.inactive = false;
+            if let Some(run) = &mut self.interaction {
+                run.before(&mut self.left, ui);
+            }
+            self.left.render(&mut workspace);
+            if let Some(run) = &mut self.interaction {
+                run.after(&self.left, ui);
+            }
+        }
+    }
+
     fn panes(&mut self, ui: &mut Ui) {
         let area = ui.max_rect();
         let active = self.active();
@@ -244,14 +291,13 @@ impl Desktop {
             active.explorer.update(message, &active.workers);
             ui.ctx().request_repaint();
         }
+        // このフレームのサイドメニュー操作で開いた場合も両側を止める。
+        if ui.is_enabled() && active.explorer.modal_open() {
+            view::disable_background(ui);
+        }
         let Some(right) = &mut self.right else {
             return;
         };
-        // 設定などは片方のペインが持つが、ウィンドウ全体を覆う。
-        // 左の描画中に閉じても、同じフレームの入力は右の一覧に渡さない。
-        if self.left.explorer.modal_open() || right.explorer.modal_open() {
-            view::disable_background(ui);
-        }
         let workspace = area.with_min_x(nav.right());
         let (panes, bar) = layout(workspace, self.ratio);
         self.bounds = Some(panes);
@@ -381,9 +427,11 @@ impl eframe::App for Desktop {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        if let Some(bounds) = self.bounds
-            && !self.active().explorer.modal_open()
-        {
+        if let Some(right) = self.modal_owner() {
+            self.pane(right).input(ctx, input);
+            return;
+        }
+        if let Some(bounds) = self.bounds {
             for event in &input.events {
                 if let egui::Event::PointerButton {
                     pos, pressed: true, ..
@@ -505,33 +553,7 @@ impl eframe::App for Desktop {
             right.explorer.watch_folder(count, &right.workers);
         }
         self.caption.attach(frame);
-        let number = self.identity.visible_number();
-        let active = self.active();
-        for message in active.view.title(ui, &active.explorer, number) {
-            active.explorer.update(message, &active.workers);
-            ui.ctx().request_repaint();
-        }
-        let area = ui.max_rect();
-        let content = area.with_min_y(area.top() + view::title::HEIGHT);
-        let mut workspace = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(content)
-                .id_salt("workspace"),
-        );
-        workspace.set_clip_rect(content);
-        if self.split {
-            self.panes(&mut workspace);
-        } else {
-            self.left.view.split = false;
-            self.left.view.inactive = false;
-            if let Some(run) = &mut self.interaction {
-                run.before(&mut self.left, ui);
-            }
-            self.left.render(&mut workspace);
-            if let Some(run) = &mut self.interaction {
-                run.after(&self.left, ui);
-            }
-        }
+        self.draw_content(ui);
         if self.launch.is_none()
             && self
                 .incoming
@@ -668,21 +690,16 @@ impl eframe::App for Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::App;
+    use egui::{Event, PointerButton, pos2};
+    use std::sync::Arc;
 
-    #[test]
-    fn settings_drag_does_not_select_files_in_either_pane() {
-        use egui::{Event, PointerButton, pos2};
+    fn split_desktop() -> Desktop {
         use fast_explorer::entries::Entry;
-        use std::sync::Arc;
 
         let ctx = egui::Context::default();
         view::install_fonts(&ctx);
-        let mut desktop = Desktop::new(
-            Explorer::create(None),
-            Workers::new(ctx.clone()),
-            None,
-            None,
-        );
+        let mut desktop = Desktop::new(Explorer::create(None), Workers::new(ctx), None, None);
         desktop.enable_right();
         let right = desktop.right.as_mut().unwrap();
         for pane in [&mut desktop.left, right] {
@@ -696,33 +713,145 @@ mod tests {
             );
             Arc::get_mut(&mut tab.order).unwrap().visible = Arc::new((0..20).collect());
         }
-        let draw = |desktop: &mut Desktop, events| {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1340., 760.),
-                )),
-                events,
-                ..Default::default()
-            };
-            ctx.run_ui(input, |ui| desktop.panes(ui))
-                .textures_delta
-                .clear();
+        desktop
+    }
+
+    fn draw(desktop: &mut Desktop, events: Vec<Event>) {
+        let ctx = desktop.left.workers.ctx();
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1340., 760.),
+            )),
+            events,
+            ..Default::default()
         };
-        let drag = |desktop: &mut Desktop, x| {
-            let button = |y, pressed| Event::PointerButton {
-                pos: pos2(x, y),
-                button: PointerButton::Primary,
-                pressed,
-                modifiers: Default::default(),
-            };
-            draw(
-                desktop,
-                vec![Event::PointerMoved(pos2(x, 215.)), button(215., true)],
+        desktop.raw_input_hook(&ctx, &mut input);
+        ctx.run_ui(input, |ui| desktop.draw_content(ui))
+            .textures_delta
+            .clear();
+    }
+
+    fn drag(desktop: &mut Desktop, start: egui::Pos2, end: egui::Pos2) {
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        draw(
+            desktop,
+            vec![Event::PointerMoved(start), button(start, true)],
+        );
+        draw(desktop, vec![Event::PointerMoved(end)]);
+        draw(desktop, vec![button(end, false)]);
+    }
+
+    fn open_review(app: &mut Explorer, workers: &Workers) {
+        // 確認画面だけを開き、実際のファイルの転送は行わない。
+        let plan = crate::transfer::Plan::new(vec![], "転送先".into(), false, None);
+        app.update(Message::ReviewTransfer(Arc::new(plan)), workers);
+    }
+
+    #[test]
+    fn inactive_pane_dialog_blocks_sidebar_drag_and_pane_switch() {
+        let mut desktop = split_desktop();
+        desktop.right_active = true;
+        for pane in [&mut desktop.left, desktop.right.as_mut().unwrap()] {
+            pane.explorer.pane = true;
+            pane.explorer.preferences.sidebar_width = Some(320);
+        }
+        // 左の転送計画が、右に移った後に届く。
+        open_review(&mut desktop.left.explorer, &desktop.left.workers);
+        draw(&mut desktop, vec![]);
+        draw(&mut desktop, vec![]);
+        drag(&mut desktop, pos2(314., 360.), pos2(380., 360.));
+        let width = desktop.active().explorer.preferences.sidebar_width;
+        drag(&mut desktop, pos2(650., 360.), pos2(650., 430.));
+        assert_eq!((width, desktop.right_active), (Some(320), true));
+        assert!(desktop.left.explorer.review.is_some());
+        desktop.left.explorer.review = None;
+        draw(&mut desktop, vec![]);
+        drag(&mut desktop, pos2(314., 360.), pos2(380., 360.));
+        assert_eq!(
+            desktop.active().explorer.preferences.sidebar_width,
+            Some(386)
+        );
+    }
+
+    #[test]
+    fn dialogs_block_marquee_and_splitter_drag() {
+        use crate::archive::{Job, Mode, Options};
+
+        // 右のダイアログ上で、背後の左一覧の詳細列と左右の境界線をそれぞれドラッグ。
+        // 架空の一覧を使用し、転送・削除・圧縮などの処理は起動しない。
+        fn check(name: &str, open: impl FnOnce(&mut Explorer, &Workers)) {
+            let mut desktop = split_desktop();
+            desktop.right_active = true;
+            let pane = desktop.active();
+            open(&mut pane.explorer, &pane.workers);
+            assert!(pane.explorer.modal_open(), "{name}");
+            draw(&mut desktop, vec![]);
+            draw(&mut desktop, vec![]);
+            drag(&mut desktop, pos2(520., 360.), pos2(520., 445.));
+            let [left, right] = desktop.bounds.unwrap();
+            let bar = left.right().midpoint(right.left());
+            drag(&mut desktop, pos2(bar, 380.), pos2(bar + 60., 380.));
+            assert!(desktop.right_active, "{name}");
+            assert!(desktop.active().explorer.modal_open(), "{name}");
+            assert_eq!(
+                desktop.left.explorer.tabs[0].selection.count(20),
+                0,
+                "{name}"
             );
-            draw(desktop, vec![Event::PointerMoved(pos2(x, 305.))]);
-            draw(desktop, vec![button(305., false)]);
-        };
+            assert_eq!(desktop.ratio, 0.5, "{name}");
+        }
+
+        check("同名ファイルの確認", open_review);
+        check("お気に入り", |app, ctx| {
+            app.update(Message::Favorites(None), ctx)
+        });
+        check("お気に入りに追加", |app, ctx| {
+            app.update(Message::Favorites(Some("テスト".into())), ctx);
+        });
+        check("タグ", |app, ctx| {
+            app.update(Message::ShowTags(None), ctx)
+        });
+        check("タブグループ", |app, _| {
+            app.group_editor = Some(view::groups::Editor::create(0));
+        });
+        check("仕分け", |app, _| {
+            app.sort_dialog = Some(view::sort_file::Dialog::new(
+                app.tabs[0].path(0).unwrap(),
+                app,
+            ));
+        });
+        check("プロパティ", |app, ctx| {
+            app.properties = Some(crate::properties::Dialog::load(
+                app.tabs[0].path(0).unwrap(),
+                ctx,
+            ));
+        });
+        check("ごみ箱に移動", |app, ctx| {
+            app.update(Message::Keyboard(keyboard::Key::SelectAll), ctx);
+            app.update(Message::Action(crate::app::Action::Recycle), ctx);
+        });
+        check("ごみ箱から復元", |app, _| {
+            app.tabs[0].bin = Some(Box::new(view::recycle::Dialog::restore_prompt_for_test()));
+        });
+        for mode in [Mode::Zip(6), Mode::Seven(5), Mode::Extract] {
+            check(mode.title(), |app, _| {
+                app.archive_options = Some(Options::new(mode, true));
+            });
+        }
+        check("圧縮の進捗", |app, _| {
+            app.archive = Some(Arc::new(Job::new(Mode::Seven(5))));
+        });
+    }
+
+    #[test]
+    fn settings_drag_does_not_select_files_in_either_pane() {
+        let mut desktop = split_desktop();
         // どちらから設定を開いても、反対側の一覧の詳細列を覆う位置でドラッグする。
         for (right_active, x) in [(true, 520.), (false, 1140.)] {
             desktop.right_active = right_active;
@@ -730,7 +859,7 @@ mod tests {
             pane.explorer.update(Message::Settings, &pane.workers);
             draw(&mut desktop, vec![]);
             draw(&mut desktop, vec![]);
-            drag(&mut desktop, x);
+            drag(&mut desktop, pos2(x, 215.), pos2(x, 305.));
             assert!(desktop.active().explorer.options.take().is_some());
             for pane in [&desktop.left, desktop.right.as_ref().unwrap()] {
                 assert_eq!(pane.explorer.tabs[0].selection.count(20), 0);
@@ -738,7 +867,7 @@ mod tests {
         }
         // 設定を閉じた後なら、同じ位置から通常の矩形選択ができる。
         draw(&mut desktop, vec![]);
-        drag(&mut desktop, 520.);
+        drag(&mut desktop, pos2(520., 215.), pos2(520., 305.));
         assert!(desktop.left.explorer.tabs[0].selection.count(20) > 1);
     }
 
