@@ -1,5 +1,6 @@
 //! eguiの座標はDPI補正済み。見出しと各行は同じ列幅を使う。
 use crate::language::tr;
+mod archive_progress;
 mod divider;
 pub mod favorites;
 mod file_drag;
@@ -531,7 +532,7 @@ impl Screen {
                 .collect();
         }
         if let Some(job) = app.archive.as_ref() {
-            archive_progress(ui, job);
+            archive_progress::show(ui, job, app.preferences.scheme);
             return Vec::new();
         }
         if let Some(mut dialog) = app.sort_dialog.take() {
@@ -2433,15 +2434,7 @@ impl ListView<'_> {
 
 // 一覧のKB列は切り上げ表示だが、ステータスバーは元のバイト数を合計してから変換する。
 pub(crate) fn status_size(bytes: u128) -> String {
-    let mut size = bytes as f64;
-    let mut unit = "B";
-    for next in ["KB", "MB", "GB", "TB"] {
-        if size < 1024.0 {
-            break;
-        }
-        size /= 1024.0;
-        unit = next;
-    }
+    let (size, unit) = scaled_size(bytes as f64);
     let digits = if size >= 100.0 {
         0
     } else if size >= 10.0 {
@@ -2452,155 +2445,16 @@ pub(crate) fn status_size(bytes: u128) -> String {
     format!("{size:.digits$} {unit}")
 }
 
-/// 圧縮や展開の進み方を直近の転送量で表示する。ワーカーへの問い合わせは不要。
-#[derive(Clone, Default)]
-struct TransferRate {
-    start: Option<Instant>,
-    previous: (f64, u64),
-    samples: std::collections::VecDeque<f32>,
-}
-
-impl TransferRate {
-    fn update(&mut self, start: Instant, elapsed: f64, bytes: u64) {
-        if self.start != Some(start) {
-            *self = Self {
-                start: Some(start),
-                ..Default::default()
-            };
+fn scaled_size(mut size: f64) -> (f64, &'static str) {
+    let mut unit = "B";
+    for next in ["KB", "MB", "GB", "TB"] {
+        if size < 1024.0 {
+            break;
         }
-        let dt = elapsed - self.previous.0;
-        if dt < 0.2 {
-            return;
-        }
-        let rate = bytes.saturating_sub(self.previous.1) as f64 / dt;
-        self.previous = (elapsed, bytes);
-        if self.samples.len() == 64 {
-            self.samples.pop_front();
-        }
-        self.samples.push_back(rate as f32);
+        size /= 1024.0;
+        unit = next;
     }
-
-    fn draw(ui: &mut Ui, start: Instant, elapsed: f64, bytes: u64) {
-        let id = ui.scope_id().with("archive-rate");
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.), Sense::hover());
-        let (rate, points) = ui.data_mut(|memory| {
-            let series = memory.get_temp_mut_or_default::<Self>(id);
-            series.update(start, elapsed, bytes);
-            let peak = series.samples.iter().copied().fold(1.0, f32::max);
-            let points = series
-                .samples
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| {
-                    egui::pos2(
-                        rect.left() + i as f32 * rect.width() / 63.,
-                        rect.bottom() - v / peak * (rect.height() - 6.) - 3.,
-                    )
-                })
-                .collect::<Vec<_>>();
-            (series.samples.back().copied().unwrap_or_default(), points)
-        });
-        ui.painter()
-            .rect_filled(rect, 4, ui.visuals().faint_bg_color);
-        if points.len() > 1 {
-            ui.painter().add(egui::Shape::line(
-                points,
-                (2., ui.visuals().hyperlink_color),
-            ));
-        }
-        ui.label(format!("現在 {}/秒", status_size(rate as u128)));
-    }
-}
-
-#[test]
-fn transfer_rate_is_bounded_and_resets_for_the_next_job() {
-    let mut rate = TransferRate::default();
-    let start = Instant::now();
-    for i in 1..=100 {
-        rate.update(start, i as f64 * 0.25, i * 256);
-    }
-    assert_eq!(rate.samples.len(), 64);
-    assert_eq!(rate.samples.back(), Some(&1024.));
-    rate.update(start + std::time::Duration::from_secs(30), 0.01, 0);
-    assert!(rate.samples.is_empty());
-}
-
-fn archive_progress(ui: &Ui, job: &crate::archive::Job) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let response = egui::Modal::new(Id::unique("archive-progress")).show(ui.ctx(), |ui| {
-        ui.set_width(420.0);
-        ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
-        ui.heading(job.mode.title());
-        ui.separator();
-        let elapsed = job.start.elapsed().as_secs_f64();
-        let size = job.size.load(Relaxed);
-        let bytes = job.bytes.load(Relaxed);
-        let total = job.total.load(Relaxed);
-        let done = job.done.load(Relaxed);
-        let speed = bytes as f64 / elapsed.max(0.01);
-        let pending = job.cancelled.load(Relaxed);
-        if pending {
-            ui.label(tr("中止しています…"));
-        } else if job.finishing.load(Relaxed) {
-            ui.label("出力を確定しています…");
-        } else if job.split_total.load(Relaxed) != 0 {
-            let total = job.split_total.load(Relaxed);
-            let copied = job.split_done.load(Relaxed);
-            ui.label(format!(
-                "書庫を分割中…　{} / {}",
-                status_size(copied.into()),
-                status_size(total.into())
-            ));
-            ui.add(egui::ProgressBar::new(copied as f32 / total as f32).show_percentage());
-        } else if job.confirm.load(Relaxed) {
-            ui.label(format!(
-                "展開後の容量は {}（{total} 項目）です。続けますか？",
-                status_size(size.into())
-            ));
-            if ui.button("展開を続ける").clicked() {
-                job.approved.store(true, Relaxed);
-            }
-        } else if job.ready.load(Relaxed) {
-            let fraction = if size == 0 {
-                done as f32 / total.max(1) as f32
-            } else {
-                bytes as f32 / size as f32
-            };
-            ui.add(egui::ProgressBar::new(fraction).show_percentage());
-            TransferRate::draw(ui, job.start, elapsed, bytes);
-            ui.label(format!(
-                "{done} / {total} 項目　{} / {}",
-                status_size(bytes.into()),
-                status_size(size.into())
-            ));
-            let eta = if speed > 0.0 {
-                format!("残り約 {:.0} 秒", size.saturating_sub(bytes) as f64 / speed)
-            } else {
-                String::new()
-            };
-            ui.label(format!(
-                "平均 {}/秒　経過 {:.0} 秒　{eta}",
-                status_size(speed as u128),
-                elapsed
-            ));
-        } else {
-            ui.label(format!("項目を確認しています…　{total} 件"));
-        }
-        if ui
-            .add_enabled(
-                !pending && !job.finishing.load(Relaxed),
-                egui::Button::new(tr("キャンセル")),
-            )
-            .clicked()
-        {
-            job.cancelled.store(true, Relaxed);
-        }
-    });
-    if response.should_close() && !job.finishing.load(Relaxed) {
-        job.cancelled.store(true, Relaxed);
-    }
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(120));
+    (size, unit)
 }
 
 fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {
