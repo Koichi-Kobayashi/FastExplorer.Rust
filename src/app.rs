@@ -402,6 +402,7 @@ pub struct Explorer {
     transfer_target: Option<(u64, Generation)>,
     journal: crate::journal::History,
     pub note: String,
+    pub restore_warning: Option<String>,
     initial: Option<PathBuf>,
     pub probe: Probe,
     pub icons: IconCache,
@@ -1442,6 +1443,7 @@ impl Explorer {
             transfer_target: None,
             journal: Default::default(),
             note: String::new(),
+            restore_warning: None,
             initial,
             probe: Probe {
                 path: std::env::var_os("FAST_EXPLORER_METRICS").map(PathBuf::from),
@@ -1551,8 +1553,12 @@ impl Explorer {
                     self.waiting_preferences = false;
                     self.note = format!("表示設定を読み書きできません（{e}）")
                 }
-                ResultMessage::Session(result, prefetch) => {
-                    self.save_session_on_close = result.is_ok();
+                ResultMessage::RestoreWarning(warning) => {
+                    self.note = warning.lines().next().unwrap_or_default().to_owned();
+                    self.restore_warning = Some(warning);
+                }
+                ResultMessage::Session(result, prefetch, writable) => {
+                    self.save_session_on_close = writable && self.waiting_session;
                     match result {
                         Ok(Some(session)) if self.waiting_session => {
                             window = session.window;

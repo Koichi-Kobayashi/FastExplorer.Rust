@@ -45,79 +45,174 @@ pub fn snapshot(d: &Value) -> Value {
 }
 
 fn number(d: &Value, key: &str, default: f64) -> f64 {
-    d[key].as_f64().filter(|v| v.is_finite()).unwrap_or(default)
+    let v = &d[key];
+    v.as_f64()
+        .or_else(|| v.as_str()?.parse().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
 }
 
 pub fn color(text: &str) -> Option<[u8; 3]> {
-    let raw = text.strip_prefix('#')?;
-    if !matches!(raw.len(), 6 | 8) {
+    // WPF の FastColorConverter は # なしの RRGGBB / AARRGGBB も受け付ける。
+    let raw = text.strip_prefix('#').unwrap_or(text);
+    if !matches!(raw.len(), 6 | 8) || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let [_, r, g, b] = u32::from_str_radix(raw, 16).ok()?.to_be_bytes();
     Some([r, g, b])
 }
 
-fn pane(d: &Value, prefix: &str, local: Option<&Session>) -> io::Result<Option<Session>> {
+// 値にファイル名などが含まれるので、最初の問題のプロパティと理由だけを残す。
+fn warn(issue: &mut Option<String>, key: &str, reason: &str) {
+    issue.get_or_insert_with(|| format!("window_settings.json の {key}（{reason}）"));
+}
+
+fn flag(v: &Value, fallback: bool, issue: &mut Option<String>, key: &str) -> bool {
+    if v.is_null() {
+        return fallback;
+    }
+    super::boolean(v).unwrap_or_else(|| {
+        warn(issue, key, "真偽値が必要です");
+        fallback
+    })
+}
+
+fn group_info(
+    rows: &[Value],
+    key: &str,
+    issue: &mut Option<String>,
+) -> (crate::app::groups::Groups, BTreeMap<String, u64>) {
+    let mut groups = BTreeMap::new();
+    let mut ids = BTreeMap::new();
+    for (index, g) in rows.iter().enumerate() {
+        let id = (index + 1) as u64;
+        let Some(name) = g["Id"].as_str().filter(|s| !s.is_empty()) else {
+            warn(issue, &format!("{key}[{index}].Id"), "ID がありません");
+            continue;
+        };
+        if ids.contains_key(name) {
+            warn(issue, &format!("{key}[{index}].Id"), "ID が重複しています");
+            continue;
+        }
+        ids.insert(name.to_owned(), id);
+        let mut group = Group::default();
+        if let Some(header) = g["Header"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
+        {
+            group.name = header.to_owned();
+        } else {
+            warn(
+                issue,
+                &format!("{key}[{index}].Header"),
+                "グループ名が無効です",
+            );
+        }
+        if let Some(rgb) = g["Color"].as_str().and_then(color) {
+            group.color = rgb;
+        } else if g.get("Color").is_some() {
+            warn(
+                issue,
+                &format!("{key}[{index}].Color"),
+                "色を解釈できません",
+            );
+        }
+        group.expanded = flag(
+            &g["IsExpanded"],
+            true,
+            issue,
+            &format!("{key}[{index}].IsExpanded"),
+        );
+        groups.insert(id, group);
+    }
+    (groups, ids)
+}
+
+fn array<'a>(d: &'a Value, key: &str, issue: &mut Option<String>) -> &'a [Value] {
+    match &d[key] {
+        Value::Array(rows) => rows,
+        Value::Null => &[],
+        _ => {
+            warn(issue, key, "配列が必要です");
+            &[]
+        }
+    }
+}
+
+fn pane(
+    d: &Value,
+    prefix: &str,
+    local: Option<&Session>,
+    issue: &mut Option<String>,
+) -> Option<Session> {
     let property = |what: &str| format!("{prefix}Tab{what}");
     let side = if prefix == "RightPane" {
         "Right"
     } else {
         "Left"
     };
-    let Some(paths) = d[property("Paths")].as_array().filter(|a| !a.is_empty()) else {
-        return Ok(None);
-    };
-    let mut groups = BTreeMap::new();
-    let mut ids = BTreeMap::new();
-    for (index, g) in d[property("Groups")]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
-        let id = (index + 1) as u64;
-        let key = g["Id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(invalid)?;
-        if ids.insert(key, id).is_some() {
-            return Err(invalid());
-        }
-        let name = g["Header"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
-            .ok_or_else(invalid)?;
-        groups.insert(
-            id,
-            Group {
-                name: name.into(),
-                color: g["Color"].as_str().and_then(color).ok_or_else(invalid)?,
-                expanded: g["IsExpanded"].as_bool().unwrap_or(true),
-            },
-        );
+    let paths = array(d, &property("Paths"), issue);
+    if paths.is_empty() {
+        return None;
     }
-    let mut tabs = Vec::with_capacity(paths.len());
-    let locks = &d[property("Locks")];
-    let group_ids = &d[property("GroupIds")];
-    for (i, p) in paths.iter().enumerate() {
-        let path = Path::new(p.as_str().ok_or_else(invalid)?);
-        // 読めない仮想パスをホームに置き換えて次の終了時に消してしまわない。
-        if !path.as_os_str().is_empty()
-            && !path.is_absolute()
-            && fast_explorer::navigation::virtual_place(path).is_none()
-        {
-            return Err(invalid());
+    let group_key = property("Groups");
+    let (groups, ids) = group_info(array(d, &group_key, issue), &group_key, issue);
+    let locks = array(d, &property("Locks"), issue);
+    let group_ids = array(d, &property("GroupIds"), issue);
+    let selected_key = format!("Selected{prefix}TabIndex");
+    let selected = &d[&selected_key];
+    let selected = super::unsigned(selected).unwrap_or_else(|| {
+        if !selected.is_null() {
+            warn(issue, &selected_key, "選択位置が無効です");
         }
-        let group = group_ids[i]
-            .as_str()
-            .filter(|k| !k.is_empty())
-            .map(|k| ids.get(k).copied().ok_or_else(invalid))
-            .transpose()?;
+        0
+    }) as usize;
+    let mut tabs = Vec::with_capacity(paths.len());
+    let mut active = 0;
+    for (i, p) in paths.iter().enumerate() {
+        // WPF は null と空文字をホームとして扱う。未知の仮想パスは実ファイルとして開かない。
+        let path = match p {
+            Value::Null => Path::new(""),
+            Value::String(s)
+                if !s.contains('\0')
+                    && (s.is_empty()
+                        || Path::new(s).is_absolute()
+                        || fast_explorer::navigation::virtual_place(Path::new(s)).is_some()) =>
+            {
+                Path::new(s)
+            }
+            _ => {
+                warn(issue, &format!("{prefix}TabPaths[{i}]"), "未対応のパスです");
+                continue;
+            }
+        };
+        let group = match group_ids.get(i) {
+            None | Some(Value::Null) => None,
+            Some(v) if v == "" => None,
+            Some(v) => v.as_str().and_then(|id| ids.get(id).copied()).or_else(|| {
+                warn(
+                    issue,
+                    &format!("{prefix}TabGroupIds[{i}]"),
+                    "対応するグループがありません",
+                );
+                None
+            }),
+        };
+        let locked = locks.get(i).is_some_and(|v| {
+            super::boolean(v).unwrap_or_else(|| {
+                warn(issue, &format!("{prefix}TabLocks[{i}]"), "真偽値が必要です");
+                false
+            })
+        });
+        // 除外したタブがあっても、選択位置・ロック・グループは元配列の添字で照合する。
+        if i <= selected {
+            active = tabs.len();
+        }
         let prev = local.and_then(|s| s.tabs.get(i)).filter(|t| t.path == path);
         tabs.push(SavedTab {
             path: path.into(),
             group,
-            locked: locks[i].as_bool().unwrap_or(false),
+            locked,
             sort: prev.map(|t| t.sort).unwrap_or_default(),
             view: prev.map(|t| t.view).unwrap_or_default(),
             mode: prev
@@ -127,53 +222,103 @@ fn pane(d: &Value, prefix: &str, local: Option<&Session>) -> io::Result<Option<S
             filter: prev.map(|t| t.filter.clone()).unwrap_or_default(),
         });
     }
-    let active =
-        (d[format!("Selected{prefix}TabIndex")].as_u64().unwrap_or(0) as usize).min(tabs.len() - 1);
-    Ok(Some(Session {
+    if tabs.is_empty() {
+        return None;
+    }
+    Some(Session {
         tabs,
         active,
         groups,
         split: None,
         window: None,
-        pane: d["IsNavigationPaneOpen"].as_bool().unwrap_or(true),
-        vertical: d["TabDisplayMode"] == 1,
+        pane: true,
+        vertical: false,
         tab_width: number(d, &format!("{side}SideTabWidth"), 180.).clamp(96., 320.) as u16,
         tab_scroll: number(d, &format!("{side}SideTabVerticalOffset"), 0.).clamp(0., 1e8) as f32,
-    }))
+    })
 }
 
-pub fn restore(d: &Value, local: Option<Session>) -> io::Result<Option<Session>> {
-    let split = d["IsSplitPaneEnabled"] == true;
+fn home() -> io::Result<Session> {
+    Session::parse("0 true false\n-\n0\tfalse\t13\t\t\n")
+}
+
+pub fn restore(
+    d: &Value,
+    local: Option<Session>,
+    issue: &mut Option<String>,
+) -> io::Result<Option<Session>> {
+    if d.as_object().is_some_and(|o| o.is_empty()) {
+        return Ok(local);
+    }
+    let split = flag(&d["IsSplitPaneEnabled"], false, issue, "IsSplitPaneEnabled");
     let left = if split { "LeftPane" } else { "" };
-    let main = pane(d, left, local.as_ref())?;
+    let mut main = pane(d, left, local.as_ref(), issue);
     if split && main.is_none() {
-        return Err(invalid());
+        warn(
+            issue,
+            "LeftPaneTabPaths",
+            "左ペインに復元できるタブがありません",
+        );
+        main = pane(d, "", None, issue);
     }
     let old = local.as_ref().and_then(|s| s.split.as_ref());
-    let right = pane(d, "RightPane", old.map(|s| s.right.as_ref()))?;
+    let mut right = pane(d, "RightPane", old.map(|s| s.right.as_ref()), issue);
     if split && right.is_none() {
-        return Err(invalid());
+        warn(
+            issue,
+            "RightPaneTabPaths",
+            "右ペインに復元できるタブがありません",
+        );
+        right = Some(home()?);
     }
-    let mut state = if let Some(mut s) = main {
-        s.split = right.map(|right| Split {
+    let ratio = old.map_or(500, |s| s.ratio);
+    let right_active = old.is_some_and(|s| s.right_active);
+    let mut state = match (main, local) {
+        (Some(main), _) => main,
+        (None, Some(local)) if !split => local,
+        _ => home()?,
+    };
+    if let Some(right) = right {
+        state.split = Some(Split {
             visible: split,
-            right_active: old.is_some_and(|v| v.right_active),
-            ratio: old.map_or(500, |v| v.ratio),
+            ratio,
+            right_active,
             right: Box::new(right),
         });
-        s
-    } else if let Some(s) = local {
-        s
-    } else if d.as_object().is_some_and(|o| o.is_empty()) {
-        return Ok(None);
-    } else {
-        Session::parse("0 true false\n-\n0\tfalse\t13\t\t\n")?
-    };
-    if let Some(v) = d["IsNavigationPaneOpen"].as_bool() {
-        state.pane = v;
+    } else if d.get("IsSplitPaneEnabled").is_some() {
+        state.split = None;
     }
-    if let Some(v) = d["TabDisplayMode"].as_u64() {
-        state.vertical = v == 1;
+    state.pane = flag(
+        &d["IsNavigationPaneOpen"],
+        state.pane,
+        issue,
+        "IsNavigationPaneOpen",
+    );
+    let mode = &d["TabDisplayMode"];
+    if !mode.is_null() {
+        state.vertical = match (super::unsigned(mode), mode.as_str()) {
+            (Some(1), _) | (_, Some("Side")) => true,
+            (Some(0), _) | (_, Some("Top")) => false,
+            _ => {
+                warn(issue, "TabDisplayMode", "未対応の配置です");
+                state.vertical
+            }
+        };
+    }
+    // WPF のタブ配置は左右共通。右ペインの復元で初期値の横タブに戻さない。
+    if let Some(split) = &mut state.split {
+        split.right.vertical = state.vertical;
+        split.right.pane = state.pane;
+    }
+    let window_state = &d["State"];
+    if !window_state.is_null()
+        && !matches!(super::unsigned(window_state), Some(0..=2))
+        && !matches!(
+            window_state.as_str(),
+            Some("Normal" | "Minimized" | "Maximized")
+        )
+    {
+        warn(issue, "State", "未対応のウィンドウ状態です");
     }
     if d.get("State").is_some() || d.get("Width").is_some() {
         let scale = dpi();
@@ -186,7 +331,7 @@ pub fn restore(d: &Value, local: Option<Session>) -> io::Result<Option<Session>>
                 x.saturating_add((number(d, "Width", 1100.) * scale).round() as i32),
                 y.saturating_add((number(d, "Height", 650.) * scale).round() as i32),
             ],
-            maximized: d["State"] == 2,
+            maximized: super::unsigned(&d["State"]) == Some(2) || d["State"] == "Maximized",
         });
     }
     Ok(Some(state))
@@ -244,7 +389,7 @@ fn write_pane(s: &Session, d: &mut Value, prefix: &str, previous: &str) -> io::R
 
 pub fn save(s: &Session, d: &mut Value) -> io::Result<()> {
     let split = s.split.as_ref().is_some_and(|v| v.visible);
-    let previous = if d["IsSplitPaneEnabled"] == true {
+    let previous = if super::boolean(&d["IsSplitPaneEnabled"]) == Some(true) {
         "LeftPane"
     } else {
         ""

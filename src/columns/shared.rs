@@ -28,7 +28,7 @@ impl Settings {
         let index = |c| {
             rows.iter()
                 .find(|r| r["Id"].as_str().and_then(column) == Some(c))
-                .and_then(|r| r["DisplayIndex"].as_u64())
+                .and_then(|r| crate::interop::unsigned(&r["DisplayIndex"]))
         };
         self.layout.order.sort_by_key(|&c| {
             if c == Column::Name {
@@ -43,7 +43,7 @@ impl Settings {
         });
         for row in rows {
             if let Some(c) = row["Id"].as_str().and_then(column)
-                && let Some(show) = row["IsVisible"].as_bool()
+                && let Some(show) = crate::interop::boolean(&row["IsVisible"])
             {
                 self.apply(Change::Show(c, show));
             }
@@ -73,12 +73,21 @@ pub fn save_layout(root: &Path, previous: Layout, change: Change) -> io::Result<
         };
         current.apply_shared(d);
         current.apply(change);
-        let mut rows = d["DetailsColumns"].as_array().cloned().unwrap_or_default();
+        let mut rows = match &d["DetailsColumns"] {
+            Value::Null => Vec::new(),
+            Value::Array(rows) => rows.clone(),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "DetailsColumns に配列が必要です",
+                ));
+            }
+        };
         // WPF 専用の列（元の場所など）の番号と重ならないようにする。
         let reserved: Vec<_> = rows
             .iter()
             .filter(|row| row["Id"].as_str().and_then(column).is_none())
-            .filter_map(|row| row["DisplayIndex"].as_u64())
+            .filter_map(|row| crate::interop::unsigned(&row["DisplayIndex"]))
             .collect();
         let mut index = 0_u64;
         for c in current.layout.order {

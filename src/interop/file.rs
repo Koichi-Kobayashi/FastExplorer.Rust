@@ -166,10 +166,20 @@ fn relaxed(mut bytes: Vec<u8>) -> io::Result<Value> {
                 let end = bytes[i + 2..]
                     .windows(2)
                     .position(|p| p == b"*/")
-                    .ok_or_else(invalid)?
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "JSON のコメントが閉じていません",
+                        )
+                    })?
                     + i
                     + 4;
-                bytes[i..end].fill(b' ');
+                // 解析エラーの行番号を元の JSON と一致させる。
+                for byte in &mut bytes[i..end] {
+                    if !matches!(*byte, b'\r' | b'\n') {
+                        *byte = b' ';
+                    }
+                }
                 i = end;
                 continue;
             }
@@ -184,7 +194,42 @@ fn relaxed(mut bytes: Vec<u8>) -> io::Result<Value> {
         }
         i += 1;
     }
-    serde_json::from_slice(&bytes).map_err(|_| invalid())
+    serde_json::from_slice(&bytes).map_err(|e| {
+        // JSON 自体やパスを診断に含めず、壊れた箇所を追えるようにする。
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("JSON 解析エラー（{e}）"),
+        )
+    })
+}
+
+// File.ReadAllText と同様に BOM を判定する。BOM がない場合は UTF-8 のみ。
+fn decode(bytes: &[u8]) -> io::Result<std::borrow::Cow<'_, [u8]>> {
+    let little = bytes.starts_with(&[0xff, 0xfe]);
+    if !little && !bytes.starts_with(&[0xfe, 0xff]) {
+        return Ok(bytes
+            .strip_prefix(&[0xef, 0xbb, 0xbf])
+            .unwrap_or(bytes)
+            .into());
+    }
+    let (pairs, tail) = bytes[2..].as_chunks::<2>();
+    if !tail.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "UTF-16 の末尾が不完全です",
+        ));
+    }
+    let units = pairs.iter().map(|&pair| {
+        if little {
+            u16::from_le_bytes(pair)
+        } else {
+            u16::from_be_bytes(pair)
+        }
+    });
+    let text = char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "不正な UTF-16 です"))?;
+    Ok(text.into_bytes().into())
 }
 
 pub fn read(path: &Path, empty: Value) -> io::Result<Value> {
@@ -193,12 +238,20 @@ pub fn read(path: &Path, empty: Value) -> io::Result<Value> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(empty),
         Err(e) => return Err(e),
     };
-    let bytes = bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes);
-    let value: Value = serde_json::from_slice(bytes).or_else(|_| relaxed(bytes.to_vec()))?;
+    let bytes = decode(&bytes)?;
+    let value: Value = serde_json::from_slice(&bytes).or_else(|_| relaxed(bytes.into_owned()))?;
     if empty.is_array() && value.is_array() || empty.is_object() && value.is_object() {
         Ok(value)
     } else {
-        Err(invalid())
+        let expected = if empty.is_array() {
+            "配列"
+        } else {
+            "オブジェクト"
+        };
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("JSON のルートには{expected}が必要です"),
+        ))
     }
 }
 

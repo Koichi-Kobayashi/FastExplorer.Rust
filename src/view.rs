@@ -2421,6 +2421,23 @@ fn scaled_size(mut size: f64) -> (f64, &'static str) {
 fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {
     let t = &app.tabs[app.active];
     let mut area = r.shrink2(vec2(12.0, 0.0));
+    // 通常のステータスが更新された後も、復元に失敗した項目を確認できるようにする。
+    if let Some(warning) = &app.restore_warning {
+        let icon = Rect::from_min_size(area.min, vec2(20., area.height()));
+        glyph(ui, icon, '\u{e7ba}', p.accent, 15.);
+        let response = ui
+            .interact(icon, ui.scope_id().with("restore-warning"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        egui::Popup::from_toggle_button_response(&response)
+            .align(egui::RectAlign::TOP_START)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(360.)
+            .show(|ui| {
+                ui.set_width(360.);
+                ui.add(egui::Label::new(warning).wrap().selectable(true));
+            });
+        area.min.x += 24.;
+    }
     let status = if let Some(error) = &t.error {
         error.clone()
     } else if t.loading {

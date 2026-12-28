@@ -55,6 +55,7 @@ pub enum Save {
     Session(crate::session::Session),
 }
 pub enum ResultMessage {
+    RestoreWarning(String),
     Preferences(io::Result<(crate::preferences::Preferences, crate::background::Design)>),
     Columns(io::Result<Settings>),
     Widths(Vec<(u64, crate::columns::Widths)>),
@@ -63,6 +64,7 @@ pub enum ResultMessage {
     Session(
         io::Result<Option<crate::session::Session>>,
         Option<crate::app::Prefetch>,
+        bool,
     ),
 }
 
@@ -95,13 +97,17 @@ impl Store {
             .name("settings".into())
             .spawn(move || {
                 let mut shared = crate::interop::Shared::open(shared_dir);
-                let _ = tx.send(ResultMessage::Columns(Settings::read(&path).map(
-                    |mut columns| {
-                        columns.apply_shared(&shared.data);
-                        columns
-                    },
-                )));
-                let _ = tx.send(ResultMessage::Preferences(shared.preferences(&preferences)));
+                let mut columns = Settings::read(&path).unwrap_or_else(|e| {
+                    shared.warnings.push(format!("columns-v1.txt（{e}）"));
+                    Settings::default()
+                });
+                columns.apply_shared(&shared.data);
+                let _ = tx.send(ResultMessage::Columns(Ok(columns)));
+                let prefs = shared.preferences(&preferences);
+                if let Err(e) = &prefs {
+                    shared.warnings.push(e.to_string());
+                }
+                let _ = tx.send(ResultMessage::Preferences(prefs));
                 if restore {
                     let saved = shared.restore(&session);
                     let pending = saved
@@ -109,12 +115,32 @@ impl Store {
                         .ok()
                         .and_then(Option::as_ref)
                         .and_then(|state| crate::app::Prefetch::start(state, inbox));
-                    let _ = tx.send(ResultMessage::Session(saved, pending));
+                    let writable = saved.is_ok() && shared.session_warning.is_none();
+                    if let Some(reason) = &shared.session_warning {
+                        shared
+                            .warnings
+                            .push(format!("{reason}。セッションの上書きを停止しました"));
+                    } else if let Err(e) = &saved
+                        && !shared.warnings.contains(&e.to_string())
+                    {
+                        shared.warnings.push(format!("セッション（{e}）"));
+                    }
+                    let _ = tx.send(ResultMessage::Session(saved, pending, writable));
                 }
                 ctx.request_repaint();
-                let _ = tx.send(ResultMessage::Library(
-                    Library::read(&library).and_then(|l| shared.library(l)),
-                ));
+                let local = Library::read(&library).unwrap_or_else(|e| {
+                    shared.warnings.push(format!("library-v1.txt（{e}）"));
+                    Library::default()
+                });
+                let list = shared.library(local);
+                if let Err(e) = &list {
+                    shared.warnings.push(e.to_string());
+                }
+                let _ = tx.send(ResultMessage::Library(list));
+                if !shared.warnings.is_empty() {
+                    let _ = tx.send(ResultMessage::RestoreWarning(shared.warnings.join("\n")));
+                    ctx.request_repaint();
+                }
                 if let Ok(widths) = crate::columns::shared::widths(&shared.root)
                     && !widths.is_empty()
                 {

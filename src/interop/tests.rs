@@ -5,6 +5,8 @@ use crate::tags::{Tag, Targets, sqlite};
 use eframe::egui::ThemePreference;
 use std::time::{Duration, Instant};
 
+mod restore;
+
 #[test]
 fn saving_only_language_preserves_other_settings_and_unknown_keys() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;

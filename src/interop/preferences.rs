@@ -14,7 +14,7 @@ fn hex(c: Color32) -> String {
 pub fn read(d: &Value, p: &mut Preferences, design: &mut Design) {
     macro_rules! flag {
         ($name:literal,$field:ident,$inverse:expr) => {
-            if let Some(v) = d[$name].as_bool() {
+            if let Some(v) = super::boolean(&d[$name]) {
                 p.$field = v ^ $inverse;
             }
         };
@@ -47,43 +47,47 @@ pub fn read(d: &Value, p: &mut Preferences, design: &mut Design) {
     }) {
         p.scheme = *s;
     }
-    if let Some(v) = d["DisplayDensity"].as_str() {
-        p.density = if v.eq_ignore_ascii_case("Compact") {
-            Density::Compact
-        } else if v.eq_ignore_ascii_case("Comfortable") {
-            Density::Comfortable
-        } else {
-            Density::Standard
-        };
-    } else if let Some(v) = d["DisplayDensity"].as_u64() {
+    let enumeration = |key: &str, names: &[&str]| {
+        super::unsigned(&d[key]).or_else(|| {
+            let name = d[key].as_str()?;
+            names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(name))
+                .map(|i| i as u64)
+        })
+    };
+    if let Some(v) = enumeration("DisplayDensity", &["Compact", "Standard", "Comfortable"]) {
         p.density = match v {
             0 => Density::Compact,
             2 => Density::Comfortable,
             _ => Density::Standard,
-        }
+        };
     }
-    if let Some(v) = d["BackgroundTabRefreshMode"].as_u64() {
+    if let Some(v) = enumeration(
+        "BackgroundTabRefreshMode",
+        &["AlwaysUpdate", "WhenManyTabs", "AlwaysPause"],
+    ) {
         p.refresh.mode = match v {
             0 => BackgroundRefresh::AlwaysUpdate,
             2 => BackgroundRefresh::AlwaysPause,
             _ => BackgroundRefresh::WhenManyTabs,
-        }
+        };
     }
-    if let Some(v) = d["BackgroundTabRefreshThreshold"].as_u64() {
+    if let Some(v) = super::unsigned(&d["BackgroundTabRefreshThreshold"]) {
         p.refresh.threshold = v.clamp(2, 100) as usize;
     }
-    if let Some(v) = d["DateFormat"].as_u64() {
+    if let Some(v) = enumeration("DateFormat", &["App", "System", "Universal"]) {
         p.dates = match v {
             1 => Format::System,
             2 => Format::Universal,
             _ => Format::App,
-        }
+        };
     }
-    if let Some(v) = d["SideTabInsertionPosition"].as_u64() {
-        p.after_selected = v == 1
+    if let Some(v) = enumeration("SideTabInsertionPosition", &["End", "AfterSelected"]) {
+        p.after_selected = v == 1;
     }
-    if let Some(v) = d["FolderSortMode"].as_u64() {
-        p.explorer_order = v == 1
+    if let Some(v) = enumeration("FolderSortMode", &["AlwaysFoldersFirst", "Explorer"]) {
+        p.explorer_order = v == 1;
     }
     if let Some(list) = d["ContextMenuFavorites"].as_array() {
         p.menu = menu::Favorites::parse(

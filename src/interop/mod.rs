@@ -26,6 +26,24 @@ pub fn directory() -> io::Result<PathBuf> {
         .ok_or_else(invalid)
 }
 
+// 共有 JSON は PascalCase の Value を項目ごとに読む。互換のある文字列表現も
+// 受け付けるが、読み込んだだけでは元のノードを置き換えない。
+pub fn unsigned(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
+pub fn boolean(value: &Value) -> Option<bool> {
+    value.as_bool().or_else(|| match value.as_str() {
+        Some(s) if s.eq_ignore_ascii_case("true") => Some(true),
+        Some(s) if s.eq_ignore_ascii_case("false") => Some(false),
+        _ => match unsigned(value) {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        },
+    })
+}
+
 pub fn ticks() -> i64 {
     let duration = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -38,33 +56,47 @@ pub struct Shared {
     pub data: Value,
     baseline: Value,
     previous: Value,
-    readable: bool,
+    read_error: Option<String>,
+    // 復元できなかった要素を含む配列は、部分的な表示結果で書き戻さない。
+    pub session_warning: Option<String>,
+    pub warnings: Vec<String>,
 }
 
 impl Shared {
     pub fn open(root: PathBuf) -> Self {
         let raw = file::read(&root.join("window_settings.json"), json!({}));
-        let readable = raw.is_ok();
-        let data = raw.unwrap_or_else(|_| json!({}));
+        let (data, read_error) = match raw {
+            Ok(data) => (data, None),
+            Err(e) => (json!({}), Some(format!("window_settings.json（{e}）"))),
+        };
+        let mut warnings = Vec::new();
+        if !data["DetailsColumns"].is_null() && !data["DetailsColumns"].is_array() {
+            warnings.push("window_settings.json の DetailsColumns（配列が必要です）".into());
+        }
         Self {
             baseline: tabs::snapshot(&data),
             data,
             root,
-            readable,
+            read_error,
+            session_warning: None,
+            warnings,
             previous: Value::Null,
         }
     }
 
     fn path(&self) -> io::Result<PathBuf> {
-        if !self.readable {
-            return Err(invalid());
+        if let Some(reason) = &self.read_error {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, reason.clone()));
         }
         Ok(self.root.join("window_settings.json"))
     }
 
     pub fn preferences(&mut self, legacy: &Path) -> io::Result<(Preferences, Design)> {
         self.path()?;
-        let (mut prefs, mut design) = Preferences::read(legacy)?;
+        let (mut prefs, mut design) = Preferences::read(legacy).unwrap_or_else(|e| {
+            self.warnings.push(format!("preferences-v1.txt（{e}）"));
+            Default::default()
+        });
         preferences::read(&self.data, &mut prefs, &mut design);
         self.previous = preferences::snapshot(&prefs, &design);
         Ok((prefs, design))
@@ -95,17 +127,27 @@ impl Shared {
         Ok(())
     }
 
-    pub fn restore(&self, legacy: &Path) -> io::Result<Option<Session>> {
+    pub fn restore(&mut self, legacy: &Path) -> io::Result<Option<Session>> {
         self.path()?;
-        let local = Session::read(legacy);
-        if self.data["TabPaths"].is_array() || self.data["IsSplitPaneEnabled"] == true {
-            tabs::restore(&self.data, local.unwrap_or_default())
-        } else {
-            tabs::restore(&self.data, local?)
-        }
+        let local = match Session::read(legacy) {
+            Ok(local) => local,
+            Err(e)
+                if ["TabPaths", "LeftPaneTabPaths", "RightPaneTabPaths"]
+                    .iter()
+                    .any(|key| self.data[*key].is_array()) =>
+            {
+                self.session_warning = Some(format!("session-v1.txt（{e}）"));
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        tabs::restore(&self.data, local, &mut self.session_warning)
     }
 
     pub fn save_session(&mut self, state: &Session) -> io::Result<()> {
+        if let Some(reason) = &self.session_warning {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, reason.clone()));
+        }
         self.data = file::update(&self.path()?, json!({}), |d| {
             // 他の窓が先に保存した場合、その窓のセッション全体を優先する。
             if tabs::snapshot(d) != self.baseline {
@@ -121,24 +163,27 @@ impl Shared {
         self.root.join("favorites.json")
     }
 
-    pub fn library(&self, mut local: Library) -> io::Result<Library> {
+    pub fn library(&mut self, mut local: Library) -> io::Result<Library> {
         let path = self.favorites();
         if path.try_exists()? {
-            let data = file::read(&path, json!([]))?;
+            let data = file::read(&path, json!([]))
+                .map_err(|e| io::Error::new(e.kind(), format!("favorites.json（{e}）")))?;
             local.favorites.clear();
-            for row in data.as_array().ok_or_else(invalid)? {
-                let Some(path) = row["Path"]
-                    .as_str()
-                    .map(PathBuf::from)
-                    .filter(|p| Favorite::accepts(p))
-                else {
+            for (index, row) in data.as_array().ok_or_else(invalid)?.iter().enumerate() {
+                let Some(path) = row["Path"].as_str().map(PathBuf::from).filter(|p| {
+                    Favorite::accepts(p) && !p.as_os_str().as_encoded_bytes().contains(&0)
+                }) else {
+                    if self.warnings.len() < 6 {
+                        self.warnings
+                            .push(format!("favorites.json[{index}].Path（未対応のパスです）"));
+                    }
                     continue;
                 };
                 let mut f = Favorite::new(&path);
                 if let Some(name) = row["Name"].as_str().filter(|n| !n.is_empty()) {
                     f.name = name.into()
                 }
-                f.pinned = row["IsPinned"].as_bool().unwrap_or(true);
+                f.pinned = boolean(&row["IsPinned"]).unwrap_or(true);
                 local.favorites.push(f);
             }
         }
