@@ -1,6 +1,9 @@
 //! Cargoがビルド時に実行する処理。Windows用のマニフェスト、アイコン、バージョンを埋め込む。
 use std::{env, fs, path::PathBuf, process::Command};
 
+#[path = "build/icon.rs"]
+mod icon;
+
 fn main() {
     // Cargo.toml のバージョンを「設定」と Windows のプロパティで共有する。
     // Windows の数値欄は 4 要素なので、末尾のリビジョンだけテンプレート側で 0 を補う。
@@ -30,7 +33,8 @@ fn main() {
     .expect("バージョン情報を生成できません");
 
     // Windowsのエクスプローラーはexe内のリソースから表示倍率に合う絵を選ぶ。
-    println!("cargo:rerun-if-changed=assets/FastExplorer.ico");
+    println!("cargo:rerun-if-changed=assets/FastExplorer.png");
+    icon::generate(&out).expect("アイコンを生成できません");
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let sdk = find_msvc_tools::find_windows_sdk(&arch).expect("Windows SDK が必要です");
     let rc = sdk
@@ -39,7 +43,7 @@ fn main() {
         .find(|path| path.is_file())
         .expect("Windows SDK の rc.exe が見つかりません");
     let status = Command::new(rc)
-        .current_dir("assets")
+        .current_dir(&out)
         .args(["/nologo", "/fo"])
         .arg(&compiled)
         .arg(&resource)

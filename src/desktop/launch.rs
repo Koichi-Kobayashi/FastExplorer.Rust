@@ -3,10 +3,38 @@ use crate::session;
 use eframe::egui::{self, Context, Ui};
 use std::time::{Duration, Instant};
 use windows::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{HWND, LPARAM, RECT, WPARAM},
     Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
-    UI::WindowsAndMessaging::GetClientRect,
+    System::LibraryLoader::GetModuleHandleW,
+    UI::WindowsAndMessaging::{
+        GetClientRect, ICON_BIG, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, SendMessageW,
+        WM_SETICON,
+    },
 };
+
+// winit の with_icon は Windows では小アイコン用。タスクバー用の大アイコンには
+// ピン留めと同じ EXE リソースを指定する。タイトルバーの画像や一覧のアイコンは別。
+fn set_taskbar_icon(hwnd: HWND) -> windows::core::Result<()> {
+    // 自分のウィンドウにだけ送信。リソース番号は FastExplorer.rc.in の 1 ICON。
+    // LR_SHARED のハンドルは Windows が管理するため DestroyIcon は不要。
+    unsafe {
+        let icon = LoadImageW(
+            Some(GetModuleHandleW(None)?.into()),
+            windows::core::PCWSTR(std::ptr::without_provenance(1)),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE | LR_SHARED,
+        )?;
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(icon.0 as isize)),
+        );
+    }
+    Ok(())
+}
 
 pub(crate) struct Launch {
     hwnd: HWND,
@@ -32,6 +60,7 @@ fn cloak(hwnd: HWND, hidden: bool) -> windows::core::Result<()> {
 impl Launch {
     pub fn begin(cc: &eframe::CreationContext<'_>) -> Option<Self> {
         let hwnd = session::hwnd(cc)?;
+        let _ = set_taskbar_icon(hwnd);
         cloak(hwnd, true).ok()?;
         Some(Self {
             hwnd,

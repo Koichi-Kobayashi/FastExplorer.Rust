@@ -437,6 +437,28 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transparent_overlay_preserves_shell_colors_and_applies_alpha_once() {
+        let png = |pixels| {
+            let image = image::RgbaImage::from_raw(2, 1, pixels).unwrap();
+            let mut bytes = io::Cursor::new(Vec::new());
+            image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            bytes.into_inner()
+        };
+        // 透明画素に残った RGB は描画しない。半透明の色は egui への変換時にだけ乗算する。
+        let base = png(vec![40, 90, 200, 128, 255, 255, 255, 0]);
+        let badge = png(vec![255, 0, 0, 0, 48, 160, 230, 128]);
+        let result = composite(&base, &badge).unwrap();
+        assert_eq!(
+            result.pixels(),
+            &[
+                egui::Color32::from_rgba_unmultiplied(40, 90, 200, 128),
+                egui::Color32::from_rgba_unmultiplied(48, 160, 230, 128),
+            ]
+        );
+    }
+
     #[test]
     fn cloud_strip_preserves_order_and_rejects_incomplete_images() -> io::Result<()> {
         use crate::cloud::Badge;

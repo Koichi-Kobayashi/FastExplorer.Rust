@@ -37,7 +37,8 @@ use worker::Workers;
 
 // ウィンドウと独自タイトルバーで同じ小さな画像を共有する。補助プロセスでは読み込まない。
 static APP_ICON: LazyLock<Option<Arc<egui::IconData>>> = LazyLock::new(|| {
-    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-64.png"))
+    // Windows が大・小のどちらを選んでも、EXE と同じ形のフォルダーを使う。
+    eframe::icon_data::from_png_bytes(include_bytes!(concat!(env!("OUT_DIR"), "/window-icon.png")))
         .ok()
         .map(Arc::new)
 });
