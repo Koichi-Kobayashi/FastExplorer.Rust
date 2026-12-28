@@ -129,6 +129,8 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 
 ## プロジェクト
 
+[リリース手順](docs/release.md) · [公開用 PowerShell スクリプト](scripts/Publish-Release.ps1)
+
 [Fast Explorer の WPF 版](https://github.com/Koichi-Kobayashi/FastExplorer)から、操作感を引き継ぎながら Rust へ移植しています。画面は [egui](https://docs.rs/egui/0.38.1/egui/) と [eframe](https://docs.rs/eframe/0.38.1/eframe/) の OpenGL 描画を使い、ファイル操作や右クリックメニューは Windows Shell と連携します。
 
 [設計とロードマップ](docs/architecture.md) · [機能一覧](docs/feature-matrix.md) · [共通データの仕様](docs/interoperability/README.md) · [旧 Windows Reactor 版の調査記録](docs/reactor-limitations.md)
