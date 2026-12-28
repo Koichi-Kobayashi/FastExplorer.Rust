@@ -12,6 +12,7 @@ use std::{
     path::Path,
 };
 
+// columns-v1.txt の列幅の保存順。表示順を変えても、この並びは変更しない。
 pub const COLUMNS: [Column; 7] = [
     Column::Name,
     Column::Size,
@@ -19,6 +20,15 @@ pub const COLUMNS: [Column; 7] = [
     Column::Modified,
     Column::Created,
     Column::Cloud,
+    Column::Tags,
+];
+const DEFAULT_ORDER: [Column; COLUMNS.len()] = [
+    Column::Name,
+    Column::Cloud,
+    Column::Size,
+    Column::Kind,
+    Column::Modified,
+    Column::Created,
     Column::Tags,
 ];
 pub type Widths = [u16; COLUMNS.len()]; // 0 はウィンドウ幅に合わせて自動調整する。
@@ -89,7 +99,7 @@ pub struct Layout {
 impl Default for Layout {
     fn default() -> Self {
         Self {
-            order: COLUMNS,
+            order: DEFAULT_ORDER,
             visible: 0b01111,
             one_drive: false,
         }
@@ -234,8 +244,11 @@ impl Settings {
                 && order[0] == Column::Name
                 && COLUMNS[..order.len()].iter().all(|c| order.contains(c))
             {
-                // 以前の5列の配置と幅をそのまま引き継ぎ、追加列を末尾に置く。
-                order.extend_from_slice(&COLUMNS[order.len()..]);
+                // 旧5列形式には状態列の指定がない。7列形式は旧既定順でも保存値を優先。
+                if order.len() == 5 {
+                    order.insert(1, Column::Cloud);
+                    order.push(Column::Tags);
+                }
                 settings.layout.order.copy_from_slice(&order);
                 settings.layout.visible = visible | 1;
             }
@@ -286,9 +299,10 @@ impl Settings {
 
 impl Settings {
     pub fn edit(&mut self, change: Change, store: Option<&Store>) {
+        let previous = self.layout;
         self.apply(change);
         if let Some(store) = store {
-            store.save(Save::Columns(change));
+            store.save(Save::Columns(previous, change));
         }
     }
 }
@@ -299,20 +313,102 @@ mod tests {
     use Column::*;
 
     #[test]
+    fn cloud_position_is_per_layout_but_visibility_is_per_pane() {
+        let s = Settings::default();
+        let visible = |cloud| {
+            let layout = s.layout.for_cloud(cloud);
+            layout
+                .order
+                .into_iter()
+                .filter(|&c| layout.visible(c))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(visible(true), [Name, Cloud, Size, Kind, Modified]);
+        assert_eq!(visible(false), [Name, Size, Kind, Modified]);
+        assert_eq!(visible(true)[1], Cloud);
+    }
+
+    #[test]
+    fn legacy_wpf_adds_cloud_but_explicit_position_and_width_survive() -> io::Result<()> {
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("window_settings.json");
+        let mut data = json!({"DetailsColumns":[
+            {"Id":"Name","DisplayIndex":0,"Width":330},
+            {"Id":"LastModified","DisplayIndex":1},
+            {"Id":"OriginalPath","DisplayIndex":2,"Width":420},
+            {"Id":"Extension","DisplayIndex":3},
+            {"Id":"Size","DisplayIndex":4}
+        ]});
+        let mut s = Settings::default();
+        s.apply_shared(&data);
+        assert_eq!(&s.layout.order[..5], &[Name, Cloud, Modified, Kind, Size]);
+        data["DetailsColumns"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"Id":"CloudStatus","DisplayIndex":5,"IsVisible":true,"Width":114}));
+        s.apply_shared(&data);
+        assert_eq!(&s.layout.order[..5], &[Name, Modified, Kind, Size, Cloud]);
+        fs::write(&path, data.to_string())?;
+        shared::save_layout(dir.path(), s.layout, Change::Show(Tags, true))?;
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+        let rows = saved["DetailsColumns"].as_array().unwrap();
+        assert_eq!(rows[2], data["DetailsColumns"][2]);
+        assert_eq!(rows[5]["Width"], 114);
+        assert_eq!(rows.iter().filter(|r| r["DisplayIndex"] == 2).count(), 1);
+        let mut reopened = Settings::default();
+        reopened.apply_shared(&saved);
+        assert_eq!(
+            &reopened.layout.order[..5],
+            &[Name, Modified, Kind, Size, Cloud]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn saved_order_is_not_a_default_even_when_it_matches_the_previous_default() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("columns-v1.txt");
+        fs::write(&path, "15 0 3 2 1 4 5 6\n42 300 110 90 140 180 96 120\n")?;
+        let s = Settings::read(&path)?;
+        assert_eq!(s.layout.order, COLUMNS);
+        assert_eq!(s.widths(42)[Cloud as usize], 96);
+        shared::save_layout(dir.path(), s.layout, Change::Show(Tags, true))?;
+        let mut next = Settings::default();
+        next.apply_shared(&serde_json::from_slice(&fs::read(
+            dir.path().join("window_settings.json"),
+        )?)?);
+        assert_eq!(
+            &next.layout.order[..5],
+            &[Name, Size, Kind, Modified, Cloud]
+        );
+        let reorder = s.layout.for_cloud(true).move_request(Cloud, Kind);
+        Settings::save_change(&path, reorder)?;
+        let reopened = Settings::read(&path)?;
+        // 非表示の作成日時は元のスロットに残る。
+        assert_eq!(
+            reopened.layout.order,
+            [Name, Size, Cloud, Kind, Created, Modified, Tags]
+        );
+        assert_eq!(reopened.widths(42), s.widths(42));
+        Ok(())
+    }
+
+    #[test]
     fn fixed_name_and_hidden_columns_keep_their_position() {
         let mut s = Settings::default();
         s.apply(Change::Show(Name, false));
         s.apply(s.layout.move_request(Size, Name));
         assert!(s.layout.visible(Name));
-        assert_eq!(s.layout.order, COLUMNS);
+        assert_eq!(s.layout.order, DEFAULT_ORDER);
         s.apply(Change::Show(Kind, false));
         s.apply(s.layout.move_request(Modified, Size));
         assert_eq!(
             s.layout.order,
-            [Name, Modified, Kind, Size, Created, Cloud, Tags]
+            [Name, Cloud, Modified, Kind, Size, Created, Tags]
         );
         s.apply(Change::ResetLayout);
-        assert_eq!(s.layout.order, COLUMNS);
+        assert_eq!(s.layout.order, DEFAULT_ORDER);
         assert!(!s.layout.visible(Created));
         assert!(s.layout.visible(Kind));
     }
@@ -321,7 +417,7 @@ mod tests {
     fn moving_across_cloud_keeps_hidden_columns_in_place() {
         let mut s = Settings::default();
         s.apply(Change::Show(Cloud, true));
-        s.apply(s.layout.for_cloud(true).move_request(Cloud, Kind));
+        s.apply(s.layout.for_cloud(true).move_request(Cloud, Size));
         assert_eq!(&s.layout.order[..4], &[Name, Size, Cloud, Kind]);
         s.apply(s.layout.for_cloud(false).move_request(Size, Kind));
         assert_eq!(&s.layout.order[..4], &[Name, Kind, Cloud, Size]);
@@ -341,7 +437,7 @@ mod tests {
             (Change::Show(Cloud, false), false),
             (Change::ResetLayout, true),
         ] {
-            shared::save_layout(dir.path(), change)?;
+            shared::save_layout(dir.path(), Layout::default(), change)?;
             let mut columns = Settings::default();
             columns.apply_shared(&serde_json::from_slice(&fs::read(&path)?)?);
             assert!(!columns.layout.for_cloud(false).visible(Cloud));
@@ -380,7 +476,7 @@ mod tests {
         assert_eq!(stored.widths(b)[Name as usize], 412);
         assert_eq!(
             stored.layout.order,
-            [Name, Kind, Size, Modified, Created, Cloud, Tags]
+            [Name, Cloud, Kind, Size, Modified, Created, Tags]
         );
         assert!(stored.layout.visible(Created));
         Settings::save_change(&file, Change::ResetWidths(a))?;
@@ -389,18 +485,18 @@ mod tests {
         assert_eq!(reset.widths(b), stored.widths(b));
         fs::write(&file, "999 0 0 0 0 0\n42 -1 0 50000 0 0\n")?;
         let invalid = Settings::read(&file)?;
-        assert_eq!(invalid.layout.order, COLUMNS);
+        assert_eq!(invalid.layout.order, DEFAULT_ORDER);
         assert_eq!(invalid.widths(42), Widths::default());
         fs::write(&file, "15 0 1 2 3 4\n42 300 100 90 140 180\n")?;
         let mut old = Settings::read(&file)?;
         assert_eq!(old.widths(42)[Name as usize], 300);
         assert_eq!(
             old.layout.order,
-            [Name, Modified, Kind, Size, Created, Cloud, Tags]
+            [Name, Cloud, Modified, Kind, Size, Created, Tags]
         );
         assert!(old.layout.for_cloud(true).visible(Cloud));
         old.apply(old.layout.for_cloud(true).move_request(Cloud, Modified));
-        assert_eq!(old.layout.order[1], Cloud);
+        assert_eq!(old.layout.order[2], Cloud);
         assert!(!old.layout.for_cloud(false).visible(Cloud));
         old.apply(Change::Show(Cloud, false));
         assert!(!old.layout.for_cloud(true).visible(Cloud));

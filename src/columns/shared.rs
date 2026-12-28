@@ -25,15 +25,21 @@ impl Settings {
         let Some(rows) = d["DetailsColumns"].as_array().filter(|v| !v.is_empty()) else {
             return;
         };
+        let index = |c| {
+            rows.iter()
+                .find(|r| r["Id"].as_str().and_then(column) == Some(c))
+                .and_then(|r| r["DisplayIndex"].as_u64())
+        };
         self.layout.order.sort_by_key(|&c| {
             if c == Column::Name {
                 return 0;
             }
-            rows.iter()
-                .find(|r| r["Id"].as_str().and_then(column) == Some(c))
-                .and_then(|r| r["DisplayIndex"].as_u64())
-                .unwrap_or(u64::MAX)
-                .saturating_add(1)
+            // WPF の DetailsColumnSetting.Normalize と同様、旧設定にない状態列は
+            // 名前の直後へ。保存済みの DisplayIndex は末尾指定も含めて尊重する。
+            if c == Column::Cloud && index(c).is_none() {
+                return 1;
+            }
+            index(c).unwrap_or(u64::MAX).saturating_add(2)
         });
         for row in rows {
             if let Some(c) = row["Id"].as_str().and_then(column)
@@ -54,16 +60,28 @@ impl Settings {
     }
 }
 
-pub fn save_layout(root: &Path, change: Change) -> io::Result<()> {
+pub fn save_layout(root: &Path, previous: Layout, change: Change) -> io::Result<()> {
     if matches!(change, Change::Width(..) | Change::ResetWidths(..)) {
         return Ok(());
     }
     file::update(&root.join("window_settings.json"), json!({}), |d| {
-        let mut current = Settings::default();
+        // 初回の共有保存でも columns-v1.txt 由来の並びをリセットしない。
+        // 他の窓が既に共有設定を更新していた場合は、そちらに今回の操作だけを反映。
+        let mut current = Settings {
+            layout: previous,
+            ..Default::default()
+        };
         current.apply_shared(d);
         current.apply(change);
         let mut rows = d["DetailsColumns"].as_array().cloned().unwrap_or_default();
-        for (index, c) in current.layout.order.into_iter().enumerate() {
+        // WPF 専用の列（元の場所など）の番号と重ならないようにする。
+        let reserved: Vec<_> = rows
+            .iter()
+            .filter(|row| row["Id"].as_str().and_then(column).is_none())
+            .filter_map(|row| row["DisplayIndex"].as_u64())
+            .collect();
+        let mut index = 0_u64;
+        for c in current.layout.order {
             let Some(id) = id(c) else { continue };
             let row = if let Some(pos) = rows.iter().position(|row| row["Id"] == id) {
                 &mut rows[pos]
@@ -71,7 +89,11 @@ pub fn save_layout(root: &Path, change: Change) -> io::Result<()> {
                 rows.push(json!({"Id":id,"Width":0}));
                 rows.last_mut().ok_or_else(invalid)?
             };
+            while reserved.contains(&index) {
+                index += 1;
+            }
             row["DisplayIndex"] = json!(index);
+            index += 1;
             // 通常のフォルダーで他の列を変更しても、OneDrive の状態列設定は維持する。
             row["IsVisible"] = json!(current.layout.configured(c));
         }

@@ -47,7 +47,7 @@ pub enum Save {
         done: mpsc::Sender<io::Result<()>>,
     },
     Preferences(crate::preferences::Preferences, crate::background::Design),
-    Columns(Change),
+    Columns(crate::columns::Layout, Change),
     Width(PathBuf, Change, i64),
     Library(Edit),
     Tags(crate::tags::Edit),
@@ -213,9 +213,9 @@ impl Store {
                                 ctx.request_repaint();
                             }
                         }
-                        Save::Columns(change) => {
+                        Save::Columns(previous, change) => {
                             if let Err(e) =
-                                crate::columns::shared::save_layout(&shared.root, change)
+                                crate::columns::shared::save_layout(&shared.root, previous, change)
                                     .and_then(|()| Settings::save_change(&path, change))
                             {
                                 let _ = tx.send(ResultMessage::Columns(Err(e)));
