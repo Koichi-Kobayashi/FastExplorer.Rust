@@ -1,5 +1,5 @@
 //! パスワードを設定・履歴やメッセージに残さず、その操作だけに渡す。
-use super::{Job, Mode};
+use super::{Job, Mode, extraction::Collision};
 use eframe::egui;
 use std::time::{Duration, Instant};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -67,7 +67,7 @@ pub struct Options {
     seven: super::seven::Settings,
     resources: Option<Resources>,
     choose_destination: bool,
-    stop_on_conflict: bool,
+    collision: Collision,
     password: Zeroizing<String>,
     repeat: Zeroizing<String>,
 }
@@ -84,7 +84,7 @@ impl Options {
             seven: Default::default(),
             resources: None,
             choose_destination: false,
-            stop_on_conflict: false,
+            collision: Collision::Number,
             password: Default::default(),
             repeat: Default::default(),
         }
@@ -136,7 +136,7 @@ impl Options {
             job.seven = self.seven;
         } else {
             job.extraction.choose_destination = !self.single && self.choose_destination;
-            job.extraction.stop_on_conflict = self.stop_on_conflict;
+            job.extraction.collision = Some(self.collision);
         }
         job.password = self.password;
         Some(job)
@@ -246,10 +246,11 @@ impl Options {
                 if !self.single {
                     ui.checkbox(&mut self.choose_destination, "共通の展開先を選択する");
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("同じ名前がある場合");
-                    ui.selectable_value(&mut self.stop_on_conflict, false, "連番を付ける");
-                    ui.selectable_value(&mut self.stop_on_conflict, true, "展開を中止");
+                    ui.selectable_value(&mut self.collision, Collision::Number, "連番を付ける");
+                    ui.selectable_value(&mut self.collision, Collision::Ask, "上書きを確認");
+                    ui.selectable_value(&mut self.collision, Collision::Stop, "展開を中止");
                 });
                 ui.weak(if self.single {
                     "空欄なら暗号化された書庫の展開時に入力を求めます。"
@@ -396,16 +397,18 @@ mod tests {
     }
 
     #[test]
-    fn multiple_extraction_can_pick_one_destination_and_stop_on_name_collisions() {
-        let mut options = Options::new(Mode::Smart, false);
-        options.choose_destination = true;
-        options.stop_on_conflict = true;
-        options.password.push_str("共通");
-        let job = options.into_job().unwrap();
-        assert!(job.mode == Mode::Smart);
-        assert!(job.extraction.choose_destination);
-        assert!(job.extraction.stop_on_conflict);
-        assert_eq!(job.password.as_str(), "共通");
+    fn multiple_extraction_keeps_destination_and_collision_policy() {
+        for collision in [Collision::Number, Collision::Stop, Collision::Ask] {
+            let mut options = Options::new(Mode::Smart, false);
+            options.choose_destination = true;
+            options.collision = collision;
+            options.password.push_str("共通");
+            let job = options.into_job().unwrap();
+            assert!(job.mode == Mode::Smart);
+            assert!(job.extraction.choose_destination);
+            assert_eq!(job.extraction.collision, Some(collision));
+            assert_eq!(job.password.as_str(), "共通");
+        }
     }
 
     #[test]

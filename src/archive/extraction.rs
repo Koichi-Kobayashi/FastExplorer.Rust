@@ -4,15 +4,29 @@ use eframe::egui;
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use zeroize::Zeroizing;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Collision {
+    Number,
+    Stop,
+    Ask,
+}
+
+pub(super) type Output = (usize, PathBuf, OsString, String);
+
 #[derive(Default)]
 pub(super) struct Settings {
     pub(super) choose_destination: bool,
-    pub(super) stop_on_conflict: bool,
+    pub(super) collision: Option<Collision>,
     owner: OnceLock<Weak<Job>>,
     prompt: Mutex<Option<Prompt>>,
 }
 
-struct Prompt {
+enum Prompt {
+    Password(Password),
+    Overwrite(overwrite::Question),
+}
+
+struct Password {
     archive: String,
     password: Zeroizing<String>,
     sender: mpsc::Sender<Zeroizing<String>>,
@@ -35,31 +49,49 @@ impl Job {
     }
 
     pub(super) fn ask_password(&self, source: &Path) -> io::Result<Zeroizing<String>> {
+        let (sender, receiver) = mpsc::channel();
+        self.wait_for_answer(
+            Prompt::Password(Password {
+                archive: source
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                password: Default::default(),
+                sender,
+                focus: true,
+            }),
+            receiver,
+        )
+    }
+
+    pub(super) fn ask_overwrite(&self, lines: Vec<String>) -> io::Result<overwrite::Answer> {
+        let (sender, receiver) = mpsc::channel();
+        self.wait_for_answer(
+            Prompt::Overwrite(overwrite::Question { lines, sender }),
+            receiver,
+        )
+    }
+
+    fn wait_for_answer<T>(&self, prompt: Prompt, receiver: mpsc::Receiver<T>) -> io::Result<T> {
         let owner = self.extraction.owner.get().ok_or_else(|| {
-            io::Error::other("暗号化された書庫です。パスワードを指定してください")
+            io::Error::other(match prompt {
+                Prompt::Password(_) => "暗号化された書庫です。パスワードを指定してください",
+                Prompt::Overwrite(_) => "上書きを確認できないため中止しました",
+            })
         })?;
         self.check()?;
-        let (sender, receiver) = mpsc::channel();
         *self
             .extraction
             .prompt
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Prompt {
-            archive: source
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            password: Default::default(),
-            sender,
-            focus: true,
-        });
+            .unwrap_or_else(|e| e.into_inner()) = Some(prompt);
         // 受信待ちの間はロックを持たない。ウィンドウが閉じてワーカーしか
         // 所有していない場合にも、入力を待ち続けず一時出力を破棄する。
         while owner.strong_count() > 1 {
             self.check()?;
             match receiver.recv_timeout(std::time::Duration::from_millis(100)) {
-                Ok(password) => return Ok(password),
+                Ok(answer) => return Ok(answer),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -89,8 +121,15 @@ impl Job {
             .prompt
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(prompt) = pending.as_mut() else {
-            return false;
+        let prompt = match pending.as_mut() {
+            None => return false,
+            Some(Prompt::Password(prompt)) => prompt,
+            Some(Prompt::Overwrite(question)) => {
+                if question.show(ui) {
+                    pending.take();
+                }
+                return true;
+            }
         };
         ui.label(&prompt.archive);
         ui.label("この書庫のパスワードを入力してください。");
@@ -127,13 +166,35 @@ impl Job {
 
     pub(super) fn publish_extracted(
         &self,
-        outputs: Vec<(PathBuf, OsString, String)>,
+        outputs: Vec<Output>,
         destination: &Path,
+        archives: &[PathBuf],
     ) -> io::Result<OsString> {
-        if self.extraction.stop_on_conflict {
+        // 直接「ここに展開」等を選んだ場合も、対象があれば上書き可否を尋ねる。
+        // 同名フォルダーの作成と対話なしの利用では従来どおり連番を優先する。
+        let collision = self.extraction.collision.unwrap_or_else(|| {
+            if self.extraction.owner.get().is_some() && self.mode != Mode::Extract {
+                Collision::Ask
+            } else {
+                Collision::Number
+            }
+        });
+        if collision == Collision::Ask {
+            return self.publish_confirmed(outputs, destination, archives);
+        }
+        self.publish_new(outputs, destination, collision)
+    }
+
+    pub(super) fn publish_new(
+        &self,
+        outputs: Vec<Output>,
+        destination: &Path,
+        collision: Collision,
+    ) -> io::Result<OsString> {
+        if collision == Collision::Stop {
             // 書庫間の重複と展開先の既存項目を、先頭の項目を動かす前に調べる。
             let mut names = std::collections::HashSet::new();
-            for (_, stem, ext) in &outputs {
+            for (_, _, stem, ext) in &outputs {
                 self.check()?;
                 let mut name = stem.clone();
                 name.push(ext);
@@ -152,8 +213,8 @@ impl Job {
         self.check()?;
         self.finishing.store(true, Relaxed);
         let mut selected = None;
-        for (n, (output, mut stem, ext)) in outputs.into_iter().enumerate() {
-            let name = if self.extraction.stop_on_conflict {
+        for (n, (_, output, mut stem, ext)) in outputs.into_iter().enumerate() {
+            let name = if collision == Collision::Stop {
                 // 事前確認後に同名項目が作られた場合も、上書きも削除もしない。
                 stem.push(ext);
                 fast_explorer::shell::move_without_replace(&output, &destination.join(&stem))
@@ -176,6 +237,138 @@ mod tests {
     use super::*;
 
     // 実際の画面の代わりに、テスト用の回答だけを一件ずつ返す。
+    fn answered(
+        files: &[PathBuf],
+        destination: &Path,
+        on_prompt: impl FnOnce(&[String]) -> overwrite::Answer,
+    ) -> io::Result<OsString> {
+        let job = Arc::new(Job::new(Mode::Here));
+        job.enable_prompts();
+        std::thread::scope(|scope| {
+            let background = job.clone();
+            let worker = scope.spawn(move || background.process_to(files, destination));
+            while !worker.is_finished() {
+                if let Some(Prompt::Overwrite(q)) = job.extraction.prompt.lock().unwrap().take() {
+                    let answer = on_prompt(&q.lines);
+                    q.sender.send(answer).unwrap();
+                    return worker.join().unwrap();
+                }
+                if job.start.elapsed().as_secs() > 20 {
+                    job.cancelled.store(true, Relaxed);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            let result = worker.join().unwrap();
+            panic!("上書き確認が表示されませんでした {result:?}")
+        })
+    }
+
+    #[test]
+    fn existing_tree_and_multiple_archives_ask_once_before_any_output() -> io::Result<()> {
+        let input = tempfile::tempdir()?;
+        let dest = tempfile::tempdir()?;
+        let child = input.path().join("親");
+        fs::create_dir(&child)?;
+        fs::write(child.join("文書📚.txt"), "新版")?;
+        fs::write(child.join("追加"), "新規")?;
+        let other = input.path().join("別");
+        fs::write(&other, "後半")?;
+        let archives = [
+            input
+                .path()
+                .join(Job::new(Mode::Zip(1)).process(vec![child])?),
+            input
+                .path()
+                .join(Job::new(Mode::Seven(1)).process(vec![other])?),
+        ];
+        let root = dest.path();
+        fs::create_dir(root.join("親"))?;
+        let a = root.join(r"親\文書📚.txt");
+        let b = root.join("別");
+        fs::write(&a, "旧版")?;
+        fs::write(&b, "既存")?;
+        fs::write(root.join("親/保持"), "そのまま")?;
+        let err = answered(&archives, root, |rows| {
+            assert_eq!(rows.len(), 2);
+            assert!(
+                rows.iter()
+                    .any(|s| s.contains("親.zip") && s.contains("文書📚.txt"))
+            );
+            assert!(rows.iter().any(|s| s.contains("別.7z")));
+            overwrite::Answer::Cancel
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read_to_string(&a)?, "旧版");
+        assert!(!root.join("親/追加").exists());
+
+        let err = answered(&archives, root, |_| {
+            fs::write(&b, "他のアプリが編集中").unwrap();
+            overwrite::Answer::Replace
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("変更"));
+        assert!(!root.join("親/追加").exists());
+        assert_eq!(fs::read_to_string(&a)?, "旧版");
+        assert_eq!(fs::read_to_string(&b)?, "他のアプリが編集中");
+
+        answered(&archives, root, |_| overwrite::Answer::Replace)?;
+        assert_eq!(fs::read_to_string(&a)?, "新版");
+        assert_eq!(fs::read_to_string(&b)?, "後半");
+        assert_eq!(fs::read_to_string(root.join("親/追加"))?, "新規");
+        assert_eq!(fs::read_to_string(root.join("親/保持"))?, "そのまま");
+        assert_eq!(root.read_dir()?.count(), 2);
+        assert_eq!(root.join("親").read_dir()?.count(), 3);
+        answered(&archives, root, |_| overwrite::Answer::Number)?;
+        assert!(root.join("親 (1)/追加").is_file());
+        assert!(root.join("別 (1)").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn overwrite_detects_an_exchanged_parent_and_a_late_new_file() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let folder = root.join("child");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("a"), "in")?;
+        fs::write(folder.join("b"), "new")?;
+        let zip = [root.join(Job::new(Mode::Zip(1)).process(vec![folder.clone()])?)];
+        fs::write(folder.join("a"), "keep")?;
+        fs::remove_file(folder.join("b"))?;
+        assert!(
+            answered(&zip, root, |_| {
+                fs::write(folder.join("b"), "keep too").unwrap();
+                overwrite::Answer::Replace
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(folder.join("a"))?, "keep");
+        assert_eq!(fs::read_to_string(folder.join("b"))?, "keep too");
+        assert!(
+            answered(&zip, root, |_| {
+                fs::rename(&folder, root.join("original")).unwrap();
+                fs::create_dir(&folder).unwrap();
+                overwrite::Answer::Replace
+            })
+            .is_err()
+        );
+        assert_eq!(folder.read_dir()?.count(), 0);
+        assert_eq!(fs::read_to_string(root.join("original/a"))?, "keep");
+        fs::write(folder.join("a"), "another")?;
+        assert!(
+            answered(&zip, root, |_| {
+                fs::rename(&folder, root.join("second")).unwrap();
+                fs::create_dir(&folder).unwrap();
+                overwrite::Answer::Number
+            })
+            .is_err()
+        );
+        assert!(!root.join("child (1)").exists());
+        assert_eq!(folder.read_dir()?.count(), 0);
+        Ok(())
+    }
+
     fn scripted(
         paths: &[PathBuf],
         dest: &Path,
@@ -188,7 +381,8 @@ mod tests {
             let background = job.clone();
             let worker = scope.spawn(move || background.process_to(paths, dest));
             while !worker.is_finished() {
-                if let Some(prompt) = job.extraction.prompt.lock().unwrap().take() {
+                if let Some(Prompt::Password(prompt)) = job.extraction.prompt.lock().unwrap().take()
+                {
                     let answer = answers.get(names.len());
                     names.push(prompt.archive);
                     if let Some(text) = answer {
@@ -257,13 +451,21 @@ mod tests {
         }
         let job = || {
             let mut job = Job::new(Mode::Here);
-            job.extraction.stop_on_conflict = true;
+            job.extraction.collision = Some(Collision::Stop);
             job
         };
         let duplicate = [paths[0].clone(), paths[0].clone()];
         let err = job().process_to(&duplicate, dest.path()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read_dir(dest.path())?.count(), 0);
+        let numbered = tempfile::tempdir()?;
+        let automatic = Arc::new(Job::new(Mode::Here));
+        automatic.enable_prompts();
+        automatic.process_to(&duplicate, numbered.path())?;
+        assert_eq!(
+            fs::read_to_string(numbered.path().join("最初 (1)"))?,
+            "最初"
+        );
         let existing = dest.path().join("二つ目");
         fs::write(&existing, "元の内容")?;
         let err = job().process_to(&paths, dest.path()).unwrap_err();

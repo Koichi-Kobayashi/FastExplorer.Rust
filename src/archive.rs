@@ -1,6 +1,7 @@
 //! ZIP・7zの入出力。作業用の一時フォルダーで全件を処理し、成功した結果だけを公開する。
 mod extraction;
 mod options;
+mod overwrite;
 mod seven;
 mod volumes;
 use crate::app::SelectedPaths;
@@ -251,6 +252,7 @@ impl Job {
             // 最上位に1項目だけなら二重のフォルダーを作らない。空フォルダーも1項目。
             if self.mode == Mode::Extract || (self.mode == Mode::Smart && multiple) {
                 outputs.push((
+                    index,
                     output,
                     archive_path.file_stem().unwrap_or_default().to_owned(),
                     String::new(),
@@ -270,11 +272,11 @@ impl Job {
                     } else {
                         (child.file_name(), String::new())
                     };
-                    outputs.push((path, stem, ext));
+                    outputs.push((index, path, stem, ext));
                 }
             }
         }
-        self.publish_extracted(outputs, destination)
+        self.publish_extracted(outputs, destination, paths)
     }
 
     fn inputs(&self, paths: &[PathBuf], parent: &Path) -> io::Result<Vec<Input>> {

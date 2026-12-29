@@ -242,35 +242,103 @@ impl Step {
         if Version::inspect(&file)? != self.version {
             return Err(io::Error::other("操作後に項目が変更されました"));
         }
-        if !dest.is_absolute() {
-            return Err(io::Error::other("移動先のパスが不正です"));
-        }
-        let name: Vec<u16> = dest.as_os_str().encode_wide().collect();
-        if name.is_empty() || name.len() > 32767 || name.contains(&0) {
-            return Err(io::Error::other("移動先のパスが不正です"));
-        }
-        let bytes = name.len() * 2;
-        let size = size_of::<FILE_RENAME_INFO>() + bytes;
-        // FILE_RENAME_INFOの末尾に可変長のUTF-16配列を配置する。64ビット境界に揃え、
-        // ReplaceIfExistsは0のまま、検証したファイルハンドルそのものに操作する。
-        let mut storage = vec![0u64; size.div_ceil(8)];
-        let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-        unsafe {
-            (*info).FileNameLength = bytes as u32;
-            std::ptr::copy_nonoverlapping(
-                name.as_ptr(),
-                std::ptr::addr_of_mut!((*info).FileName).cast(),
-                name.len(),
-            );
-            SetFileInformationByHandle(
-                HANDLE(file.as_raw_handle()),
-                FileRenameInfo,
-                info.cast(),
-                size as u32,
-            )?;
-        }
+        rename_handle(&file, dest)?;
         Ok(self.clone())
     }
+}
+
+// 履歴の移動と書庫の上書きで共用する。開いて照合した実体だけを移動する。
+fn rename_handle(file: &File, dest: &Path) -> io::Result<()> {
+    if !dest.is_absolute() {
+        return Err(io::Error::other("移動先のパスが不正です"));
+    }
+    let name: Vec<u16> = dest.as_os_str().encode_wide().collect();
+    if name.is_empty() || name.len() > 32767 || name.contains(&0) {
+        return Err(io::Error::other("移動先のパスが不正です"));
+    }
+    let bytes = name.len() * 2;
+    let size = size_of::<FILE_RENAME_INFO>() + bytes;
+    // FILE_RENAME_INFOの末尾に可変長のUTF-16配列を配置する。64ビット境界に揃え、
+    // ReplaceIfExistsは0のまま、検証したファイルハンドルそのものに操作する。
+    let mut storage = vec![0u64; size.div_ceil(8)];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    unsafe {
+        (*info).FileNameLength = bytes as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            std::ptr::addr_of_mut!((*info).FileName).cast(),
+            name.len(),
+        );
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileRenameInfo,
+            info.cast(),
+            size as u32,
+        )?;
+    }
+    Ok(())
+}
+
+// 展開時の親のすり替えを防ぐ。子ファイルへの書き込みは妨げない。
+pub(crate) fn guard_directory(path: &Path, expected: Version) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .open(path)?;
+    if !Version::inspect(&file)?.same_directory(expected) {
+        return Err(io::Error::other("展開先のフォルダーが入れ替わりました"));
+    }
+    Ok(file)
+}
+
+// 確認時と同じ一時ファイルを開いたまま、元ファイルの退避と反映を行う。
+pub(crate) fn publish_replacement(
+    staged: &Path,
+    incoming: Version,
+    target: &Path,
+    expected: Version,
+) -> io::Result<()> {
+    let file = handle(staged, true)?;
+    if Version::inspect(&file)? != incoming {
+        return Err(io::Error::other("一時ファイルが変更されました"));
+    }
+    replace_confirmed(target, expected, || rename_handle(&file, target))
+}
+
+// 上書き確認後の変更を再検査し、確定するまで元のファイルを同じ親に退避する。
+// 新しい保存が割り込んだら、そのファイルにも退避した元の内容にも触れない。
+pub(crate) fn replace_confirmed(
+    target: &Path,
+    expected: Version,
+    publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let file = handle(target, true)?;
+    if expected.attrs & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_READONLY.0) != 0
+        || Version::inspect(&file)? != expected
+    {
+        return Err(io::Error::other("上書き先が変更されたか、読み取り専用です"));
+    }
+    let backup = target.with_file_name(format!(
+        ".fastexplorer-replaced-{}.tmp",
+        crate::interop::file::guid()?
+    ));
+    rename_handle(&file, &backup)?;
+    if let Err(error) = publish() {
+        if let Err(restore) = rename_handle(&file, target) {
+            return Err(io::Error::other(format!(
+                "{error}。元の内容を {} に保管しました。復元エラー: {restore}",
+                backup.display()
+            )));
+        }
+        return Err(error);
+    }
+    dispose(&file).map_err(|e| {
+        io::Error::other(format!(
+            "反映済みです。退避ファイル {} が残っています。{e}",
+            backup.display()
+        ))
+    })
 }
 
 pub type Group = Arc<Vec<Step>>;
