@@ -92,7 +92,7 @@ fn connect(path: &Path) -> io::Result<Connection> {
 fn load(c: &Connection) -> io::Result<Tags> {
     let mut tags = Tags::default();
     let mut stmt = c.prepare(
-        "SELECT tag_key_id,display_name,color,sort_order FROM tag_keys ORDER BY sort_order,display_name",
+        "SELECT tag_key_id,display_name,color,sort_order,key FROM tag_keys ORDER BY sort_order,display_name",
     ).map_err(db)?;
     let mut rows = stmt.query([]).map_err(db)?;
     while let Some(row) = rows.next().map_err(db)? {
@@ -103,6 +103,7 @@ fn load(c: &Connection) -> io::Result<Tags> {
             order: row.get::<_, i64>(3).map_err(db)?.clamp(0, u32::MAX as i64) as u32,
         };
         tags.last = tags.last.max(id);
+        tags.keys.insert(id, row.get(4).map_err(db)?);
         tags.definitions.insert(id, tag);
         tags.ordered.push(id);
     }
@@ -123,7 +124,7 @@ fn load(c: &Connection) -> io::Result<Tags> {
     Ok(tags)
 }
 
-fn add(c: &Connection, id: u64, tag: &Tag) -> io::Result<()> {
+fn add(c: &Connection, id: u64, tag: &Tag) -> io::Result<String> {
     let id = i64::try_from(id).map_err(|_| invalid())?;
     let base = tag.name.to_lowercase().replace([' ', '-'], "_");
     let mut key = base.clone();
@@ -143,7 +144,8 @@ fn add(c: &Connection, id: u64, tag: &Tag) -> io::Result<()> {
     c.execute("INSERT INTO tag_keys(tag_key_id,key,display_name,color,sort_order,is_system,created_utc) VALUES(?,?,?,?,?,0,CURRENT_TIMESTAMP)",params![id,key,tag.name,format!("#{r:02X}{g:02X}{b:02X}"),tag.order]).map_err(db)?;
     c.execute("INSERT INTO tags(tag_key_id,owner) VALUES(?,NULL)", [id])
         .map_err(db)?;
-    Ok(())
+    // 同名のキーがあれば連番を付けているので、表示名から再生成せず確定値を返す。
+    Ok(key)
 }
 
 fn apply(c: &Connection, mut tags: Tags, edit: Edit) -> io::Result<Tags> {
@@ -164,7 +166,7 @@ fn apply(c: &Connection, mut tags: Tags, edit: Edit) -> io::Result<Tags> {
     }
     for (&id, tag) in &tags.definitions {
         match old_defs.get(&id) {
-            None => add(c, id, tag)?,
+            None => tags.keys.insert(id, add(c, id, tag)?),
             Some(old) if tag != old => {
                 let [r, g, b] = tag.color;
                 c.execute(
@@ -312,4 +314,90 @@ pub fn read(root: &Path, legacy: &Path) -> io::Result<Tags> {
 #[cfg(test)]
 pub fn save(root: &Path, edit: Edit) -> io::Result<Tags> {
     Database::default().save(root, edit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tags::Targets;
+
+    fn tag(name: &str) -> Tag {
+        Tag {
+            name: name.into(),
+            ..Tag::default()
+        }
+    }
+
+    #[test]
+    fn tag_lookup_preserves_the_wpf_key_independently_of_name_and_assignments() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let legacy = root.join("tags-v1.txt");
+        let path = root.join("data.db");
+        assert_eq!(read(root, &legacy)?.id_for_key("品質"), None);
+        assert!(!path.exists());
+
+        // WPF で作成後、表示名だけ変更した場合を再現。DB 内のキーの大小も残す。
+        let c = connect(&path)?;
+        c.execute(
+            "UPDATE tag_keys SET key='Qa_品質', display_name='品質管理' WHERE key='work'",
+            [],
+        )
+        .map_err(db)?;
+        drop(c);
+        let tags = read(root, &legacy)?;
+        let id = tags.id_for_key("qA_品質").unwrap();
+        assert_eq!(tags.key_for_id(id), Some("Qa_品質"));
+        assert_eq!(tags.definitions[&id].name, "品質管理");
+        assert_eq!(tags.id_for_key("品質管理"), None);
+        assert_eq!(tags.id_for_key("未登録"), None);
+        assert!(tags.search(Some(id), "").is_empty());
+
+        let item = root.join("資料😀.txt");
+        let tags = save(root, Edit::Assign(id, Targets::Single(item.clone()), true))?;
+        assert_eq!(tags.id_for_key("QA_品質"), Some(id));
+        assert!(tags.has(&item, id));
+        assert_eq!(tags.search(Some(id), "").len(), 1);
+        assert_eq!(tags.id_for_key("未登録"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn new_renamed_imported_and_removed_tags_keep_their_database_keys() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let legacy = root.join("tags-v1.txt");
+        let first = save(root, Edit::Add(tag("品質 QA"), None))?;
+        let id = first.id_for_key("品質_QA").unwrap();
+        assert_eq!(first.key_for_id(id), Some("品質_qa"));
+        let renamed = save(root, Edit::Update(id, tag("検証")))?;
+        assert_eq!(renamed.key_for_id(id), Some("品質_qa"));
+        assert_eq!(renamed.id_for_key("検証"), None);
+        // 表示名は異なるが、キーの生成規則では衝突する。実際に保存した連番を使う。
+        let second = save(root, Edit::Add(tag("品質-QA"), None))?;
+        let other = second.id_for_key("品質_QA_1").unwrap();
+        assert_ne!(id, other);
+        assert_eq!(second.key_for_id(other), Some("品質_qa_1"));
+
+        // 旧形式には固定キーがない。既存の表示名を再利用し、新規の分は取り込み後のキーを読む。
+        let folder = root.join("取引先");
+        for name in ["検証", "品質_QA"] {
+            Tags::save(
+                &legacy,
+                Edit::Add(tag(name), Some(Targets::Single(folder.clone()))),
+            )?;
+        }
+        let imported = read(root, &legacy)?;
+        let third = imported.id_for_key("品質_qa_2").unwrap();
+        assert_eq!(imported.id_for_key("品質_qa"), Some(id));
+        assert!(imported.has(&folder, id) && imported.has(&folder, third));
+        assert!(!imported.has(&folder, other));
+        let removed = save(root, Edit::Remove(other))?;
+        assert_eq!(removed.key_for_id(other), None);
+        assert_eq!(removed.id_for_key("品質_QA_1"), None);
+        let reloaded = read(root, &legacy)?;
+        assert_eq!(reloaded.key_for_id(third), Some("品質_qa_2"));
+        assert_eq!(reloaded.id_for_key("品質_QA_1"), None);
+        Ok(())
+    }
 }

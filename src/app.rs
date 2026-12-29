@@ -11,6 +11,7 @@ mod permanent;
 pub mod sections;
 mod startup;
 mod tabs;
+pub mod tag_view;
 pub mod watch;
 pub(crate) use startup::Prefetch;
 
@@ -31,7 +32,7 @@ use eframe::egui;
 use fast_explorer::{
     entries::{self, Column, Entry, Method, Sort},
     icons::{self, IconKey},
-    navigation::{Direction, Generation, History},
+    navigation::{Direction, Generation, History, Virtual, same_location},
     shell::{self, NewItem, Operation, Place},
 };
 use std::{
@@ -160,6 +161,7 @@ pub enum Message {
     Home,
     OpenRecent(PathBuf),
     RecentFiles(u64, Arc<Vec<PathBuf>>),
+    Tagged(Arc<()>, Option<Arc<Vec<tag_view::Item>>>),
     History(Direction),
     Up,
     Refresh,
@@ -414,6 +416,7 @@ pub struct Explorer {
     save_session_on_close: bool,
     pub library: Arc<Library>,
     pub tags: Arc<Tags>,
+    pub tag_view: Option<tag_view::Results>,
     pub tag_dialog: Option<view::tags::Dialog>,
     pub review: Option<crate::transfer::Review>,
     pub sort_dialog: Option<view::sort_file::Dialog>,
@@ -909,13 +912,16 @@ impl Tab {
             self.receive(ticket, &Ok(Loaded::default()));
             self.timing = None;
             match special {
-                Some(fast_explorer::navigation::Virtual::RecycleBin) => {
+                Some(Virtual::RecycleBin) => {
                     self.bin
                         .get_or_insert_with(Default::default)
                         .start(context, false);
                 }
-                Some(_) => self.network = Some(crate::network::Browser::open(&path, refresh)),
-                None => {}
+                Some(Virtual::Network | Virtual::Server) => {
+                    self.network = Some(crate::network::Browser::open(&path, refresh));
+                }
+                // タグの定義はセッションの後に届く。ペインの描画前に最新の定義と照合する。
+                Some(Virtual::Tag) | None => {}
             }
             return;
         }
@@ -1048,7 +1054,10 @@ impl Tab {
                         if data.address_file {
                             path.pop();
                         }
-                        let changed = self.history.location() != Some(&path);
+                        let changed = self
+                            .history
+                            .location()
+                            .is_none_or(|old| !same_location(old, &path));
                         self.history.visit(path);
                         changed
                     }
@@ -1460,6 +1469,7 @@ impl Explorer {
             store: None,
             library: Arc::default(),
             tags: Arc::default(),
+            tag_view: None,
             tag_dialog: None,
             review: None,
             sort_dialog: None,
@@ -1751,6 +1761,7 @@ impl Explorer {
                 | Message::TreeLoaded(..)
                 | Message::Places(_)
                 | Message::RecentFiles(..)
+                | Message::Tagged(..)
                 | Message::Loaded(..)
                 | Message::Sorted(..)
                 | Message::OperationDone(..)
@@ -1860,6 +1871,11 @@ impl Explorer {
                 self.places_loading = false;
                 if !self.places_dirty {
                     self.replace_places(places);
+                }
+            }
+            Message::Tagged(ticket, items) => {
+                if let Some(view) = &mut self.tag_view {
+                    view.receive(&ticket, items);
                 }
             }
             Message::RecentFiles(ticket, paths) => {
@@ -3036,7 +3052,13 @@ impl Explorer {
         };
         self.cancel_edit();
         self.note.clear();
-        if self.current().locked && self.current().history.location() != Some(&path) {
+        if self.current().locked
+            && self
+                .current()
+                .history
+                .location()
+                .is_none_or(|old| !same_location(old, &path))
+        {
             let source = self.current().id;
             if self
                 .redirects

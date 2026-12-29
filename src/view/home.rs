@@ -1,5 +1,6 @@
 //! ホームは取得済みの情報だけを表示する。描画のたびに共有フォルダーなどへ接続しない。
 use super::*;
+use fast_explorer::navigation::{Virtual, virtual_place};
 
 struct Tile<'a> {
     name: &'a str,
@@ -39,9 +40,13 @@ fn section(
                         if !ui.is_rect_visible(r) {
                             continue;
                         }
-                        let response =
-                            hit(ui, r, ui.scope_id().with((title, item.path)), item.name)
-                                .on_hover_text(item.path.display().to_string());
+                        let response = hit(
+                            ui,
+                            r,
+                            ui.scope_id().with((title, item.path.as_os_str())),
+                            item.name,
+                        )
+                        .on_hover_text(item.path.display().to_string());
                         ui.painter().rect_filled(
                             r,
                             7,
@@ -109,7 +114,7 @@ fn section(
                                     status_size(free.into()),
                                     status_size(total.into())
                                 )
-                            } else if item.path == Path::new(fast_explorer::navigation::NETWORK) {
+                            } else if virtual_place(item.path) == Some(Virtual::Network) {
                                 tr("コンピューターと共有フォルダー").into()
                             } else {
                                 item.path
@@ -129,7 +134,7 @@ fn section(
                         if response.clicked() {
                             out.push(if item.file {
                                 Message::OpenRecent(item.path.into())
-                            } else if item.path == Path::new(fast_explorer::navigation::BIN) {
+                            } else if virtual_place(item.path) == Some(Virtual::RecycleBin) {
                                 Message::ShowBin
                             } else {
                                 Message::Navigate(item.path.into())
@@ -218,7 +223,10 @@ pub fn draw(
                 }
                 // サイドバーに固定の「ごみ箱」は置かず、ピン留めしていない場合もホームから開けるようにする。
                 let bin = Path::new(fast_explorer::navigation::BIN);
-                if !quick.iter().any(|t| t.path == bin) {
+                if !quick
+                    .iter()
+                    .any(|t| virtual_place(t.path) == Some(Virtual::RecycleBin))
+                {
                     quick.push(Tile {
                         name: tr("ごみ箱"),
                         path: bin,

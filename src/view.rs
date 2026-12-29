@@ -696,6 +696,8 @@ impl Screen {
         address_bar(ui, app, p, address, focus, &mut self.trail, &mut out);
         command_bar(ui, app, p, commands, focus, self.split, &mut out);
         self.swipe_area = Some(list);
+        // ホーム・仮想タブは一覧用のステータスバーを通らないため、警告は分岐前に描く。
+        let status = restore_warning(ui, app, p, status);
         if app.tabs[app.active].history.special().is_some() {
             self.visible_rows = 0..0;
             self.column_drag = None;
@@ -710,13 +712,21 @@ impl Screen {
                 if let Some(network) = &tab.network {
                     home::network(ui, network, &mut out);
                 }
+                if let Some(key) = tab
+                    .history
+                    .location()
+                    .and_then(fast_explorer::navigation::tag_key)
+                    && let Some(view) = &mut app.tag_view
+                {
+                    tags::tab(ui, p, key, view, &app.tags, &mut out);
+                }
             });
             let info = tab.error.as_deref().unwrap_or(if tab.loading {
                 tr("読み込み中…")
             } else {
                 &app.note
             });
-            label(ui, status.shrink(6.), info, p.muted, 13.);
+            label(ui, status.shrink2(vec2(12., 0.)), info, p.muted, 13.);
             out.extend(finish);
             return (out, tab_grip);
         }
@@ -1145,7 +1155,7 @@ fn address_bar(
             address_text(field),
             &tab.history
                 .location()
-                .map(location_label)
+                .map(|p| tags::location_title(p, &app.tags))
                 .unwrap_or_else(|| tr("フォルダーのパスを入力").into()),
             p.muted,
             14.0,
@@ -2418,12 +2428,10 @@ fn scaled_size(mut size: f64) -> (f64, &'static str) {
     (size, unit)
 }
 
-fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {
-    let t = &app.tabs[app.active];
-    let mut area = r.shrink2(vec2(12.0, 0.0));
+fn restore_warning(ui: &Ui, app: &Explorer, p: Palette, mut area: Rect) -> Rect {
     // 通常のステータスが更新された後も、復元に失敗した項目を確認できるようにする。
     if let Some(warning) = &app.restore_warning {
-        let icon = Rect::from_min_size(area.min, vec2(20., area.height()));
+        let icon = Rect::from_min_size(area.min + vec2(12., 0.), vec2(20., area.height()));
         glyph(ui, icon, '\u{e7ba}', p.accent, 15.);
         let response = ui
             .interact(icon, ui.scope_id().with("restore-warning"), Sense::click())
@@ -2438,6 +2446,12 @@ fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messag
             });
         area.min.x += 24.;
     }
+    area
+}
+
+fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {
+    let t = &app.tabs[app.active];
+    let mut area = r.shrink2(vec2(12.0, 0.0));
     let status = if let Some(error) = &t.error {
         error.clone()
     } else if t.loading {

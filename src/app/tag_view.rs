@@ -1,0 +1,192 @@
+//! タグタブには異なる親フォルダーの項目が並ぶ。通常の一覧とは別に絶対パスを保持する。
+use super::{Explorer, Generation, Message, Tags, Task, Workers};
+use fast_explorer::navigation::tag_key;
+use std::{
+    path::Path,
+    sync::{Arc, Weak},
+};
+
+pub struct Item {
+    pub path: Arc<Path>,
+    pub directory: bool,
+}
+
+pub struct Results {
+    tab: u64,
+    request: Generation,
+    source: Weak<Tags>,
+    ticket: Arc<()>,
+    task: Option<Task>,
+    pub id: Option<u64>,
+    pub items: Option<Arc<Vec<Item>>>,
+    pub selected: Option<usize>,
+}
+
+impl Results {
+    pub fn loading(&self) -> bool {
+        self.task.is_some()
+    }
+
+    pub(super) fn receive(&mut self, ticket: &Arc<()>, items: Option<Arc<Vec<Item>>>) {
+        if Arc::ptr_eq(&self.ticket, ticket) {
+            self.task = None;
+            self.items = items;
+        }
+    }
+}
+
+impl Drop for Results {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.cancel();
+        }
+    }
+}
+
+impl Explorer {
+    pub fn sync_tag_view(&mut self, workers: &Workers) {
+        let tab = &self.tabs[self.active];
+        let Some(key) = tab.history.location().and_then(tag_key) else {
+            self.tag_view = None;
+            return;
+        };
+        // 設定スレッドがタグを読み終えたとき、更新時、タブ切り替え時だけ再検索する。
+        let source = Arc::downgrade(&self.tags);
+        if self.tag_view.as_ref().is_some_and(|v| {
+            v.tab == tab.id && v.request == tab.request && v.source.ptr_eq(&source)
+        }) {
+            return;
+        }
+        let id = self.tags.id_for_key(key);
+        let ticket = Arc::new(());
+        // 未登録キーは空のまま保持する。search(None, ...) は全件検索なので渡さない。
+        let task = id.map(|id| {
+            let tags = self.tags.clone();
+            let token = ticket.clone();
+            workers.submit(
+                move |task| {
+                    let items = tags
+                        .search(Some(id), "")
+                        .into_iter()
+                        .take_while(|_| !task.is_cancelled())
+                        .filter_map(|path| {
+                            let metadata = path.metadata().ok()?;
+                            Some(Item {
+                                path,
+                                directory: metadata.is_dir(),
+                            })
+                        })
+                        .collect();
+                    Message::Tagged(token, Some(Arc::new(items)))
+                },
+                Message::Tagged(ticket.clone(), None),
+            )
+        });
+        self.tag_view = Some(Results {
+            tab: tab.id,
+            request: tab.request,
+            source,
+            ticket,
+            task,
+            id,
+            items: id.is_none().then(Arc::default),
+            selected: None,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        interop::Shared,
+        session::Session,
+        tags::{Edit, Tag, Targets, sqlite},
+    };
+    use std::{
+        io,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn restored_tag_can_load_late_and_stale_results_do_not_leak_to_another_tab() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let settings = serde_json::json!({
+            "TabPaths":["tag:未登録","tag:品質"],
+            "TabLocks":[false,true], "SelectedTabIndex":1,
+            "TabGroups":[{"Id":"G","Header":"確認","IsExpanded":true}],
+            "TabGroupIds":["G","G"]
+        });
+        std::fs::write(root.join("window_settings.json"), settings.to_string())?;
+        let mut shared = Shared::open(root.into());
+        let state = shared.restore(&root.join("session-v1.txt"))?.unwrap();
+        let workers = Workers::new(Default::default());
+        let mut app = Explorer::create(None);
+        app.restore_session(state);
+        app.activate_deferred(&workers);
+        app.sync_tag_view(&workers);
+        let tab = &app.tabs[app.active];
+        assert!(tab.locked && tab.group == Some(1));
+        assert_eq!(tab.history.location().and_then(tag_key), Some("品質"));
+        assert!(tab.network.is_none() && tab.bin.is_none() && tab.history.current().is_none());
+        assert!(
+            app.tag_view
+                .as_ref()
+                .unwrap()
+                .items
+                .as_ref()
+                .unwrap()
+                .is_empty()
+        );
+        let item = root.join("確認.txt");
+        std::fs::write(&item, b"test")?;
+        let tags = sqlite::save(
+            root,
+            Edit::Add(
+                Tag {
+                    name: "品質".into(),
+                    ..Default::default()
+                },
+                Some(Targets::Single(item.clone())),
+            ),
+        )?;
+        let id = tags.id_for_key("品質").unwrap();
+        app.tags = Arc::new(sqlite::save(
+            root,
+            Edit::Assign(id, Targets::Single(root.join("欠落.txt")), true),
+        )?);
+        app.sync_tag_view(&workers);
+        let stale = app.tag_view.as_ref().unwrap().ticket.clone();
+        let start = Instant::now();
+        while app.tag_view.as_ref().unwrap().loading() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            if let Some(message) = workers.next() {
+                app.update(message, &workers)
+            } else {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+        }
+        let rows = app.tag_view.as_ref().unwrap().items.clone().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path.as_ref(), item);
+        app.update(Message::Switch(Some(1)), &workers);
+        app.activate_deferred(&workers);
+        app.sync_tag_view(&workers);
+        app.update(Message::Tagged(stale, Some(rows)), &workers);
+        assert!(
+            app.tag_view
+                .as_ref()
+                .unwrap()
+                .items
+                .as_ref()
+                .unwrap()
+                .is_empty()
+        );
+        shared.save_session(&Session::capture(&app, None))?;
+        let reopened = shared.restore(&root.join("session-v1.txt"))?.unwrap();
+        assert_eq!(reopened.tabs[reopened.active].path, Path::new("tag:未登録"));
+        assert!(reopened.tabs[0].locked && reopened.tabs[0].group == Some(1));
+        Ok(())
+    }
+}

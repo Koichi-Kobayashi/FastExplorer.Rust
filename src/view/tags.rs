@@ -8,6 +8,120 @@ pub(super) fn color(tag: &Tag) -> Color {
     Color::from_rgb(r, g, b)
 }
 
+/// DB の読み込み前や、タグが削除された後も、キーからタブを識別できるようにする。
+pub(super) fn location_title<'a>(path: &'a Path, tags: &'a Tags) -> std::borrow::Cow<'a, str> {
+    if let Some(key) = fast_explorer::navigation::tag_key(path)
+        && let Some(id) = tags.id_for_key(key)
+        && let Some(tag) = tags.definitions.get(&id)
+    {
+        return tag.name.as_str().into();
+    }
+    location_label(path)
+}
+
+pub(super) fn tab(
+    ui: &mut Ui,
+    p: Palette,
+    key: &str,
+    view: &mut crate::app::tag_view::Results,
+    tags: &Tags,
+    out: &mut Vec<Message>,
+) {
+    let tag = view.id.and_then(|id| tags.definitions.get(&id));
+    let items = view.items.as_deref();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.;
+        let (icon, _) = ui.allocate_exact_size(vec2(20., 26.), Sense::hover());
+        glyph(
+            ui,
+            icon,
+            '\u{e8ec}',
+            tag.map(color).unwrap_or(p.accent),
+            16.,
+        );
+        let title = tag.map_or(key, |t| t.name.as_str());
+        ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate())
+            .on_hover_text(format!("tag:{key}"));
+        if let Some(items) = items {
+            ui.weak(crate::language::item_count(items.len()));
+        }
+        if let Some(id) = view.id
+            && ui.button(tr("タグの管理")).clicked()
+        {
+            out.push(Message::ShowTags(Some(id)));
+        }
+    });
+    ui.separator();
+    let Some(items) = items else {
+        ui.weak(if view.loading() {
+            tr("読み込み中…")
+        } else {
+            tr("読み込みに失敗しました")
+        });
+        return;
+    };
+    if items.is_empty() {
+        ui.weak(tr("項目はありません"));
+        return;
+    }
+    ScrollArea::vertical()
+        .id_salt(("tag-items", key))
+        .show_rows(ui, 30., items.len(), |ui, rows| {
+            for i in rows {
+                let item = &items[i];
+                let path = item.path.as_ref();
+                let (r, response) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::click());
+                if view.selected == Some(i) || response.hovered() {
+                    ui.painter().rect_filled(
+                        r,
+                        4,
+                        if view.selected == Some(i) {
+                            p.active_tab
+                        } else {
+                            p.hover
+                        },
+                    );
+                }
+                let icon = if item.directory {
+                    '\u{e8b7}'
+                } else {
+                    '\u{e8a5}'
+                };
+                glyph(ui, r.with_max_x(r.left() + 30.), icon, p.muted, 15.);
+                let text = r.with_min_x(r.left() + 34.);
+                let split = text.left() + text.width() * 0.4;
+                label(
+                    ui,
+                    text.with_max_x(split - 6.),
+                    &fast_explorer::navigation::location_name(path),
+                    p.text,
+                    14.,
+                );
+                label(
+                    ui,
+                    text.with_min_x(split),
+                    &path.to_string_lossy(),
+                    p.muted,
+                    13.,
+                );
+                if response.clicked() {
+                    view.selected = Some(i);
+                }
+                if response.double_clicked() {
+                    out.push(if item.directory {
+                        Message::Navigate(path.into())
+                    } else {
+                        Message::OpenRecent(path.into())
+                    });
+                } else if response.middle_clicked() && item.directory {
+                    out.push(Message::OpenInTab(path.into()));
+                }
+                response.on_hover_text(path.to_string_lossy());
+            }
+        });
+}
+
 // 名前もパスも左端に揃える。長い場合にだけ全文をヒントで表示する。
 fn list_button(
     ui: &mut Ui,

@@ -2,6 +2,7 @@
 use super::*;
 use crate::columns::{Change, Settings, shared::save_layout};
 use fast_explorer::entries::Column;
+use fast_explorer::navigation::{History, Virtual};
 
 fn split_settings() -> Value {
     json!({
@@ -48,7 +49,7 @@ fn unsupported_path_does_not_shift_metadata_or_discard_hidden_right() -> io::Res
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("window_settings.json");
     let data = json!({
-        "TabPaths":[null,"tag:private",r"C:\選択"],"TabLocks":[false,false,true],
+        "TabPaths":[null,"unknown:private",r"C:\選択"],"TabLocks":[false,false,true],
         "TabGroups":[{"Id":"x","Color":"#009988","Header":"例"}],
         "TabGroupIds":[null,null,"x"], "SelectedTabIndex":"2",
         "IsSplitPaneEnabled":false, "RightPaneTabPaths":[r"C:\右"], "RightPaneTabGroupIds":["unknown"]
@@ -73,6 +74,162 @@ fn unsupported_path_does_not_shift_metadata_or_discard_hidden_right() -> io::Res
             .contains("TabPaths[1]")
     );
     assert_eq!(file::read(&path, json!({}))?, data);
+    Ok(())
+}
+
+#[test]
+fn split_tag_at_left_index_12_survives_save_and_restart_without_a_tag_db() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("window_settings.json");
+    let local = tmp.path().join("session-v1.txt");
+    let mut data = split_settings();
+    let left = [
+        r"C:\先頭",
+        "",
+        "shell:RecycleBinFolder",
+        "shell:NetworkPlacesFolder",
+        r"\\server",
+        r"\\server\share",
+        "//server",
+        "TAG:Home",
+        "tag:Work/Plans",
+        "tag:%USERPROFILE%",
+        "tag:QA_123",
+        r"D:\直前",
+        "tag:品質",
+        r"D:\直後",
+    ];
+    let mut locks = vec![false; left.len()];
+    locks[12] = true;
+    let mut groups = vec![Value::Null; left.len()];
+    groups[12] = json!("A");
+    groups[13] = json!("A");
+    data["LeftPaneTabPaths"] = json!(left);
+    data["LeftPaneTabLocks"] = json!(locks);
+    data["LeftPaneTabGroupIds"] = json!(groups);
+    data["SelectedLeftPaneTabIndex"] = json!(12);
+    data["RightPaneTabPaths"] = json!(["tAg:Case_42", "tag:未登録😀"]);
+    fs::write(&path, data.to_string())?;
+
+    // 設定の復元はタグDBの読み込みより先。未登録でも位置・選択・所属を変えない。
+    let mut shared = Shared::open(tmp.path().into());
+    let mut state = shared.restore(&local)?.unwrap();
+    assert!(shared.session_warning.is_none());
+    assert_eq!((state.tabs.len(), state.active), (left.len(), 12));
+    for (index, tab) in state.tabs.iter().enumerate() {
+        assert_eq!(tab.path.to_str(), Some(left[index]));
+        assert_eq!(tab.locked, locks[index]);
+        assert_eq!(tab.group, (index >= 12).then_some(1));
+    }
+    // タブとして復元できても、仮想パスをファイル操作の宛先にしてはいけない。
+    let mut history = History::default();
+    for (index, expected) in [
+        (2, Virtual::RecycleBin),
+        (3, Virtual::Network),
+        (4, Virtual::Server),
+        (6, Virtual::Server),
+        (7, Virtual::Tag),
+        (8, Virtual::Tag),
+        (9, Virtual::Tag),
+        (10, Virtual::Tag),
+        (12, Virtual::Tag),
+    ] {
+        history.visit(state.tabs[index].path.clone());
+        assert_eq!(history.special(), Some(expected));
+        assert!(history.current().is_none());
+    }
+    assert!(state.groups[&1].expanded);
+    let split = state.split.as_ref().unwrap();
+    assert!(split.visible && !split.right.groups[&1].expanded);
+    assert_eq!((split.right.tabs.len(), split.right.active), (2, 1));
+    assert_eq!(split.right.tabs[0].path.to_str(), Some("tAg:Case_42"));
+    assert_eq!(split.right.tabs[0].group, Some(1));
+    assert_eq!(split.right.tabs[1].path.to_str(), Some("tag:未登録😀"));
+    assert!(split.right.tabs[1].locked);
+
+    // 通常の終了時と同じ順で共有 JSON と Rust 固有の表示設定を保存する。
+    state.tabs[12].font = 16.;
+    shared.save_session(&state)?;
+    state.save(&local)?;
+    let saved = file::read(&path, json!({}))?;
+    for key in [
+        "TabPaths",
+        "LeftPaneTabPaths",
+        "LeftPaneTabLocks",
+        "LeftPaneTabGroupIds",
+        "SelectedLeftPaneTabIndex",
+        "RightPaneTabPaths",
+        "RightPaneTabLocks",
+        "RightPaneTabGroupIds",
+        "SelectedRightPaneTabIndex",
+        "Future",
+    ] {
+        assert_eq!(saved[key], data[key], "{key}");
+    }
+    assert_eq!(Session::read(&local)?.unwrap(), state);
+    let mut next = Shared::open(tmp.path().into());
+    assert_eq!(next.restore(&local)?.unwrap(), state);
+    assert!(next.session_warning.is_none());
+    assert!(!tmp.path().join("data.db").exists());
+    Ok(())
+}
+
+#[test]
+fn single_pane_tag_session_remains_writable_and_preserves_the_literal_key() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("window_settings.json");
+    let local = tmp.path().join("session-v1.txt");
+    let data = json!({
+        "TabPaths":["tag:private", "Tag:AbC_123", "tag:品質"],
+        "TabLocks":[false,true,false], "SelectedTabIndex":1,
+        "TabGroups":[{"Id":"x","Color":"#009988","Header":"例","IsExpanded":false}],
+        "TabGroupIds":[null,"x","x"]
+    });
+    fs::write(&path, data.to_string())?;
+    let mut shared = Shared::open(tmp.path().into());
+    let mut state = shared.restore(&local)?.unwrap();
+    assert!(state.split.is_none() && shared.session_warning.is_none());
+    assert_eq!((state.tabs.len(), state.active), (3, 1));
+    let tab = &state.tabs[state.active];
+    assert!(tab.locked && tab.group == Some(1) && !state.groups[&1].expanded);
+    assert_eq!(tab.path.to_str(), Some("Tag:AbC_123"));
+    // 復元するだけでなく、後続の変更が保存できることも確認する。
+    state.active = 2;
+    state.tabs[2].locked = true;
+    shared.save_session(&state)?;
+    let mut next = Shared::open(tmp.path().into());
+    assert_eq!(next.data["TabPaths"], data["TabPaths"]);
+    assert_eq!(next.data["TabGroupIds"], data["TabGroupIds"]);
+    assert_eq!(next.data["TabLocks"], json!([false, true, true]));
+    assert_eq!(next.data["SelectedTabIndex"], 2);
+    assert_eq!(next.restore(&local)?.unwrap(), state);
+    assert!(next.session_warning.is_none());
+    Ok(())
+}
+
+#[test]
+fn malformed_tag_keys_do_not_shift_other_tabs_or_allow_partial_save() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("window_settings.json");
+    for invalid in ["tag:", "TAG: \u{3000}", "tag:a\tb", "tag:a\n", "tag:a\0b"] {
+        let mut data = split_settings();
+        data["LeftPaneTabPaths"] = json!(["tag:品質", invalid, r"C:\残す"]);
+        data["LeftPaneTabLocks"] = json!([false, false, true]);
+        data["LeftPaneTabGroupIds"] = json!([null, null, "A"]);
+        data["SelectedLeftPaneTabIndex"] = json!(2);
+        let original = data.to_string();
+        fs::write(&path, &original)?;
+        let mut shared = Shared::open(tmp.path().into());
+        let s = shared.restore(&tmp.path().join("session-v1.txt"))?.unwrap();
+        assert_eq!((s.tabs.len(), s.active), (2, 1), "{invalid:?}");
+        assert_eq!(s.tabs[0].path.to_str(), Some("tag:品質"));
+        assert_eq!(s.tabs[1].path, Path::new(r"C:\残す"));
+        assert!(s.tabs[1].locked && s.tabs[1].group == Some(1));
+        assert_eq!(s.split.as_ref().unwrap().right.tabs.len(), 2);
+        let error = shared.save_session(&s).unwrap_err().to_string();
+        assert!(error.contains("LeftPaneTabPaths[1]") && !error.contains(invalid));
+        assert_eq!(fs::read_to_string(&path)?, original);
+    }
     Ok(())
 }
 

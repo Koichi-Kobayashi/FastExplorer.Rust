@@ -431,14 +431,19 @@ impl Strip {
         } else {
             r
         };
-        let path = t.pending_path.as_deref().or_else(|| t.history.current());
+        // 非表示のタブはまだ列挙していない。アイコンは読み込み結果ではなく保存先から判定する。
+        let location = t.pending_path.as_deref().or_else(|| t.history.location());
+        let special = location.and_then(fast_explorer::navigation::virtual_place);
+        let path = location.filter(|p| !p.as_os_str().is_empty() && special.is_none());
         let known = path.and_then(|path| app.places.0.iter().find(|place| place.path == path));
         // サイドバーと同じ既知フォルダー名を使う。普通のフォルダーの実名は翻訳しない。
         let title = match known {
             Some(place) if app.vertical && !place.cloud && place.label != "ユーザーフォルダー" => {
                 place_name(place).into()
             }
-            _ => title(t),
+            _ => location
+                .map(|p| tags::location_title(p, &app.tags))
+                .unwrap_or_else(|| tr("ホーム").into()),
         };
         let resp = hit(ui, body, ui.scope_id().with(("tab", t.id)), &title);
         self.areas.push((idx, body.intersect(ui.clip_rect())));
@@ -461,9 +466,11 @@ impl Strip {
         } else if resp.hovered() {
             ui.painter().rect_filled(r, 6, p.hover);
         }
+        use fast_explorer::navigation::Virtual;
         let icon = match path {
-            None if t.bin.is_some() => '\u{e74d}',
-            None if t.network.is_some() => '\u{e968}',
+            None if special == Some(Virtual::Tag) => '\u{e8ec}',
+            None if special == Some(Virtual::RecycleBin) => '\u{e74d}',
+            None if special.is_some() => '\u{e968}',
             None => '\u{e80f}',
             Some(path) if path.parent().is_none() => '\u{eda2}',
             Some(path) if !app.vertical && app.library.find(path).is_some() => '\u{e735}',
@@ -514,7 +521,7 @@ impl Strip {
             out.push(Message::TabMenu(t.id, point));
         }
         let hover = resp.hovered() || ui.rect_contains_pointer(close);
-        if let Some(path) = path {
+        if let Some(path) = location.filter(|p| !p.as_os_str().is_empty()) {
             resp.on_hover_text(path.to_string_lossy());
         }
         if t.locked && (!hover || app.tabs.len() == 1) {
@@ -562,12 +569,4 @@ fn show_member(
         }
     }
     group.expanded
-}
-
-fn title(tab: &Tab) -> std::borrow::Cow<'_, str> {
-    tab.pending_path
-        .as_deref()
-        .or_else(|| tab.history.location())
-        .map(location_label)
-        .unwrap_or_else(|| tr("ホーム").into())
 }

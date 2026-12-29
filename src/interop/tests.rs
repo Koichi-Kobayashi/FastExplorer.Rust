@@ -101,6 +101,68 @@ fn pinned_recycle_bin_round_trips_without_allowing_arbitrary_shell_paths() {
 }
 
 #[test]
+fn virtual_favorites_keep_literal_keys_across_pin_rename_and_remove() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut shared = Shared::open(tmp.path().into());
+    let legacy = tmp.path().join("library-v1.txt");
+    let valid = [
+        "tag:資料/É",
+        r"tag:資料\É",
+        "tag:資料/É/",
+        "TAG:%TEMP%:📁",
+        "SHELL:NetworkPlacesFolder",
+        r"\\server",
+        "//backup/",
+        "shell:recyclebinfolder",
+    ];
+    // 同じ表示名、別のキー。未対応の項目は表示せず、保存時も元の JSON に残す。
+    let mut rows: Vec<_> = valid
+        .iter()
+        .map(|path| json!({"Path":path,"Name":"作業","IsPinned":true,"Extra":42}))
+        .collect();
+    let unsupported = [
+        "shell:Other",
+        "shell:RecycleBinFolder/",
+        "tag:  ",
+        "tag:\nbad",
+        "relative",
+    ];
+    rows.extend(unsupported.map(|path| json!({"Path":path})));
+    fs::write(shared.favorites(), json!(rows).to_string())?;
+
+    let list = shared.library(Library::default())?;
+    assert_eq!(list.favorites.len(), valid.len());
+    for path in valid {
+        let item = list.find(Path::new(path)).unwrap();
+        assert_eq!(item.path.as_os_str(), path);
+        assert!(item.pinned);
+    }
+    let mut edited = list.find(Path::new(r"TAG:資料\é")).unwrap().clone();
+    edited.name = "別の名前".into();
+    edited.pinned = false;
+    shared.save_library(&legacy, Edit::Save(edited.clone()))?;
+    // 旧形式も独立して書き戻せ、区切り文字の異なるキーを上書きしない。
+    Library::save(&legacy, Edit::Save(list.favorites[0].clone()))?;
+    let local = Library::read(&legacy)?;
+    assert_eq!(local.favorites.len(), 2);
+    assert_eq!(local.find(Path::new(valid[1])), Some(&edited));
+    assert!(local.find(Path::new(valid[0])).unwrap().pinned);
+    let list = shared.save_library(&legacy, Edit::Remove(valid[2].into()))?;
+    assert!(list.find(Path::new(valid[2])).is_none());
+    rows.remove(2);
+    rows[1]["Name"] = json!(edited.name);
+    rows[1]["IsPinned"] = json!(false);
+    assert_eq!(file::read(&shared.favorites(), json!([]))?, json!(rows));
+    for path in unsupported {
+        assert!(!Favorite::accepts(Path::new(path)));
+    }
+    // ファイルやフォルダーの履歴には、仮想パスを操作対象として渡さない。
+    assert!(crate::library::decode("tag:資料/É").is_err());
+    assert!(crate::library::decode("shell:NetworkPlacesFolder").is_err());
+    Ok(())
+}
+
+#[test]
 fn legacy_and_unknown_json_survive() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("window_settings.json");

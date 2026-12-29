@@ -1,4 +1,5 @@
 //! お気に入りはフォルダーへの参照。表示名の変更や登録の解除で実物を操作しない。
+use fast_explorer::navigation::{location_name, virtual_place};
 use std::{
     ffi::OsString,
     fs,
@@ -15,19 +16,16 @@ pub struct Favorite {
 }
 
 impl Favorite {
-    // WPF版は「ごみ箱」もピン留めできる。通常の相対パスや任意の shell: URI は許可しない。
+    // お気に入りには一覧が扱える仮想パスだけを許可する。任意の shell: URI は開かない。
     pub(crate) fn accepts(path: &Path) -> bool {
-        path.is_absolute() || path == Path::new(fast_explorer::navigation::BIN)
+        !path.as_os_str().as_encoded_bytes().contains(&0)
+            && (path.is_absolute() || virtual_place(path).is_some())
     }
 
     pub fn new(path: &Path) -> Self {
         Self {
             path: path.into(),
-            name: path
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy()
-                .into_owned(),
+            name: location_name(path).into_owned(),
             pinned: false,
         }
     }
@@ -58,6 +56,20 @@ fn invalid() -> io::Error {
 
 // パスの大文字小文字の違いを吸収する。存在確認でネットワークへの接続は行わない。
 fn same(a: &Path, b: &Path) -> bool {
+    // Path の比較では「a/b」「a\b」「a/b/」が同じになる。タグのキーは
+    // 区切りも含めて JSON 側と同じ大文字変換だけで比較し、別の登録を編集しない。
+    let kind = virtual_place(a);
+    if kind != virtual_place(b) {
+        return false;
+    }
+    if kind.is_some() {
+        let (Some(l), Some(r)) = (a.to_str(), b.to_str()) else {
+            return false;
+        };
+        return l.eq_ignore_ascii_case(r)
+            || ((!l.is_ascii() || !r.is_ascii())
+                && crate::interop::file::upper(l) == crate::interop::file::upper(r));
+    }
     a == b || matches!((a.to_str(),b.to_str()),(Some(l),Some(r)) if l.eq_ignore_ascii_case(r))
 }
 
@@ -181,10 +193,12 @@ impl Library {
                 _ => return Err(invalid()),
             };
             let name = fields.next().ok_or_else(invalid)?.to_owned();
-            // 履歴のデコードは実フォルダー限定のまま、お気に入りだけ仮想のごみ箱を許可する。
-            let path = match fields.next().ok_or_else(invalid)? {
-                fast_explorer::navigation::BIN => fast_explorer::navigation::BIN.into(),
-                encoded => decode(encoded)?,
+            // 履歴やタグの割り当てに使う decode は実パス限定のままにする。
+            let encoded = fields.next().ok_or_else(invalid)?;
+            let path = if virtual_place(Path::new(encoded)).is_some() {
+                encoded.into()
+            } else {
+                decode(encoded)?
             };
             if fields.next().is_some() {
                 return Err(invalid());

@@ -60,8 +60,30 @@ pub struct Tags {
     last: u64,
     pub definitions: BTreeMap<u64, Tag>,
     ordered: Vec<u64>,
+    keys: TagKeys,
     // 比較用のキーとは別に、ユーザーに見せる元の大文字・小文字を保持する。
     paths: BTreeMap<PathBuf, (Arc<Path>, BTreeSet<u64>)>,
+}
+
+// WPF の tag: に続くキーは表示名の変更後も変わらない。
+// SQLite の元の表記を残し、検索用にだけ Windows の大文字変換を使う。
+#[derive(Default)]
+struct TagKeys {
+    by_id: BTreeMap<u64, String>,
+    by_key: BTreeMap<String, u64>,
+}
+
+impl TagKeys {
+    fn insert(&mut self, id: u64, key: String) {
+        self.by_key.insert(crate::interop::file::upper(&key), id);
+        self.by_id.insert(id, key);
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(key) = self.by_id.remove(&id) {
+            self.by_key.remove(&crate::interop::file::upper(&key));
+        }
+    }
 }
 
 fn key(path: &Path) -> PathBuf {
@@ -78,6 +100,17 @@ fn invalid() -> io::Error {
 }
 
 impl Tags {
+    pub fn id_for_key(&self, key: &str) -> Option<u64> {
+        self.keys
+            .by_key
+            .get(&crate::interop::file::upper(key))
+            .copied()
+    }
+
+    pub fn key_for_id(&self, id: u64) -> Option<&str> {
+        self.keys.by_id.get(&id).map(String::as_str)
+    }
+
     // 一覧の各行でソートし直さず、定義の更新時にだけ表示用の順番を作る。
     pub fn ordered(&self) -> impl Iterator<Item = (&u64, &Tag)> {
         self.ordered
@@ -188,6 +221,7 @@ impl Tags {
             }
             Edit::Remove(id) => {
                 self.definitions.remove(&id);
+                self.keys.remove(id);
                 self.ordered.retain(|&n| n != id);
                 self.paths.retain(|_, (_, ids)| {
                     ids.remove(&id);

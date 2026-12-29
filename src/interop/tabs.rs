@@ -208,7 +208,9 @@ fn pane(
         if i <= selected {
             active = tabs.len();
         }
-        let prev = local.and_then(|s| s.tabs.get(i)).filter(|t| t.path == path);
+        let prev = local
+            .and_then(|s| s.tabs.get(i))
+            .filter(|t| fast_explorer::navigation::same_location(&t.path, path));
         tabs.push(SavedTab {
             path: path.into(),
             group,

@@ -51,6 +51,18 @@ pub enum Virtual {
     RecycleBin,
     Network,
     Server,
+    Tag,
+}
+
+/// WPF の tag: の後ろは SQLite の固定キー。区切り文字や % もキーの一部で、
+/// ディスク上のパスとして正規化しない。保存用の表記は PathBuf 側に残す。
+pub fn tag_key(path: &Path) -> Option<&str> {
+    let (prefix, key) = path.to_str()?.split_at_checked(4)?;
+    if !prefix.eq_ignore_ascii_case("tag:") || key.contains(char::is_control) {
+        return None;
+    }
+    let key = key.trim();
+    (!key.is_empty()).then_some(key)
 }
 
 pub fn virtual_place(path: &Path) -> Option<Virtual> {
@@ -61,7 +73,16 @@ pub fn virtual_place(path: &Path) -> Option<Virtual> {
     if text.eq_ignore_ascii_case(NETWORK) {
         return Some(Virtual::Network);
     }
-    let host = text.strip_prefix(r"\\")?.trim_end_matches('\\');
+    if tag_key(path).is_some() {
+        return Some(Virtual::Tag);
+    }
+    server_name(text).map(|_| Virtual::Server)
+}
+
+/// WPF は //server もサーバー直下の一覧として扱う。
+pub(crate) fn server_name(text: &str) -> Option<&str> {
+    let text = text.strip_prefix(['\\', '/'])?.strip_prefix(['\\', '/'])?;
+    let host = text.trim_end_matches(['\\', '/']);
     if host.is_empty()
         || matches!(host, "." | "..")
         || host.contains(['\\', '/', ':', '?', '*', '"', '|', '<', '>'])
@@ -69,7 +90,7 @@ pub fn virtual_place(path: &Path) -> Option<Virtual> {
     {
         return None;
     }
-    Some(Virtual::Server)
+    Some(host)
 }
 
 pub fn location_name(path: &Path) -> std::borrow::Cow<'_, str> {
@@ -77,11 +98,21 @@ pub fn location_name(path: &Path) -> std::borrow::Cow<'_, str> {
         Some(Virtual::RecycleBin) => "ごみ箱".into(),
         Some(Virtual::Network) => "ネットワーク".into(),
         Some(Virtual::Server) => path.to_string_lossy(),
+        Some(Virtual::Tag) => tag_key(path).unwrap_or_default().into(),
         None if path.as_os_str().is_empty() => "ホーム".into(),
         None => path
             .file_name()
             .unwrap_or(path.as_os_str())
             .to_string_lossy(),
+    }
+}
+
+/// Path の等価比較は「/」と「\」や末尾の区切りを同一視する。タグは別のキー。
+pub fn same_location(a: &Path, b: &Path) -> bool {
+    if tag_key(a).is_some() {
+        a.as_os_str() == b.as_os_str()
+    } else {
+        a == b
     }
 }
 
@@ -105,7 +136,7 @@ impl History {
 
     pub fn parent(&self) -> Option<PathBuf> {
         match self.special() {
-            Some(Virtual::RecycleBin | Virtual::Network) => Some(PathBuf::new()),
+            Some(Virtual::RecycleBin | Virtual::Network | Virtual::Tag) => Some(PathBuf::new()),
             Some(Virtual::Server) => Some(NETWORK.into()),
             None => {
                 let path = self.current()?;
@@ -138,7 +169,7 @@ impl History {
     }
 
     pub fn visit(&mut self, path: PathBuf) {
-        if self.location() == Some(&path) {
+        if self.location().is_some_and(|old| same_location(old, &path)) {
             return;
         }
         // 「戻る」の後で別のフォルダーを開いたら、元の「進む」の履歴を消す。
@@ -168,6 +199,41 @@ impl History {
 }
 
 #[test]
+fn tag_history_preserves_literal_keys_and_never_becomes_a_disk_target() {
+    let mut h = History::default();
+    for s in [
+        "tag:品質",
+        "TAG: Work/Plans ",
+        r"tag:Work\Plans",
+        "tag:Work/Plans",
+        "tag:Work/Plans/",
+        "tag:%TEMP%:📁",
+    ] {
+        h.visit(s.into());
+        assert_eq!(h.special(), Some(Virtual::Tag));
+        assert_eq!(h.current(), None);
+        assert_eq!(h.parent(), Some(PathBuf::new()));
+        assert_eq!(h.location().unwrap().as_os_str(), s);
+        assert_eq!(location_name(Path::new(s)), s[4..].trim());
+    }
+    h.step(Direction::Back);
+    assert_eq!(h.location().and_then(tag_key), Some("Work/Plans/"));
+    h.step(Direction::Back);
+    assert_eq!(h.location().and_then(tag_key), Some("Work/Plans"));
+    for s in [
+        "tag:",
+        "tag:  ",
+        "tag:\0bad",
+        "tag:\r\n",
+        "tags:品質",
+        "shell:Other",
+        "C:\\tag:品質",
+    ] {
+        assert_eq!(virtual_place(Path::new(s)), None);
+    }
+}
+
+#[test]
 fn virtual_history_never_supplies_a_filesystem_target() {
     let mut h = History::default();
     h.visit(BIN.into());
@@ -182,6 +248,10 @@ fn virtual_history_never_supplies_a_filesystem_target() {
     assert_eq!(h.parent(), Some(r"\\example".into()));
     h.step(Direction::Back);
     assert_eq!(h.special(), Some(Virtual::Server));
+    assert_eq!(
+        virtual_place(Path::new("//example/")),
+        Some(Virtual::Server)
+    );
     for path in [
         r"\\.",
         r"\\?",

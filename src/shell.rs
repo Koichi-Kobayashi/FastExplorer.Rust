@@ -494,7 +494,9 @@ pub fn network_items(folder: &Path, expired: impl Fn() -> bool) -> Result<Vec<Pa
     unsafe {
         let server = matches!(virtual_place(folder), Some(Virtual::Server));
         let root: IShellItem = if server {
-            item(folder)?
+            // WPF で //server を保存した場合も、Shell には UNC 表記で渡す。
+            let path = folder.to_string_lossy().replace('/', "\\");
+            item(Path::new(path.trim_end_matches('\\')))?
         } else {
             SHGetKnownFolderItem(&FOLDERID_NetworkFolder, KF_FLAG_DEFAULT, None)?
         };
@@ -530,8 +532,9 @@ pub fn is_share(server: &Path, path: &Path) -> bool {
     let Some((pc, share)) = item.trim_end_matches('\\').rsplit_once('\\') else {
         return false;
     };
-    pc.eq_ignore_ascii_case(host.trim_end_matches('\\'))
-        && !matches!(share, "" | "." | "..")
+    crate::navigation::server_name(host).is_some_and(|name| {
+        crate::navigation::server_name(pc).is_some_and(|other| name.eq_ignore_ascii_case(other))
+    }) && !matches!(share, "" | "." | "..")
         && !share.contains(['/', ':'])
         && !share.chars().any(char::is_control)
 }
@@ -540,6 +543,10 @@ pub fn is_share(server: &Path, path: &Path) -> bool {
 fn shell_results_must_be_shares_on_the_selected_host() {
     let valid = |s: &str| is_share(Path::new(r"\\Example"), Path::new(s));
     assert!(valid(r"\\example\共有\"));
+    assert!(is_share(
+        Path::new("//Example/"),
+        Path::new(r"\\example\共有")
+    ));
     assert!(!valid(r"\\other\share"));
     assert!(!valid(r"\\Example\share\dir"));
     assert!(!valid(r"\\Example\.."));

@@ -2,7 +2,7 @@
 use super::*;
 use crate::library::Favorite;
 use fast_explorer::{
-    navigation::{BIN, NETWORK},
+    navigation::{NETWORK, Virtual, same_location, tag_key, virtual_place},
     shell::Place,
 };
 use std::borrow::Cow;
@@ -34,15 +34,22 @@ impl Group {
 }
 
 pub(super) fn favorite_name<'a>(f: &'a Favorite, places: &'a [Place]) -> &'a str {
-    let key = if f.path == Path::new(BIN) {
-        "ごみ箱"
-    } else if let Some(place) = places
-        .iter()
-        .find(|place| !place.cloud && place.path == f.path)
-    {
-        &place.label
-    } else {
-        return &f.name;
+    let key = match virtual_place(&f.path) {
+        Some(Virtual::RecycleBin) => "ごみ箱",
+        Some(Virtual::Network) => "ネットワーク",
+        Some(Virtual::Tag) if f.path.as_os_str().eq_ignore_ascii_case(&f.name) => {
+            return tag_key(&f.path).unwrap_or(&f.name);
+        }
+        Some(_) => return &f.name,
+        None => {
+            let Some(place) = places
+                .iter()
+                .find(|place| !place.cloud && place.path == f.path)
+            else {
+                return &f.name;
+            };
+            &place.label
+        }
     };
     // 実フォルダー名・既定の訳名に限って現在の言語に合わせる。保存された名前は変更しない。
     let original = f.path.file_name().unwrap_or(f.path.as_os_str());
@@ -193,7 +200,7 @@ pub(super) fn draw(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut V
                 line,
                 ui.scope_id().with("nav-network"),
                 tr("ネットワーク"),
-                history.location() == Some(network),
+                history.special() == Some(Virtual::Network),
             );
             item(
                 ui,
@@ -303,8 +310,10 @@ fn children(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Vec
             let mut folder = |name: &str, path: &Path, icon| {
                 let line = next_line(ui);
                 if ui.is_rect_visible(line) {
-                    let id = ui.scope_id().with((group, path));
-                    let response = button(ui, p, line, id, name, current == Some(path));
+                    // タグの区切り文字を Path のハッシュで同一視しない。
+                    let id = ui.scope_id().with((group, path.as_os_str()));
+                    let selected = current.is_some_and(|active| same_location(active, path));
+                    let response = button(ui, p, line, id, name, selected);
                     item(ui, p, line, icon, name, 30.);
                     if group == Group::Pinned && response.secondary_clicked() {
                         out.push(Message::Favorites(Some(path.into())));
@@ -314,10 +323,11 @@ fn children(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Vec
             };
             if group == Group::Pinned {
                 for f in app.library.favorites.iter().filter(|f| f.pinned) {
-                    let icon = if f.path == Path::new(BIN) {
-                        '\u{e74d}'
-                    } else {
-                        '\u{e8b7}'
+                    let icon = match virtual_place(&f.path) {
+                        Some(Virtual::RecycleBin) => '\u{e74d}',
+                        Some(Virtual::Network | Virtual::Server) => '\u{e774}',
+                        Some(Virtual::Tag) => '\u{e8ec}',
+                        None => '\u{e8b7}',
                     };
                     folder(favorite_name(f, &app.places.0), &f.path, icon);
                 }
@@ -352,8 +362,16 @@ fn children(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Vec
                         p.text,
                         14.,
                     );
-                    if response.on_hover_text(&tag.name).clicked() {
+                    let response = response.on_hover_text(&tag.name);
+                    if response.clicked() {
                         out.push(Message::ShowTags(Some(id)));
+                    } else if response.middle_clicked()
+                        && let Some(key) = app.tags.key_for_id(id)
+                    {
+                        let path = PathBuf::from(format!("tag:{key}"));
+                        if tag_key(&path).is_some() {
+                            out.push(Message::OpenInTab(path));
+                        }
                     }
                 }
             }
@@ -517,9 +535,19 @@ mod tests {
         assert_eq!(favorite_name(&favorite, &locations), "作業用");
         let custom = Favorite::new(Path::new(r"E:\Downloads"));
         assert_eq!(favorite_name(&custom, &locations), "Downloads");
-        let mut bin = Favorite::new(Path::new(BIN));
+        let mut bin = Favorite::new(Path::new(fast_explorer::navigation::BIN));
         bin.name = "Recycle Bin".into();
         assert_eq!(favorite_name(&bin, &locations), "ごみ箱");
+        let mut network = Favorite::new(Path::new("SHELL:networkplacesfolder"));
+        network.name = "Network".into();
+        assert_eq!(favorite_name(&network, &locations), "ネットワーク");
+        network.name = "職場".into();
+        assert_eq!(favorite_name(&network, &locations), "職場");
+        let mut tag = Favorite::new(Path::new("tag:資料/部署"));
+        tag.name = "tag:資料/部署".into();
+        assert_eq!(favorite_name(&tag, &locations), "資料/部署");
+        tag.name = "職場の資料".into();
+        assert_eq!(favorite_name(&tag, &locations), "職場の資料");
     }
 
     #[test]

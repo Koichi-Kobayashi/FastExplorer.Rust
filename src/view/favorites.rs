@@ -92,7 +92,10 @@ impl Dialog {
             }
             ui.horizontal(|ui| {
                 ui.heading(tr("お気に入り"));
-                if let Some(path) = app.tabs[app.active].history.current()
+                if let Some(path) = app.tabs[app.active]
+                    .history
+                    .location()
+                    .filter(|p| Favorite::accepts(p))
                     && ui
                         .button(if app.library.find(path).is_some() {
                             tr("現在の登録を編集")
@@ -143,11 +146,12 @@ impl Dialog {
                         });
                         group = Some(f.pinned);
                     }
-                    ui.push_id(&f.path, |ui| {
+                    ui.push_id(f.path.as_os_str(), |ui| {
                         let (_, line) = ui.allocate_space(vec2(ui.available_width(), 47.0));
                         let area =
                             rect(line.left(), line.top(), line.width() - 108.0, line.height());
-                        let response = hit(ui, area, ui.scope_id().with("open"), &f.name)
+                        let display = sidebar::favorite_name(f, &app.places.0);
+                        let response = hit(ui, area, ui.scope_id().with("open"), display)
                             .on_hover_text(f.path.display().to_string());
                         if index == self.selected {
                             ui.painter().rect_filled(area, 5, p.selection);
@@ -160,7 +164,7 @@ impl Dialog {
                         label(
                             ui,
                             area.shrink2(vec2(8.0, 0.0)).with_max_y(area.top() + 24.0),
-                            &f.name,
+                            display,
                             p.text,
                             14.0,
                         );
