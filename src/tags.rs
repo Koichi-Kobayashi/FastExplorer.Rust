@@ -61,6 +61,10 @@ pub struct Tags {
     pub definitions: BTreeMap<u64, Tag>,
     ordered: Vec<u64>,
     keys: TagKeys,
+    // WPF のシステムタグもファイルには付けられる。保護するのは定義の編集と削除だけ。
+    system: BTreeSet<u64>,
+    // 個人用の割り当ても削除を妨げる。画面にはパスを渡さず使用中の ID だけを渡す。
+    in_use: BTreeSet<u64>,
     // 比較用のキーとは別に、ユーザーに見せる元の大文字・小文字を保持する。
     paths: BTreeMap<PathBuf, (Arc<Path>, BTreeSet<u64>)>,
 }
@@ -109,6 +113,24 @@ impl Tags {
 
     pub fn key_for_id(&self, id: u64) -> Option<&str> {
         self.keys.by_id.get(&id).map(String::as_str)
+    }
+
+    pub fn can_edit(&self, id: u64) -> bool {
+        self.definitions.contains_key(&id) && !self.system.contains(&id)
+    }
+
+    pub fn can_remove(&self, id: u64) -> bool {
+        self.can_edit(id) && !self.in_use.contains(&id)
+    }
+
+    fn check_edit(&self, id: u64) -> io::Result<()> {
+        if !self.definitions.contains_key(&id) {
+            return Err(invalid());
+        }
+        if self.system.contains(&id) {
+            return Err(io::Error::other("システムタグは編集・削除できません"));
+        }
+        Ok(())
     }
 
     // 一覧の各行でソートし直さず、定義の更新時にだけ表示用の順番を作る。
@@ -214,19 +236,18 @@ impl Tags {
                 }
             }
             Edit::Update(id, tag) => {
-                if !self.definitions.contains_key(&id) {
-                    return Err(invalid());
-                }
+                self.check_edit(id)?;
                 self.define(id, tag)?;
             }
             Edit::Remove(id) => {
+                self.check_edit(id)?;
+                // 保存時は画面を開いた時点の情報を信用せず、最新の割り当てで照合する。
+                if self.paths.values().any(|(_, ids)| ids.contains(&id)) {
+                    return Err(io::Error::other("使用中のタグは削除できません"));
+                }
                 self.definitions.remove(&id);
                 self.keys.remove(id);
                 self.ordered.retain(|&n| n != id);
-                self.paths.retain(|_, (_, ids)| {
-                    ids.remove(&id);
-                    !ids.is_empty()
-                });
             }
             Edit::Assign(id, targets, add) => {
                 // 全選択の場合も、パスの展開は設定用スレッドで行う。
@@ -417,6 +438,9 @@ mod tests {
         assert_eq!(tags.badges(new).count(), 2);
         assert_eq!(tags.search(Some(1), "確認").len(), 1);
         assert_eq!(tags.search(None, "見積").len(), 1);
+        assert!(tags.apply(Edit::Remove(1)).is_err());
+        assert!(tags.has(new, 1));
+        tags.apply(Edit::Assign(1, Targets::Single(new.into()), false))?;
         tags.apply(Edit::Remove(1))?;
         tags.apply(Edit::Assign(2, Targets::Single(new.into()), false))?;
         assert!(tags.empty());

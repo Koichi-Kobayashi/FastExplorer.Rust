@@ -91,9 +91,12 @@ fn connect(path: &Path) -> io::Result<Connection> {
 
 fn load(c: &Connection) -> io::Result<Tags> {
     let mut tags = Tags::default();
-    let mut stmt = c.prepare(
-        "SELECT tag_key_id,display_name,color,sort_order,key FROM tag_keys ORDER BY sort_order,display_name",
-    ).map_err(db)?;
+    let mut stmt = c
+        .prepare(
+            "SELECT tag_key_id,display_name,color,sort_order,key,is_system
+         FROM tag_keys ORDER BY sort_order,display_name",
+        )
+        .map_err(db)?;
     let mut rows = stmt.query([]).map_err(db)?;
     while let Some(row) = rows.next().map_err(db)? {
         let id = u64::try_from(row.get::<_, i64>(0).map_err(db)?).map_err(|_| invalid())?;
@@ -104,6 +107,9 @@ fn load(c: &Connection) -> io::Result<Tags> {
         };
         tags.last = tags.last.max(id);
         tags.keys.insert(id, row.get(4).map_err(db)?);
+        if row.get::<_, bool>(5).map_err(db)? {
+            tags.system.insert(id);
+        }
         tags.definitions.insert(id, tag);
         tags.ordered.push(id);
     }
@@ -122,6 +128,24 @@ fn load(c: &Connection) -> io::Result<Tags> {
         }
     }
     Ok(tags)
+}
+
+// 変更後の状態を同じトランザクションで確認する。各行の描画で全パスを走査せず、
+// 一覧に出さない owner 付きタグや読み取れないパスへの割り当ても削除から保護する。
+fn load_usage(c: &Connection, tags: &mut Tags) -> io::Result<()> {
+    let mut stmt = c
+        .prepare(
+            "SELECT k.tag_key_id FROM tag_keys k
+             WHERE EXISTS (SELECT 1 FROM tags t JOIN tag_assignments a USING(tag_id)
+                           WHERE t.tag_key_id=k.tag_key_id)",
+        )
+        .map_err(db)?;
+    let mut rows = stmt.query([]).map_err(db)?;
+    while let Some(row) = rows.next().map_err(db)? {
+        let id = u64::try_from(row.get::<_, i64>(0).map_err(db)?).map_err(|_| invalid())?;
+        tags.in_use.insert(id);
+    }
+    Ok(())
 }
 
 fn add(c: &Connection, id: u64, tag: &Tag) -> io::Result<String> {
@@ -169,16 +193,21 @@ fn apply(c: &Connection, mut tags: Tags, edit: Edit) -> io::Result<Tags> {
             None => tags.keys.insert(id, add(c, id, tag)?),
             Some(old) if tag != old => {
                 let [r, g, b] = tag.color;
-                c.execute(
-                    "UPDATE tag_keys SET display_name=?,color=?,sort_order=? WHERE tag_key_id=?",
-                    params![
-                        tag.name,
-                        format!("#{r:02X}{g:02X}{b:02X}"),
-                        tag.order,
-                        id as i64
-                    ],
-                )
-                .map_err(db)?;
+                let changed = c
+                    .execute(
+                        "UPDATE tag_keys SET display_name=?,color=?,sort_order=?
+                     WHERE tag_key_id=? AND is_system=0",
+                        params![
+                            tag.name,
+                            format!("#{r:02X}{g:02X}{b:02X}"),
+                            tag.order,
+                            id as i64
+                        ],
+                    )
+                    .map_err(db)?;
+                if changed != 1 {
+                    return Err(invalid());
+                }
             }
             _ => {}
         }
@@ -287,7 +316,8 @@ impl Database {
         if !version(&tx)? {
             return Err(invalid());
         }
-        let result = load(&tx)?;
+        let mut result = load(&tx)?;
+        load_usage(&tx, &mut result)?;
         tx.commit().map_err(db)?;
         Ok(result)
     }
@@ -300,7 +330,8 @@ impl Database {
         if !version(&tx)? {
             return Err(invalid());
         }
-        let tags = apply(&tx, load(&tx)?, edit)?;
+        let mut tags = apply(&tx, load(&tx)?, edit)?;
+        load_usage(&tx, &mut tags)?;
         tx.commit().map_err(db)?;
         Ok(tags)
     }
@@ -326,6 +357,93 @@ mod tests {
             name: name.into(),
             ..Tag::default()
         }
+    }
+
+    #[test]
+    fn system_tags_allow_assignment_but_never_definition_changes() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let legacy = root.join("tags-v1.txt");
+        let c = connect(&root.join("data.db"))?;
+        let before = read(root, &legacy)?;
+        let id = before.id_for_key("work").unwrap();
+        let item = root.join("資料.txt");
+        assert!(!before.can_edit(id));
+        assert!(!before.can_remove(id));
+        let assigned = save(root, Edit::Assign(id, Targets::Single(item.clone()), true))?;
+        assert!(assigned.has(&item, id));
+        assert!(save(root, Edit::Update(id, tag("変更不可"))).is_err());
+        let cleared = save(root, Edit::Set(item.clone(), [(id, false)].into()))?;
+        assert!(!cleared.has(&item, id));
+        assert!(!cleared.can_remove(id));
+        assert!(save(root, Edit::Remove(id)).is_err());
+        assert_eq!(
+            read(root, &legacy)?.definitions[&id],
+            before.definitions[&id]
+        );
+
+        // 名前や初期 ID では判別しない。古い読み込み結果を使っても SQL 側で保護する。
+        let stale = save(root, Edit::Add(tag("追加"), None))?;
+        let other = stale.id_for_key("追加").unwrap();
+        assert!(stale.can_edit(other));
+        c.execute(
+            "UPDATE tag_keys SET is_system=1 WHERE tag_key_id=?",
+            [i64::try_from(other).map_err(|_| invalid())?],
+        )
+        .map_err(db)?;
+        assert!(apply(&c, stale, Edit::Update(other, tag("上書き"))).is_err());
+        let latest = read(root, &legacy)?;
+        assert!(!latest.can_edit(other));
+        assert_eq!(latest.definitions[&other].name, "追加");
+        Ok(())
+    }
+
+    #[test]
+    fn only_unassigned_user_tags_can_be_removed_even_with_private_owners() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let legacy = root.join("tags-v1.txt");
+        let tags = save(root, Edit::Add(tag("対象"), None))?;
+        let id = tags.id_for_key("対象").unwrap();
+        let path = root.join("共有");
+        assert!(tags.can_remove(id));
+        let active = save(root, Edit::Assign(id, Targets::Single(path.clone()), true))?;
+        assert!(active.can_edit(id));
+        assert!(!active.can_remove(id));
+        assert!(save(root, Edit::Remove(id)).is_err());
+        let renamed = save(root, Edit::Update(id, tag("別名")))?;
+        assert!(renamed.has(&path, id));
+        assert!(!renamed.can_remove(id));
+        let unused = save(root, Edit::Assign(id, Targets::Single(path), false))?;
+        assert!(unused.can_remove(id));
+
+        // 確認画面を開いてから別プロセスが追加した個人用のパスは表示も削除もしない。
+        let c = connect(&root.join("data.db"))?;
+        c.execute(
+            "INSERT INTO tags(tag_key_id,owner) VALUES(?,'private')",
+            [i64::try_from(id).map_err(|_| invalid())?],
+        )
+        .map_err(db)?;
+        let private = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO tag_assignments VALUES(?,?,CURRENT_TIMESTAMP)",
+            params![root.join("個人用").to_string_lossy(), private],
+        )
+        .map_err(db)?;
+        assert!(save(root, Edit::Remove(id)).is_err());
+        let current = read(root, &legacy)?;
+        assert!(current.search(Some(id), "").is_empty());
+        assert!(!current.can_remove(id));
+        assert_eq!(
+            c.execute("DELETE FROM tag_assignments WHERE tag_id=?", [private])
+                .map_err(db)?,
+            1
+        );
+        assert!(read(root, &legacy)?.can_remove(id));
+        let removed = save(root, Edit::Remove(id))?;
+        assert!(!removed.can_edit(id));
+        assert!(!removed.can_remove(id));
+        Ok(())
     }
 
     #[test]

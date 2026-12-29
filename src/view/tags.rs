@@ -358,8 +358,13 @@ impl Dialog {
                 } else {
                     tr("保存")
                 };
+                // ダイアログを開いた後に他のウィンドウから更新される場合もある。
+                let editable = id.is_none_or(|key| tags.can_edit(key));
                 if ui
-                    .add_enabled(!name.is_empty() && !duplicate, egui::Button::new(button))
+                    .add_enabled(
+                        editable && !name.is_empty() && !duplicate,
+                        egui::Button::new(button),
+                    )
                     .clicked()
                 {
                     let edit = match *id {
@@ -380,12 +385,20 @@ impl Dialog {
         if let Some(id) = self.confirm {
             ui.heading(tr("タグを削除"));
             if let Some(tag) = tags.definitions.get(&id) {
-                ui.label(crate::language::fill(
-                    "「{0}」とその関連付けを解除します。ファイルは残ります。",
-                    &tag.name,
-                ));
+                let allowed = tags.can_remove(id);
+                if allowed {
+                    ui.label(crate::language::fill(
+                        "タグ「{0}」を削除しますか？",
+                        &tag.name,
+                    ));
+                } else {
+                    ui.label(remove_hint(tags, id));
+                }
                 ui.horizontal(|ui| {
-                    if ui.button(tr("タグを削除")).clicked() {
+                    if ui
+                        .add_enabled(allowed, egui::Button::new(tr("タグを削除")))
+                        .clicked()
+                    {
                         out.push(Message::TagEdit(TagEdit::Remove(id)));
                         self.filter = None;
                         self.confirm = None;
@@ -448,11 +461,19 @@ impl Dialog {
                         if response.clicked() {
                             self.filter = Some(id);
                         }
-                        if ui.button(tr("編集")).clicked() {
+                        if ui
+                            .add_enabled(tags.can_edit(id), egui::Button::new(tr("編集")))
+                            .on_disabled_hover_text(tr("システムタグは編集・削除できません"))
+                            .clicked()
+                        {
                             self.draft = Some((Some(id), tag.clone()));
                             self.focus = true;
                         }
-                        if ui.button(tr("削除")).clicked() {
+                        if ui
+                            .add_enabled(tags.can_remove(id), egui::Button::new(tr("削除")))
+                            .on_disabled_hover_text(remove_hint(tags, id))
+                            .clicked()
+                        {
                             self.confirm = Some(id);
                         }
                     });
@@ -502,5 +523,13 @@ impl Dialog {
             });
         ui.separator();
         !embedded && ui.button(tr("閉じる")).clicked()
+    }
+}
+
+fn remove_hint(tags: &Tags, id: u64) -> &'static str {
+    if tags.can_edit(id) {
+        tr("使用中のタグは削除できません")
+    } else {
+        tr("システムタグは編集・削除できません")
     }
 }
