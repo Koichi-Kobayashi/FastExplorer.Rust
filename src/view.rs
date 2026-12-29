@@ -1754,9 +1754,13 @@ impl Columns {
     }
 
     // xはスクロール前の一覧左端からの距離。区切り線の中央で操作を切り替える。
-    fn item_at(&self, x: f32) -> bool {
+    fn name_at(&self, x: f32) -> bool {
         let i = Column::Name as usize;
-        self.full_row || x < self.left[i] + self.width[i] - 4.0
+        x < self.left[i] + self.width[i] - 4.0
+    }
+
+    fn item_at(&self, x: f32) -> bool {
+        self.full_row || self.name_at(x)
     }
 
     // 選択色とドロップ先の枠には同じ範囲を使う。名前の編集欄は常に先頭列内に収める。
@@ -2308,11 +2312,11 @@ impl ListView<'_> {
                 );
             }
             let pos = response.interact_pointer_pos().unwrap_or(first.center());
-            let on_name = !details || self.columns.item_at(pos.x - line.left());
+            let x = pos.x - line.left();
             if response.secondary_clicked()
                 && let Some(point) = context_menu::cursor_position()
             {
-                if on_name {
+                if !details || self.columns.item_at(x) {
                     out.push(Message::RowMenu(tab.id, tab.order_revision, index, point));
                 } else {
                     out.push(Message::BlankMenu(tab.id, tab.dataset, point));
@@ -2326,7 +2330,7 @@ impl ListView<'_> {
                     m.ctrl,
                     m.shift,
                     RowClick {
-                        on_name,
+                        on_name: !details || self.columns.name_at(x),
                         name_cell: details
                             && m.is_none()
                             && first.contains(pos)

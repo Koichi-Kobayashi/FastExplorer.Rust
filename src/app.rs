@@ -102,11 +102,11 @@ pub enum ItemChange {
 
 type OperationResult = Result<Option<ItemChange>, String>;
 
-/// 行全体を選択する設定では、どの列も名前と同じ操作対象になる。
+/// 詳細表示のダブルクリックは、全行選択でも名前列だけが「開く」で、他の列は親へ移動する。
 #[derive(Clone, Copy)]
 pub struct RowClick {
     pub on_name: bool,
-    // 行全体で開ける設定でも、再クリックで編集するのは実際の名前列だけ。
+    // 再クリックでの編集は、修飾キーなしで名前セル内を押したときだけ。
     pub name_cell: bool,
     pub position: (f64, f64),
     pub when: Instant,
@@ -5279,7 +5279,45 @@ mod tests {
     }
 
     #[test]
-    fn full_row_extends_item_actions_but_keeps_blank_marquee() {
+    fn full_row_keeps_selection_but_double_click_outside_name_goes_up() {
+        let workers = Workers::new(egui::Context::default());
+        let (mut app, mut screen) = list_screen(3);
+        app.preferences.full_row = true;
+        app.columns.edit(Change::Width(0, Column::Name, 240), None);
+        screen.draw(&mut app, vec![]);
+        let click = |app: &mut Explorer, screen: &mut TestScreen, x| {
+            let messages = screen.draw(
+                app,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(x, 167.0)),
+                    pointer(x, 167.0, true, false),
+                    pointer(x, 167.0, false, false),
+                ],
+            );
+            let [message @ Message::Row(_, _, 0, _, _, _)] = messages.as_slice() else {
+                panic!("行クリックが届いていません");
+            };
+            message.clone()
+        };
+        let edge = view::PANE + 6.0 + 240.0 - 4.0;
+        assert!(matches!(
+            click(&mut app, &mut screen, edge - 1.0),
+            Message::Row(_, _, _, _, _, RowClick { on_name: true, .. })
+        ));
+        let details = click(&mut app, &mut screen, edge + 1.0);
+        assert!(matches!(
+            details,
+            Message::Row(_, _, _, _, _, RowClick { on_name: false, .. })
+        ));
+        app.update(details.clone(), &workers);
+        assert_eq!(app.current().single_index(), Some(0));
+        // テスト用の相対パス「テスト」の親は空パス（ホーム）。実際のファイルは開かない。
+        app.update(details, &workers);
+        assert!(app.current().history.is_home());
+    }
+
+    #[test]
+    fn full_row_keeps_blank_marquee() {
         let (mut app, mut screen) = list_screen(5);
         app.preferences.full_row = true;
         screen.draw(&mut app, vec![]);
@@ -5296,7 +5334,7 @@ mod tests {
         };
         assert!(matches!(
             gesture(167.0, 167.0).as_slice(),
-            [Message::Row(_, _, 0, _, _, RowClick { on_name: true, .. })]
+            [Message::Row(_, _, 0, _, _, RowClick { on_name: false, .. })]
         ));
         assert!(
             !gesture(167.0, 220.0)
