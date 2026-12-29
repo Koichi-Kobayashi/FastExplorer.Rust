@@ -12,6 +12,7 @@ mod home;
 mod marquee;
 pub mod preferences;
 pub mod recycle;
+mod rename;
 mod sidebar;
 pub mod sort_file;
 mod tabs;
@@ -914,10 +915,9 @@ fn editor(
         ui.ctx().memory_mut(|m| m.request_focus(id));
         let mut state = egui::text_edit::TextEditState::default();
         use egui::text::{CCursor, CCursorRange};
-        // 長いファイル名でも、編集開始時に末尾まで横スクロールさせない。
-        let (anchor, cursor) = if rename {
-            (select, 0)
-        } else if matches!(edit.kind, EditKind::Command)
+        // two の第1引数は固定端、第2引数は Shift で動くキャレット。
+        // F2 では名前の先頭を固定し、拡張子の直前まで右向きに選択する。
+        let (anchor, cursor) = if matches!(edit.kind, EditKind::Command)
             || (matches!(edit.kind, EditKind::Address)
                 && edit.text.trim_end_matches('"').ends_with('\\'))
         {
@@ -974,9 +974,11 @@ fn editor(
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         field.set_clip_rect(ui.clip_rect().intersect(border));
+        let keep_start = rename && rename::prepare(&field, id, &galley, focus, inner.width());
         field.add(
             TextEdit::singleline(&mut value)
                 .id(id)
+                .clip_text(!keep_start)
                 .frame(egui::Frame::NONE)
                 .align(Align2::LEFT_TOP)
                 .font(font.clone())
@@ -2769,7 +2771,7 @@ mod tests {
                     text: name.into(),
                 };
                 // 枠や選択背景を除き、実際に描画される文字の頂点だけを比べる。
-                let mut positions = |editing| {
+                let mut positions = |editing, focus| {
                     let mut input = egui::RawInput::default();
                     input
                         .viewports
@@ -2782,7 +2784,7 @@ mod tests {
                                 ui,
                                 cell,
                                 &edit,
-                                true,
+                                focus,
                                 rename_length(name, false),
                                 size,
                                 &mut out,
@@ -2793,9 +2795,11 @@ mod tests {
                     });
                     text_pixels(&ctx, frame, |_| true)
                 };
-                let before = positions(false);
-                let after = positions(true);
+                let before = positions(false, false);
+                let after = positions(true, true);
                 assert!(!before.is_empty());
+                // キャレットを右端に置いても、操作前に次のフレームで横スクロールしない。
+                assert_eq!(after, positions(true, false));
                 assert_eq!(before.len(), after.len());
                 for (a, b) in before.iter().zip(after) {
                     assert_eq!(*a, b, "DPI={dpi}, size={size}");
