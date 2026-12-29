@@ -15,6 +15,10 @@ use std::path::Path;
 use windows::{
     Win32::{
         Foundation::POINT,
+        System::{
+            DataExchange::IsClipboardFormatAvailable,
+            Ole::{CF_HDROP, CF_TEXT, CF_UNICODETEXT},
+        },
         UI::{
             Input::KeyboardAndMouse::GetActiveWindow,
             WindowsAndMessaging::{
@@ -491,6 +495,63 @@ pub fn status_path(point: POINT) -> Result<Option<()>> {
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
+#[derive(Clone, Copy)]
+struct PasteOptions {
+    files: bool,
+    shortcut: bool,
+}
+
+impl PasteOptions {
+    fn from_formats(has: impl Fn(u32) -> bool) -> Self {
+        // 通常の貼り付けはファイル一覧が必要。ショートカットはコピーしたパスも使える。
+        // 遅延提供されるデータの取得やパスの検証は、実行時のワーカーに任せる。
+        let files = has(u32::from(CF_HDROP.0));
+        Self {
+            files,
+            shortcut: files || has(u32::from(CF_UNICODETEXT.0)) || has(u32::from(CF_TEXT.0)),
+        }
+    }
+
+    fn append(self, menu: &mut PopupMenu<Action>) -> Result<()> {
+        menu.option(tr("貼り付け\tCtrl+V"), Action::Paste, self.files, false)?;
+        menu.icon(symbol::glyph(Item::Paste));
+        menu.option(
+            Item::PasteShortcut.title(),
+            Action::PasteShortcut,
+            self.shortcut,
+            false,
+        )?;
+        menu.icon(symbol::glyph(Item::PasteShortcut));
+        Ok(())
+    }
+}
+
+fn background_favorites(
+    menu: &mut PopupMenu<Action>,
+    prefs: Preferences,
+    paste: PasteOptions,
+) -> Result<()> {
+    // WPF と同じく、通常欄では無効表示し、「よく使う操作」には使える項目だけを載せる。
+    let items: Vec<_> = [
+        (Item::Refresh, Action::Refresh),
+        (Item::Paste, Action::Paste),
+        (Item::PasteShortcut, Action::PasteShortcut),
+        (Item::PinToStart, Action::PinToStart),
+        (Item::CopyPath, Action::CopyPath),
+        (Item::OpenTerminal, Action::Terminal),
+        (Item::PinToSidebar, Action::Pin),
+        (Item::Properties, Action::Properties),
+    ]
+    .into_iter()
+    .filter(|(item, _)| match item {
+        Item::Paste => paste.files,
+        Item::PasteShortcut => paste.shortcut,
+        _ => true,
+    })
+    .collect();
+    frequent(menu, prefs, &items, &[], |_, _| Ok(()))
+}
+
 pub fn background(
     point: POINT,
     prefs: Preferences,
@@ -500,16 +561,8 @@ pub fn background(
     sort: Sort,
 ) -> Result<Option<Action>> {
     let mut menu = PopupMenu::new()?;
-    let items = [
-        (Item::Refresh, Action::Refresh),
-        (Item::Paste, Action::Paste),
-        (Item::PasteShortcut, Action::PasteShortcut),
-        (Item::PinToStart, Action::PinToStart),
-        (Item::CopyPath, Action::CopyPath),
-        (Item::OpenTerminal, Action::Terminal),
-        (Item::PinToSidebar, Action::Pin),
-        (Item::Properties, Action::Properties),
-    ];
+    let paste =
+        PasteOptions::from_formats(|format| unsafe { IsClipboardFormatAvailable(format) }.is_ok());
     menu.submenu(tr("表示"), |sub| {
         for (choice, label) in crate::view::grid::Mode::CHOICES {
             sub.option(
@@ -569,10 +622,7 @@ pub fn background(
     })?;
     menu.icon('\u{e710}');
     menu.separator()?;
-    menu.add(tr("貼り付け\tCtrl+V"), Action::Paste)?;
-    menu.icon('\u{e77f}');
-    menu.add(Item::PasteShortcut.title(), Action::PasteShortcut)?;
-    menu.icon(symbol::glyph(Item::PasteShortcut));
+    paste.append(&mut menu)?;
     menu.add(tr("現在のパスをコピー"), Action::CopyPath)?;
     menu.icon('\u{e71b}');
     menu.separator()?;
@@ -583,7 +633,7 @@ pub fn background(
     menu.add(Item::PinToStart.title(), Action::PinToStart)?;
     menu.icon(symbol::glyph(Item::PinToStart));
     menu.separator()?;
-    frequent(&mut menu, prefs, &items, &[], |_, _| Ok(()))?;
+    background_favorites(&mut menu, prefs, paste)?;
     let shell = menu.extensions()?;
     menu.separator()?;
     menu.add(Item::Properties.title(), Action::Properties)?;
@@ -797,6 +847,60 @@ impl<T> Drop for PopupMenu<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{GetMenuState, GetSubMenu, MF_BYPOSITION};
+
+    #[test]
+    fn background_paste_and_favorites_use_the_same_mock_clipboard_formats() -> Result<()> {
+        // 形式だけを差し替える。メニューは生成して状態を調べるだけで、画面には出さない。
+        for (formats, normal, shortcut) in [
+            (vec![], false, false),
+            (vec![CF_UNICODETEXT], false, true),
+            (vec![CF_TEXT], false, true),
+            (vec![CF_HDROP], true, true),
+            (vec![CF_UNICODETEXT, CF_HDROP], true, true),
+        ] {
+            let paste = PasteOptions::from_formats(|format| {
+                formats.iter().any(|f| u32::from(f.0) == format)
+            });
+            let mut menu = PopupMenu::new()?;
+            paste.append(&mut menu)?;
+            for (index, enabled) in [(0, normal), (1, shortcut)] {
+                let flags = unsafe { GetMenuState(menu.handle, index, MF_BYPOSITION) };
+                assert_ne!(flags, u32::MAX);
+                assert_eq!(flags & MF_GRAYED.0 == 0, enabled);
+            }
+            let mut prefs = Preferences::default();
+            prefs.menu.add(Item::PasteShortcut);
+            prefs.menu.add(Item::Paste);
+            background_favorites(&mut menu, prefs, paste)?;
+            assert_eq!(
+                !unsafe { GetSubMenu(menu.handle, 2) }.is_invalid(),
+                shortcut
+            );
+            match (normal, shortcut) {
+                (true, true) => assert!(matches!(
+                    &menu.commands[2..],
+                    [Action::PasteShortcut, Action::Paste]
+                )),
+                (false, true) => assert!(matches!(&menu.commands[2..], [Action::PasteShortcut])),
+                _ => assert!(menu.commands[2..].is_empty()),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clipboard_without_files_keeps_non_paste_favorites() -> Result<()> {
+        let paste = PasteOptions::from_formats(|_| false);
+        let mut prefs = Preferences::default();
+        prefs.menu.add(Item::Paste);
+        prefs.menu.add(Item::Refresh);
+        prefs.menu.add(Item::PasteShortcut);
+        let mut menu = PopupMenu::new()?;
+        background_favorites(&mut menu, prefs, paste)?;
+        assert!(matches!(menu.commands.as_slice(), [Action::Refresh]));
+        Ok(())
+    }
 
     #[test]
     fn menu_only_offers_valid_actions_for_the_selection() {
