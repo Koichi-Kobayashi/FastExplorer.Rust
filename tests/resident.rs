@@ -9,10 +9,27 @@ use windows::{
         Foundation::{HWND, LPARAM, RECT, WPARAM},
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         Graphics::Gdi::*,
-        UI::{Shell::NIN_SELECT, WindowsAndMessaging::*},
+        UI::{
+            Shell::{
+                NIM_DELETE, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+                Shell_NotifyIconGetRect, Shell_NotifyIconW,
+            },
+            WindowsAndMessaging::*,
+        },
     },
     core::BOOL,
 };
+
+// ウィンドウの可視状態だけでなく、対象プロセスのアイコンが Shell に存在するか確認する。
+fn icon_rect(hwnd: HWND) -> Option<RECT> {
+    let id = NOTIFYICONIDENTIFIER {
+        cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        ..Default::default()
+    };
+    unsafe { Shell_NotifyIconGetRect(&id) }.ok()
+}
 
 // テスト用プロセスが作ったポップアップだけを対象にする。デスクトップの画素は読まない。
 fn tray_menu(pid: u32) -> Option<HWND> {
@@ -271,15 +288,39 @@ fn close_restore_and_exit() {
     for i in 0..5 {
         post(WM_CLOSE, 0);
         wait("待機", || !visible());
+        wait("通知アイコンの登録", || icon_rect(hwnd).is_some());
         std::thread::sleep(Duration::from_millis(250));
         assert!(child.0.try_wait().unwrap().is_none() && !visible());
         match i {
             // Windowsの通知領域が発行するメッセージをテスト対象にだけ送る。
-            0 => post(WM_APP + 0x4fe, (1 << 16) | NIN_SELECT as isize),
-            1 => post(
-                unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) },
-                0,
-            ),
+            0 => {
+                post(WM_DISPLAYCHANGE, 0);
+                std::thread::sleep(Duration::from_millis(750));
+                assert!(!visible() && icon_rect(hwnd).is_some());
+                post(WM_APP + 0x4fe, (1 << 16) | NIN_SELECT as isize);
+            }
+            1 => {
+                // Explorer を終了せず、テスト用の登録だけを消して再起動通知を再現する。
+                let data = NOTIFYICONDATAW {
+                    cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: 1,
+                    ..Default::default()
+                };
+                assert!(unsafe { Shell_NotifyIconW(NIM_DELETE, &data) }.as_bool());
+                wait("テスト用の登録を削除", || {
+                    icon_rect(hwnd).is_none()
+                });
+                let restart =
+                    unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) };
+                assert_ne!(restart, 0);
+                post(restart, 0);
+                wait("通知アイコンの再登録", || {
+                    icon_rect(hwnd).is_some()
+                });
+                assert!(!visible(), "再登録で本体を表示しない");
+                post(WM_APP + 0x4fe, (1 << 16) | NIN_SELECT as isize);
+            }
             2 | 3 => {
                 let path = profile.path().join("再表示😀");
                 if i == 3 {
@@ -303,6 +344,9 @@ fn close_restore_and_exit() {
             _ => break,
         }
         wait("同じウィンドウの復帰", visible);
+        wait("復帰時の通知アイコンの削除", || {
+            icon_rect(hwnd).is_none()
+        });
         std::thread::sleep(Duration::from_millis(300));
     }
     post(WM_APP + 0x4fe, (1 << 16) | WM_CONTEXTMENU as isize);
@@ -329,4 +373,7 @@ fn close_restore_and_exit() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(child.0.wait().unwrap().success());
+    wait("完全終了時の通知アイコンの削除", || {
+        icon_rect(hwnd).is_none()
+    });
 }

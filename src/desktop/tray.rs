@@ -1,16 +1,21 @@
 //! ウィンドウを閉じるときだけ通知領域に登録し、同じウィンドウを復帰させる。
 //! ネイティブのコールバックから Rust の画面状態を借りず、表示状態で復帰を伝える。
+mod icon;
 mod preview;
 pub(super) mod request;
 use super::Explorer;
 use crate::language::tr;
 use eframe::egui;
+use std::{
+    cell::{Cell, RefCell},
+    rc::{Rc, Weak},
+};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         UI::{Shell::*, WindowsAndMessaging::*},
     },
-    core::{HSTRING, w},
+    core::{HSTRING, Owned, w},
 };
 
 const CALLBACK: u32 = WM_APP + 0x4fe;
@@ -50,15 +55,23 @@ const EXIT: i32 = 2;
 const KEY_SELECT: u32 = NIN_SELECT | 1;
 
 pub(super) struct Tray {
-    data: NOTIFYICONDATAW,
+    registration: Rc<Registration>,
     capture_number: Option<usize>,
+}
+
+// 非表示中にも Explorer が再起動する。再登録には最初と同じ識別子と説明文を使う。
+struct Registration {
+    lease: crate::interop::resident::Lease,
+    base: NOTIFYICONDATAW,
+    icon: Cell<Option<Owned<HICON>>>,
+    retries: Cell<u8>,
 }
 
 const CHECK_RETIRE: usize = 0x4658_7231;
 thread_local! {
-    // 1 UI スレッドにつきメインウィンドウは 1 個。生ポインターをサブクラスに渡さない。
-    static OWNER: std::cell::RefCell<Option<crate::interop::resident::Lease>> = const { std::cell::RefCell::new(None) };
-    static EXITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Shell 呼び出し中にコールバックが再入するため、RefCell を借りたままにしない。
+    static OWNER: RefCell<Weak<Registration>> = const { RefCell::new(Weak::new()) };
+    static EXITING: Cell<bool> = const { Cell::new(false) };
 }
 
 fn tip(text: &str) -> [u16; 128] {
@@ -74,28 +87,33 @@ fn tip(text: &str) -> [u16; 128] {
     buf
 }
 
-fn icon(id: usize) -> Option<HICON> {
-    // ウィンドウごとに色の異なるフォルダーを32ビットBGRAで用意する。
-    let [r, g, b, _] = super::identity::color(id).to_array();
-    let mut image = [0u8; 32 * 32 * 4];
-    let mut mask = [0xffu8; 32 * 4];
-    for y in 4..28 {
-        for x in 1..31 {
-            if y < 8 && x > 13 {
-                continue;
+impl Registration {
+    fn publish(&self, refresh: bool) -> bool {
+        let Ok(icon) = icon::load(icon::tray_dpi()) else {
+            return false;
+        };
+        let data = NOTIFYICONDATAW {
+            hIcon: *icon,
+            ..self.base
+        };
+        // DPI 変更では既存の枠を更新。Explorer 再起動で枠が消えた場合だけ作り直す。
+        // NIM_ADD のたびにバージョンを設定し、クリック時の座標・ID の形式を維持する。
+        unsafe {
+            let modified = refresh && Shell_NotifyIconW(NIM_MODIFY, &data).as_bool();
+            if !modified {
+                if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+                    return false;
+                }
+                if !Shell_NotifyIconW(NIM_SETVERSION, &data).as_bool() {
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+                    return false;
+                }
             }
-            let n = (31 - y) * 32 + x;
-            let color = if y < 12 {
-                [b / 2, g / 2, r / 2, 255]
-            } else {
-                [b, g, r, 255]
-            };
-            image[n * 4..n * 4 + 4].copy_from_slice(&color);
-            mask[n / 8] &= !(0x80 >> (n % 8));
         }
+        // 新しいアイコンが受理されるまでは古いハンドルを保持する。
+        self.icon.set(Some(icon));
+        true
     }
-    // 1ビットのANDマスクと32ビットの画像はそれぞれ32行を保持する。
-    unsafe { CreateIcon(None, 32, 32, 1, 32, mask.as_ptr(), image.as_ptr()) }.ok()
 }
 
 impl Tray {
@@ -128,18 +146,19 @@ impl Tray {
             }
             // 途中で失敗したときも Drop がコールバックとアイコンを解除する。
             data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            let mut tray = Self {
-                data,
+            let tray = Self {
+                registration: Rc::new(Registration {
+                    lease,
+                    base: data,
+                    icon: Cell::new(None),
+                    retries: Cell::new(0),
+                }),
                 capture_number: Some(number),
             };
             EXITING.set(false);
-            OWNER.set(Some(lease));
-            if SetTimer(Some(hwnd), CHECK_RETIRE, 500, None) == 0 {
-                return None;
-            }
-            tray.data.hIcon = icon(number)?;
-            if !Shell_NotifyIconW(NIM_ADD, &tray.data).as_bool()
-                || !Shell_NotifyIconW(NIM_SETVERSION, &tray.data).as_bool()
+            OWNER.set(Rc::downgrade(&tray.registration));
+            if SetTimer(Some(hwnd), CHECK_RETIRE, 500, None) == 0
+                || !tray.registration.publish(false)
             {
                 return None;
             }
@@ -163,22 +182,20 @@ impl Tray {
     }
 
     pub fn hidden(&self) -> bool {
-        !unsafe { IsWindowVisible(self.data.hWnd) }.as_bool()
+        !unsafe { IsWindowVisible(self.registration.base.hWnd) }.as_bool()
     }
 }
 
-impl Drop for Tray {
+impl Drop for Registration {
     fn drop(&mut self) {
+        OWNER.set(Weak::new());
         preview::clear();
         unsafe {
-            let _ = KillTimer(Some(self.data.hWnd), CHECK_RETIRE);
-            OWNER.set(None);
-            let _ = RemoveWindowSubclass(self.data.hWnd, Some(callback), CALLBACK as usize);
-            let _ = Shell_NotifyIconW(NIM_DELETE, &self.data);
-            if !self.data.hIcon.is_invalid() {
-                let _ = DestroyIcon(self.data.hIcon);
-            }
+            let _ = KillTimer(Some(self.base.hWnd), CHECK_RETIRE);
+            let _ = RemoveWindowSubclass(self.base.hWnd, Some(callback), CALLBACK as usize);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &self.base);
         }
+        // この後に Owned<HICON> が DestroyIcon を呼ぶ。
     }
 }
 
@@ -235,7 +252,6 @@ fn show(hwnd: HWND) {
 }
 
 // Windowsから呼ばれる間、引数の整数値以外にアプリへの参照を保持しない。
-// タスクバーの再起動でトレイが消えたら、操作不能にならないよう自動で戻す。
 unsafe extern "system" fn callback(
     hwnd: HWND,
     msg: u32,
@@ -257,14 +273,31 @@ unsafe extern "system" fn callback(
     if unsafe { preview::render(msg, l) } {
         return LRESULT(1);
     }
+    if msg == restart as u32 || matches!(msg, WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE) {
+        // 非表示中も動く既存タイマーで連続通知をまとめ、Shell の起動直後も再試行する。
+        if let Some(owner) = OWNER.with_borrow(Weak::upgrade) {
+            owner.retries.set(6);
+        }
+    }
     if msg == WM_TIMER && w.0 == CHECK_RETIRE {
         // 非表示中の eframe は再描画要求だけでは動かない。待機中だけイベントを確認する。
         if !unsafe { IsWindowVisible(hwnd) }.as_bool()
-            && OWNER.with_borrow(|owner| owner.as_ref().is_some_and(|v| v.requested()))
+            && let Some(owner) = OWNER.with_borrow(Weak::upgrade)
         {
-            // 復帰要求が割り込まないよう同じUIスレッドから通常の終了要求を同期的に渡す。
-            unsafe {
-                let _ = SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
+            if owner.lease.requested() {
+                unsafe {
+                    let _ = SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
+                }
+            } else {
+                let remaining = owner.retries.take();
+                if remaining > 0 && !owner.publish(true) && !EXITING.get() {
+                    if remaining > 1 {
+                        owner.retries.set(remaining - 1);
+                    } else {
+                        // Shell が復帰しない場合にもユーザーが操作できる状態を残す。
+                        show(hwnd);
+                    }
+                }
             }
         }
         return LRESULT(0);
@@ -292,9 +325,6 @@ unsafe extern "system" fn callback(
             _ => {}
         }
         return LRESULT(0);
-    }
-    if msg == restart as u32 {
-        show(hwnd);
     }
     unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }
