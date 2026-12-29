@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     interop::file::upper,
-    journal::{self, Version},
+    journal::{self, Version, publication::Batch},
     language::{fill, tr},
 };
 use eframe::egui;
@@ -76,6 +76,33 @@ struct Item {
 struct Replacement {
     previous: Version,
     incoming: Version,
+}
+
+impl Item {
+    fn apply(self, batch: &mut Batch) -> io::Result<()> {
+        if let Some(r) = self.replacement {
+            return batch.file(&self.staged, self.target, Some((r.previous, r.incoming)));
+        }
+        // フォルダーを丸ごと反映してから再帰削除すると、別アプリが書き込んだ
+        // データまで消してしまう。上書きがある場合だけ、作成した実体を個別に記録する。
+        let mut stack = vec![(self.staged, self.target)];
+        while let Some((from, to)) = stack.pop() {
+            let meta = fs::symlink_metadata(&from)?;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                return Err(io::Error::other("一時出力がリンクに変更されました"));
+            }
+            if meta.is_dir() {
+                batch.directory(to.clone())?;
+                for entry in fs::read_dir(&from)? {
+                    let entry = entry?;
+                    stack.push((entry.path(), to.join(entry.file_name())));
+                }
+            } else {
+                batch.file(&from, to, None)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -269,15 +296,20 @@ impl Plan {
     fn publish(self, job: &Job) -> io::Result<()> {
         job.check()?;
         job.finishing.store(true, Relaxed);
-        for (n, item) in self.items.into_iter().enumerate() {
-            // 常に置換禁止の移動を使う。確認後に新たに作成されたファイルは残す。
-            let result = match item.replacement {
-                Some(r) => {
-                    journal::publish_replacement(&item.staged, r.incoming, &item.target, r.previous)
+        if self.items.iter().any(|item| item.replacement.is_some()) {
+            return Batch::run(|batch| {
+                for item in self.items {
+                    let target = item.target.clone();
+                    item.apply(batch).map_err(|e| {
+                        io::Error::other(format!("展開を中止しました。{}。{e}", target.display()))
+                    })?;
                 }
-                None => move_without_replace(&item.staged, &item.target).map_err(io::Error::other),
-            };
-            result.map_err(|e| {
+                Ok(())
+            });
+        }
+        // 上書き対象がなければ、従来どおり最上位をまとめて移動する。
+        for (n, item) in self.items.into_iter().enumerate() {
+            move_without_replace(&item.staged, &item.target).map_err(|e| {
                 io::Error::other(format!(
                     "{n}件反映後に展開を中止しました。{}。{e}",
                     item.target.display()
@@ -340,6 +372,113 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_late_collision_rolls_back_replacements_and_new_tree_but_not_the_new_save() -> io::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let dest = temp.path().join("out");
+        fs::create_dir(&dest)?;
+        let mut old = Vec::new();
+        let mut outputs = Vec::new();
+        for name in ["first", "second", "tree", "late"] {
+            let staged = temp.path().join(name);
+            if name == "tree" {
+                fs::create_dir_all(staged.join("nested"))?;
+                fs::create_dir(staged.join("empty"))?;
+                fs::write(staged.join("nested/追加.txt"), "added")?;
+            } else {
+                fs::write(&staged, "incoming")?;
+                if name != "late" {
+                    let target = dest.join(name);
+                    fs::write(&target, name)?;
+                    old.push((target.clone(), Version::read(&target)?));
+                }
+            }
+            outputs.push((0, staged, OsString::from(name), String::new()));
+        }
+        let job = Job::new(Mode::Here);
+        let plan = Plan::prepare(&job, &outputs, &dest, &[temp.path().join("test.zip")])?;
+        let _guards = plan.verify(&job)?;
+        fs::write(dest.join("late"), "another application")?;
+        let error = plan.publish(&job).unwrap_err().to_string();
+        assert!(error.contains("late"), "{error}");
+        for (path, version) in old {
+            assert_eq!(Version::read(&path)?, version);
+            assert_eq!(
+                fs::read_to_string(&path)?,
+                path.file_name().unwrap().to_string_lossy()
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(dest.join("late"))?,
+            "another application"
+        );
+        assert!(!dest.join("tree").exists());
+        assert_eq!(fs::read_dir(dest)?.count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_keeps_another_apps_child_and_continues_with_the_other_items() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dest = temp.path();
+        let target = dest.join("original");
+        let staged = dest.join("incoming");
+        let tree = dest.join("tree");
+        fs::write(&target, "old data")?;
+        fs::write(&staged, "new data")?;
+        let old = Version::read(&target)?;
+        let error = Batch::run(|batch| {
+            batch.file(
+                &staged,
+                target.clone(),
+                Some((old, Version::read(&staged)?)),
+            )?;
+            batch.directory(tree.clone())?;
+            fs::write(tree.join("external"), "created outside")?;
+            Err(io::Error::other("テスト用の中断"))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("テスト用の中断") && error.contains("tree"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(tree.join("external"))?,
+            "created outside"
+        );
+        assert_eq!(Version::read(&target)?, old);
+        assert_eq!(fs::read_to_string(&target)?, "old data");
+        assert_eq!(fs::read_dir(dest)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn successful_batch_keeps_the_new_tree_and_removes_backups() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dest = temp.path().join("out");
+        let tree = temp.path().join("tree");
+        let input = temp.path().join("incoming");
+        fs::create_dir(&dest)?;
+        fs::create_dir_all(tree.join("nested"))?;
+        fs::write(tree.join("nested/file"), "nested")?;
+        fs::write(&input, "new")?;
+        fs::write(dest.join("file"), "old")?;
+        let outputs = [
+            (0, input, "file".into(), String::new()),
+            (0, tree, "tree".into(), String::new()),
+        ];
+        let job = Job::new(Mode::Here);
+        let plan = Plan::prepare(&job, &outputs, &dest, &[temp.path().join("test.7z")])?;
+        let _guards = plan.verify(&job)?;
+        plan.publish(&job)?;
+        assert_eq!(fs::read_to_string(dest.join("tree/nested/file"))?, "nested");
+        assert_eq!(fs::read_to_string(dest.join("file"))?, "new");
+        assert_eq!(fs::read_dir(dest)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn changed_staged_file_is_rejected_before_any_publication() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let target = dir.path().join("既存");
@@ -362,7 +501,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("資料.txt");
         fs::write(&path, "original").unwrap();
-        journal::replace_confirmed(&path, Version::read(&path).unwrap(), || {
+        journal::publication::replace_confirmed(&path, Version::read(&path).unwrap(), || {
             assert!(!path.exists());
             Err(io::Error::other("反映失敗"))
         })
@@ -376,11 +515,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("資料.txt");
         fs::write(&path, "original").unwrap();
-        let err = journal::replace_confirmed(&path, Version::read(&path).unwrap(), || {
-            fs::write(&path, "concurrent save")?;
-            Err(io::Error::other("反映失敗"))
-        })
-        .unwrap_err();
+        let err =
+            journal::publication::replace_confirmed(&path, Version::read(&path).unwrap(), || {
+                fs::write(&path, "concurrent save")?;
+                Err(io::Error::other("反映失敗"))
+            })
+            .unwrap_err();
         assert_eq!(fs::read_to_string(&path).unwrap(), "concurrent save");
         let backup = fs::read_dir(temp.path())
             .unwrap()

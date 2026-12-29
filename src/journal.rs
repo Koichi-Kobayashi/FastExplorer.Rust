@@ -7,6 +7,7 @@ mod merged;
 pub(crate) use merged::create_directory;
 mod parents;
 pub(crate) mod permanent;
+pub(crate) mod publication;
 mod recycled;
 pub(crate) use parents::Guards;
 use parents::Location;
@@ -286,55 +287,6 @@ pub(crate) fn guard_directory(path: &Path, expected: Version) -> io::Result<File
         return Err(io::Error::other("展開先のフォルダーが入れ替わりました"));
     }
     Ok(file)
-}
-
-// 確認時と同じ一時ファイルを開いたまま、元ファイルの退避と反映を行う。
-pub(crate) fn publish_replacement(
-    staged: &Path,
-    incoming: Version,
-    target: &Path,
-    expected: Version,
-) -> io::Result<()> {
-    let file = handle(staged, true)?;
-    if Version::inspect(&file)? != incoming {
-        return Err(io::Error::other("一時ファイルが変更されました"));
-    }
-    replace_confirmed(target, expected, || rename_handle(&file, target))
-}
-
-// 上書き確認後の変更を再検査し、確定するまで元のファイルを同じ親に退避する。
-// 新しい保存が割り込んだら、そのファイルにも退避した元の内容にも触れない。
-pub(crate) fn replace_confirmed(
-    target: &Path,
-    expected: Version,
-    publish: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
-    let file = handle(target, true)?;
-    if expected.attrs & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_READONLY.0) != 0
-        || Version::inspect(&file)? != expected
-    {
-        return Err(io::Error::other("上書き先が変更されたか、読み取り専用です"));
-    }
-    let backup = target.with_file_name(format!(
-        ".fastexplorer-replaced-{}.tmp",
-        crate::interop::file::guid()?
-    ));
-    rename_handle(&file, &backup)?;
-    if let Err(error) = publish() {
-        if let Err(restore) = rename_handle(&file, target) {
-            return Err(io::Error::other(format!(
-                "{error}。元の内容を {} に保管しました。復元エラー: {restore}",
-                backup.display()
-            )));
-        }
-        return Err(error);
-    }
-    dispose(&file).map_err(|e| {
-        io::Error::other(format!(
-            "反映済みです。退避ファイル {} が残っています。{e}",
-            backup.display()
-        ))
-    })
 }
 
 pub type Group = Arc<Vec<Step>>;
