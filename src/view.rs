@@ -351,6 +351,10 @@ impl Screen {
     }
 
     pub fn shortcuts(&mut self, input: &mut egui::RawInput, mut modifiers: egui::Modifiers) {
+        // 省略した階層のメニューを操作中は、Enter や Esc を背後の一覧に送らない。
+        if self.trail.menu_open {
+            return;
+        }
         use egui::{Event, ImeEvent, Key};
         let when = Instant::now();
         let ime =
@@ -632,6 +636,10 @@ impl Screen {
         self.stride = grid.map_or(0, |g| g.stride as isize);
         let row = grid.map_or_else(|| app.tabs[app.active].row_height(), |g| g.height);
         self.page = ((list.height() / row).floor() as isize - 1).max(1) * self.stride.max(1);
+        if !self.shortcuts.is_empty() && !can_edit_address(&app.tabs[app.active]) {
+            self.shortcuts
+                .retain(|msg| !matches!(msg, Message::Keyboard(keyboard::Key::Address)));
+        }
         out.append(&mut self.shortcuts);
         if !app.completion.choices.is_empty() && !self.composing && ui.is_enabled() {
             ui.input_mut(|input| {
@@ -767,6 +775,7 @@ impl Screen {
         );
         let can_resize = details
             && !editing
+            && !self.trail.menu_open
             && !tab.loading
             && !app.columns_loading
             && tab.history.current().is_some();
@@ -785,6 +794,7 @@ impl Screen {
         // タブ移動やキー操作と同時に古い一覧の選択を確定しない。
         let preview = if details
             && ui.is_enabled()
+            && !self.trail.menu_open
             && !app.busy
             && !tab.loading
             && !tab.filtering()
@@ -1069,6 +1079,7 @@ fn suggestions(ui: &mut Ui, app: &Explorer, p: Palette, field: Rect, out: &mut V
 struct Trail {
     dpi: f32,
     parts: Vec<(fast_explorer::navigation::Breadcrumb, f32)>,
+    menu_open: bool,
 }
 impl Trail {
     fn update(&mut self, path: &Path, dpi: f32, mut measure: impl FnMut(&str) -> f32) {
@@ -1109,11 +1120,71 @@ impl Trail {
         }
         start
     }
+
+    fn overflow(
+        &mut self,
+        ui: &Ui,
+        p: Palette,
+        b: Rect,
+        tab: u64,
+        start: usize,
+        out: &mut Vec<Message>,
+    ) {
+        let id = ui.scope_id().with(("ancestor", tab, start));
+        let response = hit(ui, b, id, tr("上位フォルダー"));
+        if response.hovered() || response.has_focus() {
+            ui.painter().rect_filled(b, 4, p.hover);
+        }
+        label(ui, address_text(b), "…", p.muted, 14.);
+        if !ui.is_enabled() {
+            return;
+        }
+        // 各ペイン、各タブで独立したメニュー。既存のパンくずを使うので列挙は不要。
+        let width = ui.ctx().content_rect().width().clamp(1., 300.);
+        let height = ui.ctx().content_rect().height() * 0.6;
+        let popup = egui::Popup::menu(&response).width(width).frame(
+            egui::Frame::popup(ui.style())
+                .fill(p.list)
+                .stroke((1., p.stroke)),
+        );
+        let popup_id = egui::Popup::default_response_id(&response);
+        popup.show(|ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            ScrollArea::vertical()
+                .max_height(height)
+                .show_rows(ui, 30., start, |ui, rows| {
+                    for i in rows {
+                        let crumb = &self.parts[i].0;
+                        let (_, line) = ui.allocate_space(vec2(ui.available_width(), 30.));
+                        let item = hit(ui, line, id.with(i), &crumb.label);
+                        if item.hovered() || item.has_focus() {
+                            ui.painter().rect_filled(line.shrink(1.), 4, p.active_tab);
+                        }
+                        label(ui, line.shrink2(vec2(10., 0.)), &crumb.label, p.text, 14.);
+                        if item.on_hover_text(crumb.path.to_string_lossy()).clicked() {
+                            out.push(Message::AddressAncestor(tab, crumb.path.clone()));
+                            ui.close();
+                        }
+                    }
+                });
+        });
+        self.menu_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    }
 }
 
 // パンくずとパス入力で文字の左端と縦の中心を共有する。入力枠は外側に描く。
 fn address_text(area: Rect) -> Rect {
     area.shrink2(vec2(7., 0.))
+}
+
+// WPF と同じく、タグの内部キーだけは編集欄へ渡さない。
+fn can_edit_address(tab: &Tab) -> bool {
+    tab.pending_path
+        .as_deref()
+        .or_else(|| tab.history.location())
+        .and_then(fast_explorer::navigation::tag_key)
+        .is_none()
 }
 
 fn address_bar(
@@ -1125,6 +1196,7 @@ fn address_bar(
     trail: &mut Trail,
     out: &mut Vec<Message>,
 ) {
+    trail.menu_open = false;
     let tab = &app.tabs[app.active];
     let y = r.top() + 5.0;
     if tool(
@@ -1156,29 +1228,35 @@ fn address_bar(
         }
         return;
     }
-    if tool(
-        ui,
-        p,
-        rect(r.right() - 39.0, y, 32.0, 32.0),
-        '\u{e70f}',
-        tr("パスを編集（Ctrl+L）"),
-        true,
-    ) {
+    let editable = can_edit_address(tab);
+    if editable
+        && tool(
+            ui,
+            p,
+            rect(r.right() - 39.0, y, 32.0, 32.0),
+            '\u{e70f}',
+            tr("パスを編集（Ctrl+L）"),
+            true,
+        )
+    {
         out.push(Message::EditAddress);
     }
     let Some(path) = tab
         .pending_path
         .as_deref()
         .or_else(|| tab.history.current())
+        .filter(|_| editable)
     else {
-        if hit(ui, field, ui.scope_id().with("address"), tr("パスを入力")).clicked() {
+        if editable && hit(ui, field, ui.scope_id().with("address"), tr("パスを入力")).clicked()
+        {
             out.push(Message::EditAddress);
         }
         label(
             ui,
             address_text(field),
-            &tab.history
-                .location()
+            &tab.pending_path
+                .as_deref()
+                .or_else(|| tab.history.location())
                 .map(|p| tags::location_title(p, &app.tags))
                 .unwrap_or_else(|| tr("フォルダーのパスを入力").into()),
             p.muted,
@@ -1197,14 +1275,7 @@ fn address_bar(
     let mut x = field.left();
     if start > 0 {
         let b = rect(x, y, 22., 32.);
-        let outer = &trail.parts[start - 1].0;
-        if hit(ui, b, ui.scope_id().with("ancestor"), tr("上位フォルダー"))
-            .on_hover_text(outer.path.to_string_lossy())
-            .clicked()
-        {
-            out.push(Message::AddressAncestor(tab.id, outer.path.clone()));
-        }
-        label(ui, address_text(b), "…", p.muted, 14.);
+        trail.overflow(ui, p, b, tab.id, start, out);
         x += 22.;
     }
     for (i, (crumb, width)) in trail.parts[start..].iter().enumerate() {
@@ -1224,7 +1295,11 @@ fn address_bar(
             ui.painter().rect_filled(b, 4, p.hover);
         }
         if resp.clicked() {
-            out.push(Message::AddressAncestor(tab.id, crumb.path.clone()));
+            if start + i + 1 == trail.parts.len() {
+                out.push(Message::EditAddress);
+            } else {
+                out.push(Message::AddressAncestor(tab.id, crumb.path.clone()));
+            }
         }
         let text = address_text(b);
         if w < *width {
@@ -2540,6 +2615,132 @@ mod tests {
             34.
         });
         assert_eq!(count, 5);
+    }
+
+    // 実ファイルには触れず、アドレスバーの描画で確定した座標をクリックする。
+    fn address_frame(
+        ctx: &egui::Context,
+        app: &Explorer,
+        trail: &mut Trail,
+        width: f32,
+        click: Option<Id>,
+    ) -> (Id, Vec<Message>) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(rect(0., 0., 900., 560.)),
+            ..Default::default()
+        };
+        if let Some(id) = click {
+            let pos = ctx.read_response(id).unwrap().rect.center();
+            input.events.push(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        let mut scope = Id::NULL;
+        let mut out = Vec::new();
+        ctx.run_ui(input, |ui| {
+            scope = ui.scope_id();
+            let palette = Palette::new(ui.visuals().dark_mode);
+            address_bar(
+                ui,
+                app,
+                palette,
+                rect(40., 60., width, ADDRESS),
+                false,
+                trail,
+                &mut out,
+            );
+        })
+        .textures_delta
+        .clear();
+        (scope, out)
+    }
+
+    #[test]
+    fn breadcrumb_overflow_lists_every_hidden_parent_and_navigates_only_on_choice() {
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+            let mut app = Explorer::create(None);
+            app.tabs[0]
+                .history
+                .visit(r"C:\parent\child\parent\very-long-current-folder".into());
+            let mut trail = Trail::default();
+            let (scope, _) = address_frame(&ctx, &app, &mut trail, 180., None);
+            let start = trail.visible(90.);
+            assert_eq!(start, 4);
+            let id = scope.with(("ancestor", app.tabs[0].id, start));
+            let (_, opened) = address_frame(&ctx, &app, &mut trail, 180., Some(id));
+            assert!(opened.is_empty() && trail.menu_open);
+            address_frame(&ctx, &app, &mut trail, 180., None);
+            for index in 0..start {
+                assert!(ctx.read_response(id.with(index)).is_some());
+            }
+            let (_, chosen) = address_frame(&ctx, &app, &mut trail, 180., Some(id.with(1_usize)));
+            assert!(
+                matches!(chosen.as_slice(), [Message::AddressAncestor(tab, path)] if *tab == app.tabs[0].id && path == Path::new(r"C:\parent"))
+            );
+            assert!(!trail.menu_open);
+        }
+    }
+
+    #[test]
+    fn clicking_the_current_crumb_edits_while_parent_crumbs_navigate() {
+        let ctx = egui::Context::default();
+        let mut app = Explorer::create(None);
+        app.tabs[0].history.visit(r"C:\parent\child".into());
+        let mut trail = Trail::default();
+        let (scope, _) = address_frame(&ctx, &app, &mut trail, 720., None);
+        let (_, current) = address_frame(
+            &ctx,
+            &app,
+            &mut trail,
+            720.,
+            Some(scope.with(("crumb", 2_usize))),
+        );
+        assert!(matches!(current.as_slice(), [Message::EditAddress]));
+        let (_, parent) = address_frame(
+            &ctx,
+            &app,
+            &mut trail,
+            720.,
+            Some(scope.with(("crumb", 1_usize))),
+        );
+        assert!(
+            matches!(parent.as_slice(), [Message::AddressAncestor(_, path)] if path == Path::new(r"C:\parent"))
+        );
+    }
+
+    #[test]
+    fn tag_location_blocks_address_editing_without_disabling_other_locations() {
+        let mut app = Explorer::create(None);
+        for location in [
+            "",
+            fast_explorer::navigation::BIN,
+            fast_explorer::navigation::NETWORK,
+            r"C:\",
+        ] {
+            app.tabs[0].history.visit(location.into());
+            assert!(can_edit_address(&app.tabs[0]));
+        }
+        app.tabs[0].history.visit("tag:品質".into());
+        assert!(!can_edit_address(&app.tabs[0]));
+        let ctx = egui::Context::default();
+        let (scope, _) = address_frame(&ctx, &app, &mut Trail::default(), 720., None);
+        assert!(ctx.read_response(scope.with("address")).is_none());
+        assert!(
+            ctx.read_response(scope.with(tr("パスを編集（Ctrl+L）")))
+                .is_none()
+        );
     }
 
     #[test]
