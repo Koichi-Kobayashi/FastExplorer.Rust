@@ -1514,15 +1514,12 @@ fn preview_pane(
             );
         }
         Content::Text(text) => {
-            ScrollArea::vertical()
-                .id_salt(("text", app.preview.generation))
-                .show(&mut sub, |ui| {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(text).color(p.text).size(14.0))
-                            .wrap()
-                            .selectable(false),
-                    );
-                });
+            text.show(
+                &mut sub,
+                p.text,
+                app.preview.generation,
+                &mut app.preview.page,
+            );
         }
         other => {
             let message = match other {

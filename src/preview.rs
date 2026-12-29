@@ -1,5 +1,6 @@
 //! 右側のプレビュー。ファイル内容と画像のデコードは選択が落ち着いた後だけワーカーで行う。
 mod svg;
+mod text;
 
 use crate::{
     app::{Message, Selection, Tab},
@@ -29,7 +30,7 @@ pub enum Content {
     Empty,
     Loading,
     Note(String),
-    Text(String),
+    Text(text::Document),
     Image(TextureHandle),
 }
 
@@ -41,6 +42,7 @@ pub struct Preview {
     pending: Option<Instant>,
     task: Option<Task>,
     pub generation: u64,
+    pub page: usize,
     pub content: Arc<Content>,
 }
 
@@ -56,6 +58,7 @@ impl Preview {
                 task.cancel()
             }
             self.generation = self.generation.wrapping_add(1);
+            self.page = 0;
             self.source = source;
             self.selection = Arc::downgrade(&tab.selection);
             self.content = Arc::default();
@@ -157,50 +160,10 @@ fn load(
             egui::TextureOptions::LINEAR,
         )));
     }
-    if info.len() > 10 * 1024 * 1024 {
+    if info.len() > text::MAX_BYTES as u64 {
         return Ok(Content::Note("10 MB を超えるテキストです".into()));
     }
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(128 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(Content::Text(text(&bytes)))
-}
-
-fn text(bytes: &[u8]) -> String {
-    // 1行だけが極端に長いログでも、描画対象を一定量に制限する。
-    const LIMIT: usize = 128 * 1024;
-    let input = &bytes[..LIMIT.min(bytes.len())];
-    let decoded = if input.starts_with(&[255, 254]) || input.starts_with(&[254, 255]) {
-        let unit = if input[0] == 255 {
-            u16::from_le_bytes
-        } else {
-            u16::from_be_bytes
-        };
-        let words = input[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(unit)
-            .collect::<Vec<_>>();
-        String::from_utf16_lossy(&words)
-    } else {
-        let input = input.strip_prefix(&[239, 187, 191]).unwrap_or(input);
-        match std::str::from_utf8(input) {
-            Ok(s) => s.to_owned(),
-            Err(e) if e.error_len().is_none() && bytes.len() > LIMIT => {
-                String::from_utf8_lossy(&input[..e.valid_up_to()]).into_owned()
-            }
-            Err(_) => String::from_utf8_lossy(input).into_owned(),
-        }
-    };
-    let mut lines = decoded.lines();
-    let mut out = lines.by_ref().take(1000).collect::<Vec<_>>().join("\n");
-    if bytes.len() > LIMIT || lines.next().is_some() {
-        out.push_str("\n…（以降を省略）")
-    }
-    out
+    Ok(text::read(File::open(path)?, task)?)
 }
 
 // Windows標準の画像コーデックで先頭フレームを取得。UIに送る画像の長辺は最大800ピクセル。
@@ -254,25 +217,6 @@ pub fn decode(path: &Path, limit: u32) -> windows::core::Result<(egui::ColorImag
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn japanese_text_is_bounded_and_bom_is_removed() {
-        let s = "資料😀";
-        for prefix in [0xfeffu16.to_le_bytes(), 0xfeffu16.to_be_bytes()] {
-            let mut bytes = prefix.to_vec();
-            for unit in s.encode_utf16() {
-                bytes.extend(if prefix[0] == 255 {
-                    unit.to_le_bytes()
-                } else {
-                    unit.to_be_bytes()
-                });
-            }
-            assert_eq!(text(&bytes), s);
-        }
-        assert_eq!(text("\u{feff}資料😀".as_bytes()), s);
-        assert_eq!(text("a\n".repeat(1010).as_bytes()).lines().count(), 1001);
-        assert!(text(&vec![b'x'; 150000]).ends_with("省略）"));
-    }
-
     #[test]
     fn stale_result_is_ignored() {
         let mut preview = Preview {
