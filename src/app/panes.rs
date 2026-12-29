@@ -1,4 +1,4 @@
-//! 左右の一覧は独立させ、表示設定と保存処理だけを共有する。
+//! 左右の一覧は独立させ、表示設定・保存処理・ファイル操作履歴を共有する。
 use super::*;
 
 impl Explorer {
@@ -8,6 +8,8 @@ impl Explorer {
         pane.current().history.visit(PathBuf::new());
         pane.places = self.places.clone();
         pane.store = self.store.clone();
+        // 分割前の操作も、左右どちらの Ctrl+Z / Ctrl+Y からでも扱える。
+        pane.journal = self.journal.clone();
         pane.background = self.background.clone();
         pane.vertical = self.vertical;
         pane.sync_settings(self, ctx);
@@ -140,6 +142,53 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_and_redo_share_a_window_but_not_another_window() -> io::Result<()> {
+        fn wait(app: &mut Explorer, workers: &Workers) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.busy {
+                assert!(Instant::now() < deadline);
+                if let Some(message) = workers.next() {
+                    app.update(message, workers);
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ペイン別.txt");
+        let workers = Workers::new(egui::Context::default());
+        let other_workers = workers.for_pane();
+        let mut left = Explorer::create(None);
+        let file = NewItem::TextFile.create_exact(&path)?;
+        left.journal
+            .record(crate::journal::Step::created(&path, file));
+        let mut right = left.other_pane(&other_workers);
+        let separate = Explorer::create(None);
+        assert!(separate.journal.next(false).is_none());
+
+        // 分割前に左側で行った作成を右側から取り消す。連打しても実行は 1 回。
+        right.update(Message::Keyboard(Key::Undo), &other_workers);
+        assert!(right.busy);
+        left.update(Message::Keyboard(Key::Undo), &workers);
+        assert!(!left.busy);
+        wait(&mut right, &other_workers);
+        assert!(!path.try_exists()?);
+        assert!(separate.journal.next(true).is_none());
+
+        left.update(Message::Keyboard(Key::Redo), &workers);
+        assert!(left.busy);
+        right.update(Message::Keyboard(Key::Redo), &other_workers);
+        assert!(!right.busy);
+        wait(&mut left, &workers);
+        assert!(path.is_file());
+        assert!(right.journal.next(true).is_none());
+        assert!(right.journal.next(false).is_some());
+        Ok(())
+    }
+
     #[test]
     fn group_transfer_preflights_all_members_and_keeps_destination_group_distinct() {
         let ctx = Workers::new(egui::Context::default());

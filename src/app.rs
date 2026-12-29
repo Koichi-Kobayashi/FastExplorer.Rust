@@ -3248,7 +3248,11 @@ impl Explorer {
     fn keyboard(&mut self, key: Key, context: &Workers) {
         let message = match key {
             Key::Undo | Key::Redo => {
-                if self.busy || self.edit.is_some() || self.modal_open() {
+                if self.busy
+                    || self.edit.is_some()
+                    || self.modal_open()
+                    || self.journal.is_executing()
+                {
                     return;
                 }
                 let redo = matches!(key, Key::Redo);

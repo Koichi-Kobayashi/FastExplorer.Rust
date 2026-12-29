@@ -1,4 +1,4 @@
-//! ペインごとのファイル操作履歴。操作の前後で同一のものと
+//! ウィンドウ内の左右のペインで共有するファイル操作履歴。操作の前後で同一のものと
 //! 確認できた項目だけを記録し、再実行の際も名前だけを信用しない。
 pub(crate) mod copies;
 mod created;
@@ -11,13 +11,15 @@ use parents::Location;
 pub use parents::ParentCache;
 pub use recycled::{Recycled, recycle_items};
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
     fs::{File, OpenOptions},
     io,
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
-    sync::Arc,
+    rc::Rc,
+    sync::{Arc, Weak},
 };
 use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
 
@@ -272,13 +274,26 @@ impl Step {
 }
 
 pub type Group = Arc<Vec<Step>>;
+
+const MAX_HISTORY: usize = 50;
+
+// スタックを読み書きするのは UI スレッドだけ。ワーカーには対象の操作と
+// 再作成後の ID 照合に必要な履歴だけを Arc で渡し、I/O 中のロックを避ける。
+#[derive(Clone, Default)]
+pub struct History(Rc<RefCell<Stacks>>);
+
 #[derive(Default)]
-pub struct History {
+struct Stacks {
     undo: VecDeque<Group>,
     redo: VecDeque<Group>,
+    // 予約中の操作は、結果を受け取るまで元のスタックの先頭に残しておく。
+    reservation: Weak<()>,
+    // 実行中に他方のペインで完了した操作。空の Some はやり直しの破棄だけを表す。
+    pending: Option<VecDeque<Group>>,
 }
 
 pub struct Report {
+    reservation: Arc<()>,
     pub done: Group,
     // 空集合は移動元だけが該当することを示す。移動先には成功した名前を入れる。
     pub affected: HashMap<PathBuf, Arc<HashSet<OsString>>>,
@@ -310,10 +325,15 @@ impl Report {
 
 #[cfg(test)]
 pub fn replay(group: &[Step], redo: bool) -> Report {
-    replay_steps(group, redo, VecDeque::new())
+    replay_steps(group, redo, VecDeque::new(), Arc::new(()))
 }
 
-fn replay_steps(group: &[Step], redo: bool, mut following: VecDeque<Group>) -> Report {
+fn replay_steps(
+    group: &[Step],
+    redo: bool,
+    mut following: VecDeque<Group>,
+    reservation: Arc<()>,
+) -> Report {
     let mut rebound = HashMap::new();
     let mut restored = parents::Recreated::default();
     let mut done = Vec::new();
@@ -385,6 +405,7 @@ fn replay_steps(group: &[Step], redo: bool, mut following: VecDeque<Group>) -> R
         parents::rebind(&mut following, &rebound);
     }
     Report {
+        reservation,
         following: (!rebound.is_empty()).then_some(following),
         affected,
         done: Arc::new(done),
@@ -394,53 +415,101 @@ fn replay_steps(group: &[Step], redo: bool, mut following: VecDeque<Group>) -> R
     }
 }
 
-impl History {
-    pub fn record(&mut self, group: Group) {
-        self.redo.clear();
-        if !group.is_empty() {
-            self.undo.push_back(group);
-            if self.undo.len() > 32 {
-                self.undo.pop_front();
+fn push(stack: &mut VecDeque<Group>, group: Group) {
+    if !group.is_empty() {
+        stack.push_back(group);
+        if stack.len() > MAX_HISTORY {
+            stack.pop_front();
+        }
+    }
+}
+
+impl Stacks {
+    fn flush(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.redo.clear();
+            for group in pending {
+                push(&mut self.undo, group);
             }
         }
     }
+
+    fn executing(&mut self) -> bool {
+        // キュー満杯やワーカーの異常終了でも、仕事と結果が破棄されると予約が切れる。
+        // 元の操作は取り出していないので、そのまま再試行できる。
+        if self.reservation.strong_count() != 0 {
+            return true;
+        }
+        self.flush();
+        false
+    }
+
+    fn record(&mut self, group: Option<Group>) {
+        let target = if self.executing() {
+            self.pending.get_or_insert_default()
+        } else {
+            self.redo.clear();
+            &mut self.undo
+        };
+        if let Some(group) = group {
+            push(target, group);
+        }
+    }
+
+    fn source(&mut self, redo: bool) -> Option<&VecDeque<Group>> {
+        if self.executing() {
+            return None;
+        }
+        Some(if redo { &self.redo } else { &self.undo })
+    }
+}
+
+impl History {
+    pub fn record(&mut self, group: Group) {
+        self.0.borrow_mut().record(Some(group));
+    }
+    pub fn is_executing(&self) -> bool {
+        self.0.borrow_mut().executing()
+    }
+    #[cfg(test)]
     pub fn next(&self, redo: bool) -> Option<Group> {
-        (if redo { &self.redo } else { &self.undo }).back().cloned()
+        self.0.borrow_mut().source(redo)?.back().cloned()
     }
     pub fn job(&self, redo: bool) -> Option<impl FnOnce() -> Report + use<>> {
-        let group = self.next(redo)?;
-        // UIスレッドは最大32個のArcを共有するだけ。後続の照合作業もワーカーで行う。
-        let mut following = if redo {
-            self.redo.clone()
-        } else {
-            self.undo.clone()
-        };
-        following.pop_back();
-        Some(move || replay_steps(&group, redo, following))
+        let mut stacks = self.0.borrow_mut();
+        let mut following = stacks.source(redo)?.clone();
+        let group = following.pop_back()?;
+        let reservation = Arc::new(());
+        stacks.reservation = Arc::downgrade(&reservation);
+        Some(move || replay_steps(&group, redo, following, reservation))
     }
     pub fn invalidate_redo(&mut self) {
-        self.redo.clear();
+        self.0.borrow_mut().record(None);
     }
     pub fn finish(&mut self, redo: bool, report: &Report) {
+        let stacks = &mut *self.0.borrow_mut();
+        // 同じ結果の二重通知や、別のウィンドウ・古い予約の結果では履歴を動かさない。
+        if redo != report.redo
+            || !stacks
+                .reservation
+                .ptr_eq(&Arc::downgrade(&report.reservation))
+        {
+            return;
+        }
+        stacks.reservation = Weak::new();
         let (from, to) = if redo {
-            (&mut self.redo, &mut self.undo)
+            (&mut stacks.redo, &mut stacks.undo)
         } else {
-            (&mut self.undo, &mut self.redo)
+            (&mut stacks.undo, &mut stacks.redo)
         };
         from.pop_back();
         if let Some(following) = &report.following {
             from.clone_from(following);
         }
         // 成功した項目だけを反対側に送り、失敗分は再試行できるよう残す。
-        if !report.failed.is_empty() {
-            from.push_back(report.failed.clone());
-        }
-        if !report.done.is_empty() {
-            to.push_back(report.done.clone());
-            if to.len() > 32 {
-                to.pop_front();
-            }
-        }
+        push(from, report.failed.clone());
+        push(to, report.done.clone());
+        stacks.flush();
     }
 }
 
@@ -458,6 +527,116 @@ mod tests {
         std::fs::rename(&a, &b)?;
         assert!(step.confirmed());
         Ok(step)
+    }
+
+    #[test]
+    fn newest_fifty_groups_survive_even_if_a_queued_job_is_dropped() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let step = renamed(dir.path(), "before", "after")?;
+        let mut history = History::default();
+        let mut other = history.clone();
+        let records: Vec<_> = (0..55).map(|_| Arc::new(vec![step.clone()])).collect();
+        for entry in &records {
+            history.record(entry.clone());
+        }
+        let check = |history: &History| {
+            let state = history.0.borrow();
+            assert_eq!(state.undo.len(), 50);
+            assert!(Arc::ptr_eq(&state.undo[0], &records[5]));
+            assert!(Arc::ptr_eq(&state.undo[49], &records[54]));
+        };
+        check(&other);
+        let job = history.job(false).unwrap();
+        for entry in &records {
+            other.record(entry.clone());
+        }
+        // キューに入らなかった仕事は実行せず破棄される。予約と保留分の双方を確認する。
+        drop(job);
+        assert!(!other.is_executing());
+        check(&history);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_reserved_result_can_advance_the_shared_stacks() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut left = History::default();
+        left.record(Arc::new(vec![renamed(dir.path(), "before", "after")?]));
+        let mut right = left.clone();
+        let abandoned = left.job(false).unwrap();
+        drop(abandoned);
+        let job = right.job(false).unwrap();
+        assert!(left.is_executing());
+        assert!(left.job(false).is_none());
+        let report = job();
+        assert_eq!(report.done.len(), 1, "{}", report.note());
+        // 通知の到着待ちも予約中。異なる方向や前回分の再通知では動かさない。
+        left.finish(true, &report);
+        assert!(left.job(false).is_none());
+        right.finish(false, &report);
+        assert!(left.next(false).is_none());
+        let redo = left.job(true).unwrap();
+        right.finish(false, &report);
+        assert!(right.job(true).is_none());
+        let applied = redo();
+        left.finish(true, &applied);
+        right.finish(true, &applied);
+        assert!(!right.is_executing());
+        assert_eq!(left.0.borrow().undo.len(), 1);
+        assert!(right.next(true).is_none());
+        assert_eq!(std::fs::read(dir.path().join("after"))?, b"original");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_undo_can_be_retried_after_newer_peer_operations() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut left = History::default();
+        let mut right = left.clone();
+        left.record(Arc::new(vec![renamed(root, "before", "after")?]));
+        std::fs::write(root.join("before"), b"occupied")?;
+
+        let job = left.job(false).unwrap();
+        right.record(Arc::new(vec![renamed(root, "one", "first")?]));
+        let failed = job();
+        assert_eq!(failed.failed.len(), 1);
+        right.record(Arc::new(vec![renamed(root, "two", "second")?]));
+        left.finish(false, &failed);
+        assert!(right.next(true).is_none());
+        assert_eq!(std::fs::read(root.join("before"))?, b"occupied");
+        std::fs::rename(root.join("before"), root.join("elsewhere"))?;
+
+        for name in ["two", "one", "before"] {
+            let report = right.job(false).unwrap()();
+            assert_eq!(report.done.len(), 1, "{}", report.note());
+            right.finish(false, &report);
+            assert_eq!(std::fs::read(root.join(name))?, b"original");
+        }
+        assert!(left.next(false).is_none());
+        assert!(left.next(true).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn peer_writes_discard_redo_only_after_the_undo_result_is_applied() -> io::Result<()> {
+        for tracked in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let mut left = History::default();
+            let mut right = left.clone();
+            left.record(Arc::new(vec![renamed(dir.path(), "before", "after")?]));
+            let report = left.job(false).unwrap()();
+            assert_eq!(report.done.len(), 1);
+            if tracked {
+                right.record(Arc::new(vec![renamed(dir.path(), "one", "two")?]));
+            } else {
+                right.invalidate_redo();
+            }
+            left.finish(false, &report);
+            assert!(right.next(true).is_none());
+            assert_eq!(left.next(false).is_some(), tracked);
+        }
+        Ok(())
     }
 
     #[test]
@@ -537,7 +716,7 @@ mod tests {
         std::fs::write(root.join("a"), b"occupied")?;
         std::fs::write(root.join("d"), b"changed after rename")?;
         history.record(Arc::new(steps));
-        let undo = replay(&history.next(false).unwrap(), false);
+        let undo = history.job(false).unwrap()();
         assert_eq!(undo.done.len(), 1, "{}", undo.note());
         assert_eq!(
             *undo.affected[root],
@@ -548,7 +727,7 @@ mod tests {
         assert_eq!(std::fs::read(root.join("a"))?, b"occupied");
         assert_eq!(std::fs::read(root.join("d"))?, b"changed after rename");
         assert_eq!(history.next(false).unwrap().len(), 2);
-        let redo = replay(&history.next(true).unwrap(), true);
+        let redo = history.job(true).unwrap()();
         history.finish(true, &redo);
         assert!(history.next(true).is_none());
         assert_eq!(std::fs::read(root.join("後📁.txt"))?, b"original");
