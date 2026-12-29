@@ -9,9 +9,15 @@ use crate::{
 use fast_explorer::shell::recycle::{self, Command, Snapshot};
 use std::{collections::BTreeSet, sync::Arc};
 
+mod sort;
+pub use sort::{Field, Order};
+
 #[derive(Default)]
 pub struct Dialog {
     data: Arc<Snapshot>,
+    order: Arc<Order>,
+    sorting: Option<Task>,
+    // 選択・起点・スクロール先はすべて Snapshot の行番号。並べ替えで書き換えない。
     selection: Arc<BTreeSet<usize>>,
     anchor: Option<usize>,
     pending: Option<Task>,
@@ -25,10 +31,15 @@ pub struct Dialog {
 }
 pub struct Update {
     data: Arc<Snapshot>,
+    order: Arc<Order>,
     selection: Arc<BTreeSet<usize>>,
     command: Option<Command>,
     selected: usize,
     error: Option<String>,
+}
+
+fn selected_rows<'a, T>(rows: &'a [T], selected: &BTreeSet<usize>) -> Vec<&'a T> {
+    selected.iter().filter_map(|&i| rows.get(i)).collect()
 }
 
 fn outcome_notice(
@@ -66,6 +77,9 @@ fn outcome_notice(
 
 impl Drop for Dialog {
     fn drop(&mut self) {
+        if let Some(task) = self.sorting.take() {
+            task.cancel();
+        }
         if let Some(task) = self.pending.take() {
             task.cancel();
         }
@@ -84,7 +98,7 @@ impl Dialog {
         self.running
     }
     fn can_act(&self) -> bool {
-        !self.stale && self.pending.is_none() && !self.selection.is_empty()
+        !self.stale && !self.pending() && !self.selection.is_empty()
     }
     pub(crate) fn ask_permanent(&mut self) {
         if self.can_act() && self.confirm.is_none() {
@@ -100,6 +114,32 @@ impl Dialog {
         false
     }
 
+    pub fn sort(&mut self, token: &Arc<()>, field: Field, ctx: &Workers) {
+        if !Arc::ptr_eq(token, &self.request) || self.stale || self.pending() || self.blocked() {
+            return;
+        }
+        let data = self.data.clone();
+        let sort = self.order.sort.unwrap_or_default().clicked(field);
+        self.request = Arc::new(());
+        let request = self.request.clone();
+        self.sorting = Some(ctx.submit(
+            move |_| Message::BinSorted(request, Some(Arc::new(Order::new(&data, Some(sort))))),
+            Message::BinSorted(self.request.clone(), None),
+        ));
+    }
+
+    pub fn sorted(&mut self, token: &Arc<()>, order: Option<&Arc<Order>>) {
+        if !Arc::ptr_eq(token, &self.request) || self.sorting.take().is_none() {
+            return;
+        }
+        if let Some(order) = order {
+            self.order = order.clone();
+            self.reveal = self.anchor.filter(|i| self.selection.contains(i));
+        } else {
+            self.notice = tr("ごみ箱の処理を完了できませんでした。更新してください。").into();
+        }
+    }
+
     pub fn start(&mut self, ctx: &Workers, confirmed: bool) {
         if self.pending.is_some()
             || confirmed != self.confirm.is_some()
@@ -107,6 +147,11 @@ impl Dialog {
         {
             return;
         }
+        // 他のタブでの操作に伴う再読み込みを優先し、古い一覧の表示順を破棄する。
+        if let Some(task) = self.sorting.take() {
+            task.cancel();
+        }
+        let sort = self.order.sort;
         let command = self.confirm.take();
         let data = self.data.clone();
         let selected = self.selection.clone();
@@ -122,8 +167,7 @@ impl Dialog {
         self.pending = Some(ctx.submit(
             move |task| {
                 let work = || -> Result<Update, String> {
-                    let targets: Vec<_> =
-                        selected.iter().filter_map(|&i| data.rows.get(i)).collect();
+                    let targets = selected_rows(&data.rows, &selected);
                     let error = if let Some(command) = command {
                         if targets.len() != selected.len() || targets.is_empty() {
                             return Err("選択内容を確認してください".into());
@@ -136,6 +180,7 @@ impl Dialog {
                     let next = recycle::list(|| task.is_cancelled()).map_err(|e| e.to_string())?;
                     let remaining = next.remaining(&targets);
                     Ok(Update {
+                        order: Arc::new(Order::new(&next, sort)),
                         data: Arc::new(next),
                         selection: Arc::new(remaining),
                         command,
@@ -166,6 +211,7 @@ impl Dialog {
         match result {
             Ok(done) => {
                 self.data = done.data.clone();
+                self.order = done.order.clone();
                 self.selection = done.selection.clone();
                 self.anchor = self.selection.first().copied();
                 if done.command.is_some() {
@@ -190,14 +236,17 @@ impl Dialog {
         }
     }
 
-    fn select(&mut self, index: usize, ctrl: bool, shift: bool) {
+    fn select(&mut self, position: usize, ctrl: bool, shift: bool) {
         let selection = Arc::make_mut(&mut self.selection);
         if !ctrl {
             selection.clear();
         }
         if shift && let Some(anchor) = self.anchor {
-            selection.extend(anchor.min(index)..=anchor.max(index));
+            let start = self.order.position(anchor);
+            let range = start.min(position)..=start.max(position);
+            selection.extend(range.map(|pos| self.order.row(pos)));
         } else {
+            let index = self.order.row(position);
             if !selection.insert(index) {
                 selection.remove(&index);
             }
@@ -209,16 +258,16 @@ impl Dialog {
         self.confirm.is_some() || self.running
     }
     pub fn pending(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.sorting.is_some()
     }
     pub fn select_all(&mut self) {
-        if self.pending.is_none() && self.confirm.is_none() {
+        if !self.pending() && self.confirm.is_none() {
             self.selection = Arc::new((0..self.data.rows.len()).collect());
         }
     }
 
     pub(crate) fn clear_selection(&mut self) {
-        if self.pending.is_none() && !self.blocked() {
+        if !self.pending() && !self.blocked() {
             self.selection = Arc::default();
             self.anchor = None;
             self.reveal = None;
@@ -227,7 +276,7 @@ impl Dialog {
 
     pub(crate) fn move_to_boundary(&mut self, movement: crate::keyboard::Movement, extend: bool) {
         use crate::keyboard::Movement;
-        if self.pending.is_some() || self.blocked() || self.data.rows.is_empty() {
+        if self.pending() || self.blocked() || self.data.rows.is_empty() {
             return;
         }
         let target = match movement {
@@ -237,7 +286,7 @@ impl Dialog {
         };
         // 物理パスを持つ通常の一覧には触れず、ごみ箱内の行番号だけを使う。
         self.select(target, false, extend);
-        self.reveal = Some(target);
+        self.reveal = Some(self.order.row(target));
     }
 
     pub fn confirm(&mut self, ui: &Ui, out: &mut Vec<Message>) {
@@ -303,7 +352,7 @@ impl Dialog {
 
     pub(super) fn list(&mut self, ui: &mut Ui, palette: Palette, out: &mut Vec<Message>) {
         let size = ui.available_size();
-        let idle = self.pending.is_none() && self.confirm.is_none();
+        let idle = !self.pending() && !self.blocked();
         ui.spacing_mut().item_spacing = vec2(6., 5.);
         ui.spacing_mut().interact_size.y = 26.;
         let active = idle && self.can_act();
@@ -353,13 +402,36 @@ impl Dialog {
                     ]
                 };
                 let (_, header) = ui.allocate_space(vec2(width, 25.));
-                for (r, name) in bounds(header).into_iter().zip([
-                    tr("名前"),
-                    tr("元の場所"),
-                    tr("削除日時"),
-                    tr("サイズ"),
+                let sort = self.order.sort.unwrap_or_default();
+                for (r, (field, name)) in bounds(header).into_iter().zip([
+                    (Field::Name, tr("名前")),
+                    (Field::Origin, tr("元の場所")),
+                    (Field::Deleted, tr("削除日時")),
+                    (Field::Size, tr("サイズ")),
                 ]) {
+                    if idle && !self.stale {
+                        let response = hit(ui, r, ui.scope_id().with(("bin-column", field)), name);
+                        if response.hovered() {
+                            ui.painter().rect_filled(r, 3., palette.hover);
+                        }
+                        if response.clicked() {
+                            out.push(Message::BinSort(self.request.clone(), field));
+                        }
+                    }
                     label(ui, r, name, palette.text, 13.);
+                    if field == sort.field {
+                        glyph(
+                            ui,
+                            rect(r.right() - 16., r.top(), 14., r.height()),
+                            if sort.descending {
+                                '\u{e70d}'
+                            } else {
+                                '\u{e70e}'
+                            },
+                            palette.accent,
+                            10.,
+                        );
+                    }
                 }
                 ui.separator();
                 let clock = dates::Clock::new(dates::Format::Universal);
@@ -367,12 +439,14 @@ impl Dialog {
                     .id_salt("bin-list")
                     .max_height((ui.available_height() - 65.).max(64.))
                     .auto_shrink([false, false]);
-                if let Some(index) = self.reveal.take() {
+                if let Some(row) = self.reveal.take() {
+                    let index = self.order.position(row);
                     rows = rows
                         .vertical_scroll_offset(index as f32 * (24. + ui.spacing().item_spacing.y));
                 }
                 rows.show_rows(ui, 24., self.data.rows.len(), |ui, range| {
-                    for i in range {
+                    for position in range {
+                        let i = self.order.row(position);
                         let (_, line) = ui.allocate_space(vec2(width, 24.));
                         let hit = hit(ui, line, ui.scope_id().with(("bin-row", i)), "ごみ箱の項目");
                         if idle
@@ -380,7 +454,7 @@ impl Dialog {
                                 || (hit.secondary_clicked() && !self.selection.contains(&i)))
                         {
                             let keys = ui.input(|i| i.modifiers);
-                            self.select(i, keys.ctrl, keys.shift);
+                            self.select(position, keys.ctrl, keys.shift);
                         }
                         if self.selection.contains(&i) || hit.hovered() {
                             ui.painter().rect_filled(
@@ -439,7 +513,11 @@ impl Dialog {
                 self.data.skipped,
             ));
         }
-        ui.label(&self.notice);
+        ui.label(if self.sorting.is_some() {
+            tr("読み込み中…")
+        } else {
+            &self.notice
+        });
     }
 }
 
@@ -495,6 +573,7 @@ mod tests {
         assert!(dialog.notice.contains("更新"));
         let next = Update {
             data: Arc::default(),
+            order: Arc::default(),
             selection: Arc::new(BTreeSet::from([1, 4])),
             command: Some(Command::Restore),
             selected: 2,

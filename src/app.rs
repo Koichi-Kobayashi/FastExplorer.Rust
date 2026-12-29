@@ -140,6 +140,8 @@ pub enum Message {
     ShowBin,
     BinRead(bool),
     BinReady(Arc<()>, Arc<Result<view::recycle::Update, String>>),
+    BinSort(Arc<()>, view::recycle::Field),
+    BinSorted(Arc<()>, Option<Arc<view::recycle::Order>>),
     SortSpace(Instant),
     SortFolders(Arc<()>, Arc<Vec<view::sort_file::Candidate>>),
     FolderChanged(u64, Option<Arc<watch::Change>>),
@@ -1766,6 +1768,7 @@ impl Explorer {
                 | Message::Suggestions(..)
                 | Message::FolderChanged(..)
                 | Message::BinReady(..)
+                | Message::BinSorted(..)
                 | Message::PrefixResult(..)
                 | Message::Icons(_)
                 | Message::PreviewReady(..)
@@ -1916,6 +1919,18 @@ impl Explorer {
             Message::BinReady(token, result) => {
                 for dialog in self.tabs.iter_mut().filter_map(|tab| tab.bin.as_mut()) {
                     dialog.finish(token.clone(), &result);
+                }
+            }
+            Message::BinSort(token, field) => {
+                if !self.modal_open()
+                    && let Some(dialog) = &mut self.current().bin
+                {
+                    dialog.sort(&token, field, context);
+                }
+            }
+            Message::BinSorted(token, order) => {
+                for dialog in self.tabs.iter_mut().filter_map(|tab| tab.bin.as_mut()) {
+                    dialog.sorted(&token, order.as_ref());
                 }
             }
             Message::ShowTags(filter) => {
