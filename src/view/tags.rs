@@ -122,6 +122,22 @@ pub(super) fn tab(
         });
 }
 
+fn selection(ui: &Ui, response: &egui::Response, selected: bool, text: &str) {
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, text));
+    let v = ui.visuals();
+    if selected || response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(
+            response.rect,
+            5,
+            if selected {
+                v.selection.bg_fill
+            } else {
+                v.widgets.hovered.weak_bg_fill
+            },
+        );
+    }
+}
+
 // 名前もパスも左端に揃える。長い場合にだけ全文をヒントで表示する。
 fn list_button(
     ui: &mut Ui,
@@ -131,19 +147,8 @@ fn list_button(
     tags: &[&Tag],
 ) -> egui::Response {
     let (r, response) = ui.allocate_exact_size(vec2(width.max(1.), 30.), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, text));
+    selection(ui, &response, selected, text);
     let v = ui.visuals();
-    if selected || response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(
-            r,
-            5,
-            if selected {
-                v.selection.bg_fill
-            } else {
-                v.widgets.hovered.weak_bg_fill
-            },
-        );
-    }
     let mut name = r.shrink2(vec2(8., 0.));
     for &tag in tags {
         glyph(
@@ -167,6 +172,89 @@ fn list_button(
     );
     if clipped {
         response.on_hover_text(text)
+    } else {
+        response
+    }
+}
+
+// WPF 版の色・表示順・操作列は 80/100/80 DIP が基本。
+// 幅の狭い設定ペインでは各列を縮め、必ずタグ名と両ボタンの場所を残す。
+fn definition_cells(row: Rect) -> [Rect; 5] {
+    let color = (row.width() * 0.13).min(80.);
+    let order = (row.width() * 0.23).min(100.);
+    let action = (row.width() * 0.18).min(80.);
+    let name = row.width() - color - order - action * 2.;
+    let mut x = row.left();
+    [color, name, order, action, action].map(|width| {
+        let cell = rect(x, row.top(), width, row.height());
+        x += width;
+        cell
+    })
+}
+
+fn definition_header(ui: &mut Ui, width: f32) {
+    let (_, row) = ui.allocate_space(vec2(width, 26.));
+    ui.painter()
+        .rect_filled(row, 4., ui.visuals().faint_bg_color);
+    for (cell, text) in
+        definition_cells(row)
+            .into_iter()
+            .zip(["色", "タグ名", "表示順", "編集", "削除"])
+    {
+        // 入力欄と同じ訳語を使い、列見出しでは末尾のコロンを外す。
+        let title = tr(text).trim_end_matches([':', '：']);
+        ui.place(cell, egui::Label::new(title).selectable(false).truncate());
+    }
+}
+
+fn definition_action(ui: &mut Ui, cell: Rect, text: &str, enabled: bool) -> egui::Response {
+    let area = cell.shrink2(vec2(2., 1.));
+    let mut button = ui.new_child(UiBuilder::new().max_rect(area).layout(
+        egui::Layout::centered_and_justified(egui::Direction::TopDown),
+    ));
+    button.set_clip_rect(ui.clip_rect().intersect(area));
+    button.spacing_mut().button_padding.x = 3.;
+    button.spacing_mut().interact_size.x = 0.;
+    button
+        .add_enabled(enabled, egui::Button::new(text).truncate())
+        .on_hover_text(text)
+}
+
+fn definition_button(
+    ui: &mut Ui,
+    id: Id,
+    cells: &[Rect; 5],
+    tag: &Tag,
+    selected: bool,
+) -> egui::Response {
+    let [icon, name, order, ..] = *cells;
+    let response = ui.interact(icon.union(order), id, Sense::click());
+    selection(ui, &response, selected, &tag.name);
+    if !ui.is_rect_visible(response.rect) {
+        return response;
+    }
+    glyph(ui, icon, '\u{e8ec}', color(tag), 15.);
+    let ink = ui.visuals().text_color();
+    let mut clipped = false;
+    for (cell, value, align) in [
+        (name, tag.name.clone(), Align2::LEFT_CENTER),
+        (order, tag.order.to_string(), Align2::CENTER_CENTER),
+    ] {
+        let mut job =
+            egui::text::LayoutJob::simple(value, FontId::proportional(14.), ink, cell.width());
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        let line = ui.painter().layout_job(job);
+        clipped |= line.elided;
+        let pos = align.align_size_within_rect(line.size(), cell).min;
+        ui.painter_at(cell).galley(pos, line, ink);
+    }
+    if clipped {
+        response.on_hover_ui(|ui| {
+            ui.label(&tag.name);
+            ui.label(format!("{} {}", tr("表示順"), tag.order));
+        })
     } else {
         response
     }
@@ -427,56 +515,46 @@ impl Dialog {
         } else {
             (size.y - 260.).clamp(120., 380.)
         };
+        // 共通の縦スクロールバーに最後の削除ボタンが重ならないようにする。
+        let width = (ui.available_width() - scroll::gutter(ui, ui.max_rect())).max(1.);
         if tags.definitions.is_empty() {
             ui.weak(tr("まだタグがありません。「新しいタグ」から作成できます。"));
+        } else {
+            definition_header(ui, width);
         }
         ScrollArea::vertical()
             .id_salt("definitions")
             .max_height(height * 0.4)
             .show(ui, |ui| {
-                if list_button(
-                    ui,
-                    tr("すべてのタグ"),
-                    ui.available_width(),
-                    self.filter.is_none(),
-                    &[],
-                )
-                .clicked()
+                if list_button(ui, tr("すべてのタグ"), width, self.filter.is_none(), &[]).clicked()
                 {
                     self.filter = None;
                 }
                 for (&id, tag) in tags.ordered() {
-                    ui.horizontal(|ui| {
-                        let response = list_button(
-                            ui,
-                            &tag.name,
-                            ui.available_width() - 132.,
-                            self.filter == Some(id),
-                            &[tag],
-                        );
-                        // サイドバーから一覧の下の方のタグを開いたときも、選択行を最初に見せる。
-                        if self.filter == Some(id) && self.snapshot.strong_count() == 0 {
-                            response.scroll_to_me(None);
-                        }
-                        if response.clicked() {
-                            self.filter = Some(id);
-                        }
-                        if ui
-                            .add_enabled(tags.can_edit(id), egui::Button::new(tr("編集")))
-                            .on_disabled_hover_text(tr("システムタグは編集・削除できません"))
-                            .clicked()
-                        {
-                            self.draft = Some((Some(id), tag.clone()));
-                            self.focus = true;
-                        }
-                        if ui
-                            .add_enabled(tags.can_remove(id), egui::Button::new(tr("削除")))
-                            .on_disabled_hover_text(remove_hint(tags, id))
-                            .clicked()
-                        {
-                            self.confirm = Some(id);
-                        }
-                    });
+                    let (row_id, row) = ui.allocate_space(vec2(width, 30.));
+                    let cells = definition_cells(row);
+                    let selected = self.filter == Some(id);
+                    let response = definition_button(ui, row_id, &cells, tag, selected);
+                    // サイドバーから一覧の下の方のタグを開いたときも、選択行を最初に見せる。
+                    if selected && self.snapshot.strong_count() == 0 {
+                        response.scroll_to_me(None);
+                    }
+                    if response.clicked() {
+                        self.filter = Some(id);
+                    }
+                    if definition_action(ui, cells[3], tr("編集"), tags.can_edit(id))
+                        .on_disabled_hover_text(tr("システムタグは編集・削除できません"))
+                        .clicked()
+                    {
+                        self.draft = Some((Some(id), tag.clone()));
+                        self.focus = true;
+                    }
+                    if definition_action(ui, cells[4], tr("削除"), tags.can_remove(id))
+                        .on_disabled_hover_text(remove_hint(tags, id))
+                        .clicked()
+                    {
+                        self.confirm = Some(id);
+                    }
                 }
             });
         ui.separator();
@@ -531,5 +609,107 @@ fn remove_hint(tags: &Tags, id: u64) -> &'static str {
         tr("使用中のタグは削除できません")
     } else {
         tr("システムタグは編集・削除できません")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::language::Language;
+    use egui::{Event, PointerButton, RawInput, Shape};
+
+    #[test]
+    fn definition_columns_fit_narrow_and_wide_panels_in_every_language() {
+        let ctx = egui::Context::default();
+        crate::view::install_fonts(&ctx);
+        let tag = Tag {
+            name: "日本語の長いタグ名😀".repeat(5),
+            order: i32::MAX as u32,
+            ..Default::default()
+        };
+        for language in Language::all() {
+            let previous = language.activate();
+            for width in [210., 360., 680.] {
+                let mut frame = ctx.run_ui(RawInput::default(), |ui| {
+                    let mut panel = child(ui, rect(10., 10., width, 150.), "test-tags");
+                    definition_header(&mut panel, width);
+                    let (id, row) = panel.allocate_space(vec2(width, 30.));
+                    let cells = definition_cells(row);
+                    assert!(cells.iter().all(|cell| cell.is_positive()));
+                    assert!((cells[4].right() - row.right()).abs() < 0.01);
+                    let filter = definition_button(&mut panel, id, &cells, &tag, false);
+                    let edit = definition_action(&mut panel, cells[3], tr("編集"), true);
+                    let delete = definition_action(&mut panel, cells[4], tr("削除"), true);
+                    assert!(filter.rect.right() <= edit.rect.left());
+                    assert!(edit.rect.right() <= delete.rect.left());
+                    assert!(delete.rect.right() <= row.right() + 0.5);
+                    assert!(panel.min_rect().width() <= width + 0.5);
+                });
+                // 描画テストでは GPU を使わないので、フォントの転送データを明示的に破棄する。
+                frame.textures_delta.clear();
+                for label in ["色", "タグ名", "表示順", "編集", "削除"] {
+                    let header = tr(label).trim_end_matches([':', '：']);
+                    assert!(
+                        frame.shapes.iter().any(|shape| {
+                            matches!(&shape.shape, Shape::Text(t) if t.galley.text() == header)
+                        }),
+                        "{} {header}",
+                        language.code()
+                    );
+                }
+                assert!(frame.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, Shape::Text(t) if t.galley.text() == "2147483647")
+                }));
+            }
+            previous.activate();
+        }
+    }
+
+    #[test]
+    fn definition_order_filters_without_triggering_edit_or_remove() {
+        let ctx = egui::Context::default();
+        crate::view::install_fonts(&ctx);
+        let tag = Tag {
+            name: "テスト".into(),
+            ..Default::default()
+        };
+        let row = rect(20., 40., 260., 30.);
+        let cells = definition_cells(row);
+        let draw = |events, enabled| {
+            let mut clicks = [false; 3];
+            let mut frame = ctx.run_ui(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let id = ui.scope_id().with("test-tag");
+                    clicks = [
+                        definition_button(ui, id, &cells, &tag, false).clicked(),
+                        definition_action(ui, cells[3], tr("編集"), enabled).clicked(),
+                        definition_action(ui, cells[4], tr("削除"), enabled).clicked(),
+                    ];
+                },
+            );
+            frame.textures_delta.clear();
+            clicks
+        };
+        for enabled in [true, false] {
+            draw(vec![], enabled);
+            for (index, cell) in cells.iter().enumerate() {
+                let pos = cell.center();
+                let button = |pressed| Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Default::default(),
+                };
+                draw(vec![Event::PointerMoved(pos), button(true)], enabled);
+                assert_eq!(
+                    draw(vec![button(false)], enabled),
+                    [index < 3, index == 3 && enabled, index == 4 && enabled,]
+                );
+            }
+        }
     }
 }
