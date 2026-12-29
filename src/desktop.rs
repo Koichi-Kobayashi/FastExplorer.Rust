@@ -29,6 +29,11 @@ impl Pane {
     fn render(&mut self, ui: &mut Ui) {
         let app = &mut self.explorer;
         app.activate_deferred(&self.workers);
+        if self.view.inactive || !ui.is_enabled() {
+            app.rename_delay.cancel();
+        } else if app.rename_delay.waiting() {
+            app.poll_rename(std::time::Instant::now(), &self.workers);
+        }
         app.completion
             .poll(app.tabs[app.active].history.current(), &self.workers);
         app.sync_home(&self.workers);
@@ -448,6 +453,9 @@ impl eframe::App for Desktop {
             }
         }
         let frame_pressed = self.caption.take_frame_press();
+        let app = &mut self.active().explorer;
+        app.rename_delay
+            .input(input, frame_pressed, app.edit.is_some() || app.modal_open());
         if let Some(right) = self.modal_owner() {
             self.pane(right).input(ctx, input);
             return;

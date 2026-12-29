@@ -8,6 +8,7 @@ pub mod cut;
 pub mod groups;
 mod panes;
 mod permanent;
+mod rename_delay;
 pub mod sections;
 mod startup;
 mod tabs;
@@ -104,6 +105,8 @@ type OperationResult = Result<Option<ItemChange>, String>;
 #[derive(Clone, Copy)]
 pub struct RowClick {
     pub on_name: bool,
+    // 行全体で開ける設定でも、再クリックで編集するのは実際の名前列だけ。
+    pub name_cell: bool,
     pub position: (f64, f64),
     pub when: Instant,
 }
@@ -403,6 +406,7 @@ pub struct Explorer {
     pub tree: std::collections::HashMap<PathBuf, TreeState>,
     pub pane: bool,
     pub edit: Option<Edit>,
+    pub(crate) rename_delay: rename_delay::Delay,
     edit_id: u64,
     pub busy: bool,
     transfer_target: Option<(u64, Generation)>,
@@ -1461,6 +1465,7 @@ impl Explorer {
             tree: Default::default(),
             pane: true,
             edit: None,
+            rename_delay: rename_delay::Delay::default(),
             edit_id: 0,
             busy: false,
             transfer_target: None,
@@ -1791,6 +1796,7 @@ impl Explorer {
                 | Message::SortFolders(..)
                 | Message::ClassicReady(..)
         ) {
+            self.rename_delay.cancel();
             if let Message::Keyboard(key) = message
                 && self.typing.defer(key)
             {
@@ -2229,7 +2235,13 @@ impl Explorer {
                     Some((index, click))
                 };
                 if !double_click {
-                    self.current().select(index, control, shift);
+                    let reselect =
+                        click.name_cell && !control && !shift && tab.single_index() == Some(index);
+                    tab.select(index, control, shift);
+                    if reselect && !self.busy {
+                        self.rename_delay
+                            .schedule(id, revision, index, click.when, context);
+                    }
                 } else if click.on_name {
                     self.open_row(index, context);
                 } else {

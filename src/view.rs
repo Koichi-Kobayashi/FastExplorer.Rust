@@ -2327,6 +2327,10 @@ impl ListView<'_> {
                     m.shift,
                     RowClick {
                         on_name,
+                        name_cell: details
+                            && m.is_none()
+                            && first.contains(pos)
+                            && response.interact_pointer_pos().is_some(),
                         position: (pos.x.into(), pos.y.into()),
                         when: Instant::now(),
                     },

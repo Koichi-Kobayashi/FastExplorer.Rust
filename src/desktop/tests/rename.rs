@@ -28,6 +28,66 @@ fn click(d: &mut Desktop, pos: egui::Pos2) {
     draw(d, vec![button(pos, false)]);
 }
 
+// OS のダブルクリック間隔を変更せず、待機時間を過ぎたフレームだけを進める。
+fn expire(pane: &mut Pane) {
+    let now = std::time::Instant::now()
+        + crate::app::double_click_delay()
+        + std::time::Duration::from_secs(1);
+    pane.explorer.poll_rename(now, &pane.workers);
+}
+
+#[test]
+fn selected_name_reclick_waits_then_edits_only_the_same_item() {
+    let mut d = split_desktop();
+    let field = start(&mut d);
+    draw(&mut d, vec![press(Key::Escape, Modifiers::NONE)]);
+    draw(&mut d, vec![]);
+    let pos = field.left_center() + egui::vec2(8., 0.);
+    click(&mut d, pos);
+    assert!(d.left.explorer.rename_delay.waiting());
+    assert!(d.left.explorer.edit.is_none());
+    expire(&mut d.left);
+    draw(&mut d, vec![]);
+    assert_eq!(d.left.explorer.edit.as_ref().unwrap().text, "0.txt");
+    assert!(!d.left.explorer.rename_delay.waiting());
+    // 同じ行で編集欄の外をクリックしても、キャンセル後に再度編集に入らない。
+    click(&mut d, pos - egui::vec2(19., 0.));
+    expire(&mut d.left);
+    assert!(d.left.explorer.edit.is_none());
+    // 別の行を初めて選択しただけの場合も同じ。
+    let next = pos + egui::vec2(0., d.left.explorer.tabs[0].row_height());
+    click(&mut d, next);
+    assert_eq!(d.left.explorer.tabs[0].single_index(), Some(1));
+    assert!(!d.left.explorer.rename_delay.waiting());
+}
+
+#[test]
+fn delayed_rename_is_cancelled_by_input_pane_switch_or_new_listing() {
+    for case in 0..5 {
+        let mut d = split_desktop();
+        let field = start(&mut d);
+        draw(&mut d, vec![press(Key::Escape, Modifiers::NONE)]);
+        draw(&mut d, vec![]);
+        let pos = field.left_center() + egui::vec2(8., 0.);
+        click(&mut d, pos);
+        assert!(d.left.explorer.rename_delay.waiting());
+        match case {
+            0 => draw(&mut d, vec![press(Key::Escape, Modifiers::NONE)]),
+            1 => draw(&mut d, vec![Event::WindowFocused(false)]),
+            2 => {
+                let right = d.bounds.unwrap()[1].center();
+                click(&mut d, right);
+                assert!(d.right_active);
+            }
+            3 => d.left.explorer.tabs[0].order_revision += 1,
+            // ダブルクリックの2回目を押した時点で、開く前に編集予約を取り消す。
+            _ => draw(&mut d, vec![button(pos, true)]),
+        }
+        expire(&mut d.left);
+        assert!(d.left.explorer.edit.is_none(), "{case}");
+    }
+}
+
 #[test]
 fn rename_click_selects_the_other_row_and_preserves_the_original_name() {
     let mut d = split_desktop();
