@@ -97,11 +97,19 @@ impl Explorer {
         self.prune_groups();
     }
 
-    pub(super) fn prune_groups(&mut self) {
+    pub(crate) fn prune_groups(&mut self) {
         // 閉じたタブの復元に必要なグループだけは、最後のメンバーを閉じても一時的に残す。
+        let closed = self.closed.borrow();
         self.groups.retain(|&id, _| {
             self.tabs.iter().any(|t| t.group == Some(id))
-                || self.closed.recent.iter().any(|t| t.group == Some(id))
+                || closed
+                    .recent
+                    .iter()
+                    .any(|t| t.right == self.right_pane && t.group == Some(id))
+                || closed
+                    .ready
+                    .as_ref()
+                    .is_some_and(|t| t.right == self.right_pane && t.tab.group == Some(id))
         });
     }
 
@@ -140,15 +148,20 @@ impl Explorer {
                         t.group = None;
                     }
                 }
-                for t in &mut self.closed.recent {
-                    if t.group == Some(id) {
-                        t.group = None;
-                    }
-                }
-                if let Some((_, tab)) = &mut self.closed.restoring
-                    && tab.group == Some(id)
                 {
-                    tab.group = None;
+                    let mut closed = self.closed.borrow_mut();
+                    // 左右で同じグループ番号が使われていても、反対側の履歴は変更しない。
+                    for t in &mut closed.recent {
+                        if t.right == self.right_pane && t.group == Some(id) {
+                            t.group = None;
+                        }
+                    }
+                    if let Some(ready) = &mut closed.ready
+                        && ready.right == self.right_pane
+                        && ready.tab.group == Some(id)
+                    {
+                        ready.tab.group = None;
+                    }
                 }
                 self.groups.remove(&id);
                 self.normalize_tabs();

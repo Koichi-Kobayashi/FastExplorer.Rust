@@ -256,6 +256,29 @@ impl Desktop {
         }
     }
 
+    fn publish_closed_tab(&mut self) {
+        // 読み込み中に開いたダイアログや名前の編集を奪わない。
+        if self.modal_owner().is_some() || self.active().explorer.edit.is_some() {
+            return;
+        }
+        let (restored, prune) = self.left.explorer.take_restored();
+        let finished = restored.is_some();
+        if let Some(tab) = restored {
+            // 閉じたときのペインを優先し、分割を解除済みなら表示中の左に復元する。
+            let right = tab.right && self.split && self.right.is_some();
+            let pane = self.pane(right);
+            pane.explorer.insert_restored(tab, &pane.workers);
+            pane.workers.ctx().request_repaint();
+            self.right_active = right;
+        }
+        if prune || finished {
+            self.left.explorer.prune_groups();
+            if let Some(right) = &mut self.right {
+                right.explorer.prune_groups();
+            }
+        }
+    }
+
     fn draw_content(&mut self, ui: &mut Ui) {
         // ダイアログは左右共通のタイトルバーやサイドメニューも覆う。
         // 描画中に閉じても、そのフレームの入力を背後へ渡さない。
@@ -667,6 +690,7 @@ impl eframe::App for Desktop {
         {
             self.action(true, action);
         }
+        self.publish_closed_tab();
         self.touchpad(ui, frame);
         self.identity
             .draw(ui, frame, self.left.explorer.background.border());
@@ -765,6 +789,7 @@ impl eframe::App for Desktop {
 
 #[cfg(test)]
 mod tests {
+    mod closed_tabs;
     mod navigation;
     mod permanent;
     mod rename;

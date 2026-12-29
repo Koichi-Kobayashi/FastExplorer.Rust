@@ -10,6 +10,10 @@ impl Explorer {
         pane.store = self.store.clone();
         // 分割前の操作も、左右どちらの Ctrl+Z / Ctrl+Y からでも扱える。
         pane.journal = self.journal.clone();
+        // 閉じたタブは左右合わせて20件。復元が終わる時点の分割状態は Desktop が知っている。
+        self.closed.borrow_mut().paired = true;
+        pane.closed = self.closed.clone();
+        pane.right_pane = true;
         pane.background = self.background.clone();
         pane.vertical = self.vertical;
         pane.sync_settings(self, ctx);

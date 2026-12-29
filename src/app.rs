@@ -408,7 +408,9 @@ pub struct Explorer {
     pub tab_width: u16,
     pub tab_scroll: f32,
     next_tab: u64,
-    closed: ClosedTabs,
+    // 左右で閉じた順番と復元中の状態だけを共有する。選択履歴は各ペインに残す。
+    closed: std::rc::Rc<std::cell::RefCell<ClosedTabs>>,
+    right_pane: bool,
     pub places_dirty: bool,
     places_loading: bool,
     pub places: Arc<(Vec<Place>, Vec<Place>)>,
@@ -584,6 +586,7 @@ pub struct Tab {
 
 // 閉じた後に必要なのは場所と表示条件だけ。大量のファイル情報や画面部品は残さない。
 struct ClosedTab {
+    right: bool,
     view: crate::session::ViewState,
     font_size: f32,
     density: Density,
@@ -600,14 +603,27 @@ struct ClosedTab {
 #[derive(Default)]
 struct ClosedTabs {
     recent: Vec<ClosedTab>,
+    // 開いたままのタブ番号は左右で重複する。履歴にはウィンドウ単位の番号を発行する。
+    serial: u64,
+    paired: bool,
+    prune: bool,
+    loading_right: bool,
+    ready: Option<RestoredTab>,
     // 読み込み中に別のタブが閉じられると履歴の順番が変わるため、位置ではなくIDで探す。
     restoring: Option<(u64, Tab)>,
+}
+
+// 列挙中に分割を解除することもあるので、挿入先と選択は読み込み成功後に確定する。
+pub(crate) struct RestoredTab {
+    pub(crate) right: bool,
+    index: usize,
+    tab: Tab,
 }
 
 impl ClosedTabs {
     const LIMIT: usize = 20;
 
-    fn record(&mut self, mut tab: Tab, index: usize) {
+    fn record(&mut self, mut tab: Tab, index: usize, right: bool) {
         tab.cancel_tasks();
         let view = tab.view_state();
         // 初めての読み込みが完了する前に閉じた場合だけ、移動先を記録する。
@@ -615,14 +631,16 @@ impl ClosedTabs {
             let Some(path) = tab.pending_path else { return };
             tab.history.visit(path);
         }
+        self.serial = self.serial.wrapping_add(1);
         self.recent.insert(
             0,
             ClosedTab {
+                right,
                 view,
                 font_size: tab.font_size,
                 density: tab.density,
                 mode: tab.mode,
-                id: tab.id,
+                id: self.serial,
                 locked: tab.locked,
                 group: tab.group,
                 index,
@@ -632,6 +650,7 @@ impl ClosedTabs {
             },
         );
         if self.recent.len() > Self::LIMIT {
+            self.prune = true;
             // 復元中のタブが最古の場合は、その次に古い履歴を外す。
             let oldest = self.recent.len() - 1;
             let pinned = self
@@ -643,7 +662,7 @@ impl ClosedTabs {
     }
 
     fn prepare(&mut self, closed_id: u64, new_id: u64) -> Option<&mut Tab> {
-        if self.restoring.is_some() {
+        if self.restoring.is_some() || self.ready.is_some() {
             return None;
         }
         let entry = self.recent.iter().find(|entry| entry.id == closed_id)?;
@@ -666,7 +685,7 @@ impl ClosedTabs {
         id: u64,
         ticket: u64,
         value: &io::Result<Loaded>,
-    ) -> Result<Option<(usize, Tab)>, String> {
+    ) -> Result<Option<RestoredTab>, String> {
         let Some((_, tab)) = &self.restoring else {
             return Ok(None);
         };
@@ -686,7 +705,13 @@ impl ClosedTabs {
         };
         let entry = self.recent.remove(position);
         tab.history = entry.history;
-        Ok(Some((entry.index, tab)))
+        // 復元の読み込み中にグループを解除した可能性がある。
+        tab.group = entry.group;
+        Ok(Some(RestoredTab {
+            right: entry.right,
+            index: entry.index,
+            tab,
+        }))
     }
 }
 
@@ -1522,7 +1547,8 @@ impl Explorer {
             tab_width: 180,
             tab_scroll: 0.0,
             next_tab: 1,
-            closed: ClosedTabs::default(),
+            closed: Default::default(),
+            right_pane: false,
             places_dirty: false,
             places_loading: false,
             places: Arc::default(),
@@ -2053,15 +2079,23 @@ impl Explorer {
                 self.add_tab(Some(path), context);
             }
             Message::ClosedTabMenu if !self.restoring_tab() => {
-                let items = self
-                    .closed
-                    .recent
-                    .iter()
-                    .filter_map(|entry| Some((entry.id, entry.history.location()?)));
-                match context_menu::closed_tabs(items) {
+                let item = {
+                    let closed = self.closed.borrow();
+                    context_menu::closed_tabs(
+                        closed
+                            .recent
+                            .iter()
+                            .filter_map(|entry| Some((entry.id, entry.history.location()?))),
+                    )
+                };
+                match item {
                     Ok(Some(HistoryCommand::Restore(id))) => self.restore_tab(id, context),
                     Ok(Some(HistoryCommand::Clear)) => {
-                        self.closed.recent.clear();
+                        {
+                            let mut closed = self.closed.borrow_mut();
+                            closed.recent.clear();
+                            closed.prune = true;
+                        }
                         self.prune_groups();
                     }
                     Ok(None) => {}
@@ -2081,7 +2115,11 @@ impl Explorer {
                         return;
                     }
                     self.cancel_redirect(id);
-                    self.closed.record(self.tabs.remove(index), index);
+                    self.closed.borrow_mut().record(
+                        self.tabs.remove(index),
+                        index,
+                        self.right_pane,
+                    );
                     self.prune_groups();
                     let next = if index < self.active {
                         self.active - 1
@@ -2194,12 +2232,16 @@ impl Explorer {
                         self.resume_rename(follow, context);
                     }
                 } else {
-                    match self.closed.finish(id, ticket, &result) {
-                        Ok(Some((index, mut tab))) => {
-                            tab.explorer_order = self.preferences.explorer_order;
-                            tab.ensure_order(context);
-                            self.insert_tab(index, tab);
+                    // 別ペインの同じ番号・世代の古い結果では復元を完了しない。
+                    let finished = {
+                        let mut closed = self.closed.borrow_mut();
+                        if closed.loading_right != self.right_pane {
+                            return;
                         }
+                        closed.finish(id, ticket, &result)
+                    };
+                    match finished {
+                        Ok(Some(restored)) => self.complete_restore(restored, context),
                         Ok(None) => {}
                         Err(error) => self.note = error,
                     }
@@ -3240,23 +3282,28 @@ impl Explorer {
     }
 
     pub fn restoring_tab(&self) -> bool {
-        self.closed.restoring.is_some()
+        let closed = self.closed.borrow();
+        closed.restoring.is_some() || closed.ready.is_some()
     }
 
     pub fn can_restore(&self) -> bool {
-        !self.closed.recent.is_empty() && !self.restoring_tab()
+        !self.closed.borrow().recent.is_empty() && !self.restoring_tab()
     }
 
     fn restore_tab(&mut self, id: u64, context: &Workers) {
         // ホームはディスクの読み直しが不要なので、その場で元の履歴を引き継げる。
-        if !self.restoring_tab()
-            && let Some(pos) = self
-                .closed
-                .recent
-                .iter()
-                .position(|t| t.id == id && t.history.current().is_none())
+        if self.restoring_tab() {
+            return;
+        }
+        let mut closed = self.closed.borrow_mut();
+        closed.loading_right = self.right_pane;
+        if let Some(pos) = closed
+            .recent
+            .iter()
+            .position(|t| t.id == id && t.history.current().is_none())
         {
-            let entry = self.closed.recent.remove(pos);
+            let entry = closed.recent.remove(pos);
+            drop(closed);
             let mut tab = Tab::new(self.next_tab);
             self.next_tab = self.next_tab.wrapping_add(1);
             tab.history = entry.history;
@@ -3267,18 +3314,58 @@ impl Explorer {
             tab.density = entry.density;
             tab.font_size = entry.font_size;
             tab.preview = entry.view.preview;
-            if tab.history.special().is_some() {
-                tab.load(Destination::Refresh, context);
-            }
-            self.insert_tab(entry.index, tab);
+            self.complete_restore(
+                RestoredTab {
+                    right: entry.right,
+                    index: entry.index,
+                    tab,
+                },
+                context,
+            );
             return;
         }
-        if let Some(tab) = self.closed.prepare(id, self.next_tab) {
+        if let Some(tab) = closed.prepare(id, self.next_tab) {
             tab.explorer_order = self.preferences.explorer_order;
             self.next_tab = self.next_tab.wrapping_add(1);
             self.note.clear();
             tab.load(Destination::Refresh, context);
         }
+    }
+
+    fn complete_restore(&mut self, restored: RestoredTab, context: &Workers) {
+        if self.closed.borrow().paired {
+            self.closed.borrow_mut().ready = Some(restored);
+        } else {
+            self.insert_restored(restored, context);
+        }
+    }
+
+    pub(crate) fn take_restored(&self) -> (Option<RestoredTab>, bool) {
+        let mut closed = self.closed.borrow_mut();
+        (closed.ready.take(), std::mem::take(&mut closed.prune))
+    }
+
+    pub(crate) fn insert_restored(&mut self, restored: RestoredTab, context: &Workers) {
+        let RestoredTab {
+            right,
+            index,
+            mut tab,
+        } = restored;
+        // 読み込んだ側と受け入れる側の番号は別管理。仮想フォルダーの処理も受け側で開始する。
+        if self.closed.borrow().loading_right != self.right_pane {
+            tab.id = self.next_tab;
+            self.next_tab = self.next_tab.wrapping_add(1);
+        }
+        if right != self.right_pane || tab.group.is_some_and(|id| !self.groups.contains_key(&id)) {
+            tab.group = None;
+        }
+        tab.explorer_order = self.preferences.explorer_order;
+        if tab.history.special().is_some() {
+            tab.load(Destination::Refresh, context);
+        } else if tab.history.current().is_some() {
+            tab.ensure_order(context);
+        }
+        self.insert_tab(index, tab);
     }
 
     fn switch(&mut self, index: usize) {
@@ -3332,8 +3419,9 @@ impl Explorer {
             Key::NewFolder => Message::Action(Action::Create(NewItem::Folder)),
             Key::NewTextFile => Message::Action(Action::Create(NewItem::TextFile)),
             Key::ReopenTab => {
-                if let Some(entry) = self.closed.recent.first() {
-                    self.restore_tab(entry.id, context);
+                let latest = self.closed.borrow().recent.first().map(|t| t.id);
+                if let Some(id) = latest {
+                    self.restore_tab(id, context);
                 }
                 return;
             }
@@ -5914,7 +6002,7 @@ mod tests {
         for id in 1..=21 {
             let tab = sample_tab(id);
             let entries = Arc::downgrade(&tab.entries);
-            closed.record(tab, 0);
+            closed.record(tab, 0, false);
             assert!(entries.upgrade().is_none());
         }
         assert_eq!(closed.recent.len(), 20);
@@ -5922,7 +6010,7 @@ mod tests {
         assert_eq!(closed.recent[19].id, 2);
         assert!(closed.prepare(1, 22).is_none());
         assert!(closed.prepare(2, 22).is_some());
-        closed.record(sample_tab(23), 0);
+        closed.record(sample_tab(23), 0, true);
         assert_eq!(closed.recent.len(), 20);
         assert_eq!(closed.recent[19].id, 2);
     }
@@ -5965,8 +6053,8 @@ mod tests {
         original.font_size = 20.0;
         original.offset = 288.5;
         original.horizontal_offset = 120.0;
-        closed.record(original, 2);
-        closed.record(sample_tab(2), 0);
+        closed.record(original, 2, false);
+        closed.record(sample_tab(2), 0, true);
         let tab = closed.prepare(1, 3).unwrap();
         assert_eq!(tab.sort, sample_tab(1).sort);
         assert_eq!(tab.filter, "*.txt");
@@ -5987,10 +6075,15 @@ mod tests {
         tab.pending = Some(Destination::Refresh);
         let ticket = tab.request.advance();
         assert!(closed.prepare(2, 4).is_none());
-        closed.record(sample_tab(5), 1);
+        closed.record(sample_tab(5), 1, false);
         assert!(closed.finish(1, ticket, &data).unwrap().is_none());
         assert!(closed.finish(3, ticket + 1, &data).unwrap().is_none());
-        let (index, restored) = closed.finish(3, ticket, &data).unwrap().unwrap();
+        let RestoredTab {
+            index,
+            tab: restored,
+            right,
+        } = closed.finish(3, ticket, &data).unwrap().unwrap();
+        assert!(!right);
         assert_eq!((index, restored.id), (2, 3));
         assert_eq!(restored.font_size, 20.0);
         assert_eq!(restored.preview, Some(276.0));
@@ -6007,7 +6100,7 @@ mod tests {
         assert_eq!(restored.filter, "*.txt");
         assert_eq!(
             closed.recent.iter().map(|t| t.id).collect::<Vec<_>>(),
-            [5, 2]
+            [3, 2]
         );
     }
 
@@ -6016,7 +6109,7 @@ mod tests {
         let mut closed = ClosedTabs::default();
         let mut tab = Tab::new(1);
         tab.pending_path = Some("読み込み中".into());
-        closed.record(tab, 0);
+        closed.record(tab, 0, false);
         let ticket = closed.prepare(1, 2).unwrap().request.advance();
         let failure = Err(io::Error::from(io::ErrorKind::NotFound));
         assert!(closed.finish(2, ticket, &failure).is_err());
