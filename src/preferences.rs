@@ -62,6 +62,28 @@ impl RefreshPolicy {
     }
 }
 
+/// WPF と同じく、値が未設定なら最近のフォルダーを最大 10 件記憶する。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecentFolderLimit(usize);
+
+impl RecentFolderLimit {
+    pub const MAX: usize = 10;
+
+    pub fn new(value: i64) -> Self {
+        Self(value.clamp(1, Self::MAX as i64) as usize)
+    }
+
+    pub fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for RecentFolderLimit {
+    fn default() -> Self {
+        Self(Self::MAX)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Preferences {
     // WPF には開閉状態だけがある。幅が未設定なら WPF と同じ既定幅を使う。
@@ -87,6 +109,7 @@ pub struct Preferences {
     pub vertical_lines: bool,
     pub after_selected: bool,
     pub hide_quick: bool,
+    pub recent_folders: RecentFolderLimit,
     pub hide_pc: bool,
     pub hide_network: bool,
     pub hide_recent: bool,
@@ -177,6 +200,11 @@ impl Preferences {
                 "vertical" => value.vertical_lines = v == "true",
                 "after_selected" => value.after_selected = v == "true",
                 "hide_quick" => value.hide_quick = v == "true",
+                "recent_folders" => {
+                    if let Ok(limit) = v.parse() {
+                        value.recent_folders = RecentFolderLimit::new(limit);
+                    }
+                }
                 "hide_pc" => value.hide_pc = v == "true",
                 "hide_network" => value.hide_network = v == "true",
                 "hide_recent" => value.hide_recent = v == "true",
@@ -227,6 +255,7 @@ impl Preferences {
             self.hide_recent,
             self.hide_windows_history
         );
+        text.push_str(&format!("recent_folders={}\n", self.recent_folders.get()));
         if let Some(width) = self.sidebar_width {
             text.push_str(&format!("sidebar_width={width}\n"));
         }
@@ -278,6 +307,16 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recent_folder_limit_uses_wpf_bounds_and_round_trips() {
+        assert_eq!(Preferences::default().recent_folders.get(), 10);
+        for (raw, expected) in [("-1", 1), ("4", 4), ("32", 10), ("invalid", 10)] {
+            let prefs = Preferences::parse(&format!("recent_folders={raw}"));
+            assert_eq!(prefs.recent_folders.get(), expected);
+            assert_eq!(Preferences::parse(&prefs.encode()), prefs);
+        }
+    }
+
     #[test]
     fn sidebar_width_round_trips_without_replacing_other_settings() -> io::Result<()> {
         let folder = tempfile::tempdir()?;

@@ -1,7 +1,7 @@
 //! 言語は選択時に保存し、それ以外の表示設定は画面を閉じるときに全ページまとめて保存する。
 mod restart;
 use super::*;
-use crate::preferences::{Density, Preferences};
+use crate::preferences::{Density, Preferences, RecentFolderLimit};
 use egui::ThemePreference;
 pub(crate) use restart::RestartAction;
 
@@ -534,6 +534,18 @@ impl Dialog {
                     toggle(ui, p, &mut show, name);
                     *hidden = !show;
                 }
+                rule(ui);
+                heading(ui, tr("クイック アクセス"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr("最近使用したフォルダーの記憶数（1～10）"));
+                    let mut count = self.draft.recent_folders.get();
+                    if ui
+                        .add(egui::DragValue::new(&mut count).range(1..=RecentFolderLimit::MAX))
+                        .changed()
+                    {
+                        self.draft.recent_folders = RecentFolderLimit::new(count as i64);
+                    }
+                });
                 rule(ui);
                 heading(ui, tr("最近使用したファイル"));
                 toggle(

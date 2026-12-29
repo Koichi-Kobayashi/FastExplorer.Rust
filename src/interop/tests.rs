@@ -5,6 +5,7 @@ use crate::tags::{Tag, Targets, sqlite};
 use eframe::egui::ThemePreference;
 use std::time::{Duration, Instant};
 
+mod quick_access;
 mod restore;
 
 #[test]

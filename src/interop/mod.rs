@@ -1,6 +1,7 @@
 //! 共有ファイルは WPF と同じディレクトリ。Rust 固有の情報は従来の保存先に残す。
 pub(crate) mod file;
 mod preferences;
+mod quick_access;
 pub(crate) mod resident;
 pub(crate) mod tabs;
 #[cfg(test)]
@@ -187,13 +188,10 @@ impl Shared {
                 local.favorites.push(f);
             }
         }
-        if let Some(folders) = self.data["QuickAccessRecentFolderPaths"].as_array() {
-            local.folders = folders
-                .iter()
-                .filter_map(Value::as_str)
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .collect();
+        match quick_access::folders(&self.data) {
+            Ok(Some(folders)) => local.folders = folders,
+            Err(e) if self.warnings.len() < 6 => self.warnings.push(e.to_string()),
+            _ => {}
         }
         Ok(local)
     }
@@ -238,45 +236,15 @@ impl Shared {
             }
             Edit::Folder(_) | Edit::ClearRecent => {
                 self.data = file::update(&self.path()?, json!({}), |d| {
-                    let limit = d["QuickAccessRecentFoldersMaxCount"]
-                        .as_u64()
-                        .unwrap_or(10)
-                        .min(10000) as usize;
-                    let mut rows = d["QuickAccessFolderUsages"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default();
-                    if let Edit::Folder(folder) = &edit {
-                        let folder = folder.to_str().ok_or_else(invalid)?;
-                        let key = file::upper(folder);
-                        let pos = rows.iter().position(|r| {
-                            r["Path"].as_str().is_some_and(|p| file::upper(p) == key)
-                        });
-                        let mut row = pos
-                            .map(|i| rows.remove(i))
-                            .unwrap_or_else(|| json!({"Path":folder}));
-                        row["AccessCount"] = json!(
-                            (row["AccessCount"]
-                                .as_u64()
-                                .unwrap_or(0)
-                                .min(i32::MAX as u64 - 1))
-                                + 1
-                        );
-                        row["LastAccessedUtcTicks"] = json!(ticks());
-                        rows.insert(0, row);
-                        rows.sort_by_key(|r| {
-                            std::cmp::Reverse((
-                                r["AccessCount"].as_u64(),
-                                r["LastAccessedUtcTicks"].as_u64(),
-                            ))
-                        });
-                        rows.truncate(limit);
+                    // 別のウィンドウで増えた回数も含め、ロック取得後の最新 JSON で集計する。
+                    let rows = if let Edit::Folder(folder) = &edit {
+                        quick_access::record(d, folder, &self.previous)?
                     } else {
-                        rows.clear()
-                    }
+                        Vec::new()
+                    };
                     d["QuickAccessRecentFolderPaths"] =
                         json!(rows.iter().map(|v| &v["Path"]).collect::<Vec<_>>());
-                    d["QuickAccessFolderUsages"] = json!(rows);
+                    d["QuickAccessFolderUsages"] = Value::Array(rows);
                     Ok(())
                 })?;
             }

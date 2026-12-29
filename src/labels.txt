@@ -244,6 +244,7 @@ ZIP（速度優先）|ZIP · Fastest|ZIP · 最快|ZIP · Más rápido|ZIP · Am
 最新の情報に更新|Refresh|刷新|Actualizar|Aktualisieren|Actualiser|새로 고침|रीफ़्रेश करें
 最新の情報に更新	F5|Refresh	F5|刷新	F5|Actualizar	F5|Aktualisieren	F5|Actualiser	F5|새로 고침	F5|रीफ़्रेश करें	F5
 最近使用したファイル|Recent files|最近使用的文件|Archivos recientes|Zuletzt verwendete Dateien|Fichiers récents|최근 사용한 파일|हाल ही में उपयोग की गई फ़ाइलें
+最近使用したフォルダーの記憶数（1～10）|Recent folders to remember (1–10)|最近文件夹记忆数量（1–10）|Carpetas recientes a recordar (1–10)|Anzahl zuletzt verwendeter Ordner (1–10)|Nombre de dossiers récents à mémoriser (1–10)|최근 폴더 기억 개수 (1–10)|हाल के फ़ोल्डर याद रखें (1–10)
 枚以上のときに停止する|tabs or more|个标签页时暂停|pestañas|Tabs|onglets|개 이상일 때 중지|या अधिक टैब हों
 検索|Search|搜索|Buscar|Suchen|Rechercher|검색|खोजें
 標準|Standard|标准|Estándar|Standard|Standard|표준|मानक

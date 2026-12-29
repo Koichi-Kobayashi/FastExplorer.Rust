@@ -29,6 +29,9 @@ pub fn read(d: &Value, p: &mut Preferences, design: &mut Design) {
     flag!("ShowVerticalGridLines", vertical_lines, false);
     flag!("IsNetworkPlacesWidgetEnabled", hide_network, true);
     flag!("IsQuickAccessWidgetEnabled", hide_quick, true);
+    if let Some(limit) = super::quick_access::limit(d) {
+        p.recent_folders = limit;
+    }
     flag!("IsRecentFilesWidgetEnabled", hide_recent, true);
     if let Some(s) = d["LanguageCode"].as_str() {
         p.language = Language::parse(s);
@@ -112,6 +115,7 @@ pub fn snapshot(p: &Preferences, design: &Design) -> Value {
         "IsPaneToggleOnEmptySpaceEnabled":p.toggle_blank,"ShowLegacyContextMenu":!p.hide_legacy,
         "ShowHorizontalGridLines":p.horizontal_lines,"ShowVerticalGridLines":p.vertical_lines,
         "IsNetworkPlacesWidgetEnabled":!p.hide_network,"IsQuickAccessWidgetEnabled":!p.hide_quick,
+        "QuickAccessRecentFoldersMaxCount":p.recent_folders.get(),
         "IsRecentFilesWidgetEnabled":!p.hide_recent,
         "DisplayDensity":format!("{:?}",p.density),"BackgroundTabRefreshMode":p.refresh.mode as u8,
         "BackgroundTabRefreshThreshold":p.refresh.threshold,"DateFormat":p.dates as u8,

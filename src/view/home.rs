@@ -246,7 +246,8 @@ pub fn draw(
                         });
                     }
                 }
-                for path in &app.library.folders {
+                // ピン留め・既知のフォルダーは履歴の件数に含めない。
+                for path in app.library.folders.iter().take(prefs.recent_folders.get()) {
                     if !quick.iter().any(|t| t.path == path) {
                         quick.push(Tile {
                             name: "",
