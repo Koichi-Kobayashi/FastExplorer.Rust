@@ -403,6 +403,7 @@ impl Screen {
                     modifiers,
                     ..
                 } if modifiers.is_none() => {
+                    self.tabs.focused = false;
                     self.shortcuts
                         .push(Message::TypeAhead(Input::Backspace, when));
                     return false;

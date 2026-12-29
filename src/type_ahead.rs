@@ -68,11 +68,20 @@ impl TypeAhead {
         self.skip = 0;
     }
 
-    fn edit(&mut self, input: Input, now: Instant) {
-        if self
-            .last
+    fn expired(&self, now: Instant) -> bool {
+        self.last
             .is_some_and(|t| now.saturating_duration_since(t) >= TIMEOUT)
-        {
+    }
+
+    // 別タブや並べ替え前の検索語に Backspace を渡さない。
+    pub fn active_for(&self, tab: &Tab, now: Instant) -> bool {
+        !self.prefix.is_empty()
+            && self.scope == Some((tab.id, tab.order_revision))
+            && !self.expired(now)
+    }
+
+    fn edit(&mut self, input: Input, now: Instant) {
+        if self.expired(now) {
             self.reset();
         }
         match input {

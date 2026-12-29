@@ -189,6 +189,12 @@ impl History {
         self.entries.get(self.cursor + 1).map(PathBuf::as_path)
     }
 
+    /// 履歴の先頭で Backspace により親を開いた場合も、元の場所へ「進む」で戻れる。
+    /// 親の読み込みに成功してから呼ぶ。既存の「進む」の順序も変えない。
+    pub fn back_to_parent(&mut self, parent: PathBuf) {
+        self.entries.insert(self.cursor, parent);
+    }
+
     pub fn step(&mut self, direction: Direction) {
         match direction {
             Direction::Back if self.back().is_some() => self.cursor -= 1,

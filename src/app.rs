@@ -76,6 +76,7 @@ pub enum Action {
 enum Destination {
     Visit(PathBuf),
     Address(PathBuf),
+    BackToParent(PathBuf),
     Step(Direction),
     Refresh,
     Reconcile,
@@ -853,7 +854,9 @@ impl Tab {
         let restoring = self.deferred;
         self.deferred = false;
         let path = match &target {
-            Destination::Visit(path) | Destination::Address(path) => Some(path.as_path()),
+            Destination::Visit(path)
+            | Destination::Address(path)
+            | Destination::BackToParent(path) => Some(path.as_path()),
             Destination::Step(Direction::Back) => self.history.back(),
             Destination::Step(Direction::Forward) => self.history.forward(),
             Destination::Refresh | Destination::Reconcile | Destination::Reveal(_) => {
@@ -1063,6 +1066,10 @@ impl Tab {
                     }
                     Destination::Step(direction) => {
                         self.history.step(direction);
+                        true
+                    }
+                    Destination::BackToParent(parent) => {
+                        self.history.back_to_parent(parent);
                         true
                     }
                     Destination::Refresh | Destination::Reconcile | Destination::Reveal(_) => false,
@@ -1824,12 +1831,16 @@ impl Explorer {
             Message::TypeAhead(input, when) => {
                 self.last_space = None;
                 let tab = &self.tabs[self.active];
-                if self.edit.is_some()
-                    || self.busy
-                    || tab.loading
-                    || tab.filtering()
-                    || tab.order.visible.is_empty()
-                {
+                if self.edit.is_some() || self.modal_open() || self.busy {
+                    self.typing.reset();
+                    return;
+                }
+                // 空フォルダーでも移動できるよう、一覧の件数を調べる前に判定する。
+                if matches!(input, Input::Backspace) && !self.typing.active_for(tab, when) {
+                    self.backspace(context);
+                    return;
+                }
+                if tab.loading || tab.filtering() || tab.order.visible.is_empty() {
                     self.typing.reset();
                     return;
                 }
@@ -2073,6 +2084,7 @@ impl Explorer {
                             Some(
                                 Destination::Visit(_)
                                     | Destination::Address(_)
+                                    | Destination::BackToParent(_)
                                     | Destination::Step(_)
                             )
                         );
@@ -3038,6 +3050,24 @@ impl Explorer {
 
     fn current(&mut self) -> &mut Tab {
         &mut self.tabs[self.active]
+    }
+
+    // WPF の NavigateToParent と同様に、直前の場所が親でなくても履歴を優先する。
+    fn backspace(&mut self, context: &Workers) {
+        self.stop_typing();
+        let tab = &self.tabs[self.active];
+        if tab.history.back().is_some() {
+            self.update(Message::History(Direction::Back), context);
+        } else if tab.history.location().is_some() && !tab.history.is_home() {
+            // ドライブ直下からはホームへ。ロック中は元タブの履歴を変更しない。
+            let parent = tab.history.parent().unwrap_or_default();
+            if tab.locked {
+                self.navigate(parent, context);
+            } else {
+                self.current()
+                    .load(Destination::BackToParent(parent), context);
+            }
+        }
     }
 
     fn navigate(&mut self, path: PathBuf, context: &Workers) {

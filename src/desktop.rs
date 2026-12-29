@@ -730,6 +730,7 @@ impl eframe::App for Desktop {
 
 #[cfg(test)]
 mod tests {
+    mod navigation;
     mod permanent;
     mod rename;
     use super::*;
