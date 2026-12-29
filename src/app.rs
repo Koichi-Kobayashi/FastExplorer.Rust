@@ -182,6 +182,7 @@ pub enum Message {
     Preferences(Preferences, crate::background::Design),
     TabMenu(u64, POINT),
     MoveTab(u64, u64),
+    DetachTab(u64, POINT),
     Group(groups::GroupAction),
     GroupMenu(u64, POINT),
     FocusTab(u64),
@@ -2073,6 +2074,7 @@ impl Explorer {
                 Ok(None) => {}
                 Err(e) => self.note = e.to_string(),
             },
+            Message::DetachTab(id, point) => self.detach_tab(id, point, context),
             Message::MoveTab(id, target) => {
                 if let Some(index) = self.tabs.iter().position(|t| t.id == id)
                     && let Some(to) = self.tabs.iter().position(|t| t.id == target)
@@ -4594,6 +4596,38 @@ mod tests {
         screen.draw(&mut app, vec![pointer(294., 18., true, false)]);
         let click = screen.draw(&mut app, vec![pointer(294., 18., false, false)]);
         assert!(matches!(click.as_slice(), [Message::Switch(Some(i))] if *i > 0));
+    }
+
+    #[test]
+    fn tab_drag_detaches_only_an_unlocked_tab_outside_the_whole_window() {
+        for vertical in [false, true] {
+            let (mut app, mut screen) = list_screen(3);
+            app.vertical = vertical;
+            assert!(app.detachable(0).is_none());
+            app.tabs.push(Tab::new(7));
+            screen.draw(&mut app, vec![]);
+            let (x, y) = if vertical { (285., 142.) } else { (280., 20.) };
+            let mut drop_tab = |app: &mut Explorer, tx: f32| {
+                screen.draw(
+                    app,
+                    vec![
+                        pointer(x, y, true, false),
+                        egui::Event::PointerMoved(egui::pos2(tx, 340.)),
+                    ],
+                );
+                screen.draw(app, vec![pointer(tx, 340., false, false)])
+            };
+            assert!(drop_tab(&mut app, 630.).is_empty());
+            assert!(matches!(
+                drop_tab(&mut app, -80.).as_slice(),
+                [Message::DetachTab(0, _)]
+            ));
+            app.tabs[0].locked = true;
+            assert!(drop_tab(&mut app, -80.).is_empty());
+            app.tabs[0].locked = false;
+            app.tabs[0].loading = true;
+            assert!(app.detachable(0).is_none());
+        }
     }
 
     #[test]

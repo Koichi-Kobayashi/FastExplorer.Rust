@@ -453,6 +453,9 @@ impl eframe::App for Desktop {
             }
         }
         let frame_pressed = self.caption.take_frame_press();
+        let dragging = self.left.view.dragging_tab()
+            || self.split && self.right.as_ref().is_some_and(|p| p.view.dragging_tab());
+        self.caption.recover_tab_release(input, dragging);
         let app = &mut self.active().explorer;
         app.rename_delay
             .input(input, frame_pressed, app.edit.is_some() || app.modal_open());

@@ -55,6 +55,49 @@ fn reachable(bounds: RECT, work: RECT) -> RECT {
     }
 }
 
+fn drop_origin(point: [i32; 2], size: [i32; 2], work: RECT) -> [i32; 2] {
+    // マウス位置を左上にする。端に落とした場合は最寄りの画面の作業領域内に収める。
+    [
+        point[0].clamp(work.left, work.right.saturating_sub(size[0]).max(work.left)),
+        point[1].clamp(work.top, work.bottom.saturating_sub(size[1]).max(work.top)),
+    ]
+}
+
+pub fn position_at_drop(frame: &impl HasWindowHandle, point: windows::Win32::Foundation::POINT) {
+    use windows::Win32::{
+        Graphics::Gdi::MonitorFromPoint,
+        UI::WindowsAndMessaging::{
+            GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        },
+    };
+    let Some(hwnd) = hwnd(frame) else { return };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut rect = RECT::default();
+    // WINDOWPLACEMENT の作業領域座標とは分け、ドロップと同じ物理画面座標のまま配置する。
+    unsafe {
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(monitor, &mut info).as_bool() && GetWindowRect(hwnd, &mut rect).is_ok() {
+            let [x, y] = drop_origin(
+                [point.x, point.y],
+                [rect.right - rect.left, rect.bottom - rect.top],
+                info.rcWork,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
+    }
+}
+
 impl Window {
     pub fn capture(frame: &eframe::Frame) -> Option<Self> {
         let mut w = WINDOWPLACEMENT {
@@ -489,6 +532,18 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn detached_window_stays_on_the_drop_monitor() {
+        let work = RECT {
+            left: -1920,
+            top: 48,
+            right: 0,
+            bottom: 1080,
+        };
+        assert_eq!(drop_origin([-1650, 100], [1160, 760], work), [-1650, 100]);
+        assert_eq!(drop_origin([-40, 1040], [1160, 760], work), [-1160, 320]);
+        assert_eq!(drop_origin([-130, 0], [2230, 1760], work), [-1920, 48]);
+    }
     #[test]
     fn roundtrip_window_home_unicode_and_display_settings() -> io::Result<()> {
         let folder = std::env::temp_dir().join(format!(

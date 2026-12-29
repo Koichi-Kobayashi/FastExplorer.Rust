@@ -8,6 +8,7 @@ use std::{
     sync::mpsc,
     time::Duration,
 };
+use windows::Win32::Foundation::POINT;
 
 pub const ARG: &str = "--receive-tab";
 pub const RESTART: &str = "--restart-window";
@@ -48,18 +49,38 @@ pub fn decode(input: impl Read) -> io::Result<Session> {
     Ok(session)
 }
 
-pub fn send(session: Session) -> Result<(), String> {
-    launch(session, None).map_err(|e| format!("新しいウィンドウで開けませんでした（{e}）"))
+pub fn send(session: Session, position: Option<POINT>) -> Result<(), String> {
+    launch(session, None, position)
+        .map_err(|e| format!("新しいウィンドウで開けませんでした（{e}）"))
 }
 
 pub fn restart(session: Session, primary: bool) -> io::Result<()> {
-    launch(session, Some(primary))
+    launch(session, Some(primary), None)
 }
 
-fn launch(session: Session, restart: Option<bool>) -> io::Result<()> {
+pub fn position(args: impl Iterator<Item = std::ffi::OsString>) -> Option<POINT> {
+    let mut args = args;
+    if args.next()? != "--position" {
+        return None;
+    }
+    let value = args.next()?;
+    let (x, y) = value.to_str()?.split_once(',')?;
+    Some(POINT {
+        x: x.parse().ok()?,
+        y: y.parse().ok()?,
+    })
+}
+
+fn launch(session: Session, restart: Option<bool>, position: Option<POINT>) -> io::Result<()> {
     // フィルターやパスをコマンドラインや一時ファイルに残さず、子プロセスに直接渡す。
-    let mut child = Command::new(std::env::current_exe()?)
-        .arg(if restart.is_some() { RESTART } else { ARG })
+    let mut command = Command::new(std::env::current_exe()?);
+    command.arg(if restart.is_some() { RESTART } else { ARG });
+    if let Some(point) = position {
+        command
+            .arg("--position")
+            .arg(format!("{},{}", point.x, point.y));
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -103,6 +124,15 @@ pub fn acknowledge(app: &Explorer, incoming: &Incoming) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn detached_tab_uses_signed_screen_coordinates() {
+        let parse = |s: &str| position(["--position".into(), s.into()].into_iter());
+        let p = parse("-1320,672").unwrap();
+        assert_eq!([p.x, p.y], [-1320, 672]);
+        assert!(parse("1,2,3").is_none());
+        assert!(parse("1,2147483648").is_none());
+        assert!(position(std::iter::empty()).is_none());
+    }
     #[test]
     fn restart_preserves_both_panes_window_and_save_role() {
         let text = "0 false true\n12 34 990 620 true\n0\tfalse\t13\t\t資料📁\nS\ttrue\ttrue\t420\n0 true false\n-\n0\tfalse\t13\t\t画像\n";

@@ -82,6 +82,7 @@ thread_local! {
     // WindowsにRustのポインターを渡さず、このUIスレッドの直近の座標だけを使う。
     static PLACES_CHANGED:Cell<bool>=const {Cell::new(false)};
     static FRAME_PRESSED:Cell<bool>=const {Cell::new(false)};
+    static OUTSIDE_RELEASE:Cell<Option<egui::Pos2>>=const {Cell::new(None)};
     static LAYOUT:Cell<Option<Layout>>=const {Cell::new(None)};
 }
 
@@ -108,6 +109,23 @@ unsafe extern "system" fn callback(
     _: usize,
 ) -> LRESULT {
     unsafe {
+        // マウスキャプチャ中は領域外でも Windows からボタン解放が届く。
+        // winit の CursorLeft で座標が失われる場合に備え、実際の解放位置だけ記録する。
+        if msg == WM_LBUTTONDOWN || msg == WM_KILLFOCUS {
+            OUTSIDE_RELEASE.set(None);
+        } else if msg == WM_LBUTTONUP
+            && let Some(layout) = LAYOUT.get()
+        {
+            let x = l.0 as i16 as i32;
+            let y = (l.0 >> 16) as i16 as i32;
+            let mut rect = Default::default();
+            if GetClientRect(hwnd, &mut rect).is_ok()
+                && (x < 0 || y < 0 || x >= rect.right || y >= rect.bottom)
+            {
+                OUTSIDE_RELEASE.set(Some(pos2(x as f32 / layout.dpi, y as f32 / layout.dpi)));
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+            }
+        }
         // タイトルバーの余白やサイズ変更枠の押下は、egui に届かない。
         // Windows の移動・リサイズ処理はそのまま通す。
         if matches!(msg, WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN) {
@@ -143,6 +161,32 @@ unsafe extern "system" fn callback(
 }
 
 impl Caption {
+    pub fn recover_tab_release(&self, input: &mut egui::RawInput, dragging: bool) {
+        let Some(pos) = OUTSIDE_RELEASE.take() else {
+            return;
+        };
+        if dragging
+            && input.focused
+            && !input.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    }
+                )
+            })
+        {
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+    }
+
     pub fn take_frame_press(&self) -> bool {
         FRAME_PRESSED.replace(false)
     }

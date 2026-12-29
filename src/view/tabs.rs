@@ -21,6 +21,10 @@ pub struct Strip {
 }
 
 impl Screen {
+    pub(crate) fn dragging_tab(&self) -> bool {
+        self.tabs.drag.is_some()
+    }
+
     pub fn transfer_tabs(
         &self,
         ui: &Ui,
@@ -359,6 +363,16 @@ impl Strip {
             if start.distance(pos) < 6.0 {
                 return;
             }
+            // ペインの端を越えても、アプリ内なら並べ替えや反対ペインへの移動を優先。
+            if release.is_some() && !i.viewport_rect().contains(pos) {
+                if let TabUnit::Single(id) = unit
+                    && app.detachable(id).is_some()
+                    && let Some(point) = drop_point(i, pos)
+                {
+                    out.push(Message::DetachTab(id, point));
+                }
+                return;
+            }
             let Some((to, area)) = self.target(pos) else {
                 if self.split {
                     self.outside = Some((unit, pos, release.is_some()));
@@ -570,6 +584,21 @@ impl Strip {
             }
         }
     }
+}
+
+fn drop_point(
+    input: &egui::InputState,
+    pos: egui::Pos2,
+) -> Option<windows::Win32::Foundation::POINT> {
+    let Some(window) = input.viewport().inner_rect else {
+        return context_menu::cursor_position();
+    };
+    // egui の論理座標から Windows のスクリーン座標へ。左側のモニターでは負にもなる。
+    let screen = (window.min.to_vec2() + pos.to_vec2()) * input.pixels_per_point();
+    Some(windows::Win32::Foundation::POINT {
+        x: screen.x.round() as i32,
+        y: screen.y.round() as i32,
+    })
 }
 
 fn add_button(response: Response, out: &mut Vec<Message>) {

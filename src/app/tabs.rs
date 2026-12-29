@@ -2,6 +2,11 @@
 use super::*;
 use crate::context_menu::TabCommand;
 
+pub(super) enum Target {
+    Peer(crate::window_transfer::peer::Peer),
+    At(POINT),
+}
+
 impl Explorer {
     pub fn receive_session(
         session: crate::session::Session,
@@ -42,12 +47,40 @@ impl Explorer {
         Some((id, saved.path))
     }
 
+    pub(crate) fn detachable(&self, id: u64) -> Option<usize> {
+        if self.tabs.len() <= 1 || self.busy || self.edit.is_some() || self.modal_open() {
+            return None;
+        }
+        self.tabs.iter().position(|tab| {
+            tab.id == id
+                && !tab.locked
+                && !tab.loading
+                && !tab.filtering()
+                && tab.history.location().is_some()
+        })
+    }
+
+    pub(super) fn detach_tab(&mut self, id: u64, point: POINT, context: &Workers) {
+        // ドラッグ開始後に状態が変わることもある。閉じるのは子の受領確認後だけ。
+        if let Some(index) = self.detachable(id)
+            && let Some(path) = self.tabs[index].history.location()
+        {
+            self.launch_tab(
+                Some(index),
+                path.into(),
+                true,
+                Some(Target::At(point)),
+                context,
+            );
+        }
+    }
+
     pub(super) fn launch_tab(
         &mut self,
         index: Option<usize>,
         path: PathBuf,
         moving: bool,
-        target: Option<crate::window_transfer::peer::Peer>,
+        target: Option<Target>,
         context: &Workers,
     ) {
         if self.busy {
@@ -82,12 +115,15 @@ impl Explorer {
                 Message::WindowReady(
                     source,
                     match target {
-                        Some(peer) => {
+                        Some(Target::Peer(peer)) => {
                             crate::window_transfer::peer::send(peer, session).map_err(|error| {
                                 format!("別のウィンドウに渡せませんでした（{error}）")
                             })
                         }
-                        None => crate::window_transfer::send(session),
+                        Some(Target::At(point)) => {
+                            crate::window_transfer::send(session, Some(point))
+                        }
+                        None => crate::window_transfer::send(session, None),
                     },
                 )
             },
@@ -122,7 +158,7 @@ impl Explorer {
                         path.into(),
                         matches!(action, MoveWindow | Existing(_, true)),
                         if let Existing(peer, _) = action {
-                            Some(peer)
+                            Some(Target::Peer(peer))
                         } else {
                             None
                         },

@@ -56,7 +56,9 @@ fn main() {
         return;
     }
     let arg = std::env::args_os().nth(1);
+    let mut drop_position = None;
     let received = if arg.as_deref() == Some(std::ffi::OsStr::new(window_transfer::ARG)) {
+        drop_position = window_transfer::position(std::env::args_os().skip(2));
         let Ok(session) = window_transfer::decode(std::io::stdin().lock()) else {
             return;
         };
@@ -136,7 +138,10 @@ fn main() {
             let ready = start.elapsed();
             let launch = desktop::Launch::begin(cc);
             // 先に届いた設定は、eguiが最初の描画領域とテーマを決める前に反映する。
-            if let Some(window) = explorer.poll_settings(&workers).or(restored_window) {
+            let placement = explorer.poll_settings(&workers).or(restored_window);
+            if let Some(point) = drop_position {
+                session::position_at_drop(cc, point);
+            } else if let Some(window) = placement {
                 window.restore(cc);
             }
             explorer.display_language.activate();
