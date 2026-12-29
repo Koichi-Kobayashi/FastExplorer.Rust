@@ -161,23 +161,46 @@ unsafe extern "system" fn callback(
 }
 
 impl Caption {
-    pub fn recover_tab_release(&self, input: &mut egui::RawInput, dragging: bool) {
+    pub fn recover_tab_release(
+        &self,
+        input: &mut egui::RawInput,
+        dragging: impl FnOnce(Option<egui::Pos2>) -> bool,
+    ) {
         let Some(pos) = OUTSIDE_RELEASE.take() else {
             return;
         };
-        if dragging
-            && input.focused
-            && !input.events.iter().any(|e| {
-                matches!(
-                    e,
-                    egui::Event::PointerButton {
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        ..
-                    }
-                )
-            })
+        // 押してから離すまでが1フレームに収まる場合も、直近の押下位置から判定する。
+        let press = input.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                pos,
+                ..
+            } => Some(*pos),
+            _ => None,
+        });
+        if !input.focused || !dragging(press) {
+            return;
+        }
+        // egui-winit は最後にマウスが動いた位置を解放位置に使う。すでに解放が
+        // あれば実際の位置に直し、CursorLeft で失われた場合だけ1件補う。
+        let last = input.events.iter_mut().rev().find(|e| {
+            matches!(
+                e,
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    ..
+                }
+            )
+        });
+        if let Some(egui::Event::PointerButton {
+            pressed: false,
+            pos: old,
+            ..
+        }) = last
         {
+            *old = pos;
+        } else {
             input.events.push(egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -379,6 +402,61 @@ impl Screen {
         }
         out
     }
+}
+
+#[test]
+fn tab_drag_recovers_only_the_current_native_release() {
+    let caption = Caption::default();
+    let mut input = egui::RawInput::default();
+    let start = pos2(160., 42.);
+    let end = pos2(-34., 80.);
+    let button = |pressed| egui::Event::PointerButton {
+        pos: start,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for events in [
+        vec![button(true), egui::Event::PointerGone],
+        vec![button(true), button(false)],
+        vec![button(false), button(true)],
+        vec![button(false)],
+    ] {
+        input.events = events;
+        let pressed_here = input.events.len() > 1;
+        OUTSIDE_RELEASE.set(Some(end));
+        caption.recover_tab_release(&mut input, |press| {
+            assert_eq!(press, pressed_here.then_some(start));
+            true
+        });
+        assert!(
+            matches!(input.events.last(), Some(egui::Event::PointerButton {
+            pressed: false, pos, ..
+        }) if *pos == end)
+        );
+        assert_eq!(
+            input
+                .events
+                .iter()
+                .filter(|e| matches!(e,
+                    egui::Event::PointerButton { pressed: false, pos, .. } if *pos == end
+                ))
+                .count(),
+            1
+        );
+        assert!(!matches!(
+            input.events.as_slice(),
+            [
+                ..,
+                egui::Event::PointerButton { pressed: false, .. },
+                egui::Event::PointerButton { pressed: false, .. }
+            ]
+        ));
+    }
+    input.events = vec![button(true)];
+    OUTSIDE_RELEASE.set(Some(end));
+    caption.recover_tab_release(&mut input, |_| false);
+    assert_eq!(input.events.len(), 1);
 }
 
 #[test]

@@ -21,8 +21,11 @@ pub struct Strip {
 }
 
 impl Screen {
-    pub(crate) fn dragging_tab(&self) -> bool {
-        self.tabs.drag.is_some()
+    pub(crate) fn dragging_tab(&self, press: Option<egui::Pos2>) -> bool {
+        match press {
+            Some(pos) => self.tabs.target(pos).is_some(),
+            None => self.tabs.drag.is_some(),
+        }
     }
 
     pub fn transfer_tabs(
@@ -329,6 +332,7 @@ impl Strip {
                         ..
                     } => {
                         if *pressed {
+                            release = None;
                             self.drag = self.target(*pos).and_then(|(idx, _)| {
                                 let tab = &app.tabs[idx];
                                 let unit = if self.headers.iter().any(|(_, r)| r.contains(*pos)) {
@@ -364,7 +368,7 @@ impl Strip {
                 return;
             }
             // ペインの端を越えても、アプリ内なら並べ替えや反対ペインへの移動を優先。
-            if release.is_some() && !i.viewport_rect().contains(pos) {
+            if release.is_some() && outside_client(i.viewport_rect(), pos) {
                 if let TabUnit::Single(id) = unit
                     && app.detachable(id).is_some()
                     && let Some(point) = drop_point(i, pos)
@@ -584,6 +588,20 @@ impl Strip {
             }
         }
     }
+}
+
+// Win32 のクライアント領域は右端・下端の座標を含まない。
+fn outside_client(area: Rect, pos: egui::Pos2) -> bool {
+    !(area.left()..area.right()).contains(&pos.x) || !(area.top()..area.bottom()).contains(&pos.y)
+}
+
+#[test]
+fn tab_drag_respects_the_win32_client_edges() {
+    let area = rect(0., 0., 600., 450.);
+    assert!(!outside_client(area, pos2(0., 0.)));
+    assert!(!outside_client(area, pos2(599.5, 449.5)));
+    assert!(outside_client(area, pos2(600., 0.)));
+    assert!(outside_client(area, pos2(0., 450.)));
 }
 
 fn drop_point(
