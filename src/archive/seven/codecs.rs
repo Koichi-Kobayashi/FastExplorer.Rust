@@ -20,10 +20,14 @@ fn fixture(path: &Path, method: EncoderMethod, data: &[u8]) -> io::Result<()> {
 }
 
 #[test]
-fn seven_extracts_deflate_and_bzip2() -> io::Result<()> {
+fn seven_extracts_deflate_bzip2_and_ppmd() -> io::Result<()> {
     let source = tempfile::tempdir()?;
     let data = "日本語\0テスト".repeat(256);
-    for method in [EncoderMethod::DEFLATE, EncoderMethod::BZIP2] {
+    for method in [
+        EncoderMethod::DEFLATE,
+        EncoderMethod::BZIP2,
+        EncoderMethod::PPMD,
+    ] {
         let path = source.path().join(format!("{}.7z", method.name()));
         fixture(&path, method, data.as_bytes())?;
         let dest = tempfile::tempdir()?;
@@ -37,17 +41,19 @@ fn seven_extracts_deflate_and_bzip2() -> io::Result<()> {
 }
 
 #[test]
-fn zip_extracts_bzip2() -> io::Result<()> {
+fn zip_extracts_bzip2_and_ppmd() -> io::Result<()> {
     let source = tempfile::tempdir()?;
-    let path = source.path().join("確認.zip");
-    let mut writer = ZipWriter::new(File::create_new(&path)?);
-    let options = FileOptions::<()>::default().compression_method(CompressionMethod::Bzip2);
-    writer.start_file("文書.txt", options)?;
-    writer.write_all(b"bzip2")?;
-    writer.finish()?;
-    let dest = tempfile::tempdir()?;
-    Job::new(Mode::Here).process_to(&[path], dest.path())?;
-    assert_eq!(fs::read(dest.path().join("文書.txt"))?, b"bzip2");
+    for method in [CompressionMethod::Bzip2, CompressionMethod::Ppmd] {
+        let path = source.path().join(format!("確認{method:?}.zip"));
+        let mut writer = ZipWriter::new(File::create_new(&path)?);
+        let options = FileOptions::<()>::default().compression_method(method);
+        writer.start_file("文書.txt", options)?;
+        writer.write_all(b"zip data")?;
+        writer.finish()?;
+        let dest = tempfile::tempdir()?;
+        Job::new(Mode::Here).process_to(&[path], dest.path())?;
+        assert_eq!(fs::read(dest.path().join("文書.txt"))?, b"zip data");
+    }
     Ok(())
 }
 
