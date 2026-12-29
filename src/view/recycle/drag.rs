@@ -217,7 +217,7 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |_| {});
+            ctx.run_ui(input, |_| {}).textures_delta.clear();
         };
         button(1., true);
         assert!(held(&ctx, 1.));
