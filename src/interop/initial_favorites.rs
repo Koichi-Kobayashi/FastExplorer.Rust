@@ -1,7 +1,19 @@
 //! 初回のピン留め。明示的に空にした一覧や、設定だけを移行した環境には追加しない。
+mod drives;
 use super::*;
-use fast_explorer::{navigation::BIN, shell::Place};
+pub(crate) use drives::Pending;
+use fast_explorer::{
+    navigation::{BIN, NETWORK},
+    shell::Place,
+};
 use std::io::Write;
+
+impl Pending {
+    pub(crate) fn finish(mut self, shared: &mut Shared, legacy: &Path) -> io::Result<Library> {
+        self.collect_ready();
+        shared.initial_favorites(legacy, &self.places, &self.labels)
+    }
+}
 
 impl Shared {
     // 既存設定が読めた場合は追加のファイル確認を省く。検出できない場合も既存扱い。
@@ -26,24 +38,26 @@ impl Shared {
             .all(|name| absent(local.join(name)))
     }
 
-    pub(crate) fn initial_favorites(
+    fn initial_favorites(
         &mut self,
         legacy: &Path,
         places: &(Vec<Place>, Vec<Place>),
+        labels: &[Option<String>],
     ) -> io::Result<Library> {
         let mut rows = Vec::new();
         let mut paths = std::collections::HashSet::new();
-        let mut add = |path: &Path, label: &str, key: Option<&str>| -> io::Result<()> {
-            let Some(path) = path.to_str().filter(|_| Favorite::accepts(path)) else {
-                return Ok(());
+        let mut add =
+            |path: &Path, label: &str, key: Option<&str>, pinned: bool| -> io::Result<()> {
+                let Some(path) = path.to_str().filter(|_| Favorite::accepts(path)) else {
+                    return Ok(());
+                };
+                if paths.insert(file::upper(path)) {
+                    rows.push(json!({"Id":file::guid()?, "Name":label, "Path":path,
+                    "NameResourceKey":key, "IsPinned":pinned}));
+                }
+                Ok(())
             };
-            if paths.insert(file::upper(path)) {
-                rows.push(json!({"Id":file::guid()?, "Name":label, "Path":path,
-                    "NameResourceKey":key, "IsPinned":key.is_some()}));
-            }
-            Ok(())
-        };
-        // Shell がすでに解決したパスを使う。ユーザーフォルダーと OneDrive は含めない。
+        // Shell がすでに解決したパスを使う。
         for (label, key) in [
             ("デスクトップ", "Desktop"),
             ("ダウンロード", "Downloads"),
@@ -53,16 +67,33 @@ impl Shared {
             ("ビデオ", "Videos"),
         ] {
             if let Some(p) = places.0.iter().find(|p| !p.cloud && p.label == label) {
-                add(&p.path, label, Some(key))?;
+                add(&p.path, label, Some(key), true)?;
             }
         }
-        add(Path::new(BIN), "ごみ箱", Some("RecycleBin"))?;
-        // 接続待ちのドライブを起こさず、容量を取得済みの固定ディスクのみ登録する。
-        for drive in &places.1 {
-            if !drive.network && drive.capacity.is_some() {
-                add(&drive.path, &drive.label, None)?;
+        add(Path::new(BIN), "ごみ箱", Some("RecycleBin"), true)?;
+        for (drive, label) in places.1.iter().zip(labels) {
+            if let Some(label) = label {
+                add(&drive.path, label, None, false)?;
             }
         }
+        // WPF の初期登録先はユーザープロファイル直下の OneDrive に限る。
+        // Shell が検出・存在確認したものだけ使い、別の同期先を追加で探しに行かない。
+        if let Some(profile) = places
+            .0
+            .iter()
+            .find(|p| !p.cloud && p.label == "ユーザーフォルダー")
+        {
+            let expected = profile.path.join("OneDrive");
+            if let Some(folder) = places.0.iter().find(|p| {
+                p.cloud
+                    && p.path
+                        .as_os_str()
+                        .eq_ignore_ascii_case(expected.as_os_str())
+            }) {
+                add(&folder.path, "OneDrive", None, false)?;
+            }
+        }
+        add(Path::new(NETWORK), "ネットワーク", Some("Network"), false)?;
 
         let path = self.favorites();
         fs::create_dir_all(&self.root)?;
@@ -106,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn initial_pins_use_known_paths_and_only_ready_fixed_drives() -> io::Result<()> {
+    fn initial_pins_use_known_paths_and_only_ready_drives_in_wpf_order() -> io::Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut shared = Shared::open(tmp.path().to_owned());
         let legacy = tmp.path().join("library-v1.txt");
@@ -123,6 +154,10 @@ mod tests {
                 cloud: true,
                 ..place("OneDrive", r"C:\cloud")
             },
+            Place {
+                cloud: true,
+                ..place("OneDrive", r"C:\user\OneDrive")
+            },
         ];
         let drives = vec![
             Place {
@@ -130,12 +165,19 @@ mod tests {
                 ..place("OS (C:)", r"C:\")
             },
             place("D:", r"D:\"),
+            place("E:", r"E:\"),
             Place {
                 network: true,
                 ..place("Z:", r"Z:\")
             },
         ];
-        let list = shared.initial_favorites(&legacy, &(known, drives))?;
+        let labels = [
+            Some("OS (C:)".into()),
+            None,
+            Some("USB (E:)".into()),
+            Some("Z:".into()),
+        ];
+        let list = shared.initial_favorites(&legacy, &(known, drives), &labels)?;
         assert_eq!(
             list.favorites
                 .iter()
@@ -148,14 +190,22 @@ mod tests {
                 r"C:\音楽",
                 r"C:\映像",
                 BIN,
-                r"C:\"
+                r"C:\",
+                r"E:\",
+                r"Z:\",
+                r"C:\user\OneDrive",
+                NETWORK,
             ]
         );
         assert!(list.favorites[..6].iter().all(|f| f.pinned));
-        assert!(!list.favorites[6].pinned);
+        assert!(list.favorites[6..].iter().all(|f| !f.pinned));
         let rows = file::read(&shared.favorites(), json!([]))?;
         assert_eq!(rows[0]["NameResourceKey"], "Desktop");
         assert_eq!(rows[5]["NameResourceKey"], "RecycleBin");
+        assert_eq!(rows[7]["Name"], "USB (E:)");
+        assert_eq!(rows[9]["Name"], "OneDrive");
+        assert!(rows[9]["NameResourceKey"].is_null());
+        assert_eq!(rows[10]["NameResourceKey"], "Network");
         assert!(!shared.new_profile(tmp.path()));
         let reopened = Shared::open(tmp.path().into()).library(Library::default())?;
         assert_eq!(reopened.favorites, list.favorites);
@@ -195,13 +245,13 @@ mod tests {
         fs::write(&path, b" [ ] ")?;
         assert!(
             shared
-                .initial_favorites(&legacy, &places)?
+                .initial_favorites(&legacy, &places, &[])?
                 .favorites
                 .is_empty()
         );
         assert_eq!(fs::read(&path)?, b" [ ] ");
         fs::write(&path, b"[broken")?;
-        assert!(shared.initial_favorites(&legacy, &places).is_err());
+        assert!(shared.initial_favorites(&legacy, &places, &[]).is_err());
         assert_eq!(fs::read(&path)?, b"[broken");
         Ok(())
     }

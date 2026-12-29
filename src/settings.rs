@@ -1,6 +1,7 @@
 //! 列設定やお気に入りのファイル操作は共通のバックグラウンドスレッドで行う。
 use crate::{
     columns::{Change, Settings},
+    interop::initial_favorites::Pending,
     library::{Edit, Library},
 };
 use std::{
@@ -157,13 +158,33 @@ impl Store {
                 let mut tag_stamp = Some(shared.stamp());
                 let _ = tx.send(ResultMessage::Tags(tag_db.read(&shared.root, &tags)));
                 ctx.request_repaint();
-                for edit in edits {
+                let mut initial: Option<Pending> = None;
+                loop {
+                    let edit = match &mut initial {
+                        Some(pending) => pending.next_edit(&edits),
+                        None => edits.recv().ok(),
+                    };
+                    // ドライブ確認中も通常の設定変更は処理する。お気に入りの編集・再起動・
+                    // 終了は待たせず、確認済みの分を同じ保存スレッドで先に確定する。
+                    if matches!(
+                        edit,
+                        None | Some(
+                            Save::Library(Edit::Save(_) | Edit::Remove(_)) | Save::Restart { .. }
+                        )
+                    ) && let Some(pending) = initial.take()
+                    {
+                        let result = pending.finish(&mut shared, &library);
+                        let _ = tx.send(ResultMessage::Library(result));
+                        ctx.request_repaint();
+                        if edit.is_none() {
+                            continue;
+                        }
+                    }
+                    let Some(edit) = edit else { break };
                     match edit {
                         Save::InitialPlaces(places) => {
                             if std::mem::take(&mut seed_favorites) {
-                                let result = shared.initial_favorites(&library, &places);
-                                let _ = tx.send(ResultMessage::Library(result));
-                                ctx.request_repaint();
+                                initial = Some(Pending::start(places));
                             }
                         }
                         Save::Language(language, done) => {

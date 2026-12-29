@@ -1,6 +1,6 @@
 //! 共有ファイルは WPF と同じディレクトリ。Rust 固有の情報は従来の保存先に残す。
 pub(crate) mod file;
-mod initial_favorites;
+pub(crate) mod initial_favorites;
 mod preferences;
 mod quick_access;
 pub(crate) mod resident;
