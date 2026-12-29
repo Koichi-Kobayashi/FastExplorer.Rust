@@ -20,13 +20,16 @@ fn fixture(path: &Path, method: EncoderMethod, data: &[u8]) -> io::Result<()> {
 }
 
 #[test]
-fn seven_extracts_deflate_bzip2_and_ppmd() -> io::Result<()> {
+fn seven_extracts_additional_methods() -> io::Result<()> {
     let source = tempfile::tempdir()?;
     let data = "日本語\0テスト".repeat(256);
     for method in [
         EncoderMethod::DEFLATE,
         EncoderMethod::BZIP2,
         EncoderMethod::PPMD,
+        EncoderMethod::ZSTD,
+        EncoderMethod::LZ4,
+        EncoderMethod::BROTLI,
     ] {
         let path = source.path().join(format!("{}.7z", method.name()));
         fixture(&path, method, data.as_bytes())?;
@@ -41,15 +44,21 @@ fn seven_extracts_deflate_bzip2_and_ppmd() -> io::Result<()> {
 }
 
 #[test]
-fn zip_extracts_bzip2_and_ppmd() -> io::Result<()> {
+fn zip_extracts_bzip2_ppmd_and_zstd() -> io::Result<()> {
     let source = tempfile::tempdir()?;
-    for method in [CompressionMethod::Bzip2, CompressionMethod::Ppmd] {
+    for method in [
+        CompressionMethod::Bzip2,
+        CompressionMethod::Ppmd,
+        CompressionMethod::Zstd,
+    ] {
         let path = source.path().join(format!("確認{method:?}.zip"));
         let mut writer = ZipWriter::new(File::create_new(&path)?);
         let options = FileOptions::<()>::default().compression_method(method);
         writer.start_file("文書.txt", options)?;
         writer.write_all(b"zip data")?;
         writer.finish()?;
+        let check = ZipArchive::new(File::open(&path)?)?;
+        assert_eq!(check.by_index_data(0)?.compression(), method);
         let dest = tempfile::tempdir()?;
         Job::new(Mode::Here).process_to(&[path], dest.path())?;
         assert_eq!(fs::read(dest.path().join("文書.txt"))?, b"zip data");
@@ -58,20 +67,27 @@ fn zip_extracts_bzip2_and_ppmd() -> io::Result<()> {
 }
 
 #[test]
-fn corrupt_bzip2_stream_leaves_destination_empty() -> io::Result<()> {
+fn corrupt_7z_payload_cancels_the_batch_before_the_first_output() -> io::Result<()> {
     let source = tempfile::tempdir()?;
-    let path = source.path().join("破損.7z");
-    fixture(&path, EncoderMethod::BZIP2, b"test")?;
-    // この書庫は先頭の固定ヘッダー直後にデータが続く。目次を残して本文だけを壊す。
-    let mut bytes = fs::read(&path)?;
-    bytes[sevenz_rust2::SIGNATURE_HEADER_SIZE as usize] ^= 0xff;
-    fs::write(&path, bytes)?;
-    let dest = tempfile::tempdir()?;
-    assert!(
-        Job::new(Mode::Here)
-            .process_to(&[path], dest.path())
-            .is_err()
-    );
-    assert!(dest.path().read_dir()?.next().is_none());
+    let valid = source.path().join("先頭.7z");
+    fixture(&valid, EncoderMethod::ZSTD, b"first")?;
+    for method in [
+        EncoderMethod::BZIP2,
+        EncoderMethod::ZSTD,
+        EncoderMethod::LZ4,
+        EncoderMethod::BROTLI,
+    ] {
+        let path = source.path().join(format!("{}.7z", method.name()));
+        fixture(&path, method, b"second")?;
+        // この書庫は先頭の固定ヘッダー直後にデータが続く。目次を残して本文だけを壊す。
+        let mut bytes = fs::read(&path)?;
+        bytes[sevenz_rust2::SIGNATURE_HEADER_SIZE as usize] ^= 0xff;
+        fs::write(&path, bytes)?;
+
+        let dest = tempfile::tempdir()?;
+        let result = Job::new(Mode::Extract).process_to(&[valid.clone(), path], dest.path());
+        assert!(result.is_err(), "{}", method.name());
+        assert!(dest.path().read_dir()?.next().is_none());
+    }
     Ok(())
 }
