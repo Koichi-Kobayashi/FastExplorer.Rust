@@ -502,6 +502,10 @@ Windowsで操作中…|Waiting for Windows…|正在等待 Windows…|Esperando 
 選択した{0}件の項目を完全に削除しますか？|Permanently delete the {0} selected items?|要永久删除所选的 {0} 个项目吗？|¿Quieres eliminar los {0} elementos seleccionados de forma permanente?|Die {0} ausgewählten Elemente endgültig löschen?|Supprimer définitivement les {0} éléments sélectionnés ?|선택한 항목 {0}개를 영구적으로 삭제하시겠습니까?|क्या आप चुने गए {0} आइटम को स्थायी रूप से हटाना चाहते हैं?
 この操作は元に戻すことができません。|This action cannot be undone.|此操作无法撤消。|Esta acción no se puede deshacer.|Diese Aktion kann nicht rückgängig gemacht werden.|Cette action est irréversible.|이 작업은 취소할 수 없습니다.|इस कार्रवाई को पूर्ववत नहीं किया जा सकता।
 削除対象を確認できないか、項目が変更されました|The item could not be verified or has changed.|无法确认该项目，或项目已更改。|No se pudo verificar el elemento o ha cambiado.|Das Element konnte nicht überprüft werden oder wurde geändert.|L’élément n’a pas pu être vérifié ou a été modifié.|항목을 확인할 수 없거나 항목이 변경되었습니다.|आइटम की पुष्टि नहीं हो सकी या वह बदल गया है।
+上書きをキャンセルしました|Overwrite canceled|已取消覆盖|Sobrescritura cancelada|Überschreiben abgebrochen|Remplacement annulé|덮어쓰기를 취소했습니다|बदलना रद्द किया गया
+処理を中止しました|Operation canceled|操作已取消|Operación cancelada|Vorgang abgebrochen|Opération annulée|작업을 취소했습니다|कार्रवाई रद्द की गई
+展開を中止しました|Extraction stopped|已停止解压|Extracción detenida|Entpacken gestoppt|Extraction arrêtée|압축 풀기를 중지했습니다|निकालना रोक दिया गया
+展開をキャンセルしました|Extraction canceled|已取消解压|Extracción cancelada|Entpacken abgebrochen|Extraction annulée|압축 풀기를 취소했습니다|निकालना रद्द किया गया
 ファイルの上書き確認|Confirm overwrite|确认覆盖文件|Confirmar sobrescritura|Überschreiben bestätigen|Confirmer le remplacement|파일 덮어쓰기 확인|फ़ाइलें बदलने की पुष्टि करें
 同じ名前のファイルが {0} 件あります。上書きしますか？|Files with the same name: {0}. Overwrite them?|有 {0} 个同名文件。是否覆盖？|Archivos con el mismo nombre: {0}. ¿Sobrescribirlos?|Gleichnamige Dateien: {0}. Überschreiben?|Fichiers portant le même nom : {0}. Les remplacer ?|같은 이름의 파일이 {0}개 있습니다. 덮어쓸까요?|एक ही नाम वाली फ़ाइलें {0} हैं। इन्हें बदलें?
 書庫名 → 上書き先|Archive → File to replace|压缩包 → 要覆盖的文件|Archivo comprimido → Archivo que se reemplazará|Archiv → Zu ersetzende Datei|Archive → Fichier à remplacer|압축 파일 → 덮어쓸 파일|संग्रह → बदली जाने वाली फ़ाइल

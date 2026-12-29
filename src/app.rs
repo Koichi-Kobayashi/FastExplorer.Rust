@@ -2839,9 +2839,9 @@ impl Explorer {
                 self.busy = false;
                 // 出力前の中止や保存先ダイアログのEscでは、選択をそのまま残す。
                 // 確定中の失敗は出力済みの項目があり得るため、一覧を再取得する。
-                let published = self
-                    .archive
-                    .take()
+                let archive = self.archive.take();
+                let published = archive
+                    .as_ref()
                     .is_none_or(|job| job.finishing.load(std::sync::atomic::Ordering::Relaxed));
                 let refresh = refresh && published;
                 if refresh
@@ -2882,7 +2882,12 @@ impl Explorer {
                     store.save(Save::Library(library::Edit::File(path.clone())));
                 }
                 if let Err(error) = result.as_ref() {
-                    self.note = error.clone();
+                    // ワーカー側では表示言語が未設定。書庫の中止通知はUI側で翻訳する。
+                    self.note = if archive.is_some() {
+                        crate::language::tr(error).to_owned()
+                    } else {
+                        error.clone()
+                    };
                     self.rename_follow.cancel();
                 }
                 // 操作中に別の場所へ移動したら、移動先の一覧や選択には触れない。
@@ -5590,10 +5595,18 @@ mod tests {
         app.archive = Some(Arc::new(crate::archive::Job::new(
             crate::archive::Mode::Choose,
         )));
+        let old = crate::language::Language::parse("en-US").activate();
         app.update(
-            Message::OperationDone(id, generation, true, Arc::new(Err("中止".into()))),
+            Message::OperationDone(
+                id,
+                generation,
+                true,
+                Arc::new(Err("上書きをキャンセルしました".into())),
+            ),
             &workers,
         );
+        old.activate();
+        assert_eq!(app.note, "Overwrite canceled");
         assert!(!app.current().loading);
         assert!(app.current().selection.contains(2));
         assert!(!app.current().selection.contains(1));
