@@ -33,6 +33,72 @@ impl Group {
     }
 }
 
+#[test]
+fn sidebar_keyboard_operates_only_the_focused_navigation_control() {
+    use egui::{Event, Key, Modifiers};
+    let mut app = Explorer::create(None);
+    app.pane = false;
+    let ctx = egui::Context::default();
+    super::install_fonts(&ctx);
+    let mut screen = Screen::default();
+    let mut draw = |app: &Explorer, events| {
+        let mut input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        screen.shortcuts(&mut input, &ctx);
+        let mut out = std::mem::take(&mut screen.shortcuts);
+        ctx.run_ui(input, |ui| {
+            let (_, messages) = screen.navigation(ui, app, false);
+            out.extend(messages);
+        })
+        .textures_delta
+        .clear();
+        out
+    };
+    draw(&app, vec![]);
+    let send = |key, modifiers| {
+        vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }]
+    };
+    let toggle = egui::Id::unique("nav-toggle");
+    ctx.memory_mut(|m| m.request_focus(toggle));
+    draw(&app, vec![]);
+    for (key, expected) in [
+        (Key::ArrowRight, true),
+        (Key::ArrowRight, true),
+        (Key::ArrowLeft, false),
+    ] {
+        let messages = draw(&app, send(key, Modifiers::NONE));
+        assert!(matches!(messages.as_slice(), [Message::Pane(value)] if *value == expected));
+        app.pane = expected;
+        draw(&app, vec![]);
+    }
+    assert!(matches!(
+        draw(&app, send(Key::ArrowRight, Modifiers::ALT)).as_slice(),
+        [Message::Keyboard(crate::keyboard::Key::Forward)]
+    ));
+    // 縮小時のグループは Enter でポップアップを開く。背後のファイルを開かない。
+    let group = egui::Id::unique(("nav-group", Group::Pinned));
+    ctx.memory_mut(|m| m.request_focus(group));
+    draw(&app, vec![]);
+    assert!(draw(&app, send(Key::Enter, Modifiers::NONE)).is_empty());
+    assert!(egui::Popup::is_any_open(&ctx));
+    assert!(draw(&app, send(Key::Escape, Modifiers::NONE)).is_empty());
+    assert!(!egui::Popup::is_any_open(&ctx));
+
+    ctx.memory_mut(|m| m.surrender_focus(group));
+    assert!(matches!(
+        draw(&app, send(Key::Enter, Modifiers::NONE)).as_slice(),
+        [Message::Keyboard(crate::keyboard::Key::Enter)]
+    ));
+}
+
 pub(super) fn favorite_name<'a>(f: &'a Favorite, places: &'a [Place]) -> &'a str {
     let key = match virtual_place(&f.path) {
         Some(Virtual::RecycleBin) => "ごみ箱",
@@ -72,8 +138,28 @@ fn next_line(ui: &mut Ui) -> Rect {
     ui.allocate_space(vec2(ui.available_width(), ROW)).1
 }
 
+// 一覧のキー処理は egui の描画より先に走る。直前のボタンと現在の
+// キーボードフォーカスが同じ時だけ、Enter などをサイドメニューへ渡す。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Focus {
+    Toggle,
+    Item,
+}
+
+pub(super) fn focus(ctx: &egui::Context) -> Option<Focus> {
+    let id = ctx.memory(|m| m.focused())?;
+    if id == Id::unique("nav-toggle") {
+        return Some(Focus::Toggle);
+    }
+    let last = ctx.data(|data| data.get_temp::<Id>(Id::unique("nav-focused-item")));
+    (last == Some(id)).then_some(Focus::Item)
+}
+
 fn button(ui: &Ui, p: Palette, line: Rect, id: Id, name: &str, selected: bool) -> Response {
     let response = hit(ui, line, id, name);
+    if response.has_focus() {
+        ui.data_mut(|data| data.insert_temp(Id::unique("nav-focused-item"), id));
+    }
     let bg = line.shrink2(vec2(4., 2.));
     if selected || response.hovered() || response.has_focus() {
         ui.painter()
@@ -123,7 +209,7 @@ fn item(ui: &Ui, p: Palette, line: Rect, icon: char, name: &str, indent: f32) {
 pub(super) fn draw(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {
     let toggle = rect(r.left() + 4., r.top(), ROW, ROW);
     let name = tr("ナビゲーションペイン");
-    let response = button(ui, p, toggle, ui.scope_id().with("nav-toggle"), name, false);
+    let response = button(ui, p, toggle, Id::unique("nav-toggle"), name, false);
     glyph(ui, toggle, '\u{e700}', p.text, 13.);
     if response.on_hover_text(name).clicked() {
         out.push(Message::Pane(!app.pane));
@@ -236,7 +322,7 @@ pub(super) fn draw(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut V
 fn group_row(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Vec<Message>) {
     let (name, icon) = group.title();
     let line = next_line(ui);
-    let id = ui.scope_id().with(group);
+    let id = Id::unique(("nav-group", group));
     let response = button(ui, p, line, id, name, false);
     item(ui, p, line, icon, if app.pane { name } else { "" }, 0.);
     if group == Group::Tags && response.secondary_clicked() {

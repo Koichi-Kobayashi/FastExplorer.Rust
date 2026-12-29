@@ -90,7 +90,7 @@ impl Pane {
             }
             keyboard::text_shortcuts(input);
         } else {
-            self.view.shortcuts(input, ctx.input(|i| i.modifiers));
+            self.view.shortcuts(input, ctx);
         }
     }
 }

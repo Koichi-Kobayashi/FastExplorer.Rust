@@ -4055,7 +4055,7 @@ mod tests {
                 events: vec![event],
                 ..Default::default()
             };
-            screen.screen.shortcuts(&mut input, Default::default());
+            screen.screen.shortcuts(&mut input, &screen.ctx);
             for message in screen.draw(app, input.events) {
                 app.update(message, &workers);
             }
@@ -4166,7 +4166,7 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            screen.screen.shortcuts(&mut input, Modifiers::NONE);
+            screen.screen.shortcuts(&mut input, &screen.ctx);
             for message in screen.draw(app, input.events) {
                 app.update(message, &workers);
             }
@@ -4580,7 +4580,7 @@ mod tests {
                 events: vec![event],
                 ..Default::default()
             };
-            screen.screen.shortcuts(&mut input, egui::Modifiers::NONE);
+            screen.screen.shortcuts(&mut input, &screen.ctx);
             for message in screen.draw(app, input.events) {
                 app.update(message, &workers);
             }

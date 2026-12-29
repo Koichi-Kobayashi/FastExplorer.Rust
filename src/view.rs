@@ -350,17 +350,53 @@ impl Screen {
         }
     }
 
-    pub fn shortcuts(&mut self, input: &mut egui::RawInput, mut modifiers: egui::Modifiers) {
+    pub fn shortcuts(&mut self, input: &mut egui::RawInput, ctx: &egui::Context) {
         // 省略した階層のメニューを操作中は、Enter や Esc を背後の一覧に送らない。
         if self.trail.menu_open {
             return;
         }
         use egui::{Event, ImeEvent, Key};
+        let mut modifiers = ctx.input(|i| i.modifiers);
+        let mut nav = sidebar::focus(ctx);
         let when = Instant::now();
         let ime =
             !self.preedit.is_empty() || input.events.iter().any(|e| matches!(e, Event::Ime(_)));
         // 変換中のEnterやBackspaceは一覧に渡さない。確定文字だけを通常入力と同じ順で渡す。
         input.events.retain(|event| {
+            if matches!(
+                event,
+                Event::PointerButton { pressed: true, .. } | Event::WindowFocused(false)
+            ) {
+                nav = None;
+            }
+            if let Some(focus) = nav
+                && !ime
+                && let Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers: keys,
+                    ..
+                } = event
+                && keys.is_none()
+            {
+                self.tabs.focused = false;
+                modifiers = *keys;
+                match key {
+                    Key::ArrowLeft | Key::ArrowRight if focus == sidebar::Focus::Toggle => {
+                        self.shortcuts.push(Message::Pane(*key == Key::ArrowRight));
+                        return false;
+                    }
+                    // egui がフォーカス移動とボタンの実行を行う。一覧では開かない。
+                    Key::Enter | Key::Space | Key::ArrowUp | Key::ArrowDown => return true,
+                    Key::Escape => {
+                        if !egui::Popup::is_any_open(ctx) {
+                            self.shortcuts.push(Message::Pane(false));
+                        }
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
             if self.tabs.handle(event, &mut self.shortcuts) {
                 return false;
             }
@@ -2770,12 +2806,13 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         };
+        let ctx = egui::Context::default();
         let mut send = |events| {
             let mut input = egui::RawInput {
                 events,
                 ..Default::default()
             };
-            screen.shortcuts(&mut input, Modifiers::NONE);
+            screen.shortcuts(&mut input, &ctx);
             std::mem::take(&mut screen.shortcuts)
         };
         assert!(
