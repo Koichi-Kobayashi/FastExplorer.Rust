@@ -73,7 +73,14 @@ impl Shared {
         add(Path::new(BIN), "ごみ箱", Some("RecycleBin"), true)?;
         for (drive, label) in places.1.iter().zip(labels) {
             if let Some(label) = label {
-                add(&drive.path, label, None, false)?;
+                // 容量を取得済みの固定ドライブだけ、サイドバーと同じ既定名を使う。
+                // 編集済みの名前やネットワークドライブには適用しない。
+                if drive.capacity.is_some() && !drive.network && label.ends_with(':') {
+                    let name = crate::language::fill("ローカルディスク ({0})", label);
+                    add(&drive.path, &name, None, false)?;
+                } else {
+                    add(&drive.path, label, None, false)?;
+                }
             }
         }
         // WPF の初期登録先はユーザープロファイル直下の OneDrive に限る。
@@ -209,6 +216,24 @@ mod tests {
         assert!(!shared.new_profile(tmp.path()));
         let reopened = Shared::open(tmp.path().into()).library(Library::default())?;
         assert_eq!(reopened.favorites, list.favorites);
+        Ok(())
+    }
+
+    #[test]
+    fn unlabeled_fixed_drive_uses_the_sidebar_name_only_on_initial_registration() -> io::Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let mut shared = Shared::open(tmp.path().to_owned());
+        let drives = vec![Place {
+            capacity: Some((10, 20)),
+            ..place("D:", r"D:\")
+        }];
+        let list = shared.initial_favorites(
+            &tmp.path().join("library-v1.txt"),
+            &(Vec::new(), drives),
+            &[Some("D:".into())],
+        )?;
+        assert_eq!(list.favorites[1].name, "ローカルディスク (D:)");
         Ok(())
     }
 
