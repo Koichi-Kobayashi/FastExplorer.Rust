@@ -13,6 +13,18 @@ fn numbered(base: &Path, index: u64) -> PathBuf {
     path.into()
 }
 
+// 最後の次の番号を調べる際、.999 → .1000 など桁数が増える境界で
+// ファイル名の上限を超えるなら、その番号のファイルは存在し得ない。
+fn possible_next_part(base: &Path, index: u64) -> bool {
+    if !matches!(index, 1000 | 10_000) {
+        return true;
+    }
+    numbered(base, index)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_none_or(|name| name.encode_utf16().count() <= 255)
+}
+
 pub fn archive_path(path: &Path) -> PathBuf {
     if path.extension().is_some_and(|e| e == "001") {
         path.with_extension("")
@@ -37,6 +49,7 @@ impl Job {
                 "分割数が範囲外です。分割サイズを大きくしてください",
             ));
         }
+        validate_output_name(stem, extension, count)?;
         self.split_total.store(remaining, Relaxed);
         let mut buf = vec![0; 128 * 1024];
         for index in 1..=count {
@@ -59,6 +72,7 @@ impl Job {
             let mut name = stem.to_owned();
             if suffix != 0 {
                 name.push(format!(" ({suffix})"));
+                validate_output_name(&name, extension, count)?;
             }
             name.push(extension);
             let base = destination.join(&name);
@@ -68,6 +82,9 @@ impl Job {
             // 最後の次の番号が既にあれば、無関係なファイルを連結しないよう別名にする。
             for index in 1..=count + 1 {
                 self.check()?;
+                if index > count && !possible_next_part(&base, index) {
+                    break;
+                }
                 if numbered(&base, index).try_exists()? {
                     continue 'candidate;
                 }
@@ -128,6 +145,9 @@ impl Reader {
         if split {
             for i in 2..=MAX_PARTS + 1 {
                 job.check()?;
+                if !possible_next_part(&base, i) {
+                    break;
+                }
                 let file = match open_part(&numbered(&base, i)) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => break,
                     result => result?,
@@ -206,6 +226,27 @@ impl Seek for Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_last_part_before_writing_and_skip_impossible_next_number() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("result");
+        let mut job = Job::new(Mode::Zip(0));
+        job.part_size = 1;
+        // 1 バイト分割の仮データで桁が増えるケースを作る。分割片は作成しない。
+        for (count, length) in [(1000, 247), (10_000, 246)] {
+            let stem = OsString::from("あ".repeat(length));
+            validate_output_name(&stem, ".zip", count - 1)?;
+            let base = PathBuf::from(&stem).with_extension("zip");
+            assert!(!possible_next_part(&base, count));
+            assert!(possible_next_part(Path::new("短い.zip"), count));
+            fs::write(&source, vec![0; count as usize])?;
+            let error = job.split(&source, temp.path(), &stem, ".zip").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+        }
+        Ok(())
+    }
 
     #[test]
     fn both_formats_split_and_seek_across_parts_without_overwriting() -> io::Result<()> {

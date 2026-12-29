@@ -24,6 +24,21 @@ fn default_name(item_or_folder: &Path) -> &OsStr {
     item_or_folder.file_name().unwrap_or(OsStr::new("Archive"))
 }
 
+// Windows の名前の上限は、入力欄の文字列ではなく実際のファイル名にかかる。
+// 圧縮前は .001、圧縮後は最後の分割番号で検査する（1000 以降は桁が増える）。
+fn validate_output_name(stem: &OsStr, extension: &str, last_part: u64) -> io::Result<()> {
+    let stem = stem
+        .to_str()
+        .ok_or_else(|| io::Error::other("出力名を変換できません"))?;
+    validate_name(stem)?;
+    let name = if last_part == 0 {
+        format!("{stem}{extension}")
+    } else {
+        format!("{stem}{extension}.{last_part:03}")
+    };
+    validate_name(&name)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Zip(i64),
@@ -35,8 +50,16 @@ pub enum Mode {
 }
 
 impl Mode {
+    fn extension(self) -> Option<&'static str> {
+        match self {
+            Self::Zip(_) => Some(".zip"),
+            Self::Seven(_) => Some(".7z"),
+            _ => None,
+        }
+    }
+
     pub fn packing(self) -> bool {
-        matches!(self, Self::Zip(_) | Self::Seven(_))
+        self.extension().is_some()
     }
 
     pub fn title(self) -> &'static str {
@@ -161,15 +184,10 @@ impl Job {
         {
             return Err(io::Error::other("同じフォルダーの項目を選択してください"));
         }
-        // 先にすべての書庫を専用の一時フォルダーへ展開する。破損や中止で途中まで公開しない。
-        let temp = tempfile::Builder::new()
-            .prefix(".FastExplorer-")
-            .tempdir_in(destination)?;
-        if self.mode.packing() {
-            let output = temp.path().join("result");
-            let stem = if let Some(name) = &self.stem {
-                validate_name(name.to_str().unwrap_or_default())?;
-                name.clone()
+        // 右クリックから直接圧縮する場合も、列挙や一時ファイル作成より先に検査する。
+        let packing = if let Some(extension) = self.mode.extension() {
+            let stem = if let Some(name) = self.stem.as_deref() {
+                name
             } else {
                 let source = if paths.len() == 1 {
                     first.as_path()
@@ -178,26 +196,31 @@ impl Job {
                         .parent()
                         .ok_or_else(|| io::Error::other("親フォルダーがありません"))?
                 };
-                default_name(source).to_owned()
+                default_name(source)
             };
+            validate_output_name(stem, extension, u64::from(self.part_size > 0))?;
+            Some((stem, extension))
+        } else {
+            None
+        };
+        // 先にすべての書庫を専用の一時フォルダーへ展開する。破損や中止で途中まで公開しない。
+        let temp = tempfile::Builder::new()
+            .prefix(".FastExplorer-")
+            .tempdir_in(destination)?;
+        if let Some((stem, extension)) = packing {
+            let output = temp.path().join("result");
             let files = self.inputs(paths, destination)?;
-            let extension = match self.mode {
-                Mode::Zip(level) => {
-                    self.compress(files, &output, level)?;
-                    ".zip"
-                }
-                Mode::Seven(level) => {
-                    self.compress_seven(files, &output, level)?;
-                    ".7z"
-                }
+            match self.mode {
+                Mode::Zip(level) => self.compress(files, &output, level)?,
+                Mode::Seven(level) => self.compress_seven(files, &output, level)?,
                 _ => return Err(io::Error::other("未対応の圧縮形式です")),
-            };
+            }
             self.check()?;
             if self.part_size > 0 {
-                return self.split(&output, destination, &stem, extension);
+                return self.split(&output, destination, stem, extension);
             }
             self.finishing.store(true, Relaxed);
-            return publish_unique(&output, destination, stem, extension);
+            return publish_unique(&output, destination, stem.to_owned(), extension);
         }
 
         let mut outputs = Vec::new();
@@ -637,6 +660,27 @@ mod tests {
             );
             assert!(folder.join(many).is_file());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reject_long_automatic_and_custom_archive_names_before_accessing_inputs() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        // 入力も出力先も未作成。ファイル操作より先に、名前のエラーになることを確認する。
+        let destination = temp.path().join("未作成");
+        let long = "あ".repeat(252);
+        let single = temp.path().join(&long);
+        let many = [single.join("A"), single.join("B")];
+        for paths in [std::slice::from_ref(&single), &many[..]] {
+            let result = Job::new(Mode::Zip(6)).process_to(paths, &destination);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        let mut custom = Job::new(Mode::Seven(5));
+        custom.stem = Some("あ".repeat(249).into());
+        custom.part_size = 1024;
+        let result = custom.process_to(&[temp.path().join("A")], &destination);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_dir(temp.path())?.count(), 0);
         Ok(())
     }
 

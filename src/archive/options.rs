@@ -8,6 +8,7 @@ pub struct Options {
     single: bool,
     level: usize,
     name: String,
+    default_name: Option<std::ffi::OsString>,
     split: u32,
     seven: super::seven::Settings,
     password: Zeroizing<String>,
@@ -21,6 +22,7 @@ impl Options {
             single,
             level: 3,
             name: String::new(),
+            default_name: None,
             split: 0,
             seven: Default::default(),
             password: Default::default(),
@@ -31,18 +33,32 @@ impl Options {
     // 単一選択なら選択項目、複数選択なら表示中のフォルダーを受け取る。
     // 名前の表示だけのために選択中の全パスを列挙しない。
     pub fn with_default_name(mut self, item_or_folder: &std::path::Path) -> Self {
-        if self.mode.packing()
-            && let Some(name) = super::default_name(item_or_folder).to_str()
-        {
-            self.name = name.to_owned();
+        if self.mode.packing() {
+            let name = super::default_name(item_or_folder);
+            self.name = name.to_str().unwrap_or_default().to_owned();
+            // 入力を消した場合も、実際に採用する自動名の長さで判定する。
+            self.default_name = Some(name.to_owned());
         }
         self
     }
 
+    fn check_name(&self) -> std::io::Result<()> {
+        let Some(extension) = self.mode.extension() else {
+            return Ok(());
+        };
+        let name = if self.name.is_empty() {
+            let Some(default) = self.default_name.as_deref() else {
+                return Ok(());
+            };
+            default
+        } else {
+            self.name.as_ref()
+        };
+        super::validate_output_name(name, extension, u64::from(self.split > 0))
+    }
+
     fn valid(&self) -> bool {
-        !self.mode.packing()
-            || (self.password == self.repeat
-                && (self.name.is_empty() || super::validate_name(&self.name).is_ok()))
+        !self.mode.packing() || (self.password == self.repeat && self.check_name().is_ok())
     }
 
     pub fn into_job(self) -> Option<Job> {
@@ -85,17 +101,8 @@ impl Options {
                             .desired_width(300.)
                             .hint_text("空欄なら自動で決定"),
                     );
-                    ui.label(if self.mode == Mode::Zip(6) {
-                        ".zip"
-                    } else {
-                        ".7z"
-                    });
+                    ui.label(self.mode.extension().unwrap_or_default());
                 });
-                if !self.name.is_empty()
-                    && let Err(error) = super::validate_name(&self.name)
-                {
-                    ui.colored_label(ui.visuals().error_fg_color, error.to_string());
-                }
                 ui.horizontal(|ui| {
                     ui.label("形式");
                     ui.selectable_value(&mut self.mode, Mode::Zip(6), "ZIP");
@@ -142,6 +149,9 @@ impl Options {
                         );
                         choice(ui, "スレッド", &mut self.seven.threads, &[0, 2, 4], "1", "");
                     });
+                }
+                if let Err(error) = self.check_name() {
+                    ui.colored_label(ui.visuals().error_fg_color, error.to_string());
                 }
                 ui.weak(if matches!(self.mode, Mode::Zip(_)) {
                     "空欄なら暗号化しません。ZIPではファイル名は表示されます。"
@@ -251,6 +261,40 @@ mod tests {
         assert_eq!(many.into_job().unwrap().stem, Some("手動で指定".into()));
         let extract = Options::new(Mode::Extract, true).with_default_name(file);
         assert!(extract.name.is_empty());
+    }
+
+    #[test]
+    fn compression_checks_utf16_length_with_extension_and_first_volume() {
+        // 絵文字は UTF-16 で 2 単位。入力欄の文字数ではなく出力名を基準にする。
+        for (mode, split, limit) in [
+            (Mode::Zip(6), 0, 251),
+            (Mode::Seven(5), 0, 252),
+            (Mode::Zip(6), 10, 247),
+            (Mode::Seven(5), 10, 248),
+        ] {
+            let mut options = Options::new(mode, true);
+            options.split = split;
+            options.name = format!("{}📁", "あ".repeat(limit - 2));
+            assert!(options.valid());
+            options.name.push('a');
+            assert!(!options.valid());
+            assert!(options.into_job().is_none());
+        }
+    }
+
+    #[test]
+    fn changing_format_split_or_reverting_to_automatic_name_rechecks_the_limit() {
+        let source = std::path::PathBuf::from("あ".repeat(252));
+        let mut options = Options::new(Mode::Zip(6), true).with_default_name(&source);
+        assert!(!options.valid());
+        options.mode = Mode::Seven(5);
+        assert!(options.valid());
+        options.split = 10;
+        assert!(!options.valid());
+        options.name = "資料".into();
+        assert!(options.valid());
+        options.name.clear();
+        assert!(!options.valid());
     }
 
     #[test]
