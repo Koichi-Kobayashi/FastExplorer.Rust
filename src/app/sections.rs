@@ -23,6 +23,18 @@ pub struct Settings {
     pub folded: std::collections::BTreeSet<String>,
 }
 
+// WPF 版と同様、ダウンロードに入るときだけ更新日時の新しい順にする。
+pub(super) fn opening_sort(current: Sort, downloads: bool, keep_order: bool) -> Sort {
+    if downloads && !keep_order {
+        Sort {
+            column: Column::Modified,
+            descending: true,
+        }
+    } else {
+        current
+    }
+}
+
 pub struct Section {
     pub row: usize,
     pub label: String,
@@ -212,6 +224,25 @@ impl ListOrder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn downloads_initial_order_does_not_override_refresh_or_saved_sort() {
+        let current = Sort {
+            column: Column::Size,
+            descending: false,
+        };
+        let initial = opening_sort(current, true, false);
+        assert_eq!(initial.column, Column::Modified);
+        assert!(initial.descending);
+        let files = [
+            Entry::new("A".into(), 0, 1, 10),
+            Entry::new("B".into(), 0, 2, 20),
+        ];
+        assert_eq!(entries::sort_indices(&files, initial), [1, 0]);
+        assert_eq!(opening_sort(current, true, true), current);
+        assert_eq!(opening_sort(current, false, false), current);
+        assert_eq!(opening_sort(current, false, true), current);
+    }
+
     #[test]
     fn headers_and_collapsed_items_are_not_files() {
         let files = ["apple.txt", "1.txt", "Apple.pdf", "😀.png", "資料.txt"]

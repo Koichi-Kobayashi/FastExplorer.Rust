@@ -943,7 +943,8 @@ impl Tab {
         }
         let id = self.id;
         let sort = self.sort;
-        let files_first = self.files_first();
+        let explorer_order = self.explorer_order;
+        let restoring_view = restoring || self.pending_view.is_some();
         self.load_task = Some(context.submit(
             move |token| {
                 let start = Instant::now();
@@ -966,6 +967,17 @@ impl Tab {
                 let result = entries::enumerate(&path, ENUMERATION, || token.is_cancelled()).map(
                     |entries| {
                         let enumerate = start.elapsed();
+                        // 既知のフォルダーの照合は列挙ワーカーで一度だけ行う。
+                        // 保存順の復元や更新では元の指定を保ち、二度目のソートを避ける。
+                        let downloads = grouping
+                            .as_ref()
+                            .map_or_else(|| shell::is_downloads(&path), |g| g.downloads);
+                        let sort = sections::opening_sort(
+                            sort,
+                            downloads,
+                            restoring_view || grouping.is_some(),
+                        );
+                        let files_first = explorer_order && sort.descending;
                         let start = Instant::now();
                         let order = if token.is_cancelled() {
                             Vec::new()
@@ -984,22 +996,19 @@ impl Tab {
                         let reselect = reselect.and_then(|name| {
                             order.find_item(&entries, &name, reveal || address_file)
                         });
-                        let mut grouping = grouping.unwrap_or_else(|| {
-                            let downloads = shell::is_downloads(&path);
-                            sections::Settings {
-                                downloads,
-                                hide_hidden,
-                                by: if !details {
-                                    sections::By::None
+                        let mut grouping = grouping.unwrap_or_else(|| sections::Settings {
+                            downloads,
+                            hide_hidden,
+                            by: if !details {
+                                sections::By::None
+                            } else {
+                                saved_by.unwrap_or(if downloads {
+                                    sections::By::Date
                                 } else {
-                                    saved_by.unwrap_or(if downloads {
-                                        sections::By::Date
-                                    } else {
-                                        sections::By::None
-                                    })
-                                },
-                                ..Default::default()
-                            }
+                                    sections::By::None
+                                })
+                            },
+                            ..Default::default()
                         });
                         if reselect.is_some_and(|index| entries[index].hidden)
                             && (reveal || address_file)
@@ -1109,6 +1118,9 @@ impl Tab {
                     .map(columns::folder_key)
                     .unwrap_or_default();
                 self.entries = Arc::clone(&data.entries);
+                if data.order.grouping.downloads {
+                    self.sort = data.order.sort;
+                }
                 self.set_order(&data.order);
                 if !moved && let Some(state) = view {
                     self.offset = state.y;
