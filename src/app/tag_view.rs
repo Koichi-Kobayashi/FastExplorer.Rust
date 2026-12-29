@@ -45,6 +45,7 @@ impl Drop for Results {
 
 impl Explorer {
     pub fn sync_tag_view(&mut self, workers: &Workers) {
+        self.sync_tag_sort(workers);
         let tab = &self.tabs[self.active];
         let Some(key) = tab.history.location().and_then(tag_key) else {
             self.tag_view = None;

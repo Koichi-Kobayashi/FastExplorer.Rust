@@ -13,6 +13,7 @@ mod rename_follow;
 pub mod sections;
 mod startup;
 mod tabs;
+mod tag_sort;
 pub mod tag_view;
 pub mod watch;
 pub(crate) use startup::Prefetch;
@@ -251,6 +252,7 @@ pub enum Message {
 // 並べ替え結果と絞り込み結果を一緒に差し替え、異なる世代の混在を防ぐ。
 #[derive(Default)]
 pub struct ListOrder {
+    tag_source: tag_sort::Source,
     pub sections: Vec<sections::Section>,
     grouping: sections::Settings,
     sorted: Arc<Vec<usize>>,
@@ -294,6 +296,7 @@ impl ListOrder {
         // Ctrl+A の瞬間に全件を走査しないよう、表示対象の集計もワーカーで済ませる。
         let totals = SelectionTotals::from_rows(entries, &visible, cancelled);
         Self {
+            tag_source: Default::default(),
             sections: Vec::new(),
             grouping: Default::default(),
             sorted,
@@ -525,6 +528,7 @@ pub struct Edit {
 // 実行中の条件を覚えておく。同じ要求が届いたとき、進行中の仕事をやり直さずに済む。
 #[derive(PartialEq)]
 struct OrderRequest {
+    tag_source: tag_sort::Source,
     sort: Sort,
     files_first: bool,
     filter: String,
@@ -533,6 +537,7 @@ struct OrderRequest {
 
 /// タブごとに現在のフォルダー、ファイル一覧、並び順、選択状態を保持する。
 pub struct Tab {
+    tag_source: tag_sort::Source,
     watch: watch::Subscription,
     pub preview: Option<f32>,
     pending_view: Option<crate::session::ViewState>,
@@ -819,6 +824,7 @@ impl Tab {
 
     fn new(id: u64) -> Self {
         Self {
+            tag_source: Default::default(),
             watch: Default::default(),
             locked: false,
             preview: None,
@@ -950,6 +956,7 @@ impl Tab {
         let sort = self.sort;
         let explorer_order = self.explorer_order;
         let restoring_view = restoring || self.pending_view.is_some();
+        let tag_source = self.tag_source.clone();
         self.load_task = Some(context.submit(
             move |token| {
                 let start = Instant::now();
@@ -987,7 +994,7 @@ impl Tab {
                         let order = if token.is_cancelled() {
                             Vec::new()
                         } else {
-                            entries::sort_indices(&entries, sort)
+                            tag_source.sort(&entries, sort, &path, &token)
                         };
                         let sort_time = start.elapsed();
                         let mut order = ListOrder::build(
@@ -998,6 +1005,9 @@ impl Tab {
                             files_first,
                             || token.is_cancelled(),
                         );
+                        if sort.column == Column::Tags {
+                            order.tag_source = tag_source;
+                        }
                         let reselect = reselect.and_then(|name| {
                             order.find_item(&entries, &name, reveal || address_file)
                         });
@@ -1208,6 +1218,7 @@ impl Tab {
 
     fn request_order(&mut self, context: &Workers) {
         let request = OrderRequest {
+            tag_source: self.sort_source(),
             sort: self.sort,
             files_first: self.files_first(),
             filter: self.filter.clone(),
@@ -1226,6 +1237,7 @@ impl Tab {
         // すぐに元の順序へ戻した場合も、受信待ちの古い結果は必ず無効にする。
         let ticket = self.sort_request.advance();
         if self.order.sort == request.sort
+            && self.order.tag_source == request.tag_source
             && self.order.files_first == request.files_first
             && self.order.filter == request.filter
             && self.order.grouping == request.grouping
@@ -1241,8 +1253,17 @@ impl Tab {
         let entries = Arc::clone(&self.entries);
         let sort = request.sort;
         let cached = (self.order.sort.column == sort.column
+            && self.order.tag_source == request.tag_source
             && self.order.sorted.len() == entries.len())
         .then(|| (Arc::clone(&self.order.sorted), self.order.sort == sort));
+        let parent = if sort.column == Column::Tags && cached.is_none() {
+            self.history
+                .current()
+                .map(Path::to_owned)
+                .unwrap_or_default()
+        } else {
+            PathBuf::new()
+        };
         let pending = Arc::new(request);
         let request = pending.clone();
         let task = context.submit(
@@ -1253,7 +1274,7 @@ impl Tab {
                     Some((indices, false)) => {
                         Arc::new(entries::reverse_sections(&entries, &indices))
                     }
-                    None => Arc::new(entries::sort_indices(&entries, sort)),
+                    None => Arc::new(request.tag_source.sort(&entries, sort, &parent, &token)),
                 };
                 let mut order = ListOrder::build(
                     &entries,
@@ -1263,6 +1284,7 @@ impl Tab {
                     request.files_first,
                     || token.is_cancelled(),
                 );
+                order.tag_source = request.tag_source.clone();
                 order.group(&entries, request.grouping.clone(), None, || {
                     token.is_cancelled()
                 });
@@ -1296,7 +1318,9 @@ impl Tab {
         if self.history.special().is_none()
             && !self.loading
             && self.sort_task.is_none()
-            && (self.order.files_first != self.files_first() || self.sort != self.order.sort)
+            && (self.order.files_first != self.files_first()
+                || self.sort != self.order.sort
+                || self.order.tag_source != self.sort_source())
         {
             self.request_order(context);
         }

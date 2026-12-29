@@ -230,12 +230,12 @@ impl Snapshot {
         }
     }
 
-    fn rebuild(&self, entries: Vec<Entry>, task: &Task) -> Option<Self> {
+    fn rebuild(&self, entries: Vec<Entry>, path: &Path, task: &Task) -> Option<Self> {
         if task.is_cancelled() {
             return None;
         }
         let sort = self.order.sort;
-        let sorted = Arc::new(entries::sort_indices(&entries, sort));
+        let sorted = Arc::new(self.order.tag_source.sort(&entries, sort, path, task));
         let mut order = ListOrder::build(
             &entries,
             sorted,
@@ -244,6 +244,7 @@ impl Snapshot {
             self.order.files_first,
             || task.is_cancelled(),
         );
+        order.tag_source = self.order.tag_source.clone();
         // 自動更新でもグループと折りたたみを維持し、見えている行だけを再選択する。
         order.group(&entries, self.order.grouping.clone(), None, || {
             task.is_cancelled()
@@ -363,7 +364,7 @@ impl Explorer {
             move |task| {
                 let result = entries::enumerate(&path, ENUMERATION, || task.is_cancelled())
                     .ok()
-                    .and_then(|list| old.rebuild(list, &task))
+                    .and_then(|list| old.rebuild(list, &path, &task))
                     .map(|snapshot| {
                         Arc::new(Change {
                             request,
@@ -554,7 +555,7 @@ mod tests {
         );
         tab.order = Arc::new(order);
         let next = Snapshot::capture(&tab)
-            .rebuild(entries(), &Task::default())
+            .rebuild(entries(), Path::new(""), &Task::default())
             .unwrap();
         assert_eq!(next.order.sections.len(), 1);
         assert_eq!(*next.order.visible, [1, 0]);
@@ -577,7 +578,11 @@ mod tests {
         tab.anchor = Some(1);
         let old = Snapshot::capture(&tab);
         let next = old
-            .rebuild(vec![file("new", 3), file("資料", 20)], &Task::default())
+            .rebuild(
+                vec![file("new", 3), file("資料", 20)],
+                Path::new(""),
+                &Task::default(),
+            )
             .unwrap();
         assert_eq!(next.cursor, Some(1));
         assert_eq!(next.anchor, None);

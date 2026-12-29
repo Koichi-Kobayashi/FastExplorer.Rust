@@ -195,14 +195,20 @@ pub struct Sort {
 
 /// ファイル情報をコピーせず、画面に出す順番を配列内の位置で返す。
 pub fn sort_indices(entries: &[Entry], sort: Sort) -> Vec<usize> {
+    sort_indices_with_tags(entries, sort, &[])
+}
+
+/// タグはファイル列挙とは別に読み込む。キーは各行のタグ表示名を比較用に正規化したもの。
+/// タグがまだ届いていない場合や、タグのない項目は同じ空文字列として扱う。
+pub fn sort_indices_with_tags(entries: &[Entry], sort: Sort, tags: &[Vec<u16>]) -> Vec<usize> {
     let mut order: Vec<_> = (0..entries.len()).collect();
-    order.sort_unstable_by(|&a, &b| {
-        let a = &entries[a];
-        let b = &entries[b];
+    order.sort_unstable_by(|&left, &right| {
+        let a = &entries[left];
+        let b = &entries[right];
         b.directory.cmp(&a.directory).then_with(|| {
             let order = match sort.column {
-                // 表示行だけ取得する付加情報列には全件分のソートキーがない。
-                Column::Name | Column::Cloud | Column::Tags => Ordering::Equal,
+                Column::Name | Column::Cloud => Ordering::Equal,
+                Column::Tags => tags.get(left).cmp(&tags.get(right)),
                 Column::Modified => a.modified.cmp(&b.modified),
                 Column::Created => a.created.cmp(&b.created),
                 Column::Kind => a.extension.cmp(&b.extension),

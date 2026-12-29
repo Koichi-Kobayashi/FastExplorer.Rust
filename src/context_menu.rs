@@ -582,6 +582,7 @@ pub fn background(
             Column::Created,
             Column::Kind,
             Column::Size,
+            Column::Tags,
         ] {
             sub.option(
                 title(column),

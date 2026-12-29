@@ -1933,7 +1933,7 @@ impl Columns {
                 ui.painter().rect_filled(cell, 3, p.hover);
             }
             label(ui, cell, title, p.text, 13.0);
-            let extra = matches!(column, Column::Cloud | Column::Tags);
+            let extra = column == Column::Cloud;
             if extra && resp.hovered() {
                 resp.clone().on_hover_text("表示専用の列です");
             }
