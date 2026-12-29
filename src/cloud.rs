@@ -2,6 +2,7 @@
 //! ファイル本体の読み込みやダウンロード要求は行わない。
 use crate::language::tr;
 mod native;
+pub use native::sync_reference;
 use std::path::Path;
 use windows::{
     Win32::{
@@ -20,8 +21,21 @@ pub struct Badge {
     pub label: String,
 }
 
+#[derive(Default)]
+pub struct Badges {
+    pub items: Vec<Badge>,
+    pub sync_last: bool,
+}
+
 impl Status {
-    pub fn read(path: &Path) -> (Self, Vec<Badge>) {
+    // 共有フラグは同期画像の種類に影響しない。Windows が「同期中」と同じ画像を
+    // 返すアップロード待ち・ダウンロード待ち・同期待ちは、従来の矢印と時計で区別する。
+    pub fn sync_code(self) -> Option<usize> {
+        let code = self.0 & 127;
+        matches!(code, 1..=3 | 6..=9).then_some(usize::from(code))
+    }
+
+    pub fn read(path: &Path) -> (Self, Badges) {
         // アイコン用ReaderがこのスレッドのCOMを初期化済み。Shell項目は同じスレッドで解放する。
         let result: windows::core::Result<IShellItem2> =
             unsafe { SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None) };
@@ -96,6 +110,18 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_does_not_change_the_icon_and_pending_states_remain_distinct() {
+        for code in 0..=127 {
+            assert_eq!(Status(code).sync_code(), Status(code | 128).sync_code());
+        }
+        for code in [4, 5, 10, 126, 127] {
+            assert!(Status(code).sync_code().is_none());
+            assert!(Status(code).detail().is_some());
+        }
+        assert_ne!(Status(2).sync_code(), Status(3).sync_code());
+    }
     #[test]
     fn placeholder_facts_can_refute_but_never_invent_a_sync_status() {
         assert_eq!(Status(3).checked(Some((true, true))).0, 3);

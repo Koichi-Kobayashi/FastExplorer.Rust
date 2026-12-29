@@ -2,7 +2,7 @@
 //! 拡張機能を読み込むのは子プロセスだけ。応答不能時にも通常アイコンで操作を続けられる。
 use crate::{
     app::{Message, Tab},
-    cloud::Status,
+    cloud::{self, Badges, Status},
     worker::{Task, Workers},
 };
 use eframe::egui;
@@ -44,25 +44,89 @@ fn receive_blob(input: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-// 追加アイコン列は1つでも欠けたら送らない。同期状態の表示がないまま
-// 独自アイコンだけが並ぶと、誤って「同期済み」と判断されるおそれがある。
-fn send_strip(
+// 下位6ビットは追加バッジ数 (0～32)。同期画像は状態ごとに初回の応答だけに含める。
+const SYNC_IMAGE: u8 = 0x80;
+const SYNC_LAST: u8 = 0x40;
+
+// 下位7ビットが既知の状態コード (1～10) の場合だけ添字に使う。
+type ByState<T> = [T; 11];
+
+#[derive(Default)]
+enum Delivery {
+    #[default]
+    New,
+    Retry(Instant),
+    Sent,
+}
+
+impl Delivery {
+    fn take(&mut self, load: impl FnOnce() -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
+        match self {
+            Self::Sent => return None,
+            Self::Retry(at) if Instant::now() < *at => return None,
+            _ => {}
+        }
+        let icon = load().filter(|png| (1..=65536).contains(&png.len()));
+        *self = if icon.is_some() {
+            Self::Sent
+        } else {
+            // 失敗した場合だけ、子プロセスのリソースキャッシュが切れてから再試行する。
+            Self::Retry(Instant::now() + Duration::from_secs(60))
+        };
+        icon
+    }
+}
+
+fn send_status(
     output: &mut impl Write,
-    badges: &[crate::cloud::Badge],
+    delivery: &mut ByState<Delivery>,
+    status: Status,
+    badges: &Badges,
     mut lookup: impl FnMut(&str) -> Option<Arc<[u8]>>,
 ) -> io::Result<()> {
+    let mut sync = None;
+    if let Some(code) = status.sync_code() {
+        let slot = &mut delivery[code];
+        sync = slot.take(|| lookup(&cloud::sync_reference(code as u32)?));
+        if !matches!(slot, Delivery::Sent) {
+            // 「同期対象外」など、標準画像がなく、追加バッジ自体が同期状態を示す場合がある。
+            // 従来どおり代替記号だけにして、同じ状態を二重に表示しない。
+            return output.write_all(&[0]);
+        }
+    }
+    send_strip(output, sync.as_deref(), badges, lookup)
+}
+
+fn send_strip(
+    output: &mut impl Write,
+    sync: Option<&[u8]>,
+    badges: &Badges,
+    mut lookup: impl FnMut(&str) -> Option<Arc<[u8]>>,
+) -> io::Result<()> {
+    // 追加アイコン列は1つでも欠けたら送らない。同期画像は独立して利用できる。
     let icons = badges
+        .items
         .iter()
-        .map(|badge| lookup(&badge.reference))
-        .collect::<Option<Vec<_>>>();
-    let Some(icons) = icons.filter(|images| {
-        (2..=33).contains(&images.len())
-            && images.iter().all(|img| (1..=65536).contains(&img.len()))
-    }) else {
-        return output.write_all(&[0]);
-    };
-    output.write_all(&[icons.len() as u8])?;
+        .map(|badge| lookup(&badge.reference).filter(|img| (1..=65536).contains(&img.len())))
+        .collect::<Option<Vec<_>>>()
+        .filter(|images| images.len() <= 32)
+        .unwrap_or_default();
+    let mut header = icons.len() as u8;
+    if badges.sync_last && !icons.is_empty() {
+        header |= SYNC_LAST;
+    }
+    if sync.is_some() {
+        header |= SYNC_IMAGE;
+    }
+    output.write_all(&[header])?;
+    if let Some(image) = sync {
+        send_blob(output, image)?;
+    }
+    if icons.is_empty() {
+        return Ok(());
+    }
     let labels = badges
+        .items
         .iter()
         .map(|b| b.label.as_str())
         .filter(|s| !s.is_empty())
@@ -90,6 +154,7 @@ pub fn serve() -> io::Result<()> {
         }
     });
     let mut reader = Reader::new().map_err(io::Error::other)?;
+    let mut delivery: ByState<Delivery> = Default::default();
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     loop {
@@ -125,7 +190,9 @@ pub fn serve() -> io::Result<()> {
             output.write_all(&[0; 9])?;
         }
         if flags[0] & 1 != 0 {
-            send_strip(&mut output, &badges, |reference| reader.resource(reference))?;
+            send_status(&mut output, &mut delivery, status, &badges, |reference| {
+                reader.resource(reference)
+            })?;
         }
         output.flush()?;
     }
@@ -135,6 +202,7 @@ struct Process {
     child: Child,
     input: ChildStdin,
     output: ChildStdout,
+    sync_images: ByState<Option<Arc<egui::ColorImage>>>,
 }
 
 impl Process {
@@ -160,6 +228,7 @@ impl Process {
             child,
             input,
             output,
+            sync_images: Default::default(),
         })
     }
 
@@ -177,12 +246,13 @@ impl Process {
         self.output.read_exact(&mut flags)?;
         let base = receive_blob(&mut self.output, 65536)?;
         let badge = receive_blob(&mut self.output, 65536)?;
-        let strip = if cloud {
-            receive_strip(&mut self.output)?
+        let status = Status(flags[0]);
+        let (sync, strip) = if cloud {
+            receive_strip(&mut self.output, status, &mut self.sync_images)?
         } else {
-            None
+            (None, None)
         };
-        Ok((composite(&base, &badge), Status(flags[0]), strip))
+        Ok((composite(&base, &badge), status, sync, strip))
     }
 }
 
@@ -211,19 +281,49 @@ fn composite(base: &[u8], badge: &[u8]) -> Option<egui::ColorImage> {
 
 pub struct Strip<T> {
     pub image: T,
+    /// 同期画像を除いた追加バッジの数。
     pub count: usize,
     pub labels: String,
+    pub sync_last: bool,
+    pub includes_sync: bool,
 }
 
-impl<T> Strip<T> {
-    pub fn fits(&self, width: f32, shared: bool) -> bool {
-        self.count as f32 * 16. + if shared { 22. } else { 2. } <= width
+// 32pxの元画像を16ポイントで表示し、隣の画像との間には2ポイントを空ける。
+pub const ICON_SIZE: usize = 32;
+pub const ICON_STEP: usize = ICON_SIZE + 4;
+
+fn join_icons(
+    sync: Option<&egui::ColorImage>,
+    sync_last: bool,
+    custom: &[egui::ColorImage],
+) -> egui::ColorImage {
+    let count = custom.len() + usize::from(sync.is_some());
+    let width = (count - 1) * ICON_STEP + ICON_SIZE;
+    let mut strip = egui::ColorImage::filled([width, ICON_SIZE], egui::Color32::TRANSPARENT);
+    let mut place = |index: usize, icon: &egui::ColorImage| {
+        let x = index * ICON_STEP;
+        for (row, pixels) in strip
+            .pixels_mut()
+            .chunks_exact_mut(width)
+            .zip(icon.pixels().as_chunks::<ICON_SIZE>().0)
+        {
+            row[x..x + ICON_SIZE].copy_from_slice(pixels);
+        }
+    };
+    if let Some(sync) = sync {
+        place(if sync_last { count - 1 } else { 0 }, sync);
     }
+    let start = usize::from(sync.is_some() && !sync_last);
+    for (i, icon) in custom.iter().enumerate() {
+        place(start + i, icon);
+    }
+    strip
 }
 
 type Decoded = (
     Option<egui::ColorImage>,
     Status,
+    Option<Arc<egui::ColorImage>>,
     Option<Strip<egui::ColorImage>>,
 );
 type Cached = (
@@ -233,40 +333,76 @@ type Cached = (
 );
 pub type Pictures = Vec<(usize, Decoded)>;
 
-fn receive_strip(input: &mut impl Read) -> io::Result<Option<Strip<egui::ColorImage>>> {
+fn read_icon(input: &mut impl Read) -> io::Result<egui::ColorImage> {
+    let bytes = receive_blob(input, 65536)?;
+    let mut reader =
+        image::ImageReader::with_format(io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(64);
+    limits.max_image_height = Some(64);
+    reader.limits(limits);
+    let icon = reader.decode().map_err(|_| io::ErrorKind::InvalidData)?;
+    let side = ICON_SIZE as u32;
+    let rgba = if icon.width() == side && icon.height() == side {
+        icon.into_rgba8()
+    } else {
+        icon.resize_exact(side, side, image::imageops::FilterType::Triangle)
+            .into_rgba8()
+    };
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [ICON_SIZE; 2],
+        &rgba,
+    ))
+}
+
+type CloudImages = (
+    Option<Arc<egui::ColorImage>>,
+    Option<Strip<egui::ColorImage>>,
+);
+
+fn receive_strip(
+    input: &mut impl Read,
+    state: Status,
+    images: &mut ByState<Option<Arc<egui::ColorImage>>>,
+) -> io::Result<CloudImages> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
     let mut byte = [0u8; 1];
     input.read_exact(&mut byte)?;
-    let count = usize::from(byte[0]);
-    if count == 0 {
-        return Ok(None);
-    }
-    if !(2..=33).contains(&count) {
+    let count = usize::from(byte[0] & !(SYNC_IMAGE | SYNC_LAST));
+    let sync_last = byte[0] & SYNC_LAST != 0;
+    if count > 32 || (count == 0 && sync_last) {
         return Err(invalid());
     }
-    let labels = String::from_utf8(receive_blob(input, 16384)?).map_err(|_| invalid())?;
-    // 1行につき1枚のテクスチャを作り、GPUへの登録はUI側でまとめて行う。
-    let mut strip = image::RgbaImage::new(32 * count as u32, 32);
-    for i in 0..count {
-        use image::ImageReader;
-        let bytes = receive_blob(input, 65536)?;
-        let mut reader = ImageReader::with_format(io::Cursor::new(bytes), image::ImageFormat::Png);
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(64);
-        limits.max_image_height = Some(64);
-        reader.limits(limits);
-        let icon = reader.decode().map_err(|_| invalid())?.resize_exact(
-            32,
-            32,
-            image::imageops::FilterType::Triangle,
-        );
-        image::imageops::replace(&mut strip, &icon, 32 * i as i64, 0);
+    if byte[0] & SYNC_IMAGE != 0 {
+        let code = state.sync_code().ok_or_else(invalid)?;
+        images[code] = Some(Arc::new(read_icon(input)?));
     }
-    Ok(Some(Strip {
-        image: egui::ColorImage::from_rgba_unmultiplied([32 * count, 32], &strip),
-        count,
-        labels,
-    }))
+    // 最初の行がスクロールで破棄されても、次の行から同じ画像を登録できるようにする。
+    let sync = state.sync_code().and_then(|code| images[code].clone());
+    if count == 0 {
+        return Ok((sync, None));
+    }
+    let labels = String::from_utf8(receive_blob(input, 16384)?).map_err(|_| invalid())?;
+    // 共有行でも描画命令は1回。幅の狭い列用には単独の同期画像も残す。
+    let includes_sync = sync.is_some();
+    let image = if count == 1 && !includes_sync {
+        read_icon(input)?
+    } else {
+        let custom = (0..count)
+            .map(|_| read_icon(input))
+            .collect::<io::Result<Vec<_>>>()?;
+        join_icons(sync.as_deref(), sync_last, &custom)
+    };
+    Ok((
+        sync,
+        Some(Strip {
+            image,
+            includes_sync,
+            count,
+            labels,
+            sync_last,
+        }),
+    ))
 }
 // 拡張機能がある1件で落ちても、同じ行を繰り返し問い合わせない。
 // 成功済みの画像を残し、その1件だけ通常アイコンに戻して次のバッチへ進む。
@@ -295,6 +431,7 @@ fn fetch_rows(
 pub struct Cache {
     source: Option<(u64, Generation, bool, bool)>,
     items: HashMap<usize, Cached>,
+    sync_icons: ByState<Option<egui::TextureHandle>>,
     process: Arc<Mutex<Option<Process>>>,
     task: Option<Task>,
     ticket: Generation,
@@ -311,11 +448,23 @@ impl Cache {
         self.items.get(&index)?.0.as_ref().map(|image| image.id())
     }
 
-    pub fn status(&self, tab: &Tab, index: usize) -> (Status, Option<&Strip<egui::TextureHandle>>) {
+    pub fn status(
+        &self,
+        tab: &Tab,
+        index: usize,
+    ) -> (
+        Status,
+        Option<egui::TextureId>,
+        Option<&Strip<egui::TextureHandle>>,
+    ) {
         if self.source == Some((tab.id, tab.request, true, tab.mode.large_shell_icon()))
             && let Some((_, state, strip)) = self.items.get(&index)
         {
-            return (*state, strip.as_ref());
+            let sync = state
+                .sync_code()
+                .and_then(|code| self.sync_icons[code].as_ref())
+                .map(|image| image.id());
+            return (*state, sync, strip.as_ref());
         }
         Default::default()
     }
@@ -416,7 +565,12 @@ impl Cache {
         }
         self.task = None;
         self.retry = (!ok).then(|| Instant::now() + Duration::from_secs(30));
-        for (idx, (image, status, strip)) in pictures {
+        for (idx, (image, status, sync, strip)) in pictures {
+            if let (Some(code), Some(icon)) = (status.sync_code(), sync) {
+                self.sync_icons[code].get_or_insert_with(|| {
+                    ctx.load_texture("cloud-sync", Arc::clone(icon), egui::TextureOptions::LINEAR)
+                });
+            }
             let texture = image.as_ref().map(|img| {
                 ctx.load_texture("shell-item", img.clone(), egui::TextureOptions::LINEAR)
             });
@@ -428,6 +582,8 @@ impl Cache {
                 ),
                 count: s.count,
                 labels: s.labels.clone(),
+                sync_last: s.sync_last,
+                includes_sync: s.includes_sync,
             });
             self.items.insert(*idx, (texture, *status, badges));
         }
@@ -460,18 +616,101 @@ mod tests {
     }
 
     #[test]
+    fn sync_image_is_sent_once_and_failed_lookups_are_throttled() {
+        let mut delivery = Delivery::default();
+        assert!(delivery.take(|| None).is_none());
+        assert!(delivery.take(|| panic!("再試行が早すぎます")).is_none());
+        delivery = Delivery::Retry(Instant::now());
+        assert!(delivery.take(|| Some(Arc::from([1]))).is_some());
+        assert!(delivery.take(|| panic!("送信済みです")).is_none());
+    }
+
+    #[test]
+    fn missing_shell_image_does_not_duplicate_the_excluded_status() -> io::Result<()> {
+        let mut delivery = Default::default();
+        let mut data = Vec::new();
+        let mut badges = Badges::default();
+        badges.items.push(cloud::Badge {
+            reference: "excluded".into(),
+            label: "同期対象外".into(),
+        });
+        for _ in 0..2 {
+            send_status(&mut data, &mut delivery, Status(9), &badges, |id| {
+                (id == "excluded").then(|| Arc::from([1]))
+            })?;
+        }
+        assert_eq!(data, [0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn single_and_shared_rows_use_the_same_sync_pixels_and_texture() -> io::Result<()> {
+        let mut png = io::Cursor::new(Vec::new());
+        image::RgbaImage::from_fn(32, 32, |x, y| image::Rgba([x as u8, 160, y as u8, 128]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        let mut data = Vec::new();
+        send_strip(
+            &mut data,
+            Some(&png),
+            &Badges::default(),
+            |_| unreachable!(),
+        )?;
+        let mut badges = Badges::default();
+        badges.items.push(cloud::Badge {
+            reference: "shared".into(),
+            label: "共有中".into(),
+        });
+        send_strip(&mut data, None, &badges, |_| Some(Arc::from(png.clone())))?;
+        let mut input = data.as_slice();
+        let mut images = Default::default();
+        let (first, alone) = receive_strip(&mut input, Status(2), &mut images)?;
+        let (again, shared) = receive_strip(&mut input, Status(130), &mut images)?;
+        assert!(input.is_empty() && alone.is_none());
+        let strip = shared.as_ref().unwrap();
+        assert_eq!(strip.image.resolution(), [68, 32]);
+        for (row, expected) in strip
+            .image
+            .pixels()
+            .as_chunks::<68>()
+            .0
+            .iter()
+            .zip(first.as_ref().unwrap().pixels().as_chunks::<32>().0)
+        {
+            assert_eq!(&row[..32], expected);
+        }
+
+        let ctx = egui::Context::default();
+        let mut cache = Cache::default();
+        cache.receive(0, &vec![(1, (None, Status(2), first, alone))], true, &ctx);
+        let id = cache.sync_icons[2].as_ref().unwrap().id();
+        cache.receive(
+            0,
+            &vec![(2, (None, Status(130), again, shared))],
+            true,
+            &ctx,
+        );
+        assert_eq!(cache.sync_icons[2].as_ref().unwrap().id(), id);
+        Ok(())
+    }
+
+    #[test]
     fn cloud_strip_preserves_order_and_rejects_incomplete_images() -> io::Result<()> {
         use crate::cloud::Badge;
-        let badges = [
-            Badge {
-                reference: "first".into(),
-                label: "共有中".into(),
-            },
-            Badge {
-                reference: "sync".into(),
-                label: String::new(),
-            },
-        ];
+        let badges = Badges {
+            sync_last: true,
+            items: vec![
+                Badge {
+                    reference: "first".into(),
+                    label: "共有中".into(),
+                },
+                Badge {
+                    reference: "second".into(),
+                    label: String::new(),
+                },
+            ],
+        };
         let png = |red| {
             let mut bytes = io::Cursor::new(Vec::new());
             let image = image::RgbaImage::from_pixel(32, 32, image::Rgba([red, 0, 0, 255]));
@@ -479,21 +718,36 @@ mod tests {
             Arc::<[u8]>::from(bytes.into_inner())
         };
         let mut data = Vec::new();
-        send_strip(&mut data, &badges, |id| {
+        let mut images = Default::default();
+        send_strip(&mut data, Some(&png(100)), &badges, |id| {
             Some(png(if id == "first" { 255 } else { 0 }))
         })?;
-        let strip = receive_strip(&mut data.as_slice())?.unwrap();
+        let (sync, strip) = receive_strip(&mut data.as_slice(), Status(2), &mut images)?;
+        let strip = strip.unwrap();
+        assert!(strip.sync_last);
         assert_eq!(strip.labels, "共有中");
-        assert_eq!(strip.image.resolution(), [64, 32]);
+        assert!(strip.includes_sync);
+        assert_eq!(strip.image.resolution(), [104, 32]);
         assert_eq!(strip.image.pixels()[0], egui::Color32::RED);
-        assert_eq!(strip.image.pixels()[32], egui::Color32::BLACK);
-        assert!(strip.fits(34., false));
-        assert!(!strip.fits(34., true));
-        assert!(strip.fits(54., true));
+        assert_eq!(strip.image.pixels()[32], egui::Color32::TRANSPARENT);
+        assert_eq!(strip.image.pixels()[36], egui::Color32::BLACK);
+        assert_eq!(strip.image.pixels()[72], egui::Color32::from_rgb(100, 0, 0));
         data.clear();
-        send_strip(&mut data, &badges, |id| (id == "first").then(|| png(255)))?;
-        assert!(receive_strip(&mut data.as_slice())?.is_none());
-        assert!(receive_strip(&mut [34u8].as_slice()).is_err());
+        send_strip(&mut data, None, &badges, |id| {
+            (id == "first").then(|| png(255))
+        })?;
+        assert_eq!(data, [0]);
+        let (again, partial) = receive_strip(&mut data.as_slice(), Status(130), &mut images)?;
+        assert!(partial.is_none());
+        assert!(Arc::ptr_eq(&sync.unwrap(), &again.unwrap()));
+        assert!(
+            receive_strip(&mut [0].as_slice(), Status(3), &mut images)?
+                .0
+                .is_none()
+        );
+        for byte in [33, SYNC_LAST, SYNC_IMAGE] {
+            assert!(receive_strip(&mut [byte].as_slice(), Status(0), &mut images).is_err());
+        }
         Ok(())
     }
 
@@ -510,7 +764,7 @@ mod tests {
             if path == Path::new("1") {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            Ok((None, Status(3), None))
+            Ok((None, Status(3), None, None))
         });
         assert!(!ok);
         let ctx = egui::Context::default();
@@ -521,7 +775,7 @@ mod tests {
         assert!(!cache.items.contains_key(&2));
         batch.clear();
         assert!(fetch_rows(paths(2), &Task::default(), &mut batch, |_| Ok(
-            (None, Status(1), None)
+            (None, Status(1), None, None)
         )));
         cache.receive(0, &batch, true, &ctx);
         assert_eq!(cache.items[&2].1.0, 1);
@@ -535,14 +789,14 @@ mod tests {
         cache.ticket.advance();
         cache.receive(
             0,
-            &vec![(7, (None, Status(7), None))],
+            &vec![(7, (None, Status(7), None, None))],
             true,
             &egui::Context::default(),
         );
         assert!(cache.items.is_empty());
         cache.receive(
             1,
-            &vec![(7, (None, Status(1), None))],
+            &vec![(7, (None, Status(1), None, None))],
             true,
             &egui::Context::default(),
         );

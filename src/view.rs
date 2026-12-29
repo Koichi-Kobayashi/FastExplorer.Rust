@@ -1,6 +1,7 @@
 //! eguiの座標はDPI補正済み。見出しと各行は同じ列幅を使う。
 use crate::language::tr;
 mod archive_progress;
+mod cloud_status;
 mod delete;
 mod divider;
 pub mod favorites;
@@ -2166,6 +2167,7 @@ impl ListView<'_> {
         let editing = self.edit.filter(
             |e| matches!(&e.kind,EditKind::Rename(path) if path.file_name()==Some(&entry.name)),
         );
+        let mut hovered_row = None;
         if editing.is_none() {
             let response = ui.interact(
                 line.intersect(self.body),
@@ -2176,6 +2178,9 @@ impl ListView<'_> {
             response.widget_info(|| {
                 egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &name)
             });
+            if response.contains_pointer() {
+                hovered_row = Some(response.id);
+            }
             if response.hovered() {
                 ui.painter().rect_filled(line, 3, p.hover);
             }
@@ -2314,57 +2319,8 @@ impl ListView<'_> {
         }
         let status = self.columns.cell(line, Column::Cloud);
         if status.is_positive() && ui.is_rect_visible(status) {
-            let (state, strip) = icons.overlays.status(tab, index);
-            let badge = |x: f32, ch: char, color: Color, tip: &str| {
-                let area = rect(status.left() + x, status.top(), 20.0, status.height());
-                glyph(ui, area, ch, color, 15.0);
-                if ui.rect_contains_pointer(area) {
-                    ui.interact(
-                        area,
-                        ui.scope_id().with(("status", index, ch)),
-                        Sense::hover(),
-                    )
-                    .on_hover_text(tip);
-                }
-            };
-            let mut next = 23.0;
-            // 幅の足りない列で同期アイコンだけが隠れないよう、全体を表示できるときに限る。
-            if let Some(strip) = strip.filter(|s| s.fits(status.width(), state.shared())) {
-                let area = rect(
-                    status.left() + 1.,
-                    status.center().y - 8.,
-                    strip.count as f32 * 16.,
-                    16.,
-                );
-                ui.painter_at(status).image(
-                    strip.image.id(),
-                    area,
-                    rect(0., 0., 1., 1.),
-                    Color::WHITE,
-                );
-                if ui.rect_contains_pointer(area) {
-                    let sync = state.detail().map_or("", |s| s.1);
-                    let tip = format!("{sync}\n{}", strip.labels);
-                    ui.interact(
-                        area,
-                        ui.scope_id().with(("cloud-badges", index)),
-                        Sense::hover(),
-                    )
-                    .on_hover_text(tip.trim());
-                }
-                next = area.width() + 2.;
-            } else if let Some((ch, tip)) = state.detail() {
-                let color = match state.0 & 127 {
-                    2 | 3 => Color::from_rgb(32, 155, 79),
-                    7 => Color::from_rgb(218, 64, 52),
-                    8 => Color::from_rgb(208, 134, 14),
-                    _ => p.accent,
-                };
-                badge(0.0, ch, color, tip);
-            }
-            if state.shared() {
-                badge(next, '\u{e716}', p.muted, tr("Windowsで共有中"));
-            }
+            let (state, sync, badges) = icons.overlays.status(tab, index);
+            cloud_status::draw(ui, p, hovered_row, status, state, sync, badges);
         }
         let size = self.columns.cell(line, Column::Size);
         if ui.is_rect_visible(size) && size.is_positive() {

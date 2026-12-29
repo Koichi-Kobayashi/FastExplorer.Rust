@@ -67,7 +67,7 @@ fn shell_worker_returns_images_and_survives_invalid_requests() -> io::Result<()>
                 assert!(image::load_from_memory_with_format(&png, image::ImageFormat::Png).is_ok());
             }
         }
-        // 状態を要求した応答には追加アイコンの個数が必ず続く。
+        // 状態を要求した応答では、同期画像の有無・表示順・追加アイコン数を1バイトで受け取る。
         // 0件を読み飛ばすと、次の画像の長さを誤って解釈してしまう。
         if cloud {
             let mut count = [0];
@@ -75,11 +75,17 @@ fn shell_worker_returns_images_and_survives_invalid_requests() -> io::Result<()>
             if !valid {
                 assert_eq!(count, [0]);
             }
-            if count[0] != 0 {
-                assert!((2..=33).contains(&count[0]));
+            if count[0] & 0x80 != 0 {
+                assert!((1..=10).contains(&(state[0] & 127)));
+                let png = read_blob(&mut output, 65536)?;
+                assert!(image::load_from_memory_with_format(&png, image::ImageFormat::Png).is_ok());
+            }
+            let custom = count[0] & 0x3f;
+            if custom != 0 {
+                assert!(custom <= 32);
                 let labels = read_blob(&mut output, 4096 * 4)?;
                 assert!(std::str::from_utf8(&labels).is_ok());
-                for _ in 0..count[0] {
+                for _ in 0..custom {
                     let png = read_blob(&mut output, 65536)?;
                     assert!(
                         image::load_from_memory_with_format(&png, image::ImageFormat::Png).is_ok()

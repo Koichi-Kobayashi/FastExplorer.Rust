@@ -157,7 +157,7 @@ fn combine(ids: Vec<String>, values: Vec<String>, icons: Vec<String>) -> Option<
     )
 }
 
-fn sync_reference(state: u32) -> Option<String> {
+pub fn sync_reference(state: u32) -> Option<String> {
     unsafe {
         let value = PROPVARIANT::from(state);
         let raw = PSGetImageReferenceForValue(&PKEY_StorageProviderState, &value).ok()?;
@@ -170,7 +170,7 @@ fn sync_reference(state: u32) -> Option<String> {
     }
 }
 
-pub(super) fn presentation(item: &IShellItem2) -> Option<(u32, Vec<super::Badge>)> {
+pub(super) fn presentation(item: &IShellItem2) -> Option<(u32, super::Badges)> {
     unsafe {
         let value = item.GetProperty(&PKEY_StorageProviderUIStatus).ok()?;
         let props = store(&value)?;
@@ -186,23 +186,11 @@ pub(super) fn presentation(item: &IShellItem2) -> Option<(u32, Vec<super::Badge>
             .ok()?;
         let state = props.GetValue(&PKEY_StorageProviderState).ok()?;
         let state = validate(&order, number(&flag)?, number(&state)?)?;
-        // 独自アイコンがないときは既存の軽量な同期グリフを使う。
-        let mut badges = custom(&props).unwrap_or_default();
-        if !badges.is_empty() {
-            if let Some(reference) = sync_reference(state) {
-                let sync = super::Badge {
-                    reference,
-                    label: String::new(),
-                };
-                if order.starts_with("prop:System.StorageProviderState;") {
-                    badges.insert(0, sync);
-                } else {
-                    badges.push(sync);
-                }
-            } else {
-                badges.clear();
-            }
-        }
+        // 同期画像は同じ状態の全行で共有する。ここでは追加バッジと表示順だけを返す。
+        let badges = super::Badges {
+            items: custom(&props).unwrap_or_default(),
+            sync_last: order.starts_with("prop:System.StorageProviderCustomStates;"),
+        };
         Some((state, badges))
     }
 }
