@@ -2,6 +2,8 @@
 use super::*;
 use crate::app::{TabUnit, groups::GroupAction};
 
+#[cfg(test)]
+mod local_detach;
 mod titles;
 
 #[derive(Default)]
