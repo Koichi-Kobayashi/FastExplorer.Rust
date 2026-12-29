@@ -30,6 +30,7 @@ struct Press {
 pub(super) struct Areas<'a> {
     pub tabs: &'a [(usize, Rect)],
     pub list: Rect,
+    pub body: Rect,
     pub columns: &'a Columns,
     pub external: Option<&'a Hover>,
     pub colors: Palette,
@@ -43,18 +44,17 @@ struct Target {
 }
 
 impl Areas<'_> {
-    fn body(&self, ui: &Ui, tab: &Tab) -> Rect {
+    fn body(&self, tab: &Tab) -> Rect {
         if let Some(grid) = grid::Grid::new(tab, self.list) {
             return self
                 .list
                 .with_max_x(self.list.left() + grid.width * grid.stride as f32);
         }
-        self.columns
-            .body(ui, self.list, tab.order.lines() as f32 * tab.row_height())
+        self.body
     }
 
-    fn name_at(&self, ui: &Ui, tab: &Tab, pos: Pos2) -> Option<(usize, Rect)> {
-        let body = self.body(ui, tab);
+    fn name_at(&self, tab: &Tab, pos: Pos2) -> Option<(usize, Rect)> {
+        let body = self.body(tab);
         if let Some(grid) = grid::Grid::new(tab, self.list) {
             let (position, area) = grid.at(self.list, tab.offset, pos)?;
             return Some((*tab.order.visible.get(position)?, area.intersect(body)));
@@ -78,7 +78,7 @@ impl Areas<'_> {
         Some((index, self.columns.selection_rect(line).intersect(body)))
     }
 
-    fn target(&self, ui: &Ui, app: &Explorer, pos: Pos2) -> Option<Target> {
+    fn target(&self, app: &Explorer, pos: Pos2) -> Option<Target> {
         if let Some(&(idx, outline)) = self.tabs.iter().find(|(_, r)| r.contains(pos)) {
             let tab = &app.tabs[idx];
             if tab.loading {
@@ -92,11 +92,11 @@ impl Areas<'_> {
             });
         }
         let tab = &app.tabs[app.active];
-        if tab.loading || tab.filtering() || !self.body(ui, tab).contains(pos) {
+        if tab.loading || tab.filtering() || !self.body(tab).contains(pos) {
             return None;
         }
         let parent = tab.history.current()?;
-        if let Some((index, outline)) = self.name_at(ui, tab, pos)
+        if let Some((index, outline)) = self.name_at(tab, pos)
             && tab.entries[index].directory
         {
             return Some(Target {
@@ -145,7 +145,7 @@ impl FileDrag {
                         ..
                     } => {
                         release = None;
-                        self.press = areas.name_at(ui, tab, pos).map(|(index, _)| Press {
+                        self.press = areas.name_at(tab, pos).map(|(index, _)| Press {
                             tab: tab.id,
                             revision: tab.order_revision,
                             index,
@@ -261,7 +261,7 @@ impl FileDrag {
         {
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
-        let Some(target) = areas.target(ui, app, pos) else {
+        let Some(target) = areas.target(app, pos) else {
             ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
             return;
         };

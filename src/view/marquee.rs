@@ -65,7 +65,6 @@ impl Marquee {
         let height = tab.row_height();
         let count = tab.order.lines();
         let extent = count as f32 * height;
-        let start_area = columns.body(ui, area, extent);
         let origin = area.min.to_vec2() - vec2(tab.horizontal_offset, tab.offset);
         let mut release = None;
         let pointer = ui.input(|input| {
@@ -79,7 +78,7 @@ impl Marquee {
                         modifiers,
                     } => {
                         let start = pos - origin;
-                        let allowed = start_area.contains(pos)
+                        let allowed = area.contains(pos)
                             && tab.order.section((start.y / height) as usize).is_none()
                             && (start.y >= extent || !columns.item_at(start.x))
                             && !modifiers.alt

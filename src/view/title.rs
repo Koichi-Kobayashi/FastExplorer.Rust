@@ -12,6 +12,7 @@ use windows::Win32::{
 };
 
 pub const HEIGHT: f32 = 48.;
+pub(super) const RESIZE_EDGE: f32 = 5.;
 const SUBCLASS: usize = 0x46455442;
 
 #[derive(Clone, Copy)]
@@ -38,16 +39,16 @@ impl Layout {
         let y = pos.y;
         let width = self.bar.width();
         if !maximized {
-            let side = if x < 5. {
+            let side = if x < RESIZE_EDGE {
                 -1
-            } else if x >= width - 5. {
+            } else if x >= width - RESIZE_EDGE {
                 1
             } else {
                 0
             };
-            let end = if y < 5. {
+            let end = if y < RESIZE_EDGE {
                 -1
-            } else if y >= height - 5. {
+            } else if y >= height - RESIZE_EDGE {
                 1
             } else {
                 0

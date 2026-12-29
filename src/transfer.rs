@@ -296,7 +296,7 @@ impl Review {
                 ui.separator();
                 let clock = crate::dates::Clock::new(crate::dates::Format::Universal);
                 // 比較情報を待つ行も同じ高さにして、読み込み中のスクロール位置を保つ。
-                egui::ScrollArea::vertical()
+                crate::view::ScrollArea::vertical()
                     .id_salt("transfer-list")
                     .max_height((size.y - 254.).clamp(108., 520.))
                     .show_rows(ui, 110., self.choices.len(), |ui, rows| {

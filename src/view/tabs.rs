@@ -203,7 +203,7 @@ impl Strip {
         }
         let button = |x| rect(x, bar.top() + 4.0, 32.0, 32.0);
         let left = bar.left() + 6.0;
-        if let Some(side) = side {
+        let scroll = if let Some(side) = side {
             label(
                 ui,
                 side.shrink2(vec2(16.0, 0.0)).with_max_y(side.top() + TABS),
@@ -262,12 +262,13 @@ impl Strip {
                     }
                 });
             app.tab_scroll = scroll.state.clamped_offset().y;
+            scroll
         } else {
             let available = (bar.width() - 54.0).max(0.0);
             let width =
                 (available / (app.tabs.len() + app.groups.len()) as f32).clamp(110.0, 226.0);
             let mut sub = child(ui, rect(left, bar.top(), available, bar.height()), "tabs");
-            ScrollArea::horizontal()
+            let scroll = ScrollArea::horizontal()
                 .id_salt("tab-strip")
                 .animated(false)
                 .show(&mut sub, |ui| {
@@ -287,6 +288,16 @@ impl Strip {
             );
             if tool(ui, p, add, '\u{e710}', tr("新しいタブ（Ctrl+T）"), true) {
                 out.push(Message::AddTab);
+            }
+            scroll
+        };
+        // 並べ替えやファイルのドロップは生の座標を使うため、egui が処理する
+        // スクロールバーの操作領域を、重なるタブとグループ見出しから除く。
+        let axis = usize::from(app.vertical);
+        if let Some(track) = scroll::track(ui, &scroll, axis) {
+            let edge = 1 - axis;
+            for (_, rect) in self.areas.iter_mut().chain(&mut self.headers) {
+                rect.max[edge] = rect.max[edge].min(track.rect.min[edge]);
             }
         }
         if self.focused && !self.rows.iter().any(|(row, _)| Some(*row) == self.focus) {

@@ -4383,6 +4383,33 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_tab_scroll_drag_does_not_reorder_tabs() {
+        let (mut app, mut screen) = list_screen(4);
+        app.vertical = false;
+        app.tabs.extend((1..35).map(Tab::new));
+        screen.draw(&mut app, vec![]);
+        screen.draw(
+            &mut app,
+            vec![egui::Event::PointerMoved(egui::pos2(294., 31.))],
+        );
+        screen.draw(&mut app, vec![pointer(294., 31., true, false)]);
+        screen.draw(
+            &mut app,
+            vec![egui::Event::PointerMoved(egui::pos2(517., 31.))],
+        );
+        let messages = screen.draw(&mut app, vec![pointer(517., 31., false, false)]);
+        assert!(messages.is_empty());
+        // スクロール後、元の先頭位置に別のタブが来ている。
+        screen.draw(
+            &mut app,
+            vec![egui::Event::PointerMoved(egui::pos2(294., 18.))],
+        );
+        screen.draw(&mut app, vec![pointer(294., 18., true, false)]);
+        let click = screen.draw(&mut app, vec![pointer(294., 18., false, false)]);
+        assert!(matches!(click.as_slice(), [Message::Switch(Some(i))] if *i > 0));
+    }
+
+    #[test]
     fn tab_drag_uses_tab_ids_in_both_layouts() {
         for vertical in [false, true] {
             let (mut app, mut screen) = list_screen(4);
@@ -4587,6 +4614,27 @@ mod tests {
         };
         assert!(fit(0) < 240);
         assert!(fit(50) > 300);
+    }
+
+    #[test]
+    fn last_row_is_fully_visible_above_the_horizontal_scrollbar() {
+        let (mut app, mut screen) = list_screen(100);
+        app.columns.edit(Change::Width(0, Column::Size, 800), None);
+        app.current().offset = 10_000.;
+        screen.draw(&mut app, vec![]);
+        // 一覧下端は733。横バーの操作幅12と右端の余白5を引いた716が最終行の下端。
+        let last_bottom = 155. + 100. * app.current().row_height() - app.current().offset;
+        assert_eq!(last_bottom, 716.);
+        let pos = egui::pos2(290., last_bottom - app.current().row_height() * 0.5);
+        screen.draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        let click = screen.draw(
+            &mut app,
+            vec![
+                pointer(pos.x, pos.y, true, false),
+                pointer(pos.x, pos.y, false, false),
+            ],
+        );
+        assert!(matches!(click.as_slice(), [Message::Row(_, _, 99, ..)]));
     }
 
     #[test]

@@ -13,6 +13,7 @@ mod marquee;
 pub mod preferences;
 pub mod recycle;
 mod rename;
+mod scroll;
 mod sidebar;
 pub mod sort_file;
 mod tabs;
@@ -27,14 +28,15 @@ use crate::{
     type_ahead::Input,
 };
 use eframe::egui::{
-    self, Align2, Color32 as Color, FontFamily, FontId, Id, Rect, Response, ScrollArea, Sense,
-    TextEdit, Ui, UiBuilder, pos2, vec2,
+    self, Align2, Color32 as Color, FontFamily, FontId, Id, Rect, Response, Sense, TextEdit, Ui,
+    UiBuilder, pos2, vec2,
 };
 use fast_explorer::{
     entries::{Column, Entry, display_size},
     navigation::{Direction, breadcrumbs},
     shell::NewItem,
 };
+pub(crate) use scroll::ScrollArea;
 use std::{
     path::{Path, PathBuf},
     time::Instant,
@@ -770,6 +772,13 @@ impl Screen {
         } else {
             self.column_drag = None;
         }
+        // 描画とファイル操作で同じ範囲を使う。入力イベントの処理中は egui の
+        // ロックを保持するので、ウィンドウ端を参照する計算はここで済ませる。
+        let body = if details {
+            columns.body(ui, list, tab.order.lines() as f32 * tab.row_height())
+        } else {
+            list
+        };
         // タブ移動やキー操作と同時に古い一覧の選択を確定しない。
         let preview = if details
             && ui.is_enabled()
@@ -782,7 +791,7 @@ impl Screen {
                 .is_none_or(|edit| matches!(edit.kind, EditKind::Filter))
             && out.is_empty()
         {
-            self.marquee.update(ui, tab, list, &columns, &mut out)
+            self.marquee.update(ui, tab, body, &columns, &mut out)
         } else {
             self.marquee = marquee::Marquee::default();
             None
@@ -791,7 +800,7 @@ impl Screen {
             self.file_drag.scroll(
                 ui,
                 tab,
-                list,
+                body,
                 self.external
                     .as_ref()
                     .filter(|h| !h.released)
@@ -804,11 +813,7 @@ impl Screen {
             tags: &app.tags,
             preferences: app.preferences,
             preview,
-            body: if details {
-                columns.body(ui, list, tab.order.lines() as f32 * tab.row_height())
-            } else {
-                list
-            },
+            body,
             colors: p,
             columns: &columns,
             rect: list,
@@ -900,6 +905,7 @@ impl Screen {
             file_drag::Areas {
                 tabs: &self.tabs.areas,
                 list,
+                body,
                 columns: &columns,
                 external: self.external.as_ref(),
                 colors: p,
@@ -1638,7 +1644,8 @@ impl Columns {
             }
         }
         // 自動幅は標準の他列幅から計算する。サイズ列を広げた分だけ名前列が縮むのを防ぐ。
-        width[Column::Name as usize] = (list.width() - 21.0 - width.iter().sum::<f32>()).max(160.0);
+        width[Column::Name as usize] =
+            (list.width() - 6.0 - scroll::LIST_GUTTER - width.iter().sum::<f32>()).max(160.0);
         let mut left = [0.0; columns::COLUMNS.len()];
         let mut total = 6.0;
         for c in layout.order {
@@ -1683,15 +1690,17 @@ impl Columns {
         }
     }
 
-    // 一覧に重なるスクロールバーを操作しても、背後の行や余白はクリックさせない。
-    // スクロール量の計算や描画には、バーを含む一覧全体の大きさを使う。
+    // 一方のバーを置くともう一方も必要になる場合がある。太さのアニメーション
+    // ではなく、判定幅とウィンドウのサイズ変更用の余白で表示範囲を決める。
     fn body(&self, ui: &Ui, list: Rect, extent: f32) -> Rect {
         let mut body = list;
-        if self.total > list.width() {
-            body.max.y -= ui.spacing().scroll.bar_width;
+        let gutter = scroll::gutter(ui, list).ceil();
+        let horizontal = self.total > list.width();
+        if extent > list.height() || (horizontal && extent > list.height() - gutter) {
+            body.max.x -= gutter;
         }
-        if extent > list.height() {
-            body.max.x -= ui.spacing().scroll.bar_width;
+        if self.total > body.width() {
+            body.max.y -= gutter;
         }
         body
     }
@@ -2060,12 +2069,8 @@ impl ListView<'_> {
         let mut sub = child(ui, list, "files");
         let lines = tab.order.lines();
         let row = tab.row_height();
-        let content_width = self.columns.total.max(list.width() - 15.0);
-        let viewport_height = if self.columns.total > list.width() - 15.0 {
-            list.height() - 15.0
-        } else {
-            list.height()
-        };
+        let content_width = self.columns.total.max(list.width() - scroll::LIST_GUTTER);
+        let viewport_height = self.body.height();
         if let Some(pos) = tab.reveal_position.take() {
             tab.offset = reveal_offset(tab.offset, viewport_height, tab.order.line(pos), row);
         }
@@ -2073,9 +2078,11 @@ impl ListView<'_> {
         let scroll = ScrollArea::both()
             .id_salt(("files", tab.id))
             .auto_shrink([false, false])
+            .list_body(list, self.body)
             .scroll_offset(vec2(tab.horizontal_offset, tab.offset))
             .animated(false)
             .show_rows(&mut sub, row, lines, |ui, range| {
+                ui.set_clip_rect(ui.clip_rect().intersect(self.body));
                 ui.set_min_width(content_width);
                 for pos in range.clone() {
                     let (_, line) = ui.allocate_space(vec2(content_width, row));
@@ -2096,7 +2103,7 @@ impl ListView<'_> {
             self.blank(ui, tab, blank, out);
         }
         if let Some(preview) = &self.preview {
-            preview.paint(ui, scroll.inner_rect, self.colors);
+            preview.paint(ui, self.body, self.colors);
         }
         scroll.inner
     }

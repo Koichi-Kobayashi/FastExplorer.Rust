@@ -55,7 +55,7 @@ impl Grid {
             _ => icon + tab.row_height() * 2.0 + 12.0,
         };
         // 先にスクロールバー用の余白を取って、最終行に到達したときの列数の変化を防ぐ。
-        let usable = (area.width() - 15.0).max(1.0);
+        let usable = (area.width() - scroll::LIST_GUTTER).max(1.0);
         let stride = if width == 0.0 {
             1
         } else {
