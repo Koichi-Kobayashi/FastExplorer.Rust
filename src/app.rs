@@ -409,6 +409,8 @@ pub struct Explorer {
     pub tree: std::collections::HashMap<PathBuf, TreeState>,
     pub pane: bool,
     pub edit: Option<Edit>,
+    // パスの移動に失敗したときだけ再編集する。移動先のタブと読み込み世代も照合する。
+    address_retry: Option<(u64, Generation, String)>,
     pub(crate) rename_delay: rename_delay::Delay,
     rename_follow: rename_follow::Follow,
     edit_id: u64,
@@ -896,6 +898,7 @@ impl Tab {
             _ => None,
         };
         let reselect = match &target {
+            Destination::Address(_) => None,
             Destination::Reveal(ItemChange::Published(name)) => Some(name.clone()),
             Destination::Reveal(
                 ItemChange::Created { name, .. } | ItemChange::Renamed(_, name, _),
@@ -914,7 +917,7 @@ impl Tab {
         } else {
             String::new()
         };
-        self.select_first = false;
+        self.select_first = address;
         self.pending_path = Some(path.clone());
         self.last_blank_click = None;
         self.pending = Some(target);
@@ -1501,6 +1504,7 @@ impl Explorer {
             tree: Default::default(),
             pane: true,
             edit: None,
+            address_retry: None,
             rename_delay: rename_delay::Delay::default(),
             rename_follow: Default::default(),
             edit_id: 0,
@@ -1802,6 +1806,7 @@ impl Explorer {
     }
 
     pub fn stop_typing(&mut self) {
+        self.address_retry = None;
         self.last_space = None;
         self.typing.reset();
     }
@@ -1837,6 +1842,7 @@ impl Explorer {
                 | Message::SortFolders(..)
                 | Message::ClassicReady(..)
         ) {
+            self.address_retry = None;
             self.rename_delay.cancel();
             if !matches!(message, Message::Keyboard(_)) {
                 self.rename_follow.cancel();
@@ -2150,6 +2156,7 @@ impl Explorer {
             }
             Message::Switch(_) => {}
             Message::Loaded(id, ticket, result) => {
+                self.finish_address(id, ticket, result.is_err());
                 if self.finish_redirect(id, ticket, &result) {
                     return;
                 }

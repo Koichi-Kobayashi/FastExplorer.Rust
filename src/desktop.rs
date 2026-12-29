@@ -470,10 +470,12 @@ impl eframe::App for Desktop {
             return;
         }
         let active = self.active();
-        let dismissed =
-            active
-                .view
-                .dismiss_rename(ctx, active.explorer.edit.as_ref(), input, frame_pressed);
+        let dismissed = active.view.dismiss_inline_edit(
+            ctx,
+            active.explorer.edit.as_ref(),
+            input,
+            frame_pressed,
+        );
         if dismissed {
             active.explorer.update(Message::Cancel, &active.workers);
         }

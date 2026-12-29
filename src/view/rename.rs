@@ -10,27 +10,33 @@ use windows::Win32::Globalization::{
 impl Screen {
     // lost_focus() は Enter や IME 操作でも発生する。実際に押した位置を先に判定し、
     // クリック自体は取り除かず、同じ操作で別の行やタブを選択できるようにする。
-    pub fn dismiss_rename(
+    pub fn dismiss_inline_edit(
         &mut self,
         ctx: &egui::Context,
         edit: Option<&Edit>,
         input: &mut egui::RawInput,
         frame_pressed: bool,
     ) -> bool {
-        let Some(edit) = edit.filter(|e| matches!(e.kind, EditKind::Rename(_))) else {
+        let Some(edit) = edit else {
             return false;
         };
-        let field = self
-            .rename_field
-            .get()
-            .filter(|_| self.focused_edit == Some(edit.id));
+        let (field, popup) = match edit.kind {
+            EditKind::Rename(_) => (self.rename_field.get(), None),
+            EditKind::Address => (self.trail.editor, self.trail.choices),
+            _ => return false,
+        };
+        let current = self.focused_edit == Some(edit.id);
+        let field = field.filter(|_| current);
         let ime = self.composing || input.events.iter().any(|e| matches!(e, Event::Ime(_)));
         let outside = frame_pressed
             || (!input.focused && !ime)
             || input.events.iter().any(|event| match event {
                 Event::PointerButton {
                     pos, pressed: true, ..
-                } => field.is_none_or(|(_, rect)| !rect.contains(*pos)),
+                } => {
+                    field.is_none_or(|(_, rect)| !rect.contains(*pos))
+                        && !(current && popup.is_some_and(|rect| rect.contains(*pos)))
+                }
                 // 候補ウィンドウへの一時的なフォーカス移動では取り消さない。
                 Event::WindowFocused(false) => !ime,
                 _ => false,
@@ -227,6 +233,44 @@ fn word_edge(name: &str, cursor: usize, right: bool) -> usize {
 mod tests {
     use super::*;
     use egui::{Modifiers, text::CCursorRange};
+
+    #[test]
+    fn address_dismissal_keeps_suggestions_go_button_and_ime_active() {
+        let mut screen = Screen::default();
+        let ctx = egui::Context::default();
+        let edit = Edit {
+            id: 10,
+            kind: EditKind::Address,
+            text: "資料".into(),
+        };
+        screen.focused_edit = Some(edit.id);
+        screen.trail.editor = Some((Id::NULL, rect(0., 0., 300., 32.)));
+        screen.trail.choices = Some(rect(0., 36., 160., 95.));
+        let mut input = egui::RawInput::default();
+        for (x, y, cancel) in [
+            (40., 12., false),
+            (290., 12., false),
+            (40., 60., false),
+            (190., 60., true),
+        ] {
+            input.events = vec![Event::PointerButton {
+                pos: pos2(x, y),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }];
+            assert_eq!(
+                screen.dismiss_inline_edit(&ctx, Some(&edit), &mut input, false),
+                cancel
+            );
+            assert_eq!(input.events.len(), 1);
+        }
+        input.events = vec![Event::WindowFocused(false)];
+        screen.composing = true;
+        assert!(!screen.dismiss_inline_edit(&ctx, Some(&edit), &mut input, false));
+        screen.composing = false;
+        assert!(screen.dismiss_inline_edit(&ctx, Some(&edit), &mut input, false));
+    }
 
     fn key(key: Key, ctrl: bool, shift: bool) -> Event {
         Event::Key {

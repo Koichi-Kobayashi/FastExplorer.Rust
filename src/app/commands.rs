@@ -396,8 +396,36 @@ impl Explorer {
             self.navigate(PathBuf::new(), ctx);
         } else if let Some(path) = resolve(self.current().history.current(), text) {
             self.navigate_to(path, true, ctx);
+            // ロック中は別タブで移動先を読み込む。元の入力（相対パスや引用符を含む）を
+            // 保持し、読み込み完了前に別の操作があればフォーカスを奪い返さない。
+            let source = &self.tabs[self.active];
+            let target = self.redirects.get(&source.id).unwrap_or(source);
+            if matches!(target.pending, Some(Destination::Address(_))) {
+                self.address_retry = Some((target.id, target.request, text.to_owned()));
+            }
         } else {
             self.note = "有効なパスを入力してください".into();
+            self.begin_edit(EditKind::Address, text.to_owned());
+        }
+    }
+
+    pub(super) fn finish_address(&mut self, id: u64, ticket: u64, failed: bool) {
+        let Some((_, request, text)) = self
+            .address_retry
+            .take_if(|(target, request, _)| *target == id && request.accepts(ticket))
+        else {
+            return;
+        };
+        let source = &self.tabs[self.active];
+        let target = self.redirects.get(&source.id).unwrap_or(source);
+        if failed
+            && self.edit.is_none()
+            && !self.modal_open()
+            && target.id == id
+            && target.request == request
+            && matches!(target.pending, Some(Destination::Address(_)))
+        {
+            self.begin_edit(EditKind::Address, text);
         }
     }
 
@@ -647,6 +675,56 @@ mod tests {
         state.step(true);
         assert_eq!(state.selected, Some(0));
     }
+    #[test]
+    fn address_failure_keeps_the_input_unless_focus_has_moved() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let workers = Workers::new(egui::Context::default());
+        for locked in [false, true] {
+            for lost_focus in [false, true] {
+                let mut app = Explorer::create(None);
+                app.current().history.visit(root.path().to_owned());
+                app.current().locked = locked;
+                let typed = r#""存在しない 資料""#;
+                app.update(Message::EditAddress, &workers);
+                app.update(Message::EditText(typed.into()), &workers);
+                app.update(Message::Submit, &workers);
+                assert!(app.address_retry.is_some());
+                if lost_focus {
+                    app.stop_typing();
+                }
+                let end = Instant::now() + Duration::from_secs(10);
+                while app.current().loading || !app.redirects.is_empty() {
+                    assert!(Instant::now() < end);
+                    if let Some(msg) = workers.next() {
+                        app.update(msg, &workers);
+                    } else {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                assert_eq!(app.tabs.len(), 1);
+                assert_eq!(app.current().history.current(), Some(root.path()));
+                assert!(app.current().error.is_some());
+                assert_eq!(
+                    app.edit.as_ref().map(|e| e.text.as_str()),
+                    (!lost_focus).then_some(typed)
+                );
+                assert!(app.address_retry.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn address_invalid_without_a_base_can_be_corrected_in_place() {
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        app.address("相対パス", &workers);
+        assert!(
+            matches!(app.edit, Some(Edit { kind: EditKind::Address, ref text, .. }) if text == "相対パス")
+        );
+        assert!(!app.note.is_empty());
+    }
+
     #[test]
     fn address_can_reveal_a_file_without_opening_it() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR"));

@@ -1035,11 +1035,17 @@ fn editor(
     (id, border.intersect(ui.clip_rect()))
 }
 
-fn suggestions(ui: &mut Ui, app: &Explorer, p: Palette, field: Rect, out: &mut Vec<Message>) {
+fn suggestions(
+    ui: &mut Ui,
+    app: &Explorer,
+    p: Palette,
+    field: Rect,
+    out: &mut Vec<Message>,
+) -> Option<Rect> {
     if !app.completion.choices.is_empty() {
         let width = field.width().clamp(235.0, 520.0);
         let height = (ui.max_rect().bottom() - field.bottom() - 24.0).clamp(90.0, 305.0);
-        egui::Area::new(ui.scope_id().with("suggestions"))
+        let popup = egui::Area::new(ui.scope_id().with("suggestions"))
             .order(egui::Order::Foreground)
             .fixed_pos(field.left_bottom() + vec2(0.0, 4.0))
             .show(ui.ctx(), |ui| {
@@ -1070,7 +1076,9 @@ fn suggestions(ui: &mut Ui, app: &Explorer, p: Palette, field: Rect, out: &mut V
                     });
                 });
             });
+        return Some(popup.response.rect);
     }
+    None
 }
 
 // 同じ場所を描き直すフレームではパスの分解も文字幅の計測も行わない。
@@ -1080,6 +1088,8 @@ struct Trail {
     dpi: f32,
     parts: Vec<(fast_explorer::navigation::Breadcrumb, f32)>,
     menu_open: bool,
+    editor: Option<(Id, Rect)>,
+    choices: Option<Rect>,
 }
 impl Trail {
     fn update(&mut self, path: &Path, dpi: f32, mut measure: impl FnMut(&str) -> f32) {
@@ -1197,6 +1207,8 @@ fn address_bar(
     out: &mut Vec<Message>,
 ) {
     trail.menu_open = false;
+    trail.editor = None;
+    trail.choices = None;
     let tab = &app.tabs[app.active];
     let y = r.top() + 5.0;
     if tool(
@@ -1214,16 +1226,12 @@ fn address_bar(
         && (matches!(edit.kind, EditKind::Address)
             || (matches!(edit.kind, EditKind::Command) && app.preferences.hide_command))
     {
-        editor(ui, field, edit, focus, edit.text.chars().count(), 14.0, out);
-        suggestions(ui, app, p, field, out);
-        if tool(
-            ui,
-            p,
-            rect(r.right() - 39.0, y, 32.0, 32.0),
-            '\u{e72a}',
-            tr("移動"),
-            true,
-        ) {
+        let (id, border) = editor(ui, field, edit, focus, edit.text.chars().count(), 14.0, out);
+        let go = rect(r.right() - 39.0, y, 32.0, 32.0);
+        // 移動ボタンと補完候補は、パス編集の一部として扱う。
+        trail.editor = Some((id, border.union(go)));
+        trail.choices = suggestions(ui, app, p, field, out);
+        if tool(ui, p, go, '\u{e72a}', tr("移動"), true) {
             out.push(Message::Submit);
         }
         return;
