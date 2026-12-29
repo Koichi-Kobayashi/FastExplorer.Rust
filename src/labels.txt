@@ -502,3 +502,27 @@ Windowsで操作中…|Waiting for Windows…|正在等待 Windows…|Esperando 
 選択した{0}件の項目を完全に削除しますか？|Permanently delete the {0} selected items?|要永久删除所选的 {0} 个项目吗？|¿Quieres eliminar los {0} elementos seleccionados de forma permanente?|Die {0} ausgewählten Elemente endgültig löschen?|Supprimer définitivement les {0} éléments sélectionnés ?|선택한 항목 {0}개를 영구적으로 삭제하시겠습니까?|क्या आप चुने गए {0} आइटम को स्थायी रूप से हटाना चाहते हैं?
 この操作は元に戻すことができません。|This action cannot be undone.|此操作无法撤消。|Esta acción no se puede deshacer.|Diese Aktion kann nicht rückgängig gemacht werden.|Cette action est irréversible.|이 작업은 취소할 수 없습니다.|इस कार्रवाई को पूर्ववत नहीं किया जा सकता।
 削除対象を確認できないか、項目が変更されました|The item could not be verified or has changed.|无法确认该项目，或项目已更改。|No se pudo verificar el elemento o ha cambiado.|Das Element konnte nicht überprüft werden oder wurde geändert.|L’élément n’a pas pu être vérifié ou a été modifié.|항목을 확인할 수 없거나 항목이 변경되었습니다.|आइटम की पुष्टि नहीं हो सकी या वह बदल गया है।
+ファイルの上書き確認|Confirm overwrite|确认覆盖文件|Confirmar sobrescritura|Überschreiben bestätigen|Confirmer le remplacement|파일 덮어쓰기 확인|फ़ाइलें बदलने की पुष्टि करें
+同じ名前のファイルが {0} 件あります。上書きしますか？|Files with the same name: {0}. Overwrite them?|有 {0} 个同名文件。是否覆盖？|Archivos con el mismo nombre: {0}. ¿Sobrescribirlos?|Gleichnamige Dateien: {0}. Überschreiben?|Fichiers portant le même nom : {0}. Les remplacer ?|같은 이름의 파일이 {0}개 있습니다. 덮어쓸까요?|एक ही नाम वाली फ़ाइलें {0} हैं। इन्हें बदलें?
+書庫名 → 上書き先|Archive → File to replace|压缩包 → 要覆盖的文件|Archivo comprimido → Archivo que se reemplazará|Archiv → Zu ersetzende Datei|Archive → Fichier à remplacer|압축 파일 → 덮어쓸 파일|संग्रह → बदली जाने वाली फ़ाइल
+連番を付ける|Add a number|添加序号|Añadir un número|Nummer anhängen|Ajouter un numéro|일련번호 붙이기|क्रम संख्या जोड़ें
+上書きする|Overwrite|覆盖|Sobrescribir|Überschreiben|Remplacer|덮어쓰기|बदलें
+上書きを確認|Ask before overwriting|覆盖前询问|Preguntar antes de sobrescribir|Vor dem Überschreiben fragen|Demander avant de remplacer|덮어쓰기 전에 확인|बदलने से पहले पूछें
+展開を中止|Stop extraction|停止解压|Detener la extracción|Entpacken abbrechen|Arrêter l’extraction|압축 풀기 중지|निकालना रोकें
+同じ名前がある場合|If names match|如果名称相同|Si los nombres coinciden|Bei gleichen Namen|En cas de nom identique|이름이 같은 경우|नाम एक जैसा होने पर
+この書庫のパスワードを入力してください。|Enter the password for this archive.|请输入此压缩包的密码。|Introduce la contraseña de este archivo.|Geben Sie das Kennwort für dieses Archiv ein.|Saisissez le mot de passe de cette archive.|이 압축 파일의 암호를 입력하세요.|इस संग्रह का पासवर्ड दर्ज करें।
+展開を続ける|Continue extraction|继续解压|Continuar la extracción|Weiter entpacken|Continuer l’extraction|압축 풀기 계속|निकालना जारी रखें
+パスワードを指定して展開|Extract with password|使用密码解压|Extraer con contraseña|Mit Kennwort entpacken|Extraire avec un mot de passe|암호로 압축 풀기|पासवर्ड से निकालें
+パスワード|Password|密码|Contraseña|Kennwort|Mot de passe|암호|पासवर्ड
+同名フォルダー|Folder with the same name|同名文件夹|Carpeta del mismo nombre|Gleichnamiger Ordner|Dossier du même nom|같은 이름의 폴더|इसी नाम का फ़ोल्डर
+スマート|Smart|智能|Inteligente|Intelligent|Intelligent|스마트|स्मार्ट
+展開先を選択|Choose destination|选择解压位置|Elegir destino|Ziel wählen|Choisir la destination|대상 선택|गंतव्य चुनें
+共通の展開先を選択する|Choose one destination for all archives|为所有压缩包选择同一解压位置|Elegir el mismo destino para todos los archivos|Ein Ziel für alle Archive wählen|Choisir une destination pour toutes les archives|모든 압축 파일에 같은 대상 선택|सभी संग्रहों के लिए एक गंतव्य चुनें
+空欄なら暗号化された書庫の展開時に入力を求めます。|Leave blank to be prompted if the archive is encrypted.|留空时，解压加密文件会提示输入密码。|Deja el campo vacío para que se solicite la contraseña si el archivo está cifrado.|Wenn das Feld leer bleibt, wird bei verschlüsselten Archiven nach dem Kennwort gefragt.|Laissez ce champ vide pour saisir le mot de passe si l’archive est chiffrée.|비워 두면 암호화된 압축 파일을 풀 때 암호를 묻습니다.|खाली छोड़ने पर एन्क्रिप्टेड संग्रह निकालते समय पासवर्ड पूछा जाएगा।
+共通のパスワードを入力するか、空欄にして暗号化された書庫ごとに指定します。|Enter a shared password or leave blank to enter one for each encrypted archive.|输入通用密码，或留空以分别输入每个加密压缩包的密码。|Introduce una contraseña común o deja el campo vacío para indicarla en cada archivo cifrado.|Ein gemeinsames Kennwort eingeben oder das Feld leer lassen, um es für jedes verschlüsselte Archiv einzeln einzugeben.|Saisissez un mot de passe commun ou laissez ce champ vide pour le saisir séparément pour chaque archive chiffrée.|공통 암호를 입력하거나 비워 두고 암호화된 압축 파일마다 입력하세요.|सभी संग्रहों के लिए एक पासवर्ड दर्ज करें या हर एन्क्रिप्टेड संग्रह के लिए अलग पासवर्ड देने के लिए खाली छोड़ें।
+同名のフォルダーに展開|Extract to a folder with the same name|解压到同名文件夹|Extraer en una carpeta del mismo nombre|In gleichnamigen Ordner entpacken|Extraire dans un dossier du même nom|같은 이름의 폴더에 압축 풀기|इसी नाम के फ़ोल्डर में निकालें
+ここに展開（スマート）|Extract here (smart)|智能解压到此处|Extraer aquí (inteligente)|Hier entpacken (intelligent)|Extraire ici (intelligent)|여기에 압축 풀기(스마트)|यहाँ निकालें (स्मार्ट)
+ファイルを展開|Extract files|解压文件|Extraer archivos|Dateien entpacken|Extraire les fichiers|파일 압축 풀기|फ़ाइलें निकालें
+圧縮の設定|Compression settings|压缩设置|Configuración de compresión|Komprimierungseinstellungen|Paramètres de compression|압축 설정|संपीड़न सेटिंग
+ZIPに圧縮|Compress to ZIP|压缩为 ZIP|Comprimir en ZIP|Als ZIP komprimieren|Compresser au format ZIP|ZIP으로 압축|ZIP में संपीड़ित करें
+7zに圧縮|Compress to 7z|压缩为 7z|Comprimir en 7z|Als 7z komprimieren|Compresser au format 7z|7z로 압축|7z में संपीड़ित करें

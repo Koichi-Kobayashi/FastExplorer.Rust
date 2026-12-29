@@ -207,7 +207,11 @@ fn content(ui: &mut Ui, job: &Job, scheme: Scheme, elapsed: f64) {
     let color = indicator(scheme, p, dark);
     ui.set_width(420.);
     ui.spacing_mut().item_spacing = vec2(8., 10.);
-    ui.heading(egui::RichText::new(job.mode.title()).size(17.).strong());
+    ui.heading(
+        egui::RichText::new(crate::language::tr(job.mode.title()))
+            .size(17.)
+            .strong(),
+    );
     if job.show_extract_prompt(ui) {
         return;
     }

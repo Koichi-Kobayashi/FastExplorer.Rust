@@ -116,6 +116,7 @@ impl Job {
     }
 
     pub fn show_extract_prompt(&self, ui: &mut egui::Ui) -> bool {
+        use crate::language::tr;
         let mut pending = self
             .extraction
             .prompt
@@ -132,7 +133,7 @@ impl Job {
             }
         };
         ui.label(&prompt.archive);
-        ui.label("この書庫のパスワードを入力してください。");
+        ui.label(tr("この書庫のパスワードを入力してください。"));
         let edit = ui.add(
             egui::TextEdit::singleline(&mut *prompt.password)
                 .id(password_id())
@@ -148,9 +149,9 @@ impl Job {
         let mut cancel = false;
         ui.horizontal(|ui| {
             submit |= ui
-                .add_enabled(valid, egui::Button::new("展開を続ける"))
+                .add_enabled(valid, egui::Button::new(tr("展開を続ける")))
                 .clicked();
-            cancel = ui.button("キャンセル").clicked();
+            cancel = ui.button(tr("キャンセル")).clicked();
         });
         if cancel || submit {
             if cancel {

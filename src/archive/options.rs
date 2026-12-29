@@ -1,5 +1,6 @@
 //! パスワードを設定・履歴やメッセージに残さず、その操作だけに渡す。
 use super::{Job, Mode, extraction::Collision};
+use crate::language::tr;
 use eframe::egui;
 use std::time::{Duration, Instant};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -150,11 +151,11 @@ impl Options {
         let dialog = egui::Modal::new(egui::Id::unique("archive-options")).show(ui.ctx(), |ui| {
             ui.set_width(480.);
             ui.spacing_mut().item_spacing = egui::vec2(8., 7.);
-            ui.heading(if pack {
+            ui.heading(tr(if pack {
                 "圧縮の設定"
             } else {
                 "パスワードを指定して展開"
-            });
+            }));
             ui.separator();
             if pack {
                 ui.horizontal(|ui| {
@@ -237,32 +238,32 @@ impl Options {
                         (Mode::Here, "ここに展開"),
                         (Mode::Smart, "スマート"),
                     ] {
-                        ui.selectable_value(&mut self.mode, mode, label);
+                        ui.selectable_value(&mut self.mode, mode, tr(label));
                     }
                     if self.single {
-                        ui.selectable_value(&mut self.mode, Mode::Choose, "展開先を選択");
+                        ui.selectable_value(&mut self.mode, Mode::Choose, tr("展開先を選択"));
                     }
                 });
                 if !self.single {
-                    ui.checkbox(&mut self.choose_destination, "共通の展開先を選択する");
+                    ui.checkbox(&mut self.choose_destination, tr("共通の展開先を選択する"));
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("同じ名前がある場合");
-                    ui.selectable_value(&mut self.collision, Collision::Number, "連番を付ける");
-                    ui.selectable_value(&mut self.collision, Collision::Ask, "上書きを確認");
-                    ui.selectable_value(&mut self.collision, Collision::Stop, "展開を中止");
+                    ui.label(tr("同じ名前がある場合"));
+                    ui.selectable_value(&mut self.collision, Collision::Number, tr("連番を付ける"));
+                    ui.selectable_value(&mut self.collision, Collision::Ask, tr("上書きを確認"));
+                    ui.selectable_value(&mut self.collision, Collision::Stop, tr("展開を中止"));
                 });
-                ui.weak(if self.single {
+                ui.weak(tr(if self.single {
                     "空欄なら暗号化された書庫の展開時に入力を求めます。"
                 } else {
                     "共通のパスワードを入力するか、空欄にして暗号化された書庫ごとに指定します。"
-                });
+                }));
             }
             ui.add(
                 egui::TextEdit::singleline(&mut *self.password)
                     .id(password_id)
                     .password(true)
-                    .hint_text("パスワード")
+                    .hint_text(tr("パスワード"))
                     .desired_width(f32::INFINITY),
             );
             if pack {
@@ -279,12 +280,12 @@ impl Options {
             }
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("キャンセル").clicked() {
+                if ui.button(tr("キャンセル")).clicked() {
                     answer = Some(false);
                 }
                 let title = if pack { "圧縮" } else { "展開" };
                 if ui
-                    .add_enabled(self.valid(), egui::Button::new(title))
+                    .add_enabled(self.valid(), egui::Button::new(tr(title)))
                     .clicked()
                 {
                     answer = Some(true);

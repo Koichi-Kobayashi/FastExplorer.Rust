@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     interop::file::upper,
     journal::{self, Version},
+    language::{fill, tr},
 };
 use eframe::egui;
 use fast_explorer::shell::move_without_replace;
@@ -24,12 +25,12 @@ pub(super) struct Question {
 
 impl Question {
     pub fn show(&self, ui: &mut egui::Ui) -> bool {
-        ui.strong("ファイルの上書き確認");
-        ui.label(format!(
-            "同じ名前のファイルが {} 件あります。上書きしますか？",
-            self.lines.len()
+        ui.strong(tr("ファイルの上書き確認"));
+        ui.label(fill(
+            "同じ名前のファイルが {0} 件あります。上書きしますか？",
+            self.lines.len(),
         ));
-        ui.weak("書庫名 → 上書き先");
+        ui.weak(tr("書庫名 → 上書き先"));
         let row = ui.text_style_height(&egui::TextStyle::Body);
         egui::ScrollArea::vertical()
             .max_height(180.)
@@ -45,13 +46,13 @@ impl Question {
         // Enter の押しっぱなしや Esc と同じフレームのクリックでは上書きしない。
         let mut answer = None;
         ui.horizontal_wrapped(|ui| {
-            if ui.button("キャンセル").clicked() {
+            if ui.button(tr("キャンセル")).clicked() {
                 answer = Some(Answer::Cancel);
             }
-            if ui.button("連番を付ける").clicked() {
+            if ui.button(tr("連番を付ける")).clicked() {
                 answer = Some(Answer::Number);
             }
-            if ui.button("上書きする").clicked() {
+            if ui.button(tr("上書きする")).clicked() {
                 answer = Some(Answer::Replace);
             }
         });
