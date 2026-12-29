@@ -907,7 +907,9 @@ impl Tab {
         };
         // 同じ場所の更新では既存の通知を使い、二重に監視しない。
         let start_watch = previous != Some(&path) || !self.watch.active();
-        let filter = if previous == Some(&path) {
+        // WPF 版と同じく、通常フォルダー間の移動ではタブの絞り込みを維持する。
+        // ホームやタグなど絞り込み欄のない画面からは、見えない条件を持ち込まない。
+        let filter = if previous.is_some() {
             self.filter.clone()
         } else {
             String::new()
@@ -5755,6 +5757,84 @@ mod tests {
         assert!(!tab.accepts_operation(8, original));
         tab.request.advance();
         assert!(!tab.accepts_operation(7, original));
+    }
+
+    #[test]
+    fn folder_filter_survives_navigation_and_can_be_cleared_on_an_empty_result() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let child = root.path().join("子フォルダー");
+        std::fs::create_dir(&child)?;
+        std::fs::write(child.join("資料1.TXT"), b"1")?;
+        std::fs::write(child.join("別.log"), b"2")?;
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        let wait = |app: &mut Explorer| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.current().loading || app.current().sort_task.is_some() {
+                assert!(Instant::now() < deadline);
+                if let Some(message) = workers.next() {
+                    app.update(message, &workers);
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            assert!(app.current().error.is_none());
+        };
+
+        // 復元したタブで条件に合う名前は子の中だけ。親に戻っても子は選択しない。
+        app.current().history.visit(root.path().into());
+        app.current().filter = "資料?.txt".into();
+        app.current().deferred = true;
+        app.activate_deferred(&workers);
+        wait(&mut app);
+        assert!(app.current().order.visible.is_empty());
+        app.update(Message::Navigate(child.clone()), &workers);
+        wait(&mut app);
+        assert_eq!(app.current().filter, "資料?.txt");
+        assert_eq!(app.current().order.visible.len(), 1);
+        app.update(Message::Up, &workers);
+        wait(&mut app);
+        assert!(app.current().order.visible.is_empty());
+        assert!(app.current().single_index().is_none());
+        for message in [Message::History(Direction::Back), Message::Refresh] {
+            app.update(message, &workers);
+            wait(&mut app);
+            assert_eq!(app.current().history.current(), Some(child.as_path()));
+            assert_eq!(app.current().order.visible.len(), 1);
+        }
+        app.update(Message::History(Direction::Forward), &workers);
+        wait(&mut app);
+        assert!(app.current().order.visible.is_empty());
+        app.update(Message::Filter, &workers);
+        assert_eq!(app.edit.as_ref().unwrap().text, "資料?.txt");
+        app.update(Message::Cancel, &workers);
+        wait(&mut app);
+        assert!(app.current().filter.is_empty());
+        assert_eq!(app.current().order.visible.len(), 1);
+
+        // アドレス欄でファイル自体を指定した場合は、従来どおりその行の表示を優先する。
+        let file = child.join("別.log");
+        app.current().filter = "資料?.txt".into();
+        app.navigate_to(file.clone(), true, &workers);
+        wait(&mut app);
+        assert!(app.current().filter.is_empty());
+        assert_eq!(app.current().single_path(), Some(file));
+        Ok(())
+    }
+
+    #[test]
+    fn folder_filter_stays_out_of_new_tabs_and_virtual_views() {
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(r"C:\資料".into());
+        app.current().filter = "*.txt".into();
+        app.update(Message::OpenInTab(PathBuf::new()), &workers);
+        assert!(app.current().filter.is_empty());
+        app.switch(0);
+        assert_eq!(app.current().filter, "*.txt");
+        app.update(Message::Navigate("tag:仕事".into()), &workers);
+        assert_eq!(app.current().history.special(), Some(Virtual::Tag));
+        assert!(app.current().filter.is_empty());
     }
 
     #[test]
