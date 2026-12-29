@@ -390,7 +390,7 @@ pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Opt
         app.tabs.iter().any(|t| t.id != tab.id && !t.locked),
         false,
     )?;
-    menu.option(tr("タブを閉じる"), Close, count > 1, false)?;
+    menu.option(tr("タブを閉じる"), Close, count > 1 && !locked, false)?;
     menu.icon('\u{e711}');
     menu.separator()?;
     if let Some(path) = tab.history.current().filter(|_| !tab.loading) {
@@ -612,6 +612,17 @@ pub fn closed_tabs<'a>(
         return Ok(None);
     };
     let mut menu = PopupMenu::new()?;
+    let mut entries = entries.peekable();
+    let available = entries.peek().is_some();
+    if !available {
+        // 「＋」の右クリックでは履歴が空でもメニュー自体は表示する。
+        menu.option(
+            tr("閉じたタブを開き直す\tCtrl+Shift+T"),
+            HistoryCommand::Restore(0),
+            false,
+            false,
+        )?;
+    }
     for (index, (id, path)) in entries.enumerate() {
         let mut label = history_label(path);
         if index == 0 {
@@ -620,8 +631,12 @@ pub fn closed_tabs<'a>(
         menu.add(&label, HistoryCommand::Restore(id))?;
     }
     unsafe { AppendMenuW(menu.handle, MF_SEPARATOR, 0, None)? };
-    menu.add(tr("閉じたタブの履歴を消去"), HistoryCommand::Clear)?;
-    // 時計ボタンは右端にあるので、ウィンドウの内側に向かって開く。
+    menu.option(
+        tr("閉じたタブの履歴を消去"),
+        HistoryCommand::Clear,
+        available,
+        false,
+    )?;
     Ok(menu.show(point, TPM_RIGHTALIGN))
 }
 

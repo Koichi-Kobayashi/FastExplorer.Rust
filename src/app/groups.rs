@@ -216,10 +216,14 @@ mod tests {
         assert!(app.groups[&1].expanded);
         app.update(Message::CloseTab(0), &context);
         app.update(Message::CloseTab(2), &context);
-        assert!(!app.group_visible(1));
+        assert!(app.group_visible(1));
+        assert!(app.tabs[0].locked);
+        assert_eq!(app.tabs[0].id, 2);
         app.update(Message::Keyboard(Key::ReopenTab), &context);
         assert_eq!(app.current().group, Some(1));
-        assert!(app.current().locked);
+        assert!(!app.current().locked);
+        assert_eq!(app.tabs[0].id, 2);
+        assert!(app.tabs[0].locked);
         app.group_action(GroupAction::Ungroup(1), &context);
         assert!(app.groups.is_empty());
         assert!(app.tabs.iter().all(|t| t.group.is_none()));

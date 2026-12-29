@@ -116,8 +116,8 @@ impl RowClick {
     }
 }
 
-fn double_click_delay() -> Duration {
-    // 行と余白のどちらもWindowsで設定されている間隔を使う。
+pub(crate) fn double_click_delay() -> Duration {
+    // 行・余白・タブで同じ Windows のダブルクリック間隔を使う。
     Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }))
 }
 
@@ -169,6 +169,7 @@ pub enum Message {
     AddTab,
     ClosedTabMenu,
     CloseTab(u64),
+    ToggleTabLock(u64),
     Switch(Option<usize>),
     TabHistory(Direction),
     Vertical(bool),
@@ -1972,7 +1973,7 @@ impl Explorer {
                     .to_owned();
                 self.add_tab(Some(path), context);
             }
-            Message::ClosedTabMenu if self.can_restore() => {
+            Message::ClosedTabMenu if !self.restoring_tab() => {
                 let items = self
                     .closed
                     .recent
@@ -1989,8 +1990,14 @@ impl Explorer {
                 }
             }
             Message::ClosedTabMenu => {}
-            Message::CloseTab(id) => {
+            Message::ToggleTabLock(id) => {
                 if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
+                    self.tab_command(index, context_menu::TabCommand::ToggleLock, context);
+                }
+            }
+            Message::CloseTab(id) => {
+                // Ctrl+W・中クリック・メニューのどこからでもロックを守る。
+                if let Some(index) = self.tabs.iter().position(|t| t.id == id && !t.locked) {
                     if self.tabs.len() == 1 {
                         return;
                     }
@@ -4380,6 +4387,66 @@ mod tests {
         screen.draw(&mut app, vec![]);
         assert_eq!(app.current().id, 26);
         assert_eq!(app.tab_scroll, scroll);
+    }
+
+    #[test]
+    fn tab_header_double_click_locks_and_protects_the_selected_tab() {
+        for vertical in [false, true] {
+            let (mut app, mut screen) = list_screen(4);
+            let workers = Workers::new(screen.ctx.clone());
+            app.vertical = vertical;
+            app.tabs.push(Tab::new(7));
+            let (x, y) = if vertical { (285., 177.) } else { (510., 20.) };
+            screen.draw(&mut app, vec![]);
+            for _ in 0..2 {
+                let clicks = screen.draw(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(egui::pos2(x, y)),
+                        pointer(x, y, true, false),
+                        pointer(x, y, false, false),
+                    ],
+                );
+                for message in clicks {
+                    app.update(message, &workers);
+                }
+            }
+            assert_eq!(app.active, 0);
+            assert_eq!(app.current().id, 7);
+            assert!(app.current().locked);
+            app.update(Message::Keyboard(Key::CloseTab), &workers);
+            assert_eq!(app.tabs.len(), 2);
+            assert!(!app.can_restore());
+            app.update(Message::ToggleTabLock(7), &workers);
+            assert!(!app.current().locked);
+            app.update(Message::Keyboard(Key::CloseTab), &workers);
+            assert_eq!(app.tabs.len(), 1);
+        }
+    }
+
+    #[test]
+    fn right_click_on_tab_add_button_requests_history_in_both_layouts() {
+        for vertical in [false, true] {
+            let (mut app, mut screen) = list_screen(4);
+            app.vertical = vertical;
+            screen.draw(&mut app, vec![]);
+            let pos = if vertical {
+                egui::pos2(285., 190.)
+            } else {
+                egui::pos2(500., 20.)
+            };
+            let click = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let messages = screen.draw(
+                &mut app,
+                vec![egui::Event::PointerMoved(pos), click(true), click(false)],
+            );
+            assert!(matches!(messages.as_slice(), [Message::ClosedTabMenu]));
+        }
     }
 
     #[test]

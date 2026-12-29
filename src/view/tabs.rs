@@ -16,6 +16,7 @@ pub struct Strip {
     headers: Vec<(usize, Rect)>,
     zone: Option<Rect>,
     drag: Option<(TabUnit, egui::Pos2)>,
+    last_click: Option<(u64, egui::Pos2, Instant)>,
     outside: Option<(TabUnit, egui::Pos2, bool)>,
 }
 
@@ -257,9 +258,7 @@ impl Strip {
                         p.text,
                         14.0,
                     );
-                    if add.on_hover_text(tr("新しいタブ（Ctrl+T）")).clicked() {
-                        out.push(Message::AddTab);
-                    }
+                    add_button(add.on_hover_text(tr("新しいタブ（Ctrl+T）")), out);
                 });
             app.tab_scroll = scroll.state.clamped_offset().y;
             scroll
@@ -286,9 +285,10 @@ impl Strip {
                 (left + width * (app.tabs.len() + app.groups.len()) as f32 + 3.0)
                     .min(bar.right() - 42.0),
             );
-            if tool(ui, p, add, '\u{e710}', tr("新しいタブ（Ctrl+T）"), true) {
-                out.push(Message::AddTab);
-            }
+            add_button(
+                tool_response(ui, p, add, '\u{e710}', tr("新しいタブ（Ctrl+T）"), true),
+                out,
+            );
             scroll
         };
         // 並べ替えやファイルのドロップは生の座標を使うため、egui が処理する
@@ -520,10 +520,25 @@ impl Strip {
             let pos = text_area.left_center() - vec2(0.0, text.size().y / 2.);
             ui.painter_at(text_area).galley(pos, text, p.text);
         }
-        if resp.clicked() {
+        if resp.clicked()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            // タブが移動・閉鎖されて同じ位置に別のタブが来た場合は連打とみなさない。
+            let now = Instant::now();
+            if self.last_click.take().is_some_and(|(id, prev, when)| {
+                id == t.id
+                    && (pos - prev).abs().max_elem() <= 4.
+                    && now.duration_since(when) <= crate::app::double_click_delay()
+            }) {
+                out.push(Message::ToggleTabLock(t.id));
+            } else {
+                self.last_click = Some((t.id, pos, now));
+                out.push(Message::Switch(Some(idx)));
+            }
+        } else if resp.clicked() {
             out.push(Message::Switch(Some(idx)));
         }
-        if resp.middle_clicked() {
+        if resp.middle_clicked() && !t.locked {
             out.push(Message::CloseTab(t.id));
         }
         if resp.secondary_clicked()
@@ -535,7 +550,7 @@ impl Strip {
         if let Some(path) = location.filter(|p| !p.as_os_str().is_empty()) {
             resp.on_hover_text(path.to_string_lossy());
         }
-        if t.locked && (!hover || app.tabs.len() == 1) {
+        if t.locked {
             glyph(ui, close, '\u{e72e}', p.muted, 12.0);
         } else if app.tabs.len() > 1 {
             let b = hit(
@@ -554,6 +569,14 @@ impl Strip {
                 out.push(Message::CloseTab(t.id));
             }
         }
+    }
+}
+
+fn add_button(response: Response, out: &mut Vec<Message>) {
+    if response.secondary_clicked() {
+        out.push(Message::ClosedTabMenu);
+    } else if response.clicked() {
+        out.push(Message::AddTab);
     }
 }
 

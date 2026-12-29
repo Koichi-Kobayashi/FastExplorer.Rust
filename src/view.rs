@@ -261,6 +261,10 @@ fn hit(ui: &Ui, r: Rect, id: Id, name: &str) -> Response {
 }
 
 fn tool(ui: &Ui, p: Palette, r: Rect, icon: char, name: &str, enabled: bool) -> bool {
+    tool_response(ui, p, r, icon, name, enabled).clicked() && enabled
+}
+
+fn tool_response(ui: &Ui, p: Palette, r: Rect, icon: char, name: &str, enabled: bool) -> Response {
     let b = if enabled {
         hit(ui, r, ui.scope_id().with(name), name)
     } else {
@@ -280,7 +284,7 @@ fn tool(ui: &Ui, p: Palette, r: Rect, icon: char, name: &str, enabled: bool) -> 
         },
         16.0,
     );
-    b.on_hover_text(name).clicked() && enabled
+    b.on_hover_text(name)
 }
 
 fn child(ui: &mut Ui, r: Rect, id: &str) -> Ui {

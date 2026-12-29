@@ -254,8 +254,14 @@ mod tests {
         assert_eq!(app.tabs.len(), 2);
         assert!(app.tabs[0].locked);
         app.tab_command(0, TabCommand::Close, &workers);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.tabs[0].id, 1);
+        app.tab_command(0, TabCommand::ToggleLock, &workers);
+        app.tab_command(0, TabCommand::Close, &workers);
+        assert_eq!(app.tabs.len(), 1);
         app.tab_command(0, TabCommand::Restore, &workers);
-        assert!(app.current().locked);
+        assert_eq!(app.tabs.len(), 2);
+        assert!(!app.current().locked);
     }
 
     #[test]
