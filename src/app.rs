@@ -1970,6 +1970,13 @@ impl Explorer {
             Message::Places(places) => {
                 self.places_loading = false;
                 if !self.places_dirty {
+                    // 初回のお気に入り用にも、通常の場所一覧を再利用する。
+                    if self.places.0.is_empty()
+                        && !places.0.is_empty()
+                        && let Some(store) = &self.store
+                    {
+                        store.save(Save::InitialPlaces(places.clone()));
+                    }
                     self.replace_places(places);
                 }
             }

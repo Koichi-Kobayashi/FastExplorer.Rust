@@ -50,6 +50,12 @@ pub enum Save {
     Columns(crate::columns::Layout, Change),
     Width(PathBuf, Change, i64),
     Library(Edit),
+    InitialPlaces(
+        std::sync::Arc<(
+            Vec<fast_explorer::shell::Place>,
+            Vec<fast_explorer::shell::Place>,
+        )>,
+    ),
     Tags(crate::tags::Edit),
     RefreshTags,
     Session(crate::session::Session),
@@ -97,6 +103,7 @@ impl Store {
             .name("settings".into())
             .spawn(move || {
                 let mut shared = crate::interop::Shared::open(shared_dir);
+                let mut seed_favorites = shared.new_profile(&dir);
                 let mut columns = Settings::read(&path).unwrap_or_else(|e| {
                     shared.warnings.push(format!("columns-v1.txt（{e}）"));
                     Settings::default()
@@ -152,6 +159,13 @@ impl Store {
                 ctx.request_repaint();
                 for edit in edits {
                     match edit {
+                        Save::InitialPlaces(places) => {
+                            if std::mem::take(&mut seed_favorites) {
+                                let result = shared.initial_favorites(&library, &places);
+                                let _ = tx.send(ResultMessage::Library(result));
+                                ctx.request_repaint();
+                            }
+                        }
                         Save::Language(language, done) => {
                             let result = shared.save_language(language).and_then(|()| {
                                 crate::preferences::Preferences::save_language(
