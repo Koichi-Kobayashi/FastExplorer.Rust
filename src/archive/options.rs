@@ -28,6 +28,17 @@ impl Options {
         }
     }
 
+    // 単一選択なら選択項目、複数選択なら表示中のフォルダーを受け取る。
+    // 名前の表示だけのために選択中の全パスを列挙しない。
+    pub fn with_default_name(mut self, item_or_folder: &std::path::Path) -> Self {
+        if self.mode.packing()
+            && let Some(name) = super::default_name(item_or_folder).to_str()
+        {
+            self.name = name.to_owned();
+        }
+        self
+    }
+
     fn valid(&self) -> bool {
         !self.mode.packing()
             || (self.password == self.repeat
@@ -227,6 +238,20 @@ fn choice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wpf_archive_default_names_prefill_the_dialog_and_allow_custom_names() {
+        let file = std::path::Path::new(r"C:\資料.2026\集計.xlsx");
+        let single = Options::new(Mode::Zip(6), true).with_default_name(file);
+        assert_eq!(single.name, "集計.xlsx");
+        let mut many =
+            Options::new(Mode::Seven(5), false).with_default_name(file.parent().unwrap());
+        assert_eq!(many.name, "資料.2026");
+        many.name = "手動で指定".into();
+        assert_eq!(many.into_job().unwrap().stem, Some("手動で指定".into()));
+        let extract = Options::new(Mode::Extract, true).with_default_name(file);
+        assert!(extract.name.is_empty());
+    }
 
     #[test]
     fn password_must_match_before_starting_a_writer() {

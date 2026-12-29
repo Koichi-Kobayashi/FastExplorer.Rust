@@ -2536,7 +2536,10 @@ impl Explorer {
                     tab.selected_paths(folder.into()),
                 ) {
                     Ok(Some(RowCommand::ArchiveOptions(mode))) => {
-                        self.archive_options = Some(crate::archive::Options::new(mode, single));
+                        self.archive_options = Some(
+                            crate::archive::Options::new(mode, single)
+                                .with_default_name(path.as_deref().unwrap_or(folder)),
+                        );
                     }
                     Ok(Some(RowCommand::Archive(mode))) => {
                         self.action(Action::Archive(mode), context)

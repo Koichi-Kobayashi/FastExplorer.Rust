@@ -6,7 +6,7 @@ use crate::app::SelectedPaths;
 use fast_explorer::shell::{publish_unique, validate_name};
 pub use options::Options;
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Write},
     os::windows::fs::MetadataExt,
@@ -17,6 +17,12 @@ use std::{
 pub use volumes::archive_path;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::FileOptions};
+
+// WPF の ArchiveCreation.DefaultName と同じく、元の拡張子も名前に含める。
+// ドライブ直下など、複数選択時に親フォルダー名がない場合だけ Archive を使う。
+fn default_name(item_or_folder: &Path) -> &OsStr {
+    item_or_folder.file_name().unwrap_or(OsStr::new("Archive"))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -164,12 +170,15 @@ impl Job {
             let stem = if let Some(name) = &self.stem {
                 validate_name(name.to_str().unwrap_or_default())?;
                 name.clone()
-            } else if paths.len() > 1 {
-                "アーカイブ".into()
-            } else if first.is_dir() {
-                first.file_name().unwrap_or_default().to_owned()
             } else {
-                first.file_stem().unwrap_or_default().to_owned()
+                let source = if paths.len() == 1 {
+                    first.as_path()
+                } else {
+                    first
+                        .parent()
+                        .ok_or_else(|| io::Error::other("親フォルダーがありません"))?
+                };
+                default_name(source).to_owned()
             };
             let files = self.inputs(paths, destination)?;
             let extension = match self.mode {
@@ -607,6 +616,38 @@ mod tests {
     }
 
     #[test]
+    fn wpf_archive_default_names_preserve_extensions_and_use_the_parent() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("資料📁.2026");
+        fs::create_dir(&folder)?;
+        let first = folder.join("見積.最終.txt");
+        let second = folder.join("付録");
+        fs::write(&first, b"sample")?;
+        fs::create_dir(&second)?;
+
+        for (mode, extension) in [(Mode::Zip(0), "zip"), (Mode::Seven(0), "7z")] {
+            let single = Job::new(mode).process(vec![first.clone()])?;
+            assert_eq!(single, OsString::from(format!("見積.最終.txt.{extension}")));
+            let many = Job::new(mode).process(vec![first.clone(), second.clone()])?;
+            assert_eq!(many, OsString::from(format!("資料📁.2026.{extension}")));
+            let repeated = Job::new(mode).process(vec![second.clone(), first.clone()])?;
+            assert_eq!(
+                repeated,
+                OsString::from(format!("資料📁.2026 (1).{extension}"))
+            );
+            assert!(folder.join(many).is_file());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wpf_archive_default_names_at_roots_do_not_include_the_drive_or_share() {
+        assert_eq!(default_name(Path::new(r"C:\")), "Archive");
+        assert_eq!(default_name(Path::new(r"\\server\share\")), "Archive");
+        assert_eq!(default_name(Path::new(r"C:\資料.2026\")), "資料.2026");
+    }
+
+    #[test]
     fn smart_unwraps_single_item_and_here_preserves_extensions() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
@@ -631,7 +672,7 @@ mod tests {
         fs::create_dir(&empty)?;
         let many = root.join(Job::new(Mode::Zip(6)).process(vec![file, empty])?);
         let folder = Job::new(Mode::Smart).process(vec![many.clone()])?;
-        assert_eq!(folder, "アーカイブ");
+        assert_eq!(folder, root.file_name().unwrap());
         assert!(root.join(folder).join("空").is_dir());
         Job::new(Mode::Here).process(vec![many])?;
         assert!(root.join("空 (1)").is_dir());
