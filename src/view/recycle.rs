@@ -16,6 +16,7 @@ pub use sort::{Field, Order};
 pub struct Dialog {
     data: Arc<Snapshot>,
     order: Arc<Order>,
+    explorer_order: bool,
     sorting: Option<Task>,
     // 選択・起点・スクロール先はすべて Snapshot の行番号。並べ替えで書き換えない。
     selection: Arc<BTreeSet<usize>>,
@@ -87,6 +88,13 @@ impl Drop for Dialog {
 }
 
 impl Dialog {
+    pub(crate) fn set_explorer_order(&mut self, explorer_order: bool) {
+        if self.explorer_order != explorer_order {
+            self.explorer_order = explorer_order;
+            self.reveal = self.anchor.filter(|i| self.selection.contains(i));
+        }
+    }
+
     #[cfg(test)]
     pub fn restore_prompt_for_test() -> Self {
         let mut dialog = Self::default();
@@ -242,11 +250,11 @@ impl Dialog {
             selection.clear();
         }
         if shift && let Some(anchor) = self.anchor {
-            let start = self.order.position(anchor);
+            let start = self.order.position(anchor, self.explorer_order);
             let range = start.min(position)..=start.max(position);
-            selection.extend(range.map(|pos| self.order.row(pos)));
+            selection.extend(range.map(|pos| self.order.row(pos, self.explorer_order)));
         } else {
-            let index = self.order.row(position);
+            let index = self.order.row(position, self.explorer_order);
             if !selection.insert(index) {
                 selection.remove(&index);
             }
@@ -286,7 +294,7 @@ impl Dialog {
         };
         // 物理パスを持つ通常の一覧には触れず、ごみ箱内の行番号だけを使う。
         self.select(target, false, extend);
-        self.reveal = Some(self.order.row(target));
+        self.reveal = Some(self.order.row(target, self.explorer_order));
     }
 
     pub fn confirm(&mut self, ui: &Ui, out: &mut Vec<Message>) {
@@ -440,13 +448,13 @@ impl Dialog {
                     .max_height((ui.available_height() - 65.).max(64.))
                     .auto_shrink([false, false]);
                 if let Some(row) = self.reveal.take() {
-                    let index = self.order.position(row);
+                    let index = self.order.position(row, self.explorer_order);
                     rows = rows
                         .vertical_scroll_offset(index as f32 * (24. + ui.spacing().item_spacing.y));
                 }
                 rows.show_rows(ui, 24., self.data.rows.len(), |ui, range| {
                     for position in range {
-                        let i = self.order.row(position);
+                        let i = self.order.row(position, self.explorer_order);
                         let (_, line) = ui.allocate_space(vec2(width, 24.));
                         let hit = hit(ui, line, ui.scope_id().with(("bin-row", i)), "ごみ箱の項目");
                         if idle

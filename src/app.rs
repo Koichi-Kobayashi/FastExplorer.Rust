@@ -929,9 +929,9 @@ impl Tab {
             self.timing = None;
             match special {
                 Some(Virtual::RecycleBin) => {
-                    self.bin
-                        .get_or_insert_with(Default::default)
-                        .start(context, false);
+                    let bin = self.bin.get_or_insert_with(Default::default);
+                    bin.set_explorer_order(self.explorer_order);
+                    bin.start(context, false);
                 }
                 Some(Virtual::Network | Virtual::Server) => {
                     self.network = Some(crate::network::Browser::open(&path, refresh));
@@ -1579,6 +1579,10 @@ impl Explorer {
             tab.set_density(prefs.density);
             if tab.explorer_order != prefs.explorer_order {
                 tab.explorer_order = prefs.explorer_order;
+                if let Some(bin) = tab.bin.as_mut() {
+                    bin.set_explorer_order(prefs.explorer_order);
+                    continue;
+                }
                 if !tab.loading && tab.sort.descending && !tab.deferred && !tab.history.is_home() {
                     tab.request_order(context);
                 }

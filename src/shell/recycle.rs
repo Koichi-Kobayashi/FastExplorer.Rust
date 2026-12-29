@@ -4,6 +4,7 @@ use super::*;
 use windows::{
     Win32::{
         Foundation::{E_INVALIDARG, PROPERTYKEY},
+        System::SystemServices::SFGAO_FOLDER,
         UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName,
     },
     core::{Interface, PWSTR, s},
@@ -16,6 +17,7 @@ pub struct Row {
     pub origin: OsString,
     pub deleted: u64,
     pub size: Option<u64>,
+    pub directory: bool,
 }
 
 impl Row {
@@ -94,6 +96,16 @@ fn describe(item: &IShellItem, keys: &Keys) -> Result<(Row, Id)> {
             return Err(E_INVALIDARG.into());
         }
         let size = detail.GetUInt64(&keys.size).ok();
+        // 元の場所には別の項目が存在し得るため、必ずごみ箱の項目自身に問い合わせる。
+        // Shell が属性を返せない場合のみ、WPF 版と同様に拡張子で補う。
+        let directory = item
+            .GetAttributes(SFGAO_FOLDER)
+            .map(|flags| flags.contains(SFGAO_FOLDER))
+            .unwrap_or_else(|_| {
+                Path::new(&name)
+                    .extension()
+                    .is_none_or(|ext| ext.is_empty())
+            });
         Ok((
             Row {
                 identity,
@@ -101,6 +113,7 @@ fn describe(item: &IShellItem, keys: &Keys) -> Result<(Row, Id)> {
                 origin,
                 deleted,
                 size,
+                directory,
             },
             id,
         ))
@@ -164,7 +177,7 @@ pub fn list(cancel: impl Fn() -> bool) -> Result<Snapshot> {
     let _com = ComApartment::initialize()?;
     let mut rows = Vec::new();
     let skipped = enumerate(&cancel, |row, _| rows.push(row))?;
-    rows.sort_unstable_by_key(|a| std::cmp::Reverse(a.deleted));
+    // 初期表示も画面側のワーカーで並べ替える。完全同値の項目用に列挙順を残す。
     Ok(Snapshot { rows, skipped })
 }
 
@@ -222,6 +235,7 @@ mod tests {
             origin: r"C:\写真".into(),
             deleted: 123,
             size: None,
+            directory: false,
         };
         let path = row(r"C:\写真\春🌸.png");
         let leaf = row("春🌸.png");
@@ -237,6 +251,7 @@ mod tests {
             origin: "ピクチャ".into(),
             deleted: 123,
             size: Some(512),
+            directory: false,
         };
         let previous = [row(1), row(2)];
         let next = Snapshot {
@@ -254,6 +269,7 @@ mod tests {
             origin: "資料".into(),
             deleted: 123,
             size: Some(0),
+            directory: false,
         };
         for command in [Command::Restore, Command::PermanentDelete] {
             assert!(apply(command, &[]).is_err());

@@ -22,7 +22,7 @@ pub(super) struct Sort {
 
 impl Default for Sort {
     fn default() -> Self {
-        // recycle::list が返す順序。見出しを押すまでは追加のソートを省く。
+        // WPF 版と同じく、初回は各グループで削除日時の新しい順。
         Self {
             field: Field::Deleted,
             descending: true,
@@ -39,30 +39,24 @@ impl Sort {
     }
 
     fn compare(self, a: &Key, b: &Key) -> Ordering {
+        // 降順の反転はグループ内だけ。Explorer 順の切り替えは Order で扱う。
+        if a.directory != b.directory {
+            return b.directory.cmp(&a.directory);
+        }
         let by_name = || {
             // Key::new で終端の 0 を一度だけ付け、通常の一覧と同じ自然順で比較する。
             unsafe { StrCmpLogicalW(PCWSTR(a.name.as_ptr()), PCWSTR(b.name.as_ptr())) }
                 .cmp(&0)
                 .then_with(|| a.name.cmp(&b.name))
         };
-        let by_origin = || {
-            // WPF の OriginalPath 比較は自然順ではなく OrdinalIgnoreCase。
-            unsafe { CompareStringOrdinal(&a.origin, &b.origin, true) }
-                .0
-                .cmp(&2)
-        };
         let result = match self.field {
-            Field::Name => by_name().then_with(by_origin),
-            Field::Origin => by_origin().then_with(by_name),
-            Field::Deleted | Field::Size => {
-                let primary = if self.field == Field::Deleted {
-                    a.deleted.cmp(&b.deleted)
-                } else {
-                    a.size.cmp(&b.size)
-                };
-                primary.then_with(by_name).then_with(by_origin)
-            }
+            Field::Name => Ordering::Equal,
+            Field::Origin => ordinal(&a.path[..a.origin_len], &b.path[..b.origin_len]),
+            Field::Deleted => a.deleted.cmp(&b.deleted),
+            Field::Size => a.size.cmp(&b.size),
         }
+        .then_with(by_name)
+        .then_with(|| ordinal(&a.path, &b.path))
         .then_with(|| a.deleted.cmp(&b.deleted));
         if self.descending {
             result.reverse()
@@ -72,20 +66,43 @@ impl Sort {
     }
 }
 
+// WPF の OriginalPath と FullPath は OrdinalIgnoreCase で比較する。
+fn ordinal(a: &[u16], b: &[u16]) -> Ordering {
+    unsafe { CompareStringOrdinal(a, b, true) }.0.cmp(&2)
+}
+
 struct Key {
     name: Vec<u16>,
-    origin: Vec<u16>,
+    path: Vec<u16>,
+    origin_len: usize,
     deleted: u64,
     size: u64,
+    directory: bool,
 }
 
 impl Key {
-    fn new(name: &OsStr, origin: &OsStr, deleted: u64, size: Option<u64>) -> Self {
+    fn new(name: &OsStr, origin: &OsStr, deleted: u64, size: Option<u64>, directory: bool) -> Self {
+        let name: Vec<_> = name.encode_wide().chain([0]).collect();
+        // 元の場所にはファイル名を含む場合もある。同名時の比較用にだけフルパスを作る。
+        let mut path = Vec::with_capacity(origin.len() + name.len());
+        path.extend(origin.encode_wide());
+        let origin_len = path.len();
+        let separator = |&unit: &u16| unit == u16::from(b'\\') || unit == u16::from(b'/');
+        let leaf = path.rsplit(separator).next().unwrap_or_default();
+        let file = &name[..name.len() - 1];
+        if leaf.is_empty() || !ordinal(leaf, file).is_eq() {
+            if !leaf.is_empty() {
+                path.push(u16::from(b'\\'));
+            }
+            path.extend_from_slice(file);
+        }
         Self {
-            name: name.encode_wide().chain([0]).collect(),
-            origin: origin.encode_wide().collect(),
+            name,
+            path,
+            origin_len,
             deleted,
             size: size.unwrap_or_default(),
+            directory,
         }
     }
 }
@@ -95,19 +112,25 @@ pub struct Order {
     pub(super) sort: Option<Sort>,
     rows: Vec<usize>,
     positions: Vec<usize>,
+    folders: usize,
 }
 
 impl Order {
     pub(super) fn new(data: &Snapshot, sort: Option<Sort>) -> Self {
-        let Some(sort) = sort else {
-            return Self::default();
-        };
         let keys: Vec<_> = data
             .rows
             .iter()
-            .map(|row| Key::new(row.display_name(), &row.origin, row.deleted, row.size))
+            .map(|row| {
+                Key::new(
+                    row.display_name(),
+                    &row.origin,
+                    row.deleted,
+                    row.size,
+                    row.directory,
+                )
+            })
             .collect();
-        Self::sorted(&keys, sort)
+        Self::sorted(&keys, sort.unwrap_or_default())
     }
 
     fn sorted(keys: &[Key], sort: Sort) -> Self {
@@ -122,17 +145,35 @@ impl Order {
         }
         Self {
             sort: Some(sort),
+            folders: rows.partition_point(|&i| keys[i].directory),
             rows,
             positions,
         }
     }
 
-    pub(super) fn row(&self, position: usize) -> usize {
-        self.sort.map_or(position, |_| self.rows[position])
+    // Explorer 順の降順だけファイルを先に表示する。境界をずらすだけで
+    // 設定変更中に再列挙や再ソートを行わず、選択中の識別子を維持できる。
+    fn files_first(&self, explorer_order: bool) -> bool {
+        explorer_order
+            && self.folders > 0
+            && self.folders < self.rows.len()
+            && self.sort.is_some_and(|sort| sort.descending)
     }
 
-    pub(super) fn position(&self, row: usize) -> usize {
-        self.sort.map_or(row, |_| self.positions[row])
+    pub(super) fn row(&self, position: usize, explorer_order: bool) -> usize {
+        if self.files_first(explorer_order) {
+            self.rows[(position + self.folders) % self.rows.len()]
+        } else {
+            self.sort.map_or(position, |_| self.rows[position])
+        }
+    }
+
+    pub(super) fn position(&self, row: usize, explorer_order: bool) -> usize {
+        if self.files_first(explorer_order) {
+            (self.positions[row] + self.rows.len() - self.folders) % self.rows.len()
+        } else {
+            self.sort.map_or(row, |_| self.positions[row])
+        }
     }
 }
 
@@ -144,11 +185,82 @@ mod tests {
 
     fn sample() -> [Key; 4] {
         [
-            Key::new("資料10".as_ref(), r"C:\B".as_ref(), 80, Some(10)),
-            Key::new("資料2".as_ref(), r"C:\D".as_ref(), 70, None),
-            Key::new("資料2".as_ref(), r"C:\b".as_ref(), 60, Some(5)),
-            Key::new("資料2".as_ref(), r"C:\b".as_ref(), 60, Some(5)),
+            Key::new("資料10".as_ref(), r"C:\B".as_ref(), 80, Some(10), false),
+            Key::new("資料2".as_ref(), r"C:\D".as_ref(), 70, None, false),
+            Key::new("資料2".as_ref(), r"C:\b".as_ref(), 60, Some(5), false),
+            Key::new("資料2".as_ref(), r"C:\b".as_ref(), 60, Some(5), false),
         ]
+    }
+
+    fn mixed() -> [Key; 5] {
+        [
+            Key::new("資料10".as_ref(), r"C:\B".as_ref(), 80, Some(10), false),
+            Key::new("資料10.old".as_ref(), r"C:\B".as_ref(), 80, Some(10), true),
+            Key::new("資料2".as_ref(), r"C:\A".as_ref(), 60, None, false),
+            Key::new("資料2".as_ref(), r"C:\A".as_ref(), 60, None, true),
+            Key::new("資料2".as_ref(), r"C:\A".as_ref(), 60, None, true),
+        ]
+    }
+
+    #[test]
+    fn folder_priority_and_stable_duplicates_follow_both_modes_for_every_column() {
+        let keys = mixed();
+        let visible = |order: &Order, explorer| {
+            (0..keys.len())
+                .map(|position| {
+                    let row = order.row(position, explorer);
+                    assert_eq!(order.position(row, explorer), position);
+                    row
+                })
+                .collect::<Vec<_>>()
+        };
+        let default = Order::sorted(&keys, Sort::default());
+        assert_eq!(visible(&default, false), [1, 3, 4, 0, 2]);
+        assert_eq!(visible(&default, true), [0, 2, 1, 3, 4]);
+        for field in [Field::Name, Field::Origin, Field::Deleted, Field::Size] {
+            let ascending = Sort {
+                field,
+                descending: false,
+            };
+            let order = Order::sorted(&keys, ascending);
+            assert_eq!(visible(&order, false), [3, 4, 1, 2, 0]);
+            assert_eq!(visible(&order, true), [3, 4, 1, 2, 0]);
+            let order = Order::sorted(&keys, ascending.clicked(field));
+            assert_eq!(visible(&order, false), [1, 3, 4, 0, 2]);
+            assert_eq!(visible(&order, true), [0, 2, 1, 3, 4]);
+        }
+    }
+
+    #[test]
+    fn changing_folder_priority_preserves_targets_and_shift_uses_the_visible_order() {
+        let ids = [101, 102, 103, 104, 105];
+        let mut dialog = Dialog::default();
+        dialog.order = Arc::new(Order::sorted(&mixed(), Sort::default()));
+        dialog.select(1, false, false);
+        dialog.set_explorer_order(true);
+        assert_eq!(selected_rows(&ids, &dialog.selection), [&104]);
+        assert_eq!(dialog.order.position(dialog.reveal.unwrap(), true), 3);
+        // 表示順は [101, 103, 102, 104, 105]。同名の 105 は選択に含めない。
+        dialog.select(1, false, true);
+        dialog.set_explorer_order(false);
+        assert_eq!(selected_rows(&ids, &dialog.selection), [&102, &103, &104]);
+        assert_eq!(dialog.order.position(dialog.reveal.unwrap(), false), 1);
+    }
+
+    #[test]
+    fn equal_display_names_compare_full_paths_before_deletion_times() {
+        let keys = [
+            Key::new("同名".as_ref(), r"C:\a".as_ref(), 90, None, true),
+            Key::new("同名".as_ref(), r"C:\a\同名".as_ref(), 80, None, true),
+            Key::new("同名".as_ref(), r"C:\a2".as_ref(), 100, None, true),
+        ];
+        let sort = Sort::default().clicked(Field::Name);
+        // 元の場所には名前を含む場合もある。a2 は a\同名 より辞書順で先。
+        assert_eq!(Order::sorted(&keys, sort).rows, [2, 1, 0]);
+        assert_eq!(
+            Order::sorted(&keys, sort.clicked(Field::Origin)).rows,
+            [0, 2, 1]
+        );
     }
 
     #[test]
@@ -187,7 +299,7 @@ mod tests {
         dialog.sorted(&token, Some(&order));
         assert_eq!(selected_rows(&ids, &dialog.selection), before);
         assert_eq!(dialog.anchor, Some(3));
-        assert_eq!(dialog.order.position(dialog.reveal.unwrap()), 1);
+        assert_eq!(dialog.order.position(dialog.reveal.unwrap(), false), 1);
 
         // 表示位置 1 から 3 への Shift 選択。位置 0 の同名行は巻き込まない。
         dialog.select(3, false, true);
