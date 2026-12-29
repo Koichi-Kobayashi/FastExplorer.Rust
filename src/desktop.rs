@@ -500,6 +500,22 @@ impl eframe::App for Desktop {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let closing = ui.ctx().input(|i| i.viewport().close_requested());
+        if view::title::ending_session() {
+            // Windows の終了時はトレイに格納しない。非表示なら格納時の保存を維持する。
+            if (view::title::take_session_save() || closing)
+                && self.tray.is_none()
+                && self.left.explorer.saves_session()
+            {
+                self.left.explorer.save_session(self.session(frame));
+            }
+            if closing {
+                if self.working() {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                return;
+            }
+        }
         // 独自の確認画面での Alt+F4 は「いいえ」と同じ。背後の本体を閉じない。
         if closing && let Some(right) = self.modal_owner() {
             let pane = self.pane(right);

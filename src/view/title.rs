@@ -84,8 +84,39 @@ thread_local! {
     // WindowsにRustのポインターを渡さず、このUIスレッドの直近の座標だけを使う。
     static PLACES_CHANGED:Cell<bool>=const {Cell::new(false)};
     static FRAME_PRESSED:Cell<bool>=const {Cell::new(false)};
+    static SESSION_END:Cell<SessionEnd>=const {Cell::new(SessionEnd::Running)};
     static OUTSIDE_RELEASE:Cell<Option<egui::Pos2>>=const {Cell::new(None)};
     static LAYOUT:Cell<Option<Layout>>=const {Cell::new(None)};
+}
+
+// 終了の問い合わせは取り消されることもある。通常の閉じる操作や
+// トレイの「終了」と混同せず、メッセージ処理中はファイルへの書き込みを待たない。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionEnd {
+    Running,
+    SaveRequested,
+    SavedOrHidden,
+}
+
+pub(crate) fn ending_session() -> bool {
+    SESSION_END.get() != SessionEnd::Running
+}
+
+fn session_message(message: u32, confirmed: bool) {
+    SESSION_END.set(match message {
+        WM_QUERYENDSESSION => SessionEnd::SaveRequested,
+        WM_ENDSESSION if confirmed => SessionEnd::SaveRequested,
+        WM_ENDSESSION => SessionEnd::Running,
+        _ => return,
+    });
+}
+
+pub(crate) fn take_session_save() -> bool {
+    if SESSION_END.get() != SessionEnd::SaveRequested {
+        return false;
+    }
+    SESSION_END.set(SessionEnd::SavedOrHidden);
+    true
 }
 
 #[derive(Default)]
@@ -94,6 +125,7 @@ pub struct Caption(Option<HWND>);
 impl Drop for Caption {
     fn drop(&mut self) {
         if let Some(hwnd) = self.0 {
+            SESSION_END.set(SessionEnd::Running);
             unsafe {
                 let _ = RemoveWindowSubclass(hwnd, Some(callback), SUBCLASS);
             }
@@ -132,6 +164,10 @@ unsafe extern "system" fn callback(
         // Windows の移動・リサイズ処理はそのまま通す。
         if matches!(msg, WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN) {
             FRAME_PRESSED.set(true);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+        }
+        if matches!(msg, WM_QUERYENDSESSION | WM_ENDSESSION) {
+            session_message(msg, w.0 != 0);
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
         }
         if matches!(msg, WM_DEVICECHANGE | WM_SETTINGCHANGE) {
@@ -404,6 +440,22 @@ impl Screen {
         }
         out
     }
+}
+
+#[test]
+fn windows_session_end_stops_tray_restore_until_cancellation() {
+    session_message(WM_QUERYENDSESSION, false);
+    assert!(ending_session());
+    assert!(take_session_save());
+    assert!(!take_session_save());
+    session_message(WM_ENDSESSION, false);
+    assert!(!ending_session());
+    assert!(!take_session_save());
+    session_message(WM_QUERYENDSESSION, false);
+    session_message(WM_ENDSESSION, true);
+    assert!(take_session_save());
+    assert!(ending_session());
+    session_message(WM_ENDSESSION, false);
 }
 
 #[test]

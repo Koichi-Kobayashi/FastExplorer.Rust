@@ -264,6 +264,13 @@ unsafe extern "system" fn callback(
         // eframe は非表示でも終了要求を処理する。復帰の割り込みだけを止める。
         EXITING.set(true);
     }
+    // 終了確認中は別プロセスからの復帰も拒否する。Windows が終了を
+    // 取り消せば、トレイを登録し直さずに復帰できる。
+    if crate::view::title::ending_session()
+        && (matches!(msg, RESTORE | CALLBACK) || (msg == WM_TIMER && w.0 == CHECK_RETIRE))
+    {
+        return LRESULT(0);
+    }
     if EXITING.get() {
         if msg == RESTORE || msg == CALLBACK || msg == restart as u32 {
             return LRESULT(0);
@@ -318,7 +325,7 @@ unsafe extern "system" fn callback(
             _ => 0,
         };
         match action {
-            OPEN if !EXITING.get() => show(hwnd),
+            OPEN if !EXITING.get() && !crate::view::title::ending_session() => show(hwnd),
             EXIT => unsafe {
                 let _ = SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
             },
