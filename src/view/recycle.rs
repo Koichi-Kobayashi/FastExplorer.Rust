@@ -217,6 +217,29 @@ impl Dialog {
         }
     }
 
+    pub(crate) fn clear_selection(&mut self) {
+        if self.pending.is_none() && !self.blocked() {
+            self.selection = Arc::default();
+            self.anchor = None;
+            self.reveal = None;
+        }
+    }
+
+    pub(crate) fn move_to_boundary(&mut self, movement: crate::keyboard::Movement, extend: bool) {
+        use crate::keyboard::Movement;
+        if self.pending.is_some() || self.blocked() || self.data.rows.is_empty() {
+            return;
+        }
+        let target = match movement {
+            Movement::First => 0,
+            Movement::Last => self.data.rows.len() - 1,
+            Movement::By(_) => return,
+        };
+        // 物理パスを持つ通常の一覧には触れず、ごみ箱内の行番号だけを使う。
+        self.select(target, false, extend);
+        self.reveal = Some(target);
+    }
+
     pub fn confirm(&mut self, ui: &Ui, out: &mut Vec<Message>) {
         if self.confirm.is_none() {
             return;
@@ -431,8 +454,12 @@ mod tests {
         dialog.select(0, false, false);
         dialog.ask_permanent();
         assert_eq!(dialog.confirm, Some(Command::PermanentDelete));
+        dialog.clear_selection();
         assert!(dialog.cancel_permanent());
         assert!(dialog.selection.contains(&0) && !dialog.blocked());
+        dialog.clear_selection();
+        assert!(dialog.selection.is_empty());
+        dialog.select(0, false, false);
         dialog.stale = true;
         dialog.ask_permanent();
         assert!(!dialog.blocked());

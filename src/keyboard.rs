@@ -25,6 +25,7 @@ pub enum Key {
     Enter,
     Properties,
     SelectAll,
+    ClearSelection,
     Copy,
     Cut,
     Paste,
@@ -121,10 +122,12 @@ pub fn command(event: &Event, page: isize, stride: isize) -> Option<Key> {
         (false, false, false, K::F2) => Key::Rename,
         (false, false, false, K::Enter) => Key::Enter,
         (false, true, false, K::Enter) => Key::Properties,
+        (false, false, false, K::Escape) => Key::ClearSelection,
+        // 一覧では Ctrl の有無にかかわらず先頭・末尾へ移動し、Shift で範囲を選ぶ。
+        (_, false, shift, K::Home) => Key::Move(Movement::First, shift),
+        (_, false, shift, K::End) => Key::Move(Movement::Last, shift),
         (false, false, shift, key) => Key::Move(
             match key {
-                K::Home => Movement::First,
-                K::End => Movement::Last,
                 K::ArrowDown => Movement::By(stride.max(1)),
                 K::ArrowUp => Movement::By(-stride.max(1)),
                 K::ArrowRight if stride > 0 => Movement::By(1),

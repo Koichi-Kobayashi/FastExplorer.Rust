@@ -1364,6 +1364,10 @@ impl Tab {
     // 表示順で移動する。Shiftを押している間は範囲の終点だけを変える。
     fn move_cursor(&mut self, movement: crate::keyboard::Movement, extend: bool) {
         use crate::keyboard::Movement::*;
+        if let Some(bin) = &mut self.bin {
+            bin.move_to_boundary(movement, extend);
+            return;
+        }
         let rows = &self.order.visible;
         if self.loading || self.filtering() || rows.is_empty() {
             return;
@@ -3318,6 +3322,28 @@ impl Explorer {
                 return;
             }
             Key::Recycle => Message::Action(Action::Recycle),
+            Key::ClearSelection => {
+                // マウス操作を Esc で中止するときは、操作前の選択を維持する。
+                let ctx = context.ctx();
+                if self.edit.is_some()
+                    || self.modal_open()
+                    || egui::Popup::is_any_open(&ctx)
+                    || ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
+                {
+                    return;
+                }
+                let tab = self.current();
+                if let Some(bin) = &mut tab.bin {
+                    bin.clear_selection();
+                } else {
+                    // WPF と同じく現在行にフォーカスを残し、次の Shift 選択はそこから始める。
+                    tab.selection = Arc::default();
+                    tab.anchor = tab.cursor;
+                    tab.last_click = None;
+                    tab.last_blank_click = None;
+                }
+                return;
+            }
             Key::SelectAll if self.current().bin.is_some() => {
                 if let Some(bin) = self.current().bin.as_mut() {
                     bin.select_all();
@@ -3957,6 +3983,59 @@ mod tests {
         app.current().history.step(Direction::Back);
         app.update(Message::History(Direction::Forward), &workers);
         assert!(app.current().history.is_home());
+    }
+
+    #[test]
+    fn control_boundaries_and_escape_follow_the_visible_rows() {
+        use egui::{Event, Key as K, Modifiers};
+        let (mut app, mut screen) = list_screen(6);
+        let workers = Workers::new(screen.ctx.clone());
+        let tab = app.current();
+        // 絞り込み後の表示順と、ファイル列挙時の添字を意図的に変える。
+        tab.set_order(&Arc::new(ListOrder::new(
+            &tab.entries,
+            Arc::new(vec![5, 3, 2, 0]),
+            Sort::default(),
+            String::new(),
+            || false,
+        )));
+        tab.select(3, false, false);
+        let mut send = |app: &mut Explorer, key, ctrl, shift| {
+            let mut input = egui::RawInput {
+                events: vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers {
+                        ctrl,
+                        command: ctrl,
+                        shift,
+                        ..Default::default()
+                    },
+                }],
+                ..Default::default()
+            };
+            screen.screen.shortcuts(&mut input, Modifiers::NONE);
+            for message in screen.draw(app, input.events) {
+                app.update(message, &workers);
+            }
+        };
+        send(&mut app, K::End, true, true);
+        assert_eq!(app.current().cursor, Some(0));
+        assert_eq!(app.current().selection.count(4), 3);
+        send(&mut app, K::Home, true, true);
+        assert_eq!(app.current().selection.count(4), 2);
+        assert_eq!(app.current().cursor, Some(5));
+        send(&mut app, K::Escape, false, false);
+        assert_eq!(app.current().selection.count(4), 0);
+        assert_eq!(app.current().cursor, Some(5));
+        send(&mut app, K::End, true, true);
+        assert_eq!(app.current().selection.count(4), 4);
+        send(&mut app, K::Home, true, false);
+        assert_eq!(app.current().single_index(), Some(5));
+        send(&mut app, K::End, true, false);
+        assert_eq!(app.current().single_index(), Some(0));
     }
 
     #[test]

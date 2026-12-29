@@ -414,16 +414,15 @@ impl Screen {
                         .push(Message::TypeAhead(Input::Backspace, when));
                     return false;
                 }
-                Event::Key {
-                    key: Key::Escape,
-                    pressed: true,
-                    ..
-                } => {
-                    self.shortcuts.push(Message::TypeAhead(Input::Reset, when));
-                    return true;
-                }
                 _ => {
                     if let Some(key) = keyboard::command(event, self.page.max(1), self.stride) {
+                        // ドラッグ中は元の選択を残す。Esc 自体は各ドラッグ処理にも渡す。
+                        if matches!(key, keyboard::Key::ClearSelection) {
+                            if !self.marquee.active() && self.column_drag.is_none() {
+                                self.shortcuts.push(Message::Keyboard(key));
+                            }
+                            return true;
+                        }
                         if self.tabs.focused && matches!(key, keyboard::Key::PermanentDelete) {
                             return false;
                         }
