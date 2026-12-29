@@ -1049,6 +1049,7 @@ dependencies = [
  "eframe",
  "find-msvc-tools",
  "image",
+ "lzma-rust2",
  "raw-window-handle",
  "resvg",
  "rusqlite",

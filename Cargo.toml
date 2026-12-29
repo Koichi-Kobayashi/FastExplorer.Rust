@@ -19,6 +19,8 @@ windows-core = "=0.61.2"
 resvg = { version = "=0.49.0", default-features = false, features = ["text"] }
 zip = { version = "=9.1.3", default-features = false, features = ["deflate-flate2-zlib-rs", "aes-crypto"] }
 sevenz-rust2 = { version = "=0.30.0", default-features = false, features = ["compress", "aes256"] }
+# 7z が実際に使うエンコーダーのメモリ見積もりを、設定画面からも参照する。
+lzma-rust2 = { version = "=0.27.0", default-features = false, features = ["encoder", "std"] }
 zeroize = "1.9"
 tempfile = "3.27"
 sha2 = "=0.11.3"

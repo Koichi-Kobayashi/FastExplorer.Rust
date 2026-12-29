@@ -1,7 +1,61 @@
 //! パスワードを設定・履歴やメッセージに残さず、その操作だけに渡す。
 use super::{Job, Mode};
 use eframe::egui;
+use std::time::{Duration, Instant};
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use zeroize::Zeroizing;
+
+const SEVEN_LEVELS: [u32; 6] = [0, 1, 3, 5, 7, 9];
+const MIB: u64 = 1024 * 1024;
+
+// 7z の設定を表示したときだけ取得する。描画のたびに OS へ問い合わせない。
+struct Resources {
+    threads: Vec<u32>,
+    sampled: Instant,
+    available: Option<u64>,
+}
+
+impl Resources {
+    fn new() -> Self {
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        Self {
+            threads: (0..=super::seven::thread_limit(cpus)).collect(),
+            sampled: Instant::now(),
+            available: available_memory(),
+        }
+    }
+
+    fn show_memory(&mut self, ui: &mut egui::Ui, estimate: u64) {
+        if self.sampled.elapsed() >= Duration::from_secs(1) {
+            self.available = available_memory();
+            self.sampled = Instant::now();
+        }
+        let available = self
+            .available
+            .map_or_else(|| "—".into(), |n| format!("{} MiB", n / MIB));
+        ui.label(format!(
+            "圧縮用メモリの目安　{} MiB　　利用可能　{available}",
+            estimate.div_ceil(MIB)
+        ));
+        ui.weak("全スレッドの LZMA2 と入力バッファ分です。出力や暗号化は含みません。");
+        if self.available.is_some_and(|bytes| estimate > bytes) {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "空きメモリを超える見込みです。辞書やスレッド数を減らしてください。",
+            );
+        }
+    }
+}
+
+fn available_memory() -> Option<u64> {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: dwLength を設定した書き込み可能な構造体を呼び出し中保持する。
+    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+    Some(status.ullAvailPhys)
+}
 
 pub struct Options {
     mode: Mode,
@@ -11,6 +65,7 @@ pub struct Options {
     default_name: Option<std::ffi::OsString>,
     split: u32,
     seven: super::seven::Settings,
+    resources: Option<Resources>,
     password: Zeroizing<String>,
     repeat: Zeroizing<String>,
 }
@@ -25,6 +80,7 @@ impl Options {
             default_name: None,
             split: 0,
             seven: Default::default(),
+            resources: None,
             password: Default::default(),
             repeat: Default::default(),
         }
@@ -67,12 +123,12 @@ impl Options {
         }
         let mut job = Job::new(match self.mode {
             Mode::Zip(_) => Mode::Zip([0, 1, 3, 6, 8, 9][self.level]),
-            Mode::Seven(_) => Mode::Seven([0, 1, 3, 5, 7, 9][self.level]),
+            Mode::Seven(_) => Mode::Seven(SEVEN_LEVELS[self.level]),
             mode => mode,
         });
         if self.mode.packing() {
             job.stem = (!self.name.is_empty()).then(|| self.name.into());
-            job.part_size = u64::from(self.split) * 1024 * 1024;
+            job.part_size = u64::from(self.split) * MIB;
             job.seven = self.seven;
         }
         job.password = self.password;
@@ -130,6 +186,7 @@ impl Options {
                     );
                 });
                 if matches!(self.mode, Mode::Seven(_)) && self.level > 0 {
+                    let resources = self.resources.get_or_insert_with(Resources::new);
                     ui.horizontal(|ui| {
                         choice(
                             ui,
@@ -147,8 +204,16 @@ impl Options {
                             "自動",
                             "",
                         );
-                        choice(ui, "スレッド", &mut self.seven.threads, &[0, 2, 4], "1", "");
+                        choice(
+                            ui,
+                            "スレッド",
+                            &mut self.seven.threads,
+                            &resources.threads,
+                            "自動 (1)",
+                            "",
+                        );
                     });
+                    resources.show_memory(ui, self.seven.estimated_bytes(SEVEN_LEVELS[self.level]));
                 }
                 if let Err(error) = self.check_name() {
                     ui.colored_label(ui.visuals().error_fg_color, error.to_string());
@@ -295,6 +360,19 @@ mod tests {
         assert!(options.valid());
         options.name.clear();
         assert!(!options.valid());
+    }
+
+    #[test]
+    fn dialog_preserves_custom_7z_threads_and_the_matching_memory_estimate() {
+        let mut options = Options::new(Mode::Seven(5), true);
+        options.level = 4;
+        options.seven.threads = 3;
+        options.seven.dictionary = 4;
+        let estimate = options.seven.estimated_bytes(SEVEN_LEVELS[options.level]);
+        let job = options.into_job().unwrap();
+        assert!(job.mode == Mode::Seven(7));
+        assert_eq!(job.seven.threads, 3);
+        assert_eq!(job.seven.estimated_bytes(7), estimate);
     }
 
     #[test]
