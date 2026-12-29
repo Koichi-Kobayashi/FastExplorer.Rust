@@ -437,6 +437,9 @@ Visual Studio Code で開く|Open in Visual Studio Code|在 Visual Studio Code �
 やり直せる操作はありません|Nothing to redo|没有可重做的操作|Nada que rehacer|Nichts zu wiederholen|Rien à rétablir|다시 실행할 작업이 없습니다|फिर से करने के लिए कुछ नहीं है
 元に戻せる操作はありません|Nothing to undo|没有可撤销的操作|Nada que deshacer|Nichts rückgängig zu machen|Rien à annuler|실행 취소할 작업이 없습니다|पूर्ववत करने के लिए कुछ नहीं है
 移動しました|Move completed|移动完成|Traslado completado|Verschieben abgeschlossen|Déplacement terminé|이동 완료|स्थानांतरण पूरा हुआ
+転送が完了しました|Transfer completed|传输完成|Transferencia completada|Übertragung abgeschlossen|Transfert terminé|전송 완료|स्थानांतरण पूरा हुआ
+転送先|Destination|目标位置|Destino|Ziel|Destination|대상|गंतव्य
+移動先|Move to|移动到|Mover a|Verschieben nach|Déplacer vers|이동할 위치|यहाँ ले जाएँ
 コピーしました|Copy completed|复制完成|Copia completada|Kopieren abgeschlossen|Copie terminée|복사 완료|कॉपी पूरी हुई
 転送処理が終了しました。{0} 件をスキップしました|Transfer complete. Skipped ({0})|传输完成。已跳过 {0} 项|Transferencia terminada. Omitidos ({0})|Übertragung abgeschlossen. Übersprungen ({0})|Transfert terminé. Éléments ignorés ({0})|전송 완료. {0}개 건너뜀|स्थानांतरण पूरा हुआ। छोड़े गए आइटम ({0})
 取り消し対象外のコピーが {0} 件あります|Copies that cannot be undone ({0})|无法撤销的副本数为 {0}|Copias que no se pueden deshacer ({0})|Nicht rückgängig zu machende Kopien ({0})|Copies non annulables ({0})|실행 취소할 수 없는 복사본 {0}개|पूर्ववत न की जा सकने वाली प्रतियाँ ({0})

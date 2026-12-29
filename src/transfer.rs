@@ -2,9 +2,10 @@
 //! 比較結果の届いていない行でもスキップやキャンセルを選べる。
 use crate::language::tr;
 mod merge;
+mod paste;
 use crate::{app::Message, file_drop::Outcome, journal::Version};
 use eframe::egui::{self, Ui};
-use fast_explorer::shell;
+use paste::{Mode, Routing};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -48,28 +49,26 @@ impl Conflict {
 
 pub struct Plan {
     paths: Vec<PathBuf>,
-    source: Option<PathBuf>,
+    routing: Routing,
     destination: PathBuf,
-    moving: bool,
     track_moves: bool,
-    cut: Option<u32>,
     conflicts: Vec<Conflict>,
     layout: merge::Layout,
 }
 
 impl Plan {
-    pub fn new(paths: Vec<PathBuf>, destination: PathBuf, moving: bool, cut: Option<u32>) -> Self {
+    pub fn new(
+        mut paths: Vec<PathBuf>,
+        destination: PathBuf,
+        moving: bool,
+        cut: Option<u32>,
+    ) -> Self {
+        let routing = Routing::new(&mut paths, &destination, moving, cut);
         let mut plan = Self {
-            source: paths
-                .first()
-                .filter(|_| moving)
-                .and_then(|p| p.parent())
-                .map(Path::to_owned),
+            routing,
             paths: Vec::with_capacity(paths.len()),
             destination,
-            moving,
             track_moves: false,
-            cut,
             conflicts: Vec::new(),
             layout: merge::Layout::default(),
         };
@@ -134,7 +133,7 @@ impl Plan {
         if !self.ready(choices) {
             return Err("比較情報または選択が不足しています".into());
         }
-        self.layout.validate(self.moving)?;
+        self.layout.validate(self.routing.mode)?;
         let mut normal = Vec::new();
         let mut both = Vec::new();
         let mut conflicts = self.conflicts.iter().zip(choices).peekable();
@@ -163,37 +162,38 @@ impl Plan {
 
     fn execute(&self, choices: &[Choice]) -> Message {
         let mut completed = merge::Completed {
-            track_moves: self.track_moves,
+            track_moves: self.track_moves || self.routing.needs_receipts(),
             ..Default::default()
         };
-        let skipped = choices.iter().filter(|&&c| c == Choice::Skip).count();
+        let skipped = self.routing.skipped + choices.iter().filter(|&&c| c == Choice::Skip).count();
         let result = (|| {
             let (normal, both) = self.batches(choices)?;
-            self.layout.transfer(
-                &normal,
-                &self.destination,
-                self.moving,
-                false,
-                &mut completed,
-            )?;
-            self.layout
-                .transfer(&both, &self.destination, self.moving, true, &mut completed)?;
-            if self.moving && !(normal.is_empty() && both.is_empty()) {
-                self.layout.finish_move(&mut completed)?;
+            let mode = self.routing.mode;
+            let mut moved = false;
+            for (keep_both, batch) in [(false, normal), (true, both)] {
+                for (moving, items) in mode.split(batch, &self.destination) {
+                    if !items.is_empty() {
+                        self.layout.transfer(
+                            &items,
+                            &self.destination,
+                            moving,
+                            keep_both,
+                            &mut completed,
+                        )?;
+                        moved |= moving;
+                    }
+                }
             }
-            let removed = |p: &PathBuf| matches!(p.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound);
-            if skipped == 0
-                && let Some(sequence) = self.cut
-                && self.paths.iter().all(removed)
-                && self.layout.sources_absent()
-            {
-                shell::complete_cut(sequence);
+            if moved {
+                self.layout.finish_move(mode, &mut completed)?;
             }
             Ok(())
         })();
         completed.finish_history();
+        self.routing.finish(&completed.tag_paths);
         Message::DropDone(Arc::new(Outcome {
-            source: self.source.clone(),
+            sources: self.routing.sources.clone(),
+            mixed: self.routing.mode == Mode::Mixed,
             destination: self.destination.clone(),
             result,
             history: Arc::new(completed.history),
@@ -272,10 +272,10 @@ impl Review {
                     "同じ名前のファイルが {} 件あります",
                     self.choices.len()
                 ));
-                let verb = if self.plan.moving {
-                    "移動先"
-                } else {
-                    tr("コピー先")
+                let verb = match self.plan.routing.mode {
+                    Mode::Move => tr("移動先"),
+                    Mode::Copy => tr("コピー先"),
+                    Mode::Mixed => tr("転送先"),
                 };
                 let path = format!("{verb}　{}", self.plan.destination.display());
                 ui.add(egui::Label::new(path.as_str()).truncate())
@@ -573,7 +573,7 @@ mod tests {
             panic!()
         };
         assert!(done.result.is_ok(), "{:?}", done.result);
-        assert_eq!(done.source.as_deref(), Some(temp.path()));
+        assert_eq!(done.sources, [temp.path().to_owned()]);
         assert_eq!(done.skipped, 1);
         assert_eq!(fs::read(from.join("同名.txt"))?, b"new");
         assert_eq!(fs::read(target.join("同名.txt"))?, b"old");

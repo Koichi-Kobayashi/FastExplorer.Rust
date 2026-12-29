@@ -2984,7 +2984,7 @@ impl Explorer {
                 } else if outcome.result.is_ok() && !outcome.created.is_empty() {
                     self.journal.invalidate_redo();
                 }
-                if outcome.source.is_some()
+                if !outcome.sources.is_empty()
                     && !self.tags.empty()
                     && (!outcome.history.is_empty() || !outcome.tag_paths.is_empty())
                 {
@@ -2998,7 +2998,8 @@ impl Explorer {
                         "転送処理が終了しました。{0} 件をスキップしました",
                         outcome.skipped,
                     ),
-                    Ok(()) if outcome.source.is_some() => {
+                    Ok(()) if outcome.mixed => crate::language::tr("転送が完了しました").into(),
+                    Ok(()) if !outcome.sources.is_empty() => {
                         crate::language::tr("移動しました").into()
                     }
                     Ok(()) => crate::language::tr("コピーしました").into(),
@@ -3018,9 +3019,9 @@ impl Explorer {
                         && tab.history.current().is_some_and(|path| {
                             file_drop::same_folder(path, &outcome.destination)
                                 || outcome
-                                    .source
-                                    .as_ref()
-                                    .is_some_and(|source| file_drop::same_folder(source, path))
+                                    .sources
+                                    .iter()
+                                    .any(|source| file_drop::same_folder(source, path))
                         })
                     {
                         let action = if !outcome.created.is_empty()

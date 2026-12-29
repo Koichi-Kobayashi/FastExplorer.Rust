@@ -59,7 +59,8 @@ pub struct Transfer {
 
 #[derive(Clone)]
 pub struct Outcome {
-    pub source: Option<PathBuf>,
+    pub sources: Vec<PathBuf>,
+    pub mixed: bool,
     pub destination: PathBuf,
     pub result: Result<(), String>,
     pub history: Arc<Vec<crate::journal::Step>>,
@@ -73,7 +74,8 @@ impl Outcome {
     pub fn failed(destination: PathBuf) -> Self {
         Self {
             destination,
-            source: None,
+            sources: Vec::new(),
+            mixed: false,
             result: Err("ファイル転送を完了できませんでした".into()),
             history: Arc::default(),
             tag_paths: Arc::default(),
@@ -119,9 +121,12 @@ impl Transfer {
             Items::Paths(paths) => paths,
             Items::External(files) => files.paths().collect(),
             Items::Clipboard => match fast_explorer::shell::clipboard_read() {
-                Ok((paths, cut, seq)) => {
+                Ok((mut paths, cut, seq)) => {
                     moving = cut;
                     sequence = cut.then_some(seq);
+                    if cut {
+                        crate::app::cut::retain_pending(seq, &mut paths);
+                    }
                     paths
                 }
                 Err(e) => {
@@ -135,9 +140,10 @@ impl Transfer {
             failed.result = Err("転送するファイルがありません".into());
         } else if !destination.is_absolute()
             || paths.iter().any(|path| {
-                let duplicate =
-                    paste && !moving && path.parent().is_some_and(|p| same_folder(p, &destination));
-                !path.is_absolute() || (!duplicate && blocked(path, &destination))
+                // コピーなら複製、切り取りならその項目だけスキップする。
+                let same_parent =
+                    paste && path.parent().is_some_and(|p| same_folder(p, &destination));
+                !path.is_absolute() || (!same_parent && blocked(path, &destination))
             })
         {
             failed.result = Err("元の場所や選択したフォルダーの中には移動できません".into());
@@ -188,7 +194,7 @@ fn transfer_as(path: PathBuf, target: PathBuf, moving: bool, track_moves: bool) 
         outcome.result = fast_explorer::shell::transfer_as(&path, &target, moving, &mut receipt);
         let created = receipt.names;
         outcome.tag_paths = Arc::new(receipt.moves);
-        outcome.source = path.parent().map(Path::to_owned);
+        outcome.sources.extend(path.parent().map(Path::to_owned));
         if let Some(step) = before {
             outcome.history = Arc::new(Step::renamed_moves(vec![step], parent, &created));
         }

@@ -123,7 +123,7 @@ impl Layout {
         self.targets.get(path).map_or(root, PathBuf::as_path)
     }
 
-    pub(super) fn validate(&self, moving: bool) -> Result<(), String> {
+    pub(super) fn validate(&self, mode: super::Mode) -> Result<(), String> {
         for folder in &self.folders {
             for (path, expected) in [(&folder.source, folder.from), (&folder.target, folder.to)] {
                 if Version::read(path).ok() != Some(expected) {
@@ -133,7 +133,7 @@ impl Layout {
                     ));
                 }
             }
-            if moving {
+            if mode.moves(&folder.source, &folder.target) {
                 inspect_merge_folder(&folder.source, folder.from, false).map_err(|e| {
                     format!("移動を中止しました。{}（{e}）", folder.source.display())
                 })?;
@@ -142,12 +142,16 @@ impl Layout {
         Ok(())
     }
 
-    pub(super) fn sources_absent(&self) -> bool {
-        self.folders.iter().all(|folder|matches!(folder.source.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound))
-    }
-
-    pub(super) fn finish_move(&self, completed: &mut Completed) -> Result<(), String> {
+    pub(super) fn finish_move(
+        &self,
+        mode: super::Mode,
+        completed: &mut Completed,
+    ) -> Result<(), String> {
         for folder in self.folders.iter().rev() {
+            // ドライブが混在するときも、コピー元のフォルダーには触れない。
+            if !mode.moves(&folder.source, &folder.target) {
+                continue;
+            }
             // スキップしたファイル、転送中に追加されたファイルがある階層はそのまま残す。
             let source = &folder.source;
             let cleanup = || -> std::io::Result<bool> {
