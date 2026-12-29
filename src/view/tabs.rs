@@ -2,9 +2,12 @@
 use super::*;
 use crate::app::{TabUnit, groups::GroupAction};
 
+mod titles;
+
 #[derive(Default)]
 pub struct Strip {
     was_vertical: bool,
+    titles: titles::Titles,
     pub(super) split: bool,
     pub(super) areas: Vec<(usize, Rect)>,
     active: Option<(u64, bool)>,
@@ -207,6 +210,7 @@ impl Strip {
             self.focused = false;
             if !app.vertical {
                 self.was_vertical = false;
+                self.titles = Default::default();
             }
         }
         let button = |x| rect(x, bar.top() + 4.0, 32.0, 32.0);
@@ -223,6 +227,11 @@ impl Strip {
             let area = side
                 .with_min_y(side.top() + TABS)
                 .with_min_x(side.left() + 6.);
+            // 横バーをタブの外に置き、タブ間の移動・別ペインへのドロップからも除く。
+            let area = self.titles.reserve(ui, area);
+            self.zone = self
+                .zone
+                .map(|zone| zone.with_max_y(zone.bottom().min(area.bottom())));
             let mut sub = child(ui, area, "vertical-tabs");
             let restore = app.tab_scroll > 0.0 && reveal && !self.was_vertical;
             self.was_vertical = true;
@@ -267,7 +276,9 @@ impl Strip {
                     );
                     add_button(add.on_hover_text(tr("新しいタブ（Ctrl+T）")), out);
                 });
-            app.tab_scroll = scroll.state.clamped_offset().y;
+            if !self.titles.finish(ui) || !restore {
+                app.tab_scroll = scroll.state.clamped_offset().y;
+            }
             scroll
         } else {
             let available = (bar.width() - 54.0).max(0.0);
@@ -522,22 +533,8 @@ impl Strip {
         {
             text_area = tags::badges(ui, &app.tags, path, text_area);
         }
-        // 文字の途中で切れないよう、閉じるボタンやタグの手前で省略する。
-        let width = text_area.width() - 6.0;
-        if width > 0.0 {
-            let mut job = egui::text::LayoutJob::simple(
-                title.to_string(),
-                FontId::proportional(14.0),
-                p.text,
-                width,
-            );
-            job.wrap.max_rows = 1;
-            job.wrap.break_anywhere = true;
-            job.wrap.overflow_character = Some('…');
-            let text = ui.painter().layout_job(job);
-            let pos = text_area.left_center() - vec2(0.0, text.size().y / 2.);
-            ui.painter_at(text_area).galley(pos, text, p.text);
-        }
+        self.titles
+            .paint(ui, text_area, title, p.text, app.vertical);
         if resp.clicked()
             && let Some(pos) = resp.interact_pointer_pos()
         {
