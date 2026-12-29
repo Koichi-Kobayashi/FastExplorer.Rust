@@ -154,30 +154,25 @@ impl Layout {
             }
             // スキップしたファイル、転送中に追加されたファイルがある階層はそのまま残す。
             let source = &folder.source;
-            let cleanup = || -> std::io::Result<bool> {
+            let cleanup = || -> std::io::Result<Option<Step>> {
                 if fs::read_dir(source)?.next().transpose()?.is_some() {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 if !Version::read(&folder.target)?.same_directory(folder.to) {
                     return Err(std::io::Error::other(
                         "移動先のフォルダーが入れ替わりました",
                     ));
                 }
-                inspect_merge_folder(source, folder.from, true)?;
-                Ok(true)
+                Step::remove_merged(source, folder.from)
             };
-            // フォルダー自身と親のIDを、空フォルダーの整理前に記録する。
-            let removal = Step::removed_folder(source, folder.from);
             match cleanup() {
-                Ok(true) => {
-                    if let Some(step) = removal {
-                        completed.removed.push(step);
-                    }
+                Ok(Some(step)) => {
+                    completed.removed.push(step);
                     completed
                         .tag_paths
                         .push((source.clone(), folder.target.clone()));
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(e) => {
                     return Err(format!(
                         "中の項目は転送しましたが、元の空フォルダーを整理できませんでした。{}（{e}）",

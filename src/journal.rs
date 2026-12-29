@@ -3,6 +3,8 @@
 pub(crate) mod copies;
 mod created;
 use created::changed;
+mod merged;
+pub(crate) use merged::create_directory;
 mod parents;
 pub(crate) mod permanent;
 mod recycled;
@@ -150,7 +152,7 @@ fn dispose(file: &File) -> io::Result<()> {
 enum Kind {
     Move,
     Created,
-    RemovedFolder,
+    RemovedFolder(Arc<merged::Access>),
     Copy(Arc<copies::Snapshot>),
     Recycled(Arc<fast_explorer::shell::recycle::Row>),
 }
@@ -166,12 +168,6 @@ pub struct Step {
 }
 
 impl Step {
-    pub(crate) fn removed_folder(path: &Path, version: Version) -> Option<Self> {
-        let mut step = ParentCache::default().prepare(path, path, version)?;
-        step.kind = Kind::RemovedFolder;
-        Some(step)
-    }
-
     pub fn changes_bin(&self) -> bool {
         matches!(self.kind, Kind::Recycled(_))
     }
@@ -225,7 +221,7 @@ impl Step {
         guards.check(self)?;
         match &self.kind {
             Kind::Created => return self.replay_creation(redo),
-            Kind::RemovedFolder => return self.replay_creation(!redo),
+            Kind::RemovedFolder(access) => return self.replay_merged(redo, access),
             Kind::Copy(snapshot) => {
                 if redo {
                     return copies::redo_batch(std::slice::from_ref(self))
@@ -427,7 +423,7 @@ fn replay_steps(
             .unwrap_or_else(|| step.execute(redo, &mut guards));
         match result {
             Ok(next) => {
-                if matches!(step.kind, Kind::RemovedFolder) && !redo {
+                if matches!(step.kind, Kind::RemovedFolder(_)) && !redo {
                     restored.remember(step.version, next.version);
                 }
                 if next.version != step.version && !following.is_empty() {
@@ -453,7 +449,7 @@ fn replay_steps(
     for step in &done {
         let (from, to) = step.paths(redo);
         // ごみ箱から戻すのはUndo側。新規作成やコピーではRedo側に項目が現れる。
-        let restored_by_undo = step.changes_bin() || matches!(step.kind, Kind::RemovedFolder);
+        let restored_by_undo = step.changes_bin() || matches!(step.kind, Kind::RemovedFolder(_));
         let disappears = restored_by_undo == redo;
         if (step.moves_tags() || disappears)
             && let Some(parent) = from.parent()

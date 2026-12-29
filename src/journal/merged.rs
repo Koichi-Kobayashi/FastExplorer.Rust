@@ -1,0 +1,281 @@
+//! 結合後に空になった親の取り消し。個別のアクセス権が必要な親はそのまま残す。
+//! 再作成時には権限を書き換えず、元と同じ権限を継承した場合だけ子を戻す。
+use super::*;
+use std::os::windows::io::FromRawHandle;
+use windows::{
+    Wdk::{
+        Foundation::OBJECT_ATTRIBUTES,
+        Storage::FileSystem::{
+            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
+            FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+        },
+    },
+    Win32::{
+        Foundation::{FILETIME, OBJ_CASE_INSENSITIVE, UNICODE_STRING},
+        Security::{
+            ACE_HEADER, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetAce,
+            GetKernelObjectSecurity, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+            INHERITED_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+        },
+        System::IO::IO_STATUS_BLOCK,
+    },
+    core::PWSTR,
+};
+
+/// 作成と同時にハンドルを得る。作成後に同じパスを開き直すと他者の項目に
+/// 入れ替わり得るため、検証・日時設定・失敗時の空フォルダー整理までこのまま使う。
+pub(crate) fn create_directory(path: &Path) -> io::Result<File> {
+    let mut name: Vec<u16> = path
+        .file_name()
+        .ok_or_else(changed)?
+        .encode_wide()
+        .collect();
+    if !path.is_absolute() || name.contains(&0) || name.contains(&u16::from(b':')) {
+        return Err(io::Error::other("フォルダーのパスが不正です"));
+    }
+    let bytes = u16::try_from(size_of_val(name.as_slice())).map_err(|_| changed())?;
+    let leaf = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: PWSTR(name.as_mut_ptr()),
+    };
+    // 展開中は親の DELETE ハンドルを保持したまま子を作る。別の操作による
+    // 親の移動は呼び出し側のガードで止め、この参照は既存ハンドルと共有する。
+    let parent = OpenOptions::new()
+        .access_mode(FILE_TRAVERSE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path.parent().ok_or_else(changed)?)?;
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: HANDLE(parent.as_raw_handle()),
+        ObjectName: &leaf,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let mut file = HANDLE::default();
+    // 名前と親は同期呼び出しの終了まで保持する。FILE_CREATE は同名項目があれば
+    // 失敗する。成功時だけ所有権を File に移し、Drop で一度だけハンドルを閉じる。
+    unsafe {
+        NtCreateFile(
+            &mut file,
+            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | DELETE | SYNCHRONIZE,
+            &attributes,
+            &mut IO_STATUS_BLOCK::default(),
+            None,
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
+            0,
+        )
+        .ok()?;
+        Ok(File::from_raw_handle(file.0))
+    }
+}
+
+// 自己相対形式の所有者・グループ・DACL を履歴内でのみ比較する。
+#[derive(PartialEq, Eq)]
+pub(super) struct Access(Vec<u32>);
+
+impl Access {
+    fn read(file: &File) -> io::Result<Option<Self>> {
+        let flags =
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let handle = HANDLE(file.as_raw_handle());
+        let mut required = 0;
+        // DWORD 境界に揃えた領域を渡す。ACL と ACE はこの領域が生きている間だけ参照する。
+        unsafe {
+            let _ = GetKernelObjectSecurity(handle, flags.0, None, 0, &mut required);
+            if required == 0 || required > 128 * 1024 {
+                return Ok(None);
+            }
+            let mut data = vec![0u32; (required as usize).div_ceil(4)];
+            let sd = PSECURITY_DESCRIPTOR(data.as_mut_ptr().cast());
+            GetKernelObjectSecurity(handle, flags.0, Some(sd), required, &mut required)?;
+            let mut control = 0;
+            GetSecurityDescriptorControl(sd, &mut control, &mut 0)?;
+            let mut present = Default::default();
+            let mut acl = std::ptr::null_mut();
+            GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut Default::default())?;
+            if !present.as_bool()
+                || acl.is_null()
+                || (*acl).AceCount == 0
+                || control & SE_DACL_PROTECTED.0 != 0
+            {
+                return Ok(None);
+            }
+            for index in 0..(*acl).AceCount {
+                let mut ace = std::ptr::null_mut();
+                GetAce(acl, u32::from(index), &mut ace)?;
+                if (*ace.cast::<ACE_HEADER>()).AceFlags & INHERITED_ACE.0 as u8 == 0 {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(Self(data)))
+        }
+    }
+
+    fn verify(&self, file: &File) -> io::Result<()> {
+        if Self::read(file)?.as_ref() != Some(self) {
+            return Err(io::Error::other("結合元フォルダーのアクセス権が異なります"));
+        }
+        Ok(())
+    }
+}
+
+fn open_source(path: &Path, expected: Version) -> io::Result<File> {
+    let directory = OpenOptions::new()
+        .access_mode((FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE).0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(path)?;
+    if !Version::inspect(&directory)?.same_directory(expected) {
+        return Err(changed());
+    }
+    directory_streams(&directory)?;
+    Ok(directory)
+}
+
+fn set_created(directory: &File, time: u64) -> io::Result<()> {
+    let created = FILETIME {
+        dwLowDateTime: time as u32,
+        dwHighDateTime: (time >> 32) as u32,
+    };
+    // 作成中から保持している同一のハンドルで、作成日時だけを設定する。
+    unsafe {
+        SetFileTime(
+            HANDLE(directory.as_raw_handle()),
+            Some(&created),
+            None,
+            None,
+        )?
+    };
+    Ok(())
+}
+
+impl Step {
+    pub(crate) fn remove_merged(path: &Path, version: Version) -> io::Result<Option<Self>> {
+        let Some(mut step) = ParentCache::default().prepare(path, path, version) else {
+            return Ok(None);
+        };
+        let directory = open_source(path, version)?;
+        let Some(access) = Access::read(&directory)? else {
+            return Ok(None);
+        };
+        step.kind = Kind::RemovedFolder(Arc::new(access));
+        dispose(&directory)?;
+        Ok(Some(step))
+    }
+
+    pub(super) fn replay_merged(&self, redo: bool, access: &Access) -> io::Result<Self> {
+        if redo {
+            let directory = open_source(&self.to, self.version)?;
+            access.verify(&directory)?;
+            dispose(&directory)?;
+            return Ok(self.clone());
+        }
+        let directory = super::create_directory(&self.to)?;
+        let restore = || -> io::Result<Self> {
+            access.verify(&directory)?;
+            set_created(&directory, self.version.created)?;
+            let mut next = self.clone();
+            next.version = Version::inspect(&directory)?;
+            if next.version.created != self.version.created {
+                return Err(io::Error::other("フォルダーの作成日時を復元できません"));
+            }
+            Ok(next)
+        };
+        restore().inspect_err(|_| {
+            // 失敗時に第三者が作成した子やストリームを削除しない。
+            if directory_streams(&directory).is_ok() {
+                let _ = dispose(&directory);
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn creating_a_child_while_holding_the_parent_never_opens_existing_paths() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let parent = dir.path().join("親📁");
+        let pinned = create_directory(&parent)?;
+        let path = parent.join("子");
+        let child = create_directory(&path)?;
+        let version = Version::inspect(&child)?;
+        assert!(create_directory(&path).is_err());
+        drop(child);
+        assert!(create_directory(&path).is_err());
+        assert_eq!(Version::read(&path)?, version);
+        drop(pinned);
+        Ok(())
+    }
+
+    #[test]
+    fn merged_parents_restore_creation_times_and_inherited_permissions_on_each_undo()
+    -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("資料");
+        let child = root.join("月別");
+        let paths = [&root, &child];
+        let mut original = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            let folder = create_directory(path)?;
+            set_created(&folder, 132_314_950_000_000_000 + index as u64 * 10_000_000)?;
+            original.push((Version::inspect(&folder)?, Access::read(&folder)?.unwrap()));
+        }
+        let from = child.join("一覧.txt");
+        let to = dir.path().join("退避.txt");
+        fs::write(&from, "保持")?;
+        let moved = ParentCache::default()
+            .prepare(&from, &to, Version::read(&from)?)
+            .unwrap();
+        fs::rename(&from, &to)?;
+        let mut group = Arc::new(vec![
+            moved,
+            Step::remove_merged(&child, original[1].0)?.unwrap(),
+            Step::remove_merged(&root, original[0].0)?.unwrap(),
+        ]);
+        for redo in [false, true, false, true] {
+            let result = replay(&group, redo);
+            assert_eq!(result.done.len(), 3, "{}", result.note());
+            if redo {
+                assert!(!root.exists());
+                assert_eq!(fs::read_to_string(&to)?, "保持");
+            } else {
+                for (path, (expected, access)) in paths.iter().zip(&original) {
+                    let version = Version::read(path)?;
+                    assert_eq!(version.created, expected.created);
+                    access.verify(&open_source(path, version)?)?;
+                }
+                assert_eq!(fs::read_to_string(&from)?, "保持");
+            }
+            group = result.done;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mismatched_permissions_refuse_both_restoration_and_cleanup() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("元");
+        fs::create_dir(&path)?;
+        let step = Step::remove_merged(&path, Version::read(&path)?)?.unwrap();
+        // 実際のアクセス権は変更せず、保存した照合データだけ異なる状態にする。
+        let mismatch = Access(Vec::new());
+        assert!(step.replay_merged(false, &mismatch).is_err());
+        assert!(!path.exists());
+        let restored = step.execute(false, &mut Guards::default())?;
+        assert!(restored.replay_merged(true, &mismatch).is_err());
+        assert!(path.is_dir());
+        fs::write(path.join("追加"), "保持")?;
+        assert!(restored.execute(true, &mut Guards::default()).is_err());
+        assert_eq!(fs::read_to_string(path.join("追加"))?, "保持");
+        Ok(())
+    }
+}
