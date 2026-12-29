@@ -66,6 +66,8 @@ pub struct Options {
     split: u32,
     seven: super::seven::Settings,
     resources: Option<Resources>,
+    choose_destination: bool,
+    stop_on_conflict: bool,
     password: Zeroizing<String>,
     repeat: Zeroizing<String>,
 }
@@ -81,6 +83,8 @@ impl Options {
             split: 0,
             seven: Default::default(),
             resources: None,
+            choose_destination: false,
+            stop_on_conflict: false,
             password: Default::default(),
             repeat: Default::default(),
         }
@@ -130,6 +134,9 @@ impl Options {
             job.stem = (!self.name.is_empty()).then(|| self.name.into());
             job.part_size = u64::from(self.split) * MIB;
             job.seven = self.seven;
+        } else {
+            job.extraction.choose_destination = !self.single && self.choose_destination;
+            job.extraction.stop_on_conflict = self.stop_on_conflict;
         }
         job.password = self.password;
         Some(job)
@@ -235,6 +242,19 @@ impl Options {
                     if self.single {
                         ui.selectable_value(&mut self.mode, Mode::Choose, "展開先を選択");
                     }
+                });
+                if !self.single {
+                    ui.checkbox(&mut self.choose_destination, "共通の展開先を選択する");
+                }
+                ui.horizontal(|ui| {
+                    ui.label("同じ名前がある場合");
+                    ui.selectable_value(&mut self.stop_on_conflict, false, "連番を付ける");
+                    ui.selectable_value(&mut self.stop_on_conflict, true, "展開を中止");
+                });
+                ui.weak(if self.single {
+                    "空欄なら暗号化された書庫の展開時に入力を求めます。"
+                } else {
+                    "共通のパスワードを入力するか、空欄にして暗号化された書庫ごとに指定します。"
                 });
             }
             ui.add(
@@ -373,6 +393,19 @@ mod tests {
         assert!(job.mode == Mode::Seven(7));
         assert_eq!(job.seven.threads, 3);
         assert_eq!(job.seven.estimated_bytes(7), estimate);
+    }
+
+    #[test]
+    fn multiple_extraction_can_pick_one_destination_and_stop_on_name_collisions() {
+        let mut options = Options::new(Mode::Smart, false);
+        options.choose_destination = true;
+        options.stop_on_conflict = true;
+        options.password.push_str("共通");
+        let job = options.into_job().unwrap();
+        assert!(job.mode == Mode::Smart);
+        assert!(job.extraction.choose_destination);
+        assert!(job.extraction.stop_on_conflict);
+        assert_eq!(job.password.as_str(), "共通");
     }
 
     #[test]

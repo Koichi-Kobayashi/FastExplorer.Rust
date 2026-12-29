@@ -166,7 +166,24 @@ impl Job {
         let file = volumes::Reader::open(source, self)?;
         let compressed = file.len();
         let before = self.size.load(Relaxed);
-        let mut archive = self.seven_reader(file)?;
+        // ヘッダーだけが暗号化された場合も、データだけの場合も検出する。
+        // ヘッダーを読み直す際に同名の別ファイルを開かないよう、同じハンドルを使う。
+        let mut file = BufReader::new(file);
+        let mut password = Password::new(&self.password);
+        let mut may_ask = self.password.is_empty();
+        let metadata = loop {
+            self.check()?;
+            match sevenz_rust2::Archive::read_with_memory_limit(&mut file, &password, DECODER_KIB) {
+                Ok(info) if may_ask && (0..info.files.len()).any(|i| info.is_file_encrypted(i)) => {
+                }
+                Ok(info) => break info,
+                Err(sevenz_rust2::Error::PasswordRequired) if may_ask => {}
+                Err(error) => return Err(failure(error)),
+            }
+            password = Password::new(&self.ask_password(source)?);
+            may_ask = false;
+        };
+        let mut archive = ArchiveReader::from_archive(metadata, file, password);
         for entry in &archive.archive().files {
             self.check()?;
             relative(&entry.name)?;

@@ -1,4 +1,5 @@
 //! ZIP・7zの入出力。作業用の一時フォルダーで全件を処理し、成功した結果だけを公開する。
+mod extraction;
 mod options;
 mod seven;
 mod volumes;
@@ -80,6 +81,7 @@ pub struct Job {
     password: zeroize::Zeroizing<String>,
     part_size: u64,
     seven: seven::Settings,
+    extraction: extraction::Settings,
     stem: Option<OsString>,
     pub split_total: AtomicU64,
     pub split_done: AtomicU64,
@@ -109,6 +111,7 @@ impl Job {
             password: Default::default(),
             part_size: 0,
             seven: Default::default(),
+            extraction: Default::default(),
             stem: None,
             split_total: 0.into(),
             split_done: 0.into(),
@@ -142,16 +145,22 @@ impl Job {
     }
 
     pub fn run(
-        &self,
+        self: &std::sync::Arc<Self>,
         paths: SelectedPaths,
         owner: fast_explorer::shell::picker::Owner,
     ) -> Result<Option<OsString>, String> {
         let paths = paths.collect();
-        if self.mode == Mode::Choose {
-            let [file] = paths.as_slice() else {
-                return Err("ZIPまたは7zファイルを1件選択してください".into());
-            };
-            let parent = file.parent().ok_or("親フォルダーがありません")?;
+        if !self.mode.packing() {
+            self.enable_prompts();
+        }
+        if self.mode == Mode::Choose && paths.len() != 1 {
+            return Err("ZIPまたは7zファイルを1件選択してください".into());
+        }
+        if self.mode == Mode::Choose || self.extraction.choose_destination {
+            let parent = paths
+                .first()
+                .and_then(|p| p.parent())
+                .ok_or("親フォルダーがありません")?;
             let destination = owner
                 .choose(fast_explorer::shell::picker::Target::Extract(parent))
                 .map_err(|e| e.to_string())?
@@ -265,16 +274,7 @@ impl Job {
                 }
             }
         }
-        self.check()?;
-        self.finishing.store(true, Relaxed);
-        let mut selected = None;
-        for (n, (output, stem, ext)) in outputs.into_iter().enumerate() {
-            let name = publish_unique(&output, destination, stem, &ext).map_err(|e| {
-                io::Error::other(format!("最上位の{n}件を展開後、出力に失敗しました。{e}"))
-            })?;
-            selected.get_or_insert(name);
-        }
-        selected.ok_or_else(|| io::Error::other("展開する項目がありません"))
+        self.publish_extracted(outputs, destination)
     }
 
     fn inputs(&self, paths: &[PathBuf], parent: &Path) -> io::Result<Vec<Input>> {
@@ -361,15 +361,12 @@ impl Job {
         let before = self.size.load(Relaxed);
         self.ready.store(false, Relaxed);
         let mut archive = ZipArchive::new(BufReader::new(file))?;
+        let mut encrypted = false;
         // 危険なパスやリンクが1件でもあれば、書き込み開始前に中止する。
         for i in 0..archive.len() {
             self.check()?;
             let entry = archive.by_index_data(i)?;
-            if entry.encrypted() && self.password.is_empty() {
-                return Err(io::Error::other(
-                    "展開メニューの「パスワードを指定して展開」を選択してください",
-                ));
-            }
+            encrypted |= entry.encrypted();
             if entry.is_symlink() || entry.enclosed_name().is_none() {
                 return Err(io::Error::other(
                     "リンクや不正なパスを含むZIPには対応していません",
@@ -378,13 +375,19 @@ impl Job {
             relative(&entry.name()?)?;
             self.account(entry.size())?;
         }
+        let entered = if encrypted && self.password.is_empty() {
+            Some(self.ask_password(source)?)
+        } else {
+            None
+        };
+        let password = entered.as_ref().unwrap_or(&self.password);
         self.prepare_output(output, compressed, before)?;
         let mut buf = vec![0; 128 * 1024];
         for i in 0..archive.len() {
             self.check()?;
             let mut entry = if archive.by_index_data(i)?.encrypted() {
                 archive
-                    .by_index_decrypt(i, self.password.as_bytes())
+                    .by_index_decrypt(i, password.as_bytes())
                     .map_err(|e| {
                         io::Error::other(format!("パスワードまたはZIPを確認してください。{e}"))
                     })?

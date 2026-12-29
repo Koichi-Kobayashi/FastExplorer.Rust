@@ -195,6 +195,7 @@ pub(super) fn show(ui: &Ui, job: &Job, scheme: Scheme) {
         });
     if response.should_close() && !job.finishing.load(Relaxed) {
         job.cancelled.store(true, Relaxed);
+        job.close_extract_prompt(ui);
     }
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(120));
@@ -207,6 +208,9 @@ fn content(ui: &mut Ui, job: &Job, scheme: Scheme, elapsed: f64) {
     ui.set_width(420.);
     ui.spacing_mut().item_spacing = vec2(8., 10.);
     ui.heading(egui::RichText::new(job.mode.title()).size(17.).strong());
+    if job.show_extract_prompt(ui) {
+        return;
+    }
     let size = job.size.load(Relaxed);
     let bytes = job.bytes.load(Relaxed);
     let total = job.total.load(Relaxed);
