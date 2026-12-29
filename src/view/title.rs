@@ -25,7 +25,9 @@ struct Layout {
 impl Layout {
     fn new(bar: Rect, app: &Explorer, ui: &Ui) -> Self {
         let w = (bar.width() - 484.).clamp(100., 448.);
-        let field = (!app.preferences.hide_command)
+        let field = app
+            .preferences
+            .show_command
             .then(|| Rect::from_center_size(bar.center(), vec2(w, 31.)));
         Self {
             bar,

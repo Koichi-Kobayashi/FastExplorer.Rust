@@ -1224,7 +1224,7 @@ fn address_bar(
     let field = rect(r.left() + 44.0, y, r.width() - 90.0, 32.0);
     if let Some(edit) = &app.edit
         && (matches!(edit.kind, EditKind::Address)
-            || (matches!(edit.kind, EditKind::Command) && app.preferences.hide_command))
+            || (matches!(edit.kind, EditKind::Command) && !app.preferences.show_command))
     {
         let (id, border) = editor(ui, field, edit, focus, edit.text.chars().count(), 14.0, out);
         let go = rect(r.right() - 39.0, y, 32.0, 32.0);

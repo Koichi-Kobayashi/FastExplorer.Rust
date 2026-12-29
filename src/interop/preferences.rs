@@ -21,7 +21,7 @@ pub fn read(d: &Value, p: &mut Preferences, design: &mut Design) {
     }
     flag!("KeepRunningInBackground", resident, false);
     flag!("IsTouchpadHistorySwipeEnabled", swipe, false);
-    flag!("IsCommandBarVisible", hide_command, true);
+    flag!("IsCommandBarVisible", show_command, false);
     flag!("IsRowSelectionFirstColumnOnly", full_row, true);
     flag!("IsPaneToggleOnEmptySpaceEnabled", toggle_blank, false);
     flag!("ShowLegacyContextMenu", hide_legacy, true);
@@ -111,7 +111,7 @@ pub fn snapshot(p: &Preferences, design: &Design) -> Value {
         "ThemeColorName":p.scheme.name,"ThemeColorCode":hex(p.scheme.main),
         "ThemeSecondaryColorCode":hex(p.scheme.bar),"ThemeThirdColorCode":hex(p.scheme.secondary),
         "KeepRunningInBackground":p.resident,"IsTouchpadHistorySwipeEnabled":p.swipe,
-        "IsCommandBarVisible":!p.hide_command,"IsRowSelectionFirstColumnOnly":!p.full_row,
+        "IsCommandBarVisible":p.show_command,"IsRowSelectionFirstColumnOnly":!p.full_row,
         "IsPaneToggleOnEmptySpaceEnabled":p.toggle_blank,"ShowLegacyContextMenu":!p.hide_legacy,
         "ShowHorizontalGridLines":p.horizontal_lines,"ShowVerticalGridLines":p.vertical_lines,
         "IsNetworkPlacesWidgetEnabled":!p.hide_network,"IsQuickAccessWidgetEnabled":!p.hide_quick,

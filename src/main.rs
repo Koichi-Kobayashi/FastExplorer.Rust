@@ -107,7 +107,8 @@ fn main() {
         },
         viewport: egui::ViewportBuilder::default()
             .with_decorations(false)
-            .with_inner_size([1160.0, 760.0])
+            // WPF 版の初期サイズ。保存済みのウィンドウ位置・大きさがあればそちらを優先する。
+            .with_inner_size([1100.0, 650.0])
             .with_min_inner_size([770.0, 440.0])
             // winitの固定コピーと重複登録しないよう、外部ドロップはDesktopで受け取る。
             .with_drag_and_drop(false),

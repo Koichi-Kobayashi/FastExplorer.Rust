@@ -617,6 +617,16 @@ fn toggle(ui: &mut Ui, p: Palette, on: &mut bool, text: &str) {
     label(ui, r.with_min_x(track.right() + 9.), text, p.text, 14.);
 }
 
+// WPF の SelectThemeColor と同じく、色を選んだ時だけライトへ切り替える。
+// システムが既にライトの場合は OS への追従を維持する。
+fn color_theme(current: ThemePreference, system_dark: bool) -> ThemePreference {
+    if current == ThemePreference::Dark || (current == ThemePreference::System && system_dark) {
+        ThemePreference::Light
+    } else {
+        current
+    }
+}
+
 fn appearance(ui: &mut Ui, draft: &mut Preferences, p: Palette) {
     heading(ui, tr("テーマ"));
     for (value, label) in [
@@ -659,19 +669,22 @@ fn appearance(ui: &mut Ui, draft: &mut Preferences, p: Palette) {
                 glyph(ui, r, '\u{e73e}', Color::WHITE, 14.);
             }
             if b.on_hover_text(scheme.display_name()).clicked() {
+                let dark = ui
+                    .ctx()
+                    .system_theme()
+                    .map_or(ui.visuals().dark_mode, |theme| theme == egui::Theme::Dark);
+                draft.theme = color_theme(draft.theme, dark);
                 draft.scheme = scheme;
             }
         }
     });
     rule(ui);
-    let mut visible = !draft.hide_command;
     toggle(
         ui,
         p,
-        &mut visible,
+        &mut draft.show_command,
         tr("タイトルバーにコマンド入力欄を表示"),
     );
-    draft.hide_command = !visible;
 }
 
 fn list_settings(ui: &mut Ui, draft: &mut Preferences) {
@@ -896,6 +909,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn color_choice_preserves_system_tracking_when_already_light() {
+        use ThemePreference::{Dark, Light, System};
+        assert_eq!(color_theme(Dark, false), Light);
+        assert_eq!(color_theme(System, true), Light);
+        assert_eq!(color_theme(System, false), System);
+        assert_eq!(color_theme(Light, true), Light);
+    }
+
+    #[test]
     fn explicit_close_saves_all_pages_but_escape_and_backdrop_discard_changes() {
         let screen = rect(0., 0., 960., 620.);
         let bounds = placement(screen, None);
@@ -915,7 +937,7 @@ mod tests {
             let mut dialog = Dialog::new(app.preferences, app.background.design());
             if dirty {
                 dialog.draft.resident = !app.preferences.resident;
-                dialog.draft.hide_command = !app.preferences.hide_command;
+                dialog.draft.show_command = !app.preferences.show_command;
                 dialog.draft.hide_recent = !app.preferences.hide_recent;
             }
             dialog.section = 2;

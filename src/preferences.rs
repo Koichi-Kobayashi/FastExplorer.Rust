@@ -92,7 +92,8 @@ pub struct Preferences {
     pub resident: bool,
     pub swipe: bool,
     pub mouse_parent: bool,
-    pub hide_command: bool,
+    // WPF 版の IsCommandBarVisible と同じ向きで保持。初期状態では非表示。
+    pub show_command: bool,
     pub toolbar: toolbar::Toolbar,
     pub dates: crate::dates::Format,
     pub full_row: bool,
@@ -150,7 +151,7 @@ impl Preferences {
                 "language" => value.language = crate::language::Language::parse(v),
                 "resident" => value.resident = v == "true",
                 "toolbar" => value.toolbar = toolbar::Toolbar::parse(v),
-                "hide_command" => value.hide_command = v == "true",
+                "hide_command" => value.show_command = v == "false",
                 // 旧 mouse_history=false は設定を触らなくても保存されていた。
                 // 旧版からの更新時も履歴を既定にし、新たに親移動を選んだ場合だけ区別する。
                 "mouse_parent" => value.mouse_parent = v == "true",
@@ -233,7 +234,7 @@ impl Preferences {
             self.refresh.mode,
             self.refresh.threshold,
             self.toolbar.encode(),
-            self.hide_command,
+            !self.show_command,
             self.swipe,
             self.mouse_parent,
             self.resident,
@@ -448,7 +449,10 @@ mod tests {
         pref.hide_pc = true;
         pref.hide_recent = true;
         pref.hide_network = true;
-        pref.hide_command = true;
+        assert!(!pref.show_command);
+        assert!(Preferences::parse("hide_command=false").show_command);
+        assert!(!Preferences::parse("hide_command=true").show_command);
+        pref.show_command = true;
         pref.toolbar = toolbar::Toolbar::parse("Copy,Cut,-Paste");
         pref.full_row = true;
         assert!(!pref.explorer_order);
