@@ -447,9 +447,18 @@ impl eframe::App for Desktop {
                 _ => {}
             }
         }
+        let frame_pressed = self.caption.take_frame_press();
         if let Some(right) = self.modal_owner() {
             self.pane(right).input(ctx, input);
             return;
+        }
+        let active = self.active();
+        let dismissed =
+            active
+                .view
+                .dismiss_rename(ctx, active.explorer.edit.as_ref(), input, frame_pressed);
+        if dismissed {
+            active.explorer.update(Message::Cancel, &active.workers);
         }
         if let Some(bounds) = self.bounds {
             for event in &input.events {
@@ -459,8 +468,10 @@ impl eframe::App for Desktop {
                     && let Some(index) = bounds.iter().position(|r| r.contains(*pos))
                     && self.right_active != (index == 1)
                 {
-                    let active = self.active();
-                    active.explorer.update(Message::Cancel, &active.workers);
+                    if !dismissed {
+                        let active = self.active();
+                        active.explorer.update(Message::Cancel, &active.workers);
+                    }
                     self.right_active = index == 1;
                 }
             }
@@ -720,6 +731,7 @@ impl eframe::App for Desktop {
 #[cfg(test)]
 mod tests {
     mod permanent;
+    mod rename;
     use super::*;
     use eframe::App;
     use egui::{Event, PointerButton, pos2};
@@ -784,6 +796,16 @@ mod tests {
             assert!(std::time::Instant::now() < limit);
             pane.process();
             std::thread::yield_now();
+        }
+    }
+
+    fn press(key: egui::Key, modifiers: egui::Modifiers) -> Event {
+        Event::Key {
+            key,
+            modifiers,
+            pressed: true,
+            repeat: false,
+            physical_key: None,
         }
     }
 

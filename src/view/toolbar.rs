@@ -22,7 +22,11 @@ impl Bar<'_> {
             Favorite => {
                 (self.ready || history.is_home())
                     && self.app.library_ready
-                    && self.app.edit.is_none()
+                    && self
+                        .app
+                        .edit
+                        .as_ref()
+                        .is_none_or(|e| matches!(e.kind, EditKind::Rename(_)))
             }
             Split | View => true,
             Copy | Cut | Recycle => self.ready && self.count > 0,
@@ -103,7 +107,7 @@ pub(super) fn draw(
             && app
                 .edit
                 .as_ref()
-                .is_none_or(|e| matches!(e.kind, EditKind::Filter)),
+                .is_none_or(|e| matches!(e.kind, EditKind::Filter | EditKind::Rename(_))),
     };
     let buttons = &app.preferences.toolbar;
     let home = tab.history.is_home() || tab.history.special().is_some();

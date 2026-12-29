@@ -232,7 +232,7 @@ impl ListView<'_> {
             } else {
                 title
             };
-            editor(
+            self.rename_field.set(Some(editor(
                 ui,
                 field,
                 edit,
@@ -240,7 +240,7 @@ impl ListView<'_> {
                 rename_length(&edit.text, entry.directory),
                 tab.font_size,
                 out,
-            );
+            )));
         } else if vertical {
             let mut job = egui::text::LayoutJob::simple(
                 name.into_owned(),

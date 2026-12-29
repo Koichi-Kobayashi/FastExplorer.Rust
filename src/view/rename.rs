@@ -7,6 +7,57 @@ use windows::Win32::Globalization::{
     GetStringTypeW,
 };
 
+impl Screen {
+    // lost_focus() は Enter や IME 操作でも発生する。実際に押した位置を先に判定し、
+    // クリック自体は取り除かず、同じ操作で別の行やタブを選択できるようにする。
+    pub fn dismiss_rename(
+        &mut self,
+        ctx: &egui::Context,
+        edit: Option<&Edit>,
+        input: &mut egui::RawInput,
+        frame_pressed: bool,
+    ) -> bool {
+        let Some(edit) = edit.filter(|e| matches!(e.kind, EditKind::Rename(_))) else {
+            return false;
+        };
+        let field = self
+            .rename_field
+            .get()
+            .filter(|_| self.focused_edit == Some(edit.id));
+        let ime = self.composing || input.events.iter().any(|e| matches!(e, Event::Ime(_)));
+        let outside = frame_pressed
+            || (!input.focused && !ime)
+            || input.events.iter().any(|event| match event {
+                Event::PointerButton {
+                    pos, pressed: true, ..
+                } => field.is_none_or(|(_, rect)| !rect.contains(*pos)),
+                // 候補ウィンドウへの一時的なフォーカス移動では取り消さない。
+                Event::WindowFocused(false) => !ime,
+                _ => false,
+            });
+        if !outside {
+            return false;
+        }
+        if let Some((id, _)) = field {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        self.composing = false;
+        // 同時に届いた編集用のキーや確定文字を、一覧の実行・検索に使い回さない。
+        input.events.retain(|e| {
+            !matches!(
+                e,
+                Event::Key { pressed: true, .. }
+                    | Event::Ime(_)
+                    | Event::Text(_)
+                    | Event::Paste(_)
+                    | Event::Cut
+                    | Event::Copy
+            )
+        });
+        true
+    }
+}
+
 pub(super) fn prepare(ui: &Ui, id: Id, galley: &egui::Galley, focus: bool, width: f32) -> bool {
     let start = id.with("show-name-start");
     if focus {
@@ -208,7 +259,7 @@ mod tests {
             events,
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |ui| {
+        ctx.run_ui(input, |ui| {
             editor(
                 ui,
                 rect(24., 20., 360., 24.),
@@ -218,7 +269,9 @@ mod tests {
                 13.,
                 &mut Vec::new(),
             );
-        });
+        })
+        .textures_delta
+        .clear();
         let id = ctx.memory(|m| m.focused().unwrap());
         let range = TextEditState::load(ctx, id)
             .unwrap()

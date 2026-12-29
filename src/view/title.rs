@@ -80,6 +80,7 @@ impl Layout {
 thread_local! {
     // WindowsにRustのポインターを渡さず、このUIスレッドの直近の座標だけを使う。
     static PLACES_CHANGED:Cell<bool>=const {Cell::new(false)};
+    static FRAME_PRESSED:Cell<bool>=const {Cell::new(false)};
     static LAYOUT:Cell<Option<Layout>>=const {Cell::new(None)};
 }
 
@@ -106,6 +107,12 @@ unsafe extern "system" fn callback(
     _: usize,
 ) -> LRESULT {
     unsafe {
+        // タイトルバーの余白やサイズ変更枠の押下は、egui に届かない。
+        // Windows の移動・リサイズ処理はそのまま通す。
+        if matches!(msg, WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN) {
+            FRAME_PRESSED.set(true);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+        }
         if matches!(msg, WM_DEVICECHANGE | WM_SETTINGCHANGE) {
             PLACES_CHANGED.set(true);
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
@@ -135,6 +142,10 @@ unsafe extern "system" fn callback(
 }
 
 impl Caption {
+    pub fn take_frame_press(&self) -> bool {
+        FRAME_PRESSED.replace(false)
+    }
+
     pub fn places_changed(&self) -> bool {
         PLACES_CHANGED.replace(false)
     }

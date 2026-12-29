@@ -312,6 +312,8 @@ pub struct Screen {
     column_drag: Option<ColumnDrag>,
     marquee: marquee::Marquee,
     focused_edit: Option<u64>,
+    // 前フレームで実際に描画した編集枠。ペインごとに管理し、画面外の部分は含めない。
+    rename_field: std::cell::Cell<Option<(Id, Rect)>>,
     focused_command: Option<u64>,
     published: Option<(u64, u64)>,
     first_layout_logged: bool,
@@ -551,6 +553,7 @@ impl Screen {
         ui: &mut Ui,
         app: &mut Explorer,
     ) -> (Vec<Message>, Option<divider::Grip>) {
+        self.rename_field.set(None);
         let mut out = Vec::new();
         let editing = app.edit.is_some() || !ui.is_enabled();
         let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
@@ -810,6 +813,7 @@ impl Screen {
             rect: list,
             focus,
             edit: app.edit.as_ref(),
+            rename_field: &self.rename_field,
         }
         .draw(ui, tab, &mut app.icons, &mut out);
         if details
@@ -914,9 +918,10 @@ fn editor(
     select: usize,
     font_size: f32,
     out: &mut Vec<Message>,
-) {
+) -> (Id, Rect) {
     let id = ui.scope_id().with("active-editor");
     let rename = matches!(edit.kind, EditKind::Rename(_));
+    let mut border = r;
     if focus {
         ui.ctx().memory_mut(|m| m.request_focus(id));
         let mut state = egui::text_edit::TextEditState::default();
@@ -960,7 +965,6 @@ fn editor(
             .anchor_size(inner.left_center(), galley.size())
             .min
             .round_to_pixels(ui.pixels_per_point());
-        let mut border = r;
         let radius = if filter { 5 } else { 4 };
         if rename {
             border.min.x -= 4.0;
@@ -1008,6 +1012,7 @@ fn editor(
             out.push(Message::EditText(value));
         }
     }
+    (id, border.intersect(ui.clip_rect()))
 }
 
 fn suggestions(ui: &mut Ui, app: &Explorer, p: Palette, field: Rect, out: &mut Vec<Message>) {
@@ -1477,7 +1482,9 @@ fn command_bar(
                 rect(field.right() - 29.0, y + 2.0, 27.0, 28.0),
                 '\u{e711}',
                 tr("絞り込みを解除"),
-                app.edit.is_none(),
+                app.edit
+                    .as_ref()
+                    .is_none_or(|e| matches!(e.kind, EditKind::Rename(_))),
             ) {
                 out.push(Message::ClearFilter);
             }
@@ -2009,6 +2016,7 @@ struct ListView<'a> {
     rect: Rect,
     focus: bool,
     edit: Option<&'a Edit>,
+    rename_field: &'a std::cell::Cell<Option<(Id, Rect)>>,
 }
 
 impl ListView<'_> {
@@ -2286,7 +2294,7 @@ impl ListView<'_> {
         }
         first.min.x += side + 8.0;
         if let Some(edit) = editing {
-            editor(
+            self.rename_field.set(Some(editor(
                 ui,
                 first,
                 edit,
@@ -2294,7 +2302,7 @@ impl ListView<'_> {
                 rename_length(&edit.text, entry.directory),
                 tab.font_size,
                 out,
-            );
+            )));
         } else {
             if !self.columns.layout.visible(Column::Tags)
                 && !self.tags.empty()
