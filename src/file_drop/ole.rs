@@ -1,5 +1,5 @@
 //! 外部からのファイルを受け取るOLEドロップ先。ウィンドウと同じSTAで登録・解除する。
-use super::{Effect, Items, Transfer, blocked};
+use super::{DragPolicy, Effect, Items, Transfer, blocked};
 use eframe::egui::{Context, Pos2, pos2};
 use fast_explorer::shell::drop_data::{self, Files};
 use std::{
@@ -15,7 +15,8 @@ use windows::{
             Com::IDataObject,
             Ole::{
                 DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget,
-                IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop,
+                IDropTarget_Impl, MK_ALT, OleInitialize, OleUninitialize, RegisterDragDrop,
+                RevokeDragDrop,
             },
             SystemServices::{MK_CONTROL, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS},
         },
@@ -31,26 +32,42 @@ struct Intent {
 }
 
 impl Intent {
-    fn choose(self, path: &Path, target: &Path) -> Option<Effect> {
-        if !path.is_absolute() || !target.is_absolute() || blocked(path, target) {
+    fn policy(self, tab: bool) -> Option<DragPolicy> {
+        if self.keys.contains(MK_RBUTTON) {
             return None;
         }
-        let ctrl = self.keys.contains(MK_CONTROL);
-        let shift = self.keys.contains(MK_SHIFT);
-        let effect = if ctrl {
-            Effect::Copy
-        } else if shift {
-            Effect::Move
-        } else if self.preferred == DROPEFFECT_COPY || !self.allowed.contains(DROPEFFECT_MOVE) {
-            Effect::Copy
-        } else if self.preferred == DROPEFFECT_MOVE {
-            Effect::Move
-        } else if self.preferred != DROPEFFECT_NONE {
-            return None; // リンク作成を移動に読み替えない。
+        let mut ctrl = self.keys.contains(MK_CONTROL);
+        let mut shift = self.keys.contains(MK_SHIFT);
+        let alt = self.keys.0 & MK_ALT != 0;
+        // Ctrl/Shift の指定がない場合は送信元の希望を尊重する。
+        // 一覧で Alt を押しても、コピー・リンク希望を移動に読み替えない。
+        if !(ctrl || shift) {
+            match self.preferred {
+                DROPEFFECT_COPY => ctrl = true,
+                DROPEFFECT_MOVE => shift = true,
+                DROPEFFECT_NONE => {}
+                _ => return None,
+            }
+        }
+        let policy = DragPolicy::from_keys(ctrl, shift, alt, tab)?;
+        let copy = self.allowed.contains(DROPEFFECT_COPY);
+        let moving = self.allowed.contains(DROPEFFECT_MOVE);
+        if policy == DragPolicy::Copy || !moving {
+            return (copy && (ctrl || !shift)).then_some(DragPolicy::Copy);
+        }
+        // コピーを許可しない送信元からの別ドライブ転送を、実移動にはしない。
+        Some(if copy {
+            policy
         } else {
-            Effect::for_drag(path.parent()?, target, false, false)
-        };
-        self.allowed.contains(native(effect)).then_some(effect)
+            DragPolicy::SameDriveOnly
+        })
+    }
+
+    fn choose(self, path: &Path, target: &Path, tab: bool) -> Option<Effect> {
+        if blocked(path, target) {
+            return None;
+        }
+        self.policy(tab)?.effect(path, target)
     }
 }
 
@@ -61,6 +78,17 @@ fn native(effect: Effect) -> DROPEFFECT {
     }
 }
 
+// 外部に移動完了を返すと、送信側でも元ファイルを消す場合がある。
+// 先頭がコピーでも、後続を移動する可能性がある場合は必ず受信側が処理を引き受ける。
+fn owns_move(effect: Effect, policy: DragPolicy, multiple: bool) -> bool {
+    effect == Effect::Move || (multiple && policy != DragPolicy::Copy)
+}
+
+struct Landing {
+    folder: PathBuf,
+    tab: bool,
+}
+
 #[derive(Clone)]
 struct Drag {
     files: Files,
@@ -68,7 +96,7 @@ struct Drag {
     intent: Intent,
     point: POINTL,
     // 画面が強調表示した場所だけを受け付ける。古いフレームの別フォルダーに渡さない。
-    landing: Rc<RefCell<Option<PathBuf>>>,
+    landing: Rc<RefCell<Option<Landing>>>,
 }
 
 #[derive(Clone)]
@@ -79,26 +107,34 @@ pub struct Hover {
 }
 
 impl Hover {
-    pub fn confirm(&self, folder: &Path) -> Option<Effect> {
-        let effect = self.drag.intent.choose(&self.drag.first, folder)?;
+    pub fn confirm(&self, folder: &Path, tab: bool) -> Option<Effect> {
+        let effect = self.drag.intent.choose(&self.drag.first, folder, tab)?;
         let mut landing = self.drag.landing.borrow_mut();
         if self.released {
-            if landing.as_deref() != Some(folder) {
+            let previous = landing.as_ref()?;
+            if previous.folder != folder || previous.tab != tab {
                 return None;
             }
         } else {
-            *landing = Some(folder.into());
+            *landing = Some(Landing {
+                folder: folder.into(),
+                tab,
+            });
         }
         Some(effect)
     }
 
-    pub fn transfer(&self, destination: PathBuf) -> Option<Transfer> {
+    pub fn transfer(&self, destination: PathBuf, tab: bool) -> Option<Transfer> {
         if !self.released {
             return None;
         }
-        let effect = self.confirm(&destination)?;
+        let effect = self.confirm(&destination, tab)?;
         Some(Transfer {
-            items: Items::External(self.drag.files.clone()),
+            items: Items::External {
+                files: self.drag.files.clone(),
+                policy: self.drag.intent.policy(tab)?,
+                tab,
+            },
             destination,
             effect,
         })
@@ -129,8 +165,8 @@ impl Receiver_Impl {
             drag.intent.keys = keys;
             drag.intent.allowed = allowed;
             drag.point = *point;
-            if let Some(folder) = drag.landing.borrow().as_ref()
-                && let Some(action) = drag.intent.choose(&drag.first, folder)
+            if let Some(target) = drag.landing.borrow().as_ref()
+                && let Some(action) = drag.intent.choose(&drag.first, &target.folder, target.tab)
             {
                 *effect = native(action);
             }
@@ -203,23 +239,28 @@ impl IDropTarget_Impl for Receiver_Impl {
         drag.intent.allowed = allowed;
         drag.intent.keys = keys;
         drag.point = *point;
-        let action = drag
-            .landing
-            .borrow()
-            .as_ref()
-            .and_then(|folder| drag.intent.choose(&drag.first, folder));
-        let Some(action) = action else { return Ok(()) };
+        let action = drag.landing.borrow().as_ref().and_then(|target| {
+            let action = drag
+                .intent
+                .choose(&drag.first, &target.folder, target.tab)?;
+            Some((action, drag.intent.policy(target.tab)?))
+        });
+        let Some((action, policy)) = action else {
+            return Ok(());
+        };
         // 途中で内容が入れ替わったデータを処理しない。借用を解いてから外部COMを呼ぶ。
         if self.state.borrow().dropped.is_some() || Files::read(data).as_ref() != Some(&drag.files)
         {
             return Ok(());
         }
-        match action {
-            Effect::Copy => *effect = DROPEFFECT_COPY,
+        if owns_move(action, policy, drag.files.paths().nth(1).is_some()) {
             // 移動時は戻り値とPerformed DropEffectの両方をNONEにする。
             // 送信側が通知を拒んだら転送を開始しない。
-            Effect::Move if drop_data::own_move(data).is_err() => return Ok(()),
-            Effect::Move => {}
+            if drop_data::own_move(data).is_err() {
+                return Ok(());
+            }
+        } else {
+            *effect = DROPEFFECT_COPY;
         }
         self.state.borrow_mut().dropped = Some(drag);
         self.ctx.request_repaint();
@@ -315,7 +356,7 @@ pub fn test_drop(pos: Pos2, file: &PathBuf, folder: &Path, moving: bool) -> Hove
             released: false,
             drag: state.borrow().current.clone().unwrap(),
         };
-        assert!(over.confirm(folder).is_some());
+        assert!(over.confirm(folder, false).is_some());
         effect = allowed;
         receiver.DragOver(keys, point, &mut effect).unwrap();
         assert_eq!(
@@ -360,18 +401,61 @@ mod tests {
             preferred: DROPEFFECT_NONE,
             keys: MODIFIERKEYS_FLAGS(0),
         };
-        assert_eq!(i.choose(file, local), Some(Effect::Move));
-        assert_eq!(i.choose(file, remote), Some(Effect::Copy));
-        assert_eq!(i.choose(file, file.parent().unwrap()), None);
-        assert_eq!(i.choose(file, file), None);
+        assert_eq!(i.choose(file, local, false), Some(Effect::Move));
+        assert_eq!(i.choose(file, remote, false), Some(Effect::Copy));
+        assert_eq!(i.choose(file, file.parent().unwrap(), false), None);
+        assert_eq!(i.choose(file, file, false), None);
         i.preferred = DROPEFFECT_COPY;
-        assert_eq!(i.choose(file, local), Some(Effect::Copy));
+        assert_eq!(i.choose(file, local, true), Some(Effect::Copy));
         i.keys = MK_SHIFT;
-        assert_eq!(i.choose(file, remote), Some(Effect::Move));
+        assert_eq!(i.choose(file, remote, false), Some(Effect::Copy));
+        assert_eq!(i.choose(file, remote, true), None);
         i.allowed = DROPEFFECT_COPY;
-        assert_eq!(i.choose(file, local), None);
+        assert_eq!(i.choose(file, local, false), None);
         i.keys = MK_CONTROL;
         i.allowed = DROPEFFECT_MOVE;
-        assert_eq!(i.choose(file, remote), None);
+        assert_eq!(i.choose(file, remote, false), None);
+    }
+
+    #[test]
+    fn tab_rechecks_keys_and_shell_preference_at_release() {
+        use windows::Win32::System::Ole::DROPEFFECT_LINK;
+        let file = Path::new(r"C:\元\資料");
+        let local = Path::new(r"C:\先");
+        let remote = Path::new(r"D:\先");
+        let mut intent = Intent {
+            allowed: DROPEFFECT_COPY | DROPEFFECT_MOVE,
+            preferred: DROPEFFECT_MOVE,
+            keys: MODIFIERKEYS_FLAGS(0),
+        };
+        assert_eq!(intent.choose(file, local, true), Some(Effect::Move));
+        assert_eq!(intent.choose(file, remote, true), None);
+        assert_eq!(intent.choose(file, remote, false), Some(Effect::Copy));
+        intent.preferred = DROPEFFECT_LINK;
+        assert_eq!(intent.choose(file, local, true), None);
+        intent.keys = MK_CONTROL;
+        assert_eq!(intent.choose(file, local, true), Some(Effect::Copy));
+        intent.keys = MK_CONTROL | MK_SHIFT;
+        assert_eq!(intent.choose(file, local, true), None);
+        assert_eq!(intent.choose(file, local, false), Some(Effect::Copy));
+        intent.keys = MODIFIERKEYS_FLAGS(MK_ALT);
+        assert_eq!(intent.choose(file, local, true), None);
+        assert_eq!(intent.choose(file, local, false), None);
+        intent.preferred = DROPEFFECT_COPY;
+        assert_eq!(intent.choose(file, local, false), Some(Effect::Copy));
+        intent.keys = MK_RBUTTON;
+        assert_eq!(intent.choose(file, local, true), None);
+        intent.keys = MK_SHIFT;
+        intent.allowed = DROPEFFECT_MOVE;
+        assert_eq!(intent.choose(file, remote, false), None);
+    }
+
+    #[test]
+    fn external_sender_never_owns_moves_even_when_the_first_item_is_a_copy() {
+        assert!(owns_move(Effect::Move, DragPolicy::ByDrive, false));
+        assert!(owns_move(Effect::Move, DragPolicy::SameDriveOnly, true));
+        assert!(owns_move(Effect::Copy, DragPolicy::ByDrive, true));
+        assert!(!owns_move(Effect::Copy, DragPolicy::ByDrive, false));
+        assert!(!owns_move(Effect::Copy, DragPolicy::Copy, true));
     }
 }

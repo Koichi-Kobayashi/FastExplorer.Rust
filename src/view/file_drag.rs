@@ -2,7 +2,7 @@
 use super::{Columns, Palette, grid, label, rect};
 use crate::{
     app::{Explorer, Message, Tab},
-    file_drop::{Effect, Transfer, ole::Hover, same_folder},
+    file_drop::{DragPolicy, Effect, Transfer, ole::Hover, same_folder},
 };
 use eframe::egui::{self, Event, PointerButton, Pos2, Rect, Ui, vec2};
 use std::{
@@ -284,6 +284,7 @@ impl FileDrag {
             }
         }
 
+        let on_tab = target.tab.is_some();
         let effect = if let Some((source, index)) = source {
             let Some(parent) = source.history.current() else {
                 return;
@@ -298,19 +299,24 @@ impl FileDrag {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
                 return;
             }
-            Effect::for_drag(parent, &target.folder, modifiers.ctrl, modifiers.shift)
+            DragPolicy::from_keys(modifiers.ctrl, modifiers.shift, modifiers.alt, on_tab)
+                .and_then(|policy| policy.effect(parent, &target.folder))
         } else {
-            let Some(action) = areas.external.and_then(|h| h.confirm(&target.folder)) else {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
-                return;
-            };
-            action
+            areas
+                .external
+                .and_then(|h| h.confirm(&target.folder, on_tab))
+        };
+        let Some(effect) = effect else {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+            return;
         };
         if released {
             let transfer = if let Some((tab, index)) = source {
                 Transfer::from_row(tab, index, target.folder, effect)
             } else {
-                areas.external.and_then(|h| h.transfer(target.folder))
+                areas
+                    .external
+                    .and_then(|h| h.transfer(target.folder, on_tab))
             };
             if let Some(transfer) = transfer {
                 out.push(Message::DropFiles(transfer));

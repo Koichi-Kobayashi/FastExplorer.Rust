@@ -1,12 +1,12 @@
-//! WPF と同様、切り取り貼り付けだけは転送元ごとにドライブを比較する。
-//! 明示的なコピー、ドラッグ、仕分け、コマンドの指定は変えない。
+//! 切り取り貼り付けとドラッグでは転送元ごとにドライブを比較する。
+//! 仕分けやコマンドで明示された操作は変更しない。
 use super::*;
 use std::collections::BTreeSet;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Component;
 use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 
-fn same_root(source: &Path, destination: &Path) -> bool {
+pub(crate) fn same_root(source: &Path, destination: &Path) -> bool {
     // ドライブ文字、または UNC のサーバーと共有名までが比較対象。
     // 判定できないときは元の項目を消さない。実際に共有へ接続する必要はない。
     let (Some(Component::Prefix(a)), Some(Component::Prefix(b))) =
@@ -61,13 +61,15 @@ pub(super) struct Routing {
     cut: Option<(u32, Vec<PathBuf>)>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Source {
+    Explicit,
+    Cut(u32),
+    Drop,
+}
+
 impl Routing {
-    pub fn new(
-        paths: &mut Vec<PathBuf>,
-        destination: &Path,
-        moving: bool,
-        cut: Option<u32>,
-    ) -> Self {
+    pub fn new(paths: &mut Vec<PathBuf>, destination: &Path, moving: bool, source: Source) -> Self {
         let mut sources = BTreeSet::new();
         let mut copies = false;
         let mut originals = Vec::new();
@@ -75,7 +77,7 @@ impl Routing {
         if moving {
             paths.retain(|path| {
                 if let Some(parent) = path.parent() {
-                    if cut.is_some() {
+                    if !matches!(source, Source::Explicit) {
                         if crate::file_drop::same_folder(parent, destination) {
                             return false;
                         }
@@ -83,7 +85,9 @@ impl Routing {
                             copies = true;
                             return true;
                         }
-                        originals.push(path.clone());
+                        if matches!(source, Source::Cut(_)) {
+                            originals.push(path.clone());
+                        }
                     }
                     if !sources.contains(parent) {
                         sources.insert(parent.to_owned());
@@ -103,9 +107,10 @@ impl Routing {
             mode,
             skipped: count - paths.len(),
             sources: sources.into_iter().collect(),
-            cut: cut
-                .filter(|_| !originals.is_empty())
-                .map(|seq| (seq, originals)),
+            cut: match source {
+                Source::Cut(seq) if !originals.is_empty() => Some((seq, originals)),
+                _ => None,
+            },
         }
     }
 
@@ -145,7 +150,7 @@ mod tests {
             .into_iter()
             .map(PathBuf::from)
             .collect();
-        let route = Routing::new(&mut paths, target, true, Some(7));
+        let route = Routing::new(&mut paths, target, true, Source::Cut(7));
         assert_eq!(route.skipped, 1);
         assert_eq!(route.sources.len(), 2);
         assert_eq!(route.mode, Mode::Mixed);
@@ -174,17 +179,49 @@ mod tests {
         assert!(!same_root(Path::new(r"\\server\other\in\a"), target));
         assert!(!same_root(Path::new(r"\\other\share\in\a"), target));
         let mut entries = vec![PathBuf::from(r"C:\input\a")];
-        let copy = Routing::new(&mut entries, target, true, Some(4));
+        let copy = Routing::new(&mut entries, target, true, Source::Cut(4));
         assert_eq!(copy.mode, Mode::Copy);
         assert!(copy.sources.is_empty() && !copy.needs_receipts());
         assert_eq!(
-            Routing::new(&mut entries, target, true, None).mode,
+            Routing::new(&mut entries, target, true, Source::Explicit).mode,
             Mode::Move
         );
         assert_eq!(
-            Routing::new(&mut entries, Path::new(r"C:\input"), false, None).mode,
+            Routing::new(
+                &mut entries,
+                Path::new(r"C:\input"),
+                false,
+                Source::Explicit
+            )
+            .mode,
             Mode::Copy
         );
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn drop_routes_each_drive_without_changing_clipboard_or_remote_sources() {
+        let target = Path::new(r"C:\出力");
+        let local = PathBuf::from(r"C:\元\A");
+        let remote = PathBuf::from(r"D:\元\B");
+        for mut paths in [
+            vec![local.clone(), remote.clone()],
+            vec![remote.clone(), local.clone()],
+        ] {
+            let route = Routing::new(&mut paths, target, true, Source::Drop);
+            assert_eq!(route.mode, Mode::Mixed);
+            assert_eq!(route.sources, [PathBuf::from(r"C:\元")]);
+            assert!(!route.needs_receipts());
+            assert!(!route.mode.moves(&remote.join("子"), target));
+            let [(false, copies), (true, moves)] = route.mode.split(paths, target) else {
+                panic!()
+            };
+            assert_eq!(copies, std::slice::from_ref(&remote));
+            assert_eq!(moves, std::slice::from_ref(&local));
+        }
+        let mut all = vec![local, remote];
+        let copy = Routing::new(&mut all, target, false, Source::Drop);
+        assert_eq!(copy.mode, Mode::Copy);
+        assert!(copy.sources.is_empty() && !copy.needs_receipts());
     }
 }

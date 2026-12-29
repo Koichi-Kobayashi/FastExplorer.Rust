@@ -5,7 +5,8 @@ mod merge;
 mod paste;
 use crate::{app::Message, file_drop::Outcome, journal::Version};
 use eframe::egui::{self, Ui};
-use paste::{Mode, Routing};
+pub(crate) use paste::same_root;
+use paste::{Mode, Routing, Source};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -63,7 +64,24 @@ impl Plan {
         moving: bool,
         cut: Option<u32>,
     ) -> Self {
-        let routing = Routing::new(&mut paths, &destination, moving, cut);
+        let source = cut.map_or(Source::Explicit, Source::Cut);
+        let routing = Routing::new(&mut paths, &destination, moving, source);
+        Self::prepare(paths, destination, routing)
+    }
+
+    pub(crate) fn for_drop(
+        mut paths: Vec<PathBuf>,
+        destination: PathBuf,
+        moving: bool,
+        skipped: usize,
+    ) -> Self {
+        // 先頭の項目のカーソル表示にかかわらず、各ドライブの実際の操作を決める。
+        let mut routing = Routing::new(&mut paths, &destination, moving, Source::Drop);
+        routing.skipped += skipped;
+        Self::prepare(paths, destination, routing)
+    }
+
+    fn prepare(paths: Vec<PathBuf>, destination: PathBuf, routing: Routing) -> Self {
         let mut plan = Self {
             routing,
             paths: Vec::with_capacity(paths.len()),

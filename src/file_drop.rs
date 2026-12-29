@@ -13,15 +13,50 @@ pub enum Effect {
     Move,
 }
 
-impl Effect {
-    pub fn for_drag(parent: &Path, destination: &Path, ctrl: bool, shift: bool) -> Self {
-        // 同じドライブ（UNCなら同じ共有）のときだけ既定で移動する。
-        let same_drive = parent.components().next() == destination.components().next();
-        if ctrl || (!shift && !same_drive) {
-            Self::Copy
+// 表示用の Effect と、複数のドライブが混在していても守る転送条件を分ける。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragPolicy {
+    Copy,
+    ByDrive,
+    SameDriveOnly,
+}
+
+impl DragPolicy {
+    pub fn from_keys(ctrl: bool, shift: bool, alt: bool, tab: bool) -> Option<Self> {
+        // WPF 同様、タブではリンク操作や別ドライブへの移動指定を受け付けない。
+        // 一覧での Ctrl+Shift は Ctrl を優先。Shift でも別ドライブの元は残す。
+        if tab && (alt || (ctrl && shift)) {
+            None
+        } else if ctrl {
+            Some(Self::Copy)
+        } else if tab && shift {
+            Some(Self::SameDriveOnly)
         } else {
-            Self::Move
+            Some(Self::ByDrive)
         }
+    }
+
+    pub fn effect(self, source: &Path, destination: &Path) -> Option<Effect> {
+        if !source.is_absolute() || !destination.is_absolute() {
+            None
+        } else if self == Self::Copy {
+            Some(Effect::Copy)
+        } else if crate::transfer::same_root(source, destination) {
+            Some(Effect::Move)
+        } else {
+            (self == Self::ByDrive).then_some(Effect::Copy)
+        }
+    }
+
+    fn filter(self, paths: &mut Vec<PathBuf>, destination: &Path, tab: bool) -> usize {
+        // 一覧では無効な項目だけをスキップ。タブは全件が有効な場合のみ処理する。
+        let count = paths.len();
+        paths
+            .retain(|path| self.effect(path, destination).is_some() && !blocked(path, destination));
+        if tab && paths.len() != count {
+            paths.clear();
+        }
+        count - paths.len()
     }
 }
 
@@ -47,7 +82,11 @@ pub enum Items {
     Sort(PathBuf, bool),
     Selection(SelectedPaths),
     Paths(Vec<PathBuf>),
-    External(fast_explorer::shell::drop_data::Files),
+    External {
+        files: fast_explorer::shell::drop_data::Files,
+        policy: DragPolicy,
+        tab: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -109,7 +148,12 @@ impl Transfer {
         let destination = self.destination;
         let create_today = matches!(&self.items, Items::Sort(_, true));
         let paste = matches!(&self.items, Items::Clipboard);
+        let drag = matches!(
+            &self.items,
+            Items::Selection(_) | Items::Paths(_) | Items::External { .. }
+        );
         let mut moving = self.effect == Effect::Move;
+        let mut skipped = 0;
         let mut sequence = None;
         let mut failed = Outcome::failed(destination.clone());
         let paths = match self.items {
@@ -119,7 +163,13 @@ impl Transfer {
             Items::Command(path) | Items::Sort(path, _) => vec![path],
             Items::Selection(selection) => selection.collect(),
             Items::Paths(paths) => paths,
-            Items::External(files) => files.paths().collect(),
+            Items::External { files, policy, tab } => {
+                // 先頭が別ドライブでも、後続に同じドライブの項目が含まれる場合がある。
+                moving = policy != DragPolicy::Copy;
+                let mut paths = files.paths().collect();
+                skipped = policy.filter(&mut paths, &destination, tab);
+                paths
+            }
             Items::Clipboard => match fast_explorer::shell::clipboard_read() {
                 Ok((mut paths, cut, seq)) => {
                     moving = cut;
@@ -149,6 +199,8 @@ impl Transfer {
             failed.result = Err("元の場所や選択したフォルダーの中には移動できません".into());
         } else if create_today && let Err(e) = prepare_today(&paths[0], &destination) {
             failed.result = Err(format!("仕分け先を準備できません（{e}）"));
+        } else if drag {
+            return Plan::for_drop(paths, destination, moving, skipped).start(track_moves);
         } else {
             return Plan::new(paths, destination, moving, sequence).start(track_moves);
         }
@@ -251,11 +303,44 @@ mod tests {
         let source = Path::new(r"C:\A");
         let local = Path::new(r"C:\B");
         let remote = Path::new(r"D:\B");
-        assert_eq!(Effect::for_drag(source, local, false, false), Effect::Move);
-        assert_eq!(Effect::for_drag(source, remote, false, false), Effect::Copy);
-        assert_eq!(Effect::for_drag(source, local, true, false), Effect::Copy);
-        assert_eq!(Effect::for_drag(source, remote, false, true), Effect::Move);
-        assert_eq!(Effect::for_drag(source, local, true, true), Effect::Copy);
+        let choose = |folder: &Path, ctrl, shift, alt, tab| {
+            DragPolicy::from_keys(ctrl, shift, alt, tab)?.effect(source, folder)
+        };
+        for tab in [false, true] {
+            assert_eq!(choose(local, false, false, false, tab), Some(Effect::Move));
+            assert_eq!(choose(remote, false, false, false, tab), Some(Effect::Copy));
+            assert_eq!(choose(local, true, false, false, tab), Some(Effect::Copy));
+            assert_eq!(choose(local, false, true, false, tab), Some(Effect::Move));
+        }
+        assert_eq!(
+            choose(remote, false, true, false, false),
+            Some(Effect::Copy)
+        );
+        assert_eq!(choose(local, true, true, false, false), Some(Effect::Copy));
+        assert_eq!(choose(remote, false, true, false, true), None);
+        assert_eq!(choose(local, true, true, false, true), None);
+        assert_eq!(choose(local, false, false, true, true), None);
+    }
+
+    #[test]
+    fn tab_checks_every_external_source_before_accepting_a_move() {
+        let target = Path::new(r"C:\先");
+        let originals = vec![PathBuf::from(r"C:\元\A"), PathBuf::from(r"D:\元\B")];
+        let mut paths = originals.clone();
+        assert_eq!(
+            DragPolicy::SameDriveOnly.filter(&mut paths, target, true),
+            2
+        );
+        assert!(paths.is_empty());
+        let mut paths = originals.clone();
+        assert_eq!(DragPolicy::ByDrive.filter(&mut paths, target, true), 0);
+        assert_eq!(paths, originals);
+        paths.push(target.join("既存"));
+        assert_eq!(
+            DragPolicy::SameDriveOnly.filter(&mut paths, target, false),
+            2
+        );
+        assert_eq!(paths, originals[..1]);
     }
 
     #[test]
