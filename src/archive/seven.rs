@@ -8,6 +8,8 @@ use sevenz_rust2::{
 // 書庫ヘッダーと個々の辞書に設ける上限。プロセス全体のメモリ上限とは異なる。
 const DECODER_KIB: usize = 128 * 1024;
 
+#[cfg(test)]
+mod codecs;
 mod solid;
 
 fn failure(error: sevenz_rust2::Error) -> io::Error {
