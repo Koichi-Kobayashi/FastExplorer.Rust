@@ -233,7 +233,7 @@ fn definition_button(
     if !ui.is_rect_visible(response.rect) {
         return response;
     }
-    glyph(ui, icon, '\u{e8ec}', color(tag), 15.);
+    sidebar::tag_icon(ui, icon.center(), color(tag), ui.visuals().panel_fill);
     let ink = ui.visuals().text_color();
     let mut clipped = false;
     for (cell, value, align) in [
@@ -524,6 +524,8 @@ impl Dialog {
         }
         ScrollArea::vertical()
             .id_salt("definitions")
+            // 内容幅に合わせて縮むと、上で確保したスクロールバーの余白まで消えてしまう。
+            .auto_shrink([false, true])
             .max_height(height * 0.4)
             .show(ui, |ui| {
                 if list_button(ui, tr("すべてのタグ"), width, self.filter.is_none(), &[]).clicked()

@@ -440,7 +440,12 @@ fn children(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Vec
                         &tag.name,
                         false,
                     );
-                    tag_icon(ui, line, tags::color(tag), p.window);
+                    tag_icon(
+                        ui,
+                        pos2(line.left() + 54., line.center().y),
+                        tags::color(tag),
+                        p.window,
+                    );
                     label(
                         ui,
                         line.with_min_x(line.left() + 76.),
@@ -486,8 +491,7 @@ fn children(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Vec
 }
 
 // 輪郭だけの親アイコンと区別できるよう、子のタグは登録色で塗り、右上に穴を開ける。
-fn tag_icon(ui: &Ui, line: Rect, color: Color, background: Color) {
-    let center = pos2(line.left() + 54., line.center().y);
+pub(super) fn tag_icon(ui: &Ui, center: egui::Pos2, color: Color, background: Color) {
     let points = [
         (-8., 0.),
         (0., -8.),
