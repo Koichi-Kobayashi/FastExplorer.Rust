@@ -3261,19 +3261,19 @@ impl Explorer {
             })),
             Key::Cut => Message::Action(Action::Cut),
             Key::Paste => Message::Action(Action::Paste),
-            Key::MouseBack => {
+            Key::MouseBack if self.preferences.mouse_parent => {
                 let history = &self.tabs[self.active].history;
                 // 直前が親なら履歴を戻すと「進む」で元の子フォルダーへ戻れる。
-                if self.preferences.mouse_history
-                    || (history.back().is_some()
-                        && history.back() == history.current().and_then(Path::parent))
+                if history.back().is_some()
+                    && history.back() == history.current().and_then(Path::parent)
                 {
                     Message::History(Direction::Back)
                 } else {
                     Message::Up
                 }
             }
-            Key::Back => Message::History(Direction::Back),
+            // 親への新規移動は「進む」の履歴を消す。通常はツールバーと同じ履歴を使う。
+            Key::MouseBack | Key::Back => Message::History(Direction::Back),
             Key::Forward => Message::History(Direction::Forward),
             Key::Up => Message::Up,
             Key::PermanentDelete => {
@@ -3881,10 +3881,17 @@ mod tests {
             },
         );
         assert_eq!(app.current().history.current(), Some(child.as_path()));
-        app.preferences.mouse_history = true;
         app.current().history.visit(root.join("tests"));
         send(&mut app, &mut screen, side(Button::Extra1, true));
         assert_eq!(app.current().history.current(), Some(child.as_path()));
+        send(&mut app, &mut screen, side(Button::Extra2, true));
+        assert_eq!(
+            app.current().history.current(),
+            Some(root.join("tests").as_path())
+        );
+        app.preferences.mouse_parent = true;
+        send(&mut app, &mut screen, side(Button::Extra1, true));
+        assert_eq!(app.current().history.current(), Some(root));
     }
 
     #[test]

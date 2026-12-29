@@ -356,6 +356,12 @@ impl Screen {
                 modifiers = *m;
             }
             let text = match event {
+                // サイドボタンは押下だけで移動する。対応する解放も一覧に渡さない。
+                Event::PointerButton {
+                    button: egui::PointerButton::Extra1 | egui::PointerButton::Extra2,
+                    pressed: false,
+                    ..
+                } => return false,
                 Event::Key {
                     key: Key::Space,
                     pressed: true,

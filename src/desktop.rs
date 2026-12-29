@@ -778,6 +778,78 @@ mod tests {
         draw(desktop, vec![button(end, false)]);
     }
 
+    fn wait_for_folder(pane: &mut Pane) {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while pane.explorer.tabs[pane.explorer.active].loading {
+            assert!(std::time::Instant::now() < limit);
+            pane.process();
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn side_buttons_follow_the_history_of_the_pane_and_tab_under_the_pointer() {
+        use PointerButton::{Extra1, Extra2};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["A", "B", "C", "D"].map(|name| dir.path().join(name));
+        for path in &paths {
+            std::fs::create_dir(path).unwrap();
+        }
+        let mut desktop = split_desktop();
+        for pane in [&mut desktop.left, desktop.right.as_mut().unwrap()] {
+            pane.explorer.vertical = true;
+            let history = &mut pane.explorer.tabs[0].history;
+            *history = Default::default();
+            for path in &paths[..3] {
+                history.visit(path.clone());
+            }
+        }
+        draw(&mut desktop, vec![]);
+        let [left, right] = desktop.bounds.unwrap();
+        let click = |d: &mut Desktop, pos, button, expected: usize| {
+            let side = |pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Default::default(),
+            };
+            for pressed in [true, false] {
+                draw(d, vec![side(pressed)]);
+                let pane = d.active();
+                wait_for_folder(pane);
+                let tab = &pane.explorer.tabs[pane.explorer.active];
+                assert_eq!(tab.history.current(), Some(paths[expected].as_path()));
+            }
+        };
+        let tab_strip = pos2(right.left() + 50., right.center().y);
+        let sidebar = pos2(18., left.center().y);
+        click(&mut desktop, tab_strip, Extra1, 1);
+        assert!(desktop.right_active);
+        click(&mut desktop, left.center(), Extra1, 1);
+        assert!(!desktop.right_active);
+        click(&mut desktop, sidebar, Extra1, 0);
+        click(&mut desktop, sidebar, Extra1, 0);
+        click(&mut desktop, sidebar, Extra2, 1);
+        click(&mut desktop, left.center(), Extra2, 2);
+        click(&mut desktop, left.center(), Extra2, 2);
+        click(&mut desktop, left.center(), Extra1, 1);
+        let pane = desktop.active();
+        pane.explorer
+            .update(Message::Navigate(paths[3].clone()), &pane.workers);
+        wait_for_folder(pane);
+        click(&mut desktop, left.center(), Extra2, 3);
+        let pane = desktop.active();
+        pane.explorer.update(Message::AddTab, &pane.workers);
+        wait_for_folder(pane);
+        click(&mut desktop, left.center(), Extra1, 3);
+        let pane = desktop.active();
+        pane.explorer
+            .update(Message::Switch(Some(0)), &pane.workers);
+        click(&mut desktop, left.center(), Extra1, 1);
+        click(&mut desktop, right.center(), Extra2, 2);
+        assert!(desktop.right_active);
+    }
+
     fn open_review(app: &mut Explorer, workers: &Workers) {
         // 確認画面だけを開き、実際のファイルの転送は行わない。
         let plan = crate::transfer::Plan::new(vec![], "転送先".into(), false, None);

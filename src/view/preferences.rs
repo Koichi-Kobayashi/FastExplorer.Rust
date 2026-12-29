@@ -489,12 +489,14 @@ impl Dialog {
                 );
                 rule(ui);
                 heading(ui, tr("マウス"));
+                let mut history = !self.draft.mouse_parent;
                 toggle(
                     ui,
                     p,
-                    &mut self.draft.mouse_history,
+                    &mut history,
                     tr("戻るボタンでフォルダーの履歴を戻る"),
                 );
+                self.draft.mouse_parent = !history;
                 ui.colored_label(
                     p.muted,
                     tr("オフの場合は親フォルダーへ移動します。進むボタンは履歴を進みます。"),

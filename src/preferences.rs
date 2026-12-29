@@ -69,7 +69,7 @@ pub struct Preferences {
     pub refresh: RefreshPolicy,
     pub resident: bool,
     pub swipe: bool,
-    pub mouse_history: bool,
+    pub mouse_parent: bool,
     pub hide_command: bool,
     pub toolbar: toolbar::Toolbar,
     pub dates: crate::dates::Format,
@@ -128,7 +128,9 @@ impl Preferences {
                 "resident" => value.resident = v == "true",
                 "toolbar" => value.toolbar = toolbar::Toolbar::parse(v),
                 "hide_command" => value.hide_command = v == "true",
-                "mouse_history" => value.mouse_history = v == "true",
+                // 旧 mouse_history=false は設定を触らなくても保存されていた。
+                // 旧版からの更新時も履歴を既定にし、新たに親移動を選んだ場合だけ区別する。
+                "mouse_parent" => value.mouse_parent = v == "true",
                 "background_refresh" => {
                     value.refresh.mode = match v {
                         "AlwaysPause" => BackgroundRefresh::AlwaysPause,
@@ -195,7 +197,7 @@ impl Preferences {
 
     fn encode(self) -> String {
         let mut text = format!(
-            "language={}\ndialog_bounds={}\nbackground_refresh={:?}\nrefresh_threshold={}\ntoolbar={}\nhide_command={}\nswipe={}\nmouse_history={}\nresident={}\ndates={:?}\nfull_row={}\nexplorer_order={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_quick={}\nhide_pc={}\nhide_network={}\nhide_recent={}\nhide_windows_history={}\n",
+            "language={}\ndialog_bounds={}\nbackground_refresh={:?}\nrefresh_threshold={}\ntoolbar={}\nhide_command={}\nswipe={}\nmouse_parent={}\nresident={}\ndates={:?}\nfull_row={}\nexplorer_order={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_quick={}\nhide_pc={}\nhide_network={}\nhide_recent={}\nhide_windows_history={}\n",
             self.language.code(),
             self.dialog_bounds
                 .map(|[x, y, w, h]| format!("{x},{y},{w},{h}"))
@@ -205,7 +207,7 @@ impl Preferences {
             self.toolbar.encode(),
             self.hide_command,
             self.swipe,
-            self.mouse_history,
+            self.mouse_parent,
             self.resident,
             self.dates,
             self.full_row,
@@ -376,6 +378,15 @@ mod tests {
     }
 
     #[test]
+    fn mouse_history_is_the_default_even_after_an_upgrade() {
+        for saved in ["", "mouse_history=false", "mouse_history=true"] {
+            assert!(!Preferences::parse(saved).mouse_parent);
+        }
+        let opt_in = Preferences::parse("mouse_parent=true");
+        assert!(Preferences::parse(&opt_in.encode()).mouse_parent);
+    }
+
+    #[test]
     fn invalid_density_does_not_reset_other_options() {
         let mut pref = Preferences::parse(
             "theme=Dark\ndensity=unknown\nvertical=true\nhorizontal=true\nafter_selected=true\nhide_windows_history=true",
@@ -393,7 +404,7 @@ mod tests {
         pref.resident = true;
         assert!(!pref.swipe);
         pref.swipe = true;
-        pref.mouse_history = true;
+        pref.mouse_parent = true;
         pref.hide_quick = true;
         pref.hide_pc = true;
         pref.hide_recent = true;
