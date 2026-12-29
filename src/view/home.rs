@@ -247,7 +247,7 @@ pub fn draw(
                     }
                 }
                 // ピン留め・既知のフォルダーは履歴の件数に含めない。
-                for path in app.library.folders.iter().take(prefs.recent_folders.get()) {
+                for path in app.recent_folders() {
                     if !quick.iter().any(|t| t.path == path) {
                         quick.push(Tile {
                             name: "",
@@ -298,7 +298,7 @@ pub fn draw(
                 return;
             }
             let files = app
-                .recent_files
+                .recent_files()
                 .iter()
                 .map(|path| Tile {
                     name: "",

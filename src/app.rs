@@ -6,6 +6,7 @@
 pub mod commands;
 pub mod cut;
 pub mod groups;
+mod home_history;
 mod panes;
 mod permanent;
 mod rename_delay;
@@ -170,6 +171,7 @@ pub enum Message {
     Home,
     OpenRecent(PathBuf),
     RecentFiles(u64, Arc<Vec<PathBuf>>),
+    RecentFolders(u64, Arc<Vec<PathBuf>>),
     Tagged(Arc<()>, Option<Arc<Vec<tag_view::Item>>>),
     History(Direction),
     Up,
@@ -449,10 +451,8 @@ pub struct Explorer {
     pub background: crate::background::Background,
     pub options: Option<view::preferences::Dialog>,
     pub library_ready: bool,
-    pub recent_files: Arc<Vec<PathBuf>>,
-    recent_task: Option<Task>,
-    recent_generation: Generation,
-    recent_fresh: bool,
+    recent_files: home_history::Recent,
+    recent_folders: home_history::Recent,
     pub columns_loading: bool,
 }
 
@@ -1568,10 +1568,8 @@ impl Explorer {
             background: Default::default(),
             options: None,
             library_ready: false,
-            recent_files: Arc::default(),
-            recent_task: None,
-            recent_generation: Generation::default(),
-            recent_fresh: false,
+            recent_files: Default::default(),
+            recent_folders: Default::default(),
             columns_loading: false,
         }
     }
@@ -1613,8 +1611,10 @@ impl Explorer {
 
     fn apply_preferences(&mut self, prefs: Preferences, context: &Workers) {
         if self.preferences.hide_windows_history != prefs.hide_windows_history {
-            self.invalidate_recent();
-            self.recent_files = Arc::default();
+            self.recent_files.reset();
+        }
+        if self.preferences.recent_folders != prefs.recent_folders {
+            self.recent_folders.reset();
         }
         context.ctx().set_theme(prefs.theme);
         self.preferences = prefs;
@@ -1688,7 +1688,10 @@ impl Explorer {
                 }
                 ResultMessage::Library(Ok(list)) => {
                     if list.files != self.library.files || !self.library_ready {
-                        self.invalidate_recent();
+                        self.recent_files.reset();
+                    }
+                    if list.folders != self.library.folders || !self.library_ready {
+                        self.recent_folders.reset();
                     }
                     self.library = Arc::new(list);
                     self.library_ready = true;
@@ -1798,36 +1801,8 @@ impl Explorer {
     }
 
     fn invalidate_recent(&mut self) {
-        if let Some(task) = self.recent_task.take() {
-            task.cancel();
-        }
-        self.recent_generation.advance();
-        self.recent_fresh = false;
-    }
-
-    // 画面を離れるときは列挙を中止する。描画や設定変更のたびには問い合わせない。
-    pub fn sync_home(&mut self, context: &Workers) {
-        let tab = &self.tabs[self.active];
-        if !tab.history.is_home() || tab.loading || self.preferences.hide_recent {
-            if self.recent_fresh || self.recent_task.is_some() {
-                self.invalidate_recent();
-            }
-        } else if self.library_ready && !self.recent_fresh && self.recent_task.is_none() {
-            let ticket = self.recent_generation.advance();
-            let history = self.library.files.clone();
-            let include_windows = !self.preferences.hide_windows_history;
-            self.recent_task = Some(context.submit(
-                move |task| {
-                    Message::RecentFiles(
-                        ticket,
-                        Arc::new(shell::recent_files(history, include_windows, || {
-                            task.is_cancelled()
-                        })),
-                    )
-                },
-                Message::RecentFiles(ticket, Arc::default()),
-            ));
-        }
+        self.recent_files.reset();
+        self.recent_folders.reset();
     }
 
     pub fn stop_typing(&mut self) {
@@ -1852,6 +1827,7 @@ impl Explorer {
                 | Message::TreeLoaded(..)
                 | Message::Places(_)
                 | Message::RecentFiles(..)
+                | Message::RecentFolders(..)
                 | Message::Tagged(..)
                 | Message::Loaded(..)
                 | Message::Sorted(..)
@@ -1985,13 +1961,8 @@ impl Explorer {
                     view.receive(&ticket, items);
                 }
             }
-            Message::RecentFiles(ticket, paths) => {
-                if self.recent_generation.accepts(ticket) {
-                    self.recent_files = paths;
-                    self.recent_fresh = true;
-                    self.recent_task = None;
-                }
-            }
+            Message::RecentFiles(ticket, paths) => self.recent_files.receive(ticket, paths),
+            Message::RecentFolders(ticket, paths) => self.recent_folders.receive(ticket, paths),
             Message::Navigate(path) => self.navigate(path, context),
             Message::OpenInTab(path) => self.add_tab(Some(path), context),
             Message::ShowBin => {

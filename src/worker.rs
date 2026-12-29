@@ -70,10 +70,19 @@ impl Workers {
 
     pub fn prepare() -> Self {
         let (sender, results) = mpsc::channel();
+        Self {
+            queue: Self::queue(4),
+            sender,
+            results,
+            wake: Wake::default(),
+        }
+    }
+
+    fn queue(count: usize) -> mpsc::SyncSender<Job> {
         // フォルダー移動やキー入力ごとに新しいスレッドを作らない。
         let (queue, jobs) = mpsc::sync_channel::<Job>(64);
         let jobs = Arc::new(Mutex::new(jobs));
-        for _ in 0..4 {
+        for _ in 0..count {
             let jobs = jobs.clone();
             let _ = std::thread::Builder::new().spawn(move || {
                 loop {
@@ -84,12 +93,7 @@ impl Workers {
                 }
             });
         }
-        Self {
-            queue,
-            sender,
-            results,
-            wake: Wake::default(),
-        }
+        queue
     }
 
     pub fn next(&self) -> Option<Message> {
@@ -98,6 +102,26 @@ impl Workers {
 
     pub fn submit(
         &self,
+        work: impl FnOnce(Task) -> Message + Send + 'static,
+        failed: Message,
+    ) -> Task {
+        self.enqueue(&self.queue, work, failed)
+    }
+
+    // 切断された共有先の存在確認や Shell の同期呼び出しは途中で止められない。
+    // ホームを使ったときだけ、WPF 版と同じ上限 2 本の専用キューを左右で共有する。
+    pub fn submit_home(
+        &self,
+        work: impl FnOnce(Task) -> Message + Send + 'static,
+        failed: Message,
+    ) -> Task {
+        static HOME: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
+        self.enqueue(HOME.get_or_init(|| Self::queue(2)), work, failed)
+    }
+
+    fn enqueue(
+        &self,
+        queue: &mpsc::SyncSender<Job>,
         work: impl FnOnce(Task) -> Message + Send + 'static,
         failed: Message,
     ) -> Task {
@@ -118,7 +142,7 @@ impl Workers {
             }
         };
         // キューが満杯でもUIスレッドを待たせない。
-        if self.queue.try_send(Box::new(job)).is_err() {
+        if queue.try_send(Box::new(job)).is_err() {
             let _ = self.sender.send(failed);
             self.wake.request_repaint();
         }
