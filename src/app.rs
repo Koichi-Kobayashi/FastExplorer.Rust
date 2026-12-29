@@ -9,6 +9,7 @@ pub mod groups;
 mod panes;
 mod permanent;
 mod rename_delay;
+mod rename_follow;
 pub mod sections;
 mod startup;
 mod tabs;
@@ -409,6 +410,7 @@ pub struct Explorer {
     pub pane: bool,
     pub edit: Option<Edit>,
     pub(crate) rename_delay: rename_delay::Delay,
+    rename_follow: rename_follow::Follow,
     edit_id: u64,
     pub busy: bool,
     transfer_target: Option<(u64, Generation)>,
@@ -1063,6 +1065,7 @@ impl Tab {
             Destination::Reveal(ItemChange::Created { rename: true, .. })
         );
         let view = self.pending_view.take();
+        let select_first = std::mem::take(&mut self.select_first);
         self.load_task = None;
         self.loading = false;
         self.pending_path = None;
@@ -1128,6 +1131,8 @@ impl Tab {
                     if created {
                         return self.path(index);
                     }
+                } else if select_first {
+                    self.select_top();
                 }
             }
             Err(error) => {
@@ -1380,13 +1385,19 @@ impl Tab {
 
     // 表示順で移動する。Shiftを押している間は範囲の終点だけを変える。
     fn move_cursor(&mut self, movement: crate::keyboard::Movement, extend: bool) {
-        use crate::keyboard::Movement::*;
         if let Some(bin) = &mut self.bin {
             bin.move_to_boundary(movement, extend);
             return;
         }
+        if !self.loading {
+            self.move_in_order(movement, extend);
+        }
+    }
+
+    fn move_in_order(&mut self, movement: crate::keyboard::Movement, extend: bool) {
+        use crate::keyboard::Movement::*;
         let rows = &self.order.visible;
-        if self.loading || self.filtering() || rows.is_empty() {
+        if self.filtering() || rows.is_empty() {
             return;
         }
         let last = rows.len() - 1;
@@ -1477,6 +1488,7 @@ impl Explorer {
             pane: true,
             edit: None,
             rename_delay: rename_delay::Delay::default(),
+            rename_follow: Default::default(),
             edit_id: 0,
             busy: false,
             transfer_target: None,
@@ -1808,6 +1820,9 @@ impl Explorer {
                 | Message::ClassicReady(..)
         ) {
             self.rename_delay.cancel();
+            if !matches!(message, Message::Keyboard(_)) {
+                self.rename_follow.cancel();
+            }
             if let Message::Keyboard(key) = message
                 && self.typing.defer(key)
             {
@@ -2132,6 +2147,7 @@ impl Explorer {
                                     | Destination::Step(_)
                             )
                         );
+                    let follow = self.rename_follow.before_load(tab, ticket);
                     let rename = tab.receive(ticket, &result);
                     if visit
                         && let Some(path) = tab.history.current()
@@ -2145,6 +2161,8 @@ impl Explorer {
                         && self.edit.is_none()
                     {
                         self.start_rename(path);
+                    } else if let Some(follow) = follow {
+                        self.resume_rename(follow, context);
                     }
                 } else {
                     match self.closed.finish(id, ticket, &result) {
@@ -2730,6 +2748,7 @@ impl Explorer {
                 }
             }
             Message::RenameRejected(id, generation, path, attempted, error) => {
+                self.rename_follow.cancel();
                 self.busy = false;
                 // 待っている間に移動・選択変更・別の編集があればフォーカスを奪わない。
                 let tab = &self.tabs[self.active];
@@ -2793,6 +2812,7 @@ impl Explorer {
                 }
                 if let Err(error) = result.as_ref() {
                     self.note = error.clone();
+                    self.rename_follow.cancel();
                 }
                 // 操作中に別の場所へ移動したら、移動先の一覧や選択には触れない。
                 let Some(index) = self
@@ -2811,6 +2831,7 @@ impl Explorer {
                         _ => Destination::Refresh,
                     };
                     self.tabs[index].load(target, context);
+                    self.rename_follow.reloading(&self.tabs[index], generation);
                 }
             }
             Message::PrepareDrag(token, id, revision, index) => {
@@ -3246,6 +3267,9 @@ impl Explorer {
     }
 
     fn keyboard(&mut self, key: Key, context: &Workers) {
+        if self.follow_rename_key(key) {
+            return;
+        }
         let message = match key {
             Key::Undo | Key::Redo => {
                 if self.busy
@@ -3300,7 +3324,10 @@ impl Explorer {
             }
             Key::Refresh => Message::Refresh,
             Key::Rename => Message::Action(Action::Rename),
-            Key::Enter => Message::Action(Action::Open),
+            Key::Enter => {
+                self.enter_selected(context);
+                return;
+            }
             Key::Properties => {
                 if self.busy || self.modal_open() || self.edit.is_some() {
                     return;
@@ -3463,14 +3490,20 @@ impl Explorer {
             text,
             ..
         }) = &self.edit
-            && let Err(error) = shell::validate_name(text)
         {
-            self.note = error.to_string();
-            self.edit_id = self.edit_id.wrapping_add(1);
-            if let Some(edit) = self.edit.as_mut() {
-                edit.id = self.edit_id;
+            // WPF と同じく空の入力では元の名前に戻す。ファイル操作は発行しない。
+            if text.trim().is_empty() {
+                self.cancel_edit();
+                return;
             }
-            return;
+            if let Err(error) = shell::validate_name(text.trim()) {
+                self.note = error.to_string();
+                self.edit_id = self.edit_id.wrapping_add(1);
+                if let Some(edit) = self.edit.as_mut() {
+                    edit.id = self.edit_id;
+                }
+                return;
+            }
         }
         let Some(edit) = self.edit.take() else { return };
         self.completion.clear();
@@ -3489,10 +3522,13 @@ impl Explorer {
             EditKind::Permanent(_) | EditKind::DeleteFailure => {}
             EditKind::Rename(path) => {
                 self.note.clear();
-                if path.file_name() == Some(edit.text.as_ref()) {
-                    return;
+                let name = edit.text.trim();
+                if path.file_name() != Some(OsStr::new(name)) {
+                    self.rename(path, name.to_owned(), context);
                 }
-                self.rename(path, edit.text, context);
+                for key in std::mem::take(&mut self.rename_follow.after_submit) {
+                    self.keyboard(key, context);
+                }
             }
             EditKind::Recycle(paths) => self.run_background(
                 move || {
@@ -3512,6 +3548,7 @@ impl Explorer {
         }
         self.busy = true;
         let tab = &self.tabs[self.active];
+        self.rename_follow.begin(tab, &path);
         let (id, generation) = (tab.id, tab.request);
         let done = move |result| Message::OperationDone(id, generation, true, Arc::new(result));
         _ = context.submit(
@@ -3724,6 +3761,21 @@ impl Explorer {
                 }
             }
             Action::Rename => {
+                // 複数選択中の F2 でも編集対象は現在の 1 行だけに限定する。
+                if tab.selection.count(tab.order.visible.len()) > 1
+                    && let Some(index) =
+                        tab.cursor
+                            .filter(|&i| tab.selection.contains(i))
+                            .or_else(|| {
+                                tab.order
+                                    .visible
+                                    .iter()
+                                    .copied()
+                                    .find(|&i| tab.selection.contains(i))
+                            })
+                {
+                    tab.select(index, false, false);
+                }
                 if let Some(path) = tab.single_path() {
                     self.start_rename(path);
                 }

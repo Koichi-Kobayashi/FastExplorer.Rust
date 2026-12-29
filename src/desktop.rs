@@ -457,6 +457,7 @@ impl eframe::App for Desktop {
             || self.split && self.right.as_ref().is_some_and(|p| p.view.dragging_tab());
         self.caption.recover_tab_release(input, dragging);
         let app = &mut self.active().explorer;
+        app.rename_input(input, frame_pressed);
         app.rename_delay
             .input(input, frame_pressed, app.edit.is_some() || app.modal_open());
         if let Some(right) = self.modal_owner() {

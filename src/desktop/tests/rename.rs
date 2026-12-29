@@ -28,6 +28,184 @@ fn click(d: &mut Desktop, pos: egui::Pos2) {
     draw(d, vec![button(pos, false)]);
 }
 
+// 実データと分離し、もし Enter が誤った対象に届いても外部アプリを開かないよう、
+// 項目はすべて一時フォルダーにする。draw は明示的に process するまで結果を受け取らない。
+fn edit_first_folder(name: &str) -> (tempfile::TempDir, Desktop) {
+    let root = tempfile::tempdir().unwrap();
+    for dir in ["A", "B", "C", "A/先頭"] {
+        std::fs::create_dir(root.path().join(dir)).unwrap();
+    }
+    let mut d = split_desktop();
+    d.left
+        .explorer
+        .update(Message::Navigate(root.path().to_owned()), &d.left.workers);
+    wait_for_folder(&mut d.left);
+    draw(&mut d, vec![press(Key::Home, Modifiers::NONE)]);
+    draw(&mut d, vec![press(Key::F2, Modifiers::NONE)]);
+    draw(&mut d, vec![]);
+    assert_eq!(d.left.explorer.edit.as_ref().unwrap().text, "A");
+    d.left
+        .explorer
+        .update(Message::EditText(name.into()), &d.left.workers);
+    (root, d)
+}
+
+fn finish_change(pane: &mut Pane) {
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while pane.explorer.busy || pane.explorer.tabs[pane.explorer.active].loading {
+        assert!(std::time::Instant::now() < limit);
+        pane.process();
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn second_enter_after_commit_opens_only_the_renamed_folder_and_selects_its_first_row() {
+    for same_frame in [false, true] {
+        let (root, mut d) = edit_first_folder("  Z  ");
+        let enter = press(Key::Enter, Modifiers::NONE);
+        if same_frame {
+            draw(&mut d, vec![enter.clone(), enter]);
+        } else {
+            draw(&mut d, vec![enter.clone()]);
+            assert!(d.left.explorer.busy && d.left.explorer.edit.is_none());
+            draw(&mut d, vec![enter.clone(), enter]);
+        }
+        finish_change(&mut d.left);
+        let tab = &d.left.explorer.tabs[0];
+        let renamed = root.path().join("Z");
+        assert_eq!(tab.history.current(), Some(renamed.as_path()));
+        assert_eq!(tab.single_path(), Some(renamed.join("先頭")));
+    }
+}
+
+#[test]
+fn f2_reopens_the_new_name_and_enter_respects_a_locked_source_tab() {
+    let (root, mut d) = edit_first_folder("Z");
+    draw(&mut d, vec![press(Key::Enter, Modifiers::NONE)]);
+    draw(&mut d, vec![press(Key::F2, Modifiers::NONE)]);
+    finish_change(&mut d.left);
+    draw(&mut d, vec![]);
+    assert_eq!(d.left.explorer.edit.as_ref().unwrap().text, "Z");
+    draw(&mut d, vec![press(Key::Escape, Modifiers::NONE)]);
+    d.left.explorer.tabs[0].locked = true;
+    draw(&mut d, vec![press(Key::Enter, Modifiers::NONE)]);
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while d.left.explorer.tabs.len() == 1 {
+        assert!(std::time::Instant::now() < limit);
+        d.left.process();
+        std::thread::yield_now();
+    }
+    let app = &d.left.explorer;
+    assert_eq!(app.tabs[0].history.current(), Some(root.path()));
+    assert_eq!(
+        app.tabs[app.active].single_path(),
+        Some(root.path().join("Z").join("先頭"))
+    );
+}
+
+#[test]
+fn arrows_keep_their_original_neighbor_then_f2_follows_it_across_resort() {
+    let (root, mut d) = edit_first_folder("Z");
+    draw(
+        &mut d,
+        vec![
+            press(Key::Enter, Modifiers::NONE),
+            press(Key::ArrowDown, Modifiers::NONE),
+        ],
+    );
+    assert_eq!(
+        d.left.explorer.tabs[0].single_path(),
+        Some(root.path().join("B"))
+    );
+    // 変更が成功し、再列挙だけが残っている時点でも方向キーを失わない。
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while d.left.explorer.busy {
+        assert!(std::time::Instant::now() < limit);
+        if let Some(message) = d.left.workers.next() {
+            d.left.explorer.update(message, &d.left.workers);
+        } else {
+            std::thread::yield_now();
+        }
+    }
+    assert!(d.left.explorer.tabs[0].loading);
+    draw(&mut d, vec![press(Key::ArrowDown, Modifiers::NONE)]);
+    assert_eq!(
+        d.left.explorer.tabs[0].single_path(),
+        Some(root.path().join("C"))
+    );
+    draw(
+        &mut d,
+        vec![
+            press(Key::ArrowUp, Modifiers::NONE),
+            press(Key::F2, Modifiers::NONE),
+        ],
+    );
+    finish_change(&mut d.left);
+    draw(&mut d, vec![]);
+    let tab = &d.left.explorer.tabs[0];
+    assert_eq!(tab.single_path(), Some(root.path().join("B")));
+    assert_eq!(tab.cursor, tab.order.visible.first().copied());
+    assert_eq!(d.left.explorer.edit.as_ref().unwrap().text, "B");
+    assert!(d.left.workers.ctx().memory(|m| m.focused().is_some()));
+}
+
+#[test]
+fn queued_enter_cannot_open_a_conflict_or_outlive_focus_and_selection_changes() {
+    for case in 0..5 {
+        let (root, mut d) = edit_first_folder(if case == 0 { "B" } else { "Z" });
+        draw(&mut d, vec![press(Key::Enter, Modifiers::NONE)]);
+        let mut enter = press(Key::Enter, Modifiers::NONE);
+        if case == 1
+            && let Event::Key { repeat, .. } = &mut enter
+        {
+            *repeat = true;
+        }
+        draw(&mut d, vec![enter]);
+        match case {
+            2 => draw(&mut d, vec![Event::WindowFocused(false)]),
+            3 => draw(&mut d, vec![press(Key::ArrowDown, Modifiers::NONE)]),
+            4 => {
+                let right = d.bounds.unwrap()[1].center();
+                click(&mut d, right);
+            }
+            _ => {}
+        }
+        finish_change(&mut d.left);
+        let tab = &d.left.explorer.tabs[0];
+        assert_eq!(tab.history.current(), Some(root.path()), "{case}");
+        if case == 0 {
+            assert_eq!(d.left.explorer.edit.as_ref().unwrap().text, "B");
+            assert_eq!(tab.single_path(), Some(root.path().join("A")));
+        } else {
+            assert!(d.left.explorer.edit.is_none());
+            assert_eq!(
+                tab.single_path(),
+                Some(root.path().join(if case == 3 { "B" } else { "Z" }))
+            );
+        }
+    }
+}
+
+#[test]
+fn multi_selection_f2_edits_only_the_cursor_and_blank_name_leaves_it_unchanged() {
+    let mut d = split_desktop();
+    draw(&mut d, vec![press(Key::Home, Modifiers::NONE)]);
+    draw(&mut d, vec![press(Key::ArrowDown, Modifiers::SHIFT)]);
+    assert_eq!(d.left.explorer.tabs[0].selection.count(20), 2);
+    draw(&mut d, vec![press(Key::F2, Modifiers::NONE)]);
+    draw(&mut d, vec![]);
+    assert_eq!(d.left.explorer.edit.as_ref().unwrap().text, "1.txt");
+    d.left
+        .explorer
+        .update(Message::EditText("　 ".into()), &d.left.workers);
+    draw(&mut d, vec![press(Key::Enter, Modifiers::NONE)]);
+    let app = &d.left.explorer;
+    assert!(app.edit.is_none() && !app.busy && app.note.is_empty());
+    assert_eq!(app.tabs[0].single_index(), Some(1));
+    assert_eq!(app.tabs[0].entries[1].name, "1.txt");
+}
+
 // OS のダブルクリック間隔を変更せず、待機時間を過ぎたフレームだけを進める。
 fn expire(pane: &mut Pane) {
     let now = std::time::Instant::now()
