@@ -1,6 +1,7 @@
 //! ごみ箱は通常のフォルダーと分ける。Shellが列挙した識別子は照合のみに使い、
 //! 表示名から復元先や削除対象のパスを組み立てない。
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::{
     Win32::{
         Foundation::{E_INVALIDARG, PROPERTYKEY},
@@ -181,6 +182,136 @@ pub fn list(cancel: impl Fn() -> bool) -> Result<Snapshot> {
     Ok(Snapshot { rows, skipped })
 }
 
+// 同名・同日時の別項目や、列挙中に置き換わった項目は渡さない。
+// 1 件でも欠落・重複・属性の不一致があれば選択全体を無効にする。
+fn match_drag_items<T>(
+    targets: &[&Row],
+    scan: impl FnOnce(&mut dyn FnMut(Row, T)) -> Result<usize>,
+) -> Result<Vec<T>> {
+    let mut wanted: std::collections::HashMap<_, _> = targets
+        .iter()
+        .map(|&row| (row.identity.as_ref(), (row, None)))
+        .collect();
+    if wanted.is_empty() || wanted.len() != targets.len() {
+        return Err(E_INVALIDARG.into());
+    }
+    let mut invalid = false;
+    scan(&mut |row, id| {
+        if let Some((selected, found)) = wanted.get_mut(row.identity.as_ref()) {
+            if **selected != row || found.is_some() {
+                invalid = true;
+            } else {
+                *found = Some(id);
+            }
+        }
+    })?;
+    if invalid {
+        return Err(E_INVALIDARG.into());
+    }
+    targets
+        .iter()
+        .map(|row| {
+            wanted
+                .remove(row.identity.as_ref())
+                .and_then(|(_, id)| id)
+                .ok_or_else(|| E_INVALIDARG.into())
+        })
+        .collect()
+}
+
+pub struct PreparedDrag {
+    root: Id,
+    // children は各絶対 PIDL の末尾を参照する。ドラッグが終わるまで所有者を保持する。
+    _owners: Vec<Id>,
+    children: Vec<*const Common::ITEMIDLIST>,
+}
+
+// Shell のタスクアロケーターで取得した不変の PIDL だけを渡す。
+// COM オブジェクトは持ち越さず、どのスレッドでも CoTaskMemFree で解放できる。
+unsafe impl Send for PreparedDrag {}
+unsafe impl Sync for PreparedDrag {}
+
+pub fn prepare_drag(targets: &[&Row], cancel: impl Fn() -> bool) -> Result<PreparedDrag> {
+    let _com = ComApartment::initialize()?;
+    let ids = match_drag_items(targets, |visit| enumerate(&cancel, visit))?;
+    let root = Id(unsafe { SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, 0, None)? });
+    let mut children = Vec::with_capacity(ids.len());
+    for id in &ids {
+        // 別の親に属する PIDL の末尾を、ごみ箱の子として解釈してはいけない。
+        if cancel() || root.0.is_null() || !unsafe { ILIsParent(root.0, id.0, true) }.as_bool() {
+            return Err(E_INVALIDARG.into());
+        }
+        let child = unsafe { ILFindLastID(id.0) };
+        if child.is_null() {
+            return Err(E_INVALIDARG.into());
+        }
+        children.push(child.cast_const());
+    }
+    Ok(PreparedDrag {
+        root,
+        _owners: ids,
+        children,
+    })
+}
+
+// Shell のドラッグ中はネストしたメッセージ処理で自分のドロップ先も呼ばれる。
+// ごみ箱の内部ファイルを通常のファイルとして再転送しない。
+static DRAGGING: AtomicBool = AtomicBool::new(false);
+
+pub fn drag_active() -> bool {
+    DRAGGING.load(Ordering::Acquire)
+}
+
+impl PreparedDrag {
+    // ウィンドウを所有する STA でのみ実行。移動・削除をアプリ側で追加実行しない。
+    pub fn drag(&self) -> Result<bool> {
+        use windows::Win32::{
+            System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, OleInitialize, OleUninitialize},
+            UI::Input::KeyboardAndMouse::{
+                GetActiveWindow, GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+            },
+        };
+        struct Ole;
+        impl Drop for Ole {
+            fn drop(&mut self) {
+                unsafe { OleUninitialize() };
+            }
+        }
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                DRAGGING.store(false, Ordering::Release);
+            }
+        }
+        unsafe {
+            OleInitialize(None)?;
+            let _ole = Ole;
+            // WPF 版と同じく、ごみ箱と子の PIDL から Shell 専用データを作る。
+            // 生成できない場合に元のパスの FileDrop へフォールバックしない。
+            let data: IDataObject =
+                SHCreateDataObject(Some(self.root.0), Some(&self.children), None)?;
+            let owner = GetActiveWindow();
+            let (primary, secondary) = if GetSystemMetrics(SM_SWAPBUTTON) == 0 {
+                (VK_LBUTTON, VK_RBUTTON)
+            } else {
+                (VK_RBUTTON, VK_LBUTTON)
+            };
+            if owner.is_invalid()
+                || owner != GetForegroundWindow()
+                || GetAsyncKeyState(i32::from(primary.0)) >= 0
+                || GetAsyncKeyState(i32::from(secondary.0)) < 0
+                || GetAsyncKeyState(i32::from(VK_ESCAPE.0)) < 0
+                || DRAGGING.swap(true, Ordering::AcqRel)
+            {
+                return Ok(false);
+            }
+            let _guard = Guard;
+            SHDoDragDrop(Some(owner), &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE)?;
+            Ok(true)
+        }
+    }
+}
+
 pub fn apply(command: Command, targets: &[&Row]) -> Result<()> {
     // Windowsのごみ箱を再列挙し、選択時と識別子・削除日時・元の場所が全て一致する項目だけを使用。
     // 1件でも失われていたら何も実行しない。選択が空のときにフォルダー全体を渡さない。
@@ -259,6 +390,38 @@ mod tests {
             skipped: 0,
         };
         assert_eq!(next.remaining(&[&previous[0], &previous[1]]), [1].into());
+    }
+
+    #[test]
+    fn drag_matches_all_selected_identifiers_or_rejects_the_whole_request() {
+        // 仮の識別子だけで照合を検証。実際のごみ箱や元の場所に触れない。
+        let row = |id: u8| Row {
+            identity: vec![id].into(),
+            name: "同名.txt".into(),
+            origin: r"C:\元".into(),
+            deleted: 123,
+            size: Some(10),
+            directory: false,
+        };
+        let a = row(1);
+        let b = row(2);
+        let scan = |entries: Vec<Row>| {
+            match_drag_items(&[&a, &b], |visit| {
+                for item in entries {
+                    let id = item.identity[0];
+                    visit(item, id);
+                }
+                Ok(0)
+            })
+        };
+        assert_eq!(scan(vec![row(2), row(3), row(1)]).unwrap(), [1, 2]);
+        assert!(scan(vec![row(1), row(3)]).is_err());
+        assert!(scan(vec![row(1), row(2), row(2)]).is_err());
+        let mut changed = row(2);
+        changed.deleted += 1;
+        assert!(scan(vec![row(1), changed]).is_err());
+        assert!(match_drag_items::<u8>(&[&a, &a], |_| unreachable!()).is_err());
+        assert!(match_drag_items::<u8>(&[], |_| unreachable!()).is_err());
     }
 
     #[test]

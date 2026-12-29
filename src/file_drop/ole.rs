@@ -184,7 +184,8 @@ impl IDropTarget_Impl for Receiver_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         let current = source.as_ref().and_then(|data| {
-            if keys.contains(MK_RBUTTON) {
+            // 自身のごみ箱の Shell データは通常のファイル転送に使わない。
+            if keys.contains(MK_RBUTTON) || fast_explorer::shell::recycle::drag_active() {
                 return None;
             }
             let files = Files::read(data)?;

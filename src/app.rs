@@ -147,6 +147,7 @@ pub enum Message {
     BinReady(Arc<()>, Arc<Result<view::recycle::Update, String>>),
     BinSort(Arc<()>, view::recycle::Field),
     BinSorted(Arc<()>, Option<Arc<view::recycle::Order>>),
+    BinDrag(view::recycle::Drag),
     SortSpace(Instant),
     SortFolders(Arc<()>, Arc<Vec<view::sort_file::Candidate>>),
     FolderChanged(u64, Option<Arc<watch::Change>>),
@@ -1996,6 +1997,7 @@ impl Explorer {
                     dialog.start(context, confirmed);
                 }
             }
+            Message::BinDrag(action) => view::recycle::handle_drag(self, action, context),
             Message::BinReady(token, result) => {
                 for dialog in self.tabs.iter_mut().filter_map(|tab| tab.bin.as_mut()) {
                     dialog.finish(token.clone(), &result);

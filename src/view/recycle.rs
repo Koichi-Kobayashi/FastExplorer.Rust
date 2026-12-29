@@ -9,7 +9,9 @@ use crate::{
 use fast_explorer::shell::recycle::{self, Command, Snapshot};
 use std::{collections::BTreeSet, sync::Arc};
 
+mod drag;
 mod sort;
+pub use drag::{Drag, handle_drag};
 pub use sort::{Field, Order};
 
 #[derive(Default)]
@@ -18,6 +20,8 @@ pub struct Dialog {
     order: Arc<Order>,
     explorer_order: bool,
     sorting: Option<Task>,
+    drag: Option<drag::Pending>,
+    drag_refresh: Option<(std::time::Instant, bool)>,
     // 選択・起点・スクロール先はすべて Snapshot の行番号。並べ替えで書き換えない。
     selection: Arc<BTreeSet<usize>>,
     anchor: Option<usize>,
@@ -128,6 +132,7 @@ impl Dialog {
         }
         let data = self.data.clone();
         let sort = self.order.sort.unwrap_or_default().clicked(field);
+        self.drag = None;
         self.request = Arc::new(());
         let request = self.request.clone();
         self.sorting = Some(ctx.submit(
@@ -160,6 +165,7 @@ impl Dialog {
             task.cancel();
         }
         let sort = self.order.sort;
+        self.drag = None;
         let command = self.confirm.take();
         let data = self.data.clone();
         let selected = self.selection.clone();
@@ -359,6 +365,7 @@ impl Dialog {
     }
 
     pub(super) fn list(&mut self, ui: &mut Ui, palette: Palette, out: &mut Vec<Message>) {
+        self.poll_drag(ui, out);
         let size = ui.available_size();
         let idle = !self.pending() && !self.blocked();
         ui.spacing_mut().item_spacing = vec2(6., 5.);
@@ -456,7 +463,25 @@ impl Dialog {
                     for position in range {
                         let i = self.order.row(position, self.explorer_order);
                         let (_, line) = ui.allocate_space(vec2(width, 24.));
-                        let hit = hit(ui, line, ui.scope_id().with(("bin-row", i)), "ごみ箱の項目");
+                        let [name, path, deleted, bytes] = bounds(line);
+                        // 再取得後に同じ行番号が別の項目を指しても、押した行とは区別する。
+                        let id = ui
+                            .scope_id()
+                            .with(("bin-row", i, Arc::as_ptr(&self.request)));
+                        let hit = ui.interact(line, id, Sense::click_and_drag());
+                        hit.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, "ごみ箱の項目")
+                        });
+                        if idle
+                            && !self.stale
+                            && hit.drag_started_by(egui::PointerButton::Primary)
+                            && ui.input(|i| {
+                                i.pointer.press_origin().is_some_and(|p| name.contains(p))
+                            })
+                            && let Some(pressed_at) = ui.input(|i| i.pointer.press_start_time())
+                        {
+                            self.begin_drag(position, pressed_at, out);
+                        }
                         if idle
                             && (hit.clicked()
                                 || (hit.secondary_clicked() && !self.selection.contains(&i)))
@@ -476,7 +501,6 @@ impl Dialog {
                             );
                         }
                         let row = &self.data.rows[i];
-                        let [name, path, deleted, bytes] = bounds(line);
                         label(
                             ui,
                             name,
