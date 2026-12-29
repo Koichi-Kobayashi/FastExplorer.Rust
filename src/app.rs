@@ -358,6 +358,7 @@ impl TransferredRows {
 
 #[derive(Default)]
 pub struct Loaded {
+    watch: watch::Pending,
     entries: Arc<Vec<Entry>>,
     order: Arc<ListOrder>,
     reselect: Option<usize>,
@@ -901,6 +902,8 @@ impl Tab {
                 .and_then(Path::file_name)
                 .map(OsString::from),
         };
+        // 同じ場所の更新では既存の通知を使い、二重に監視しない。
+        let start_watch = previous != Some(&path) || !self.watch.active();
         let filter = if previous == Some(&path) {
             self.filter.clone()
         } else {
@@ -951,6 +954,11 @@ impl Tab {
                     name
                 } else {
                     reselect
+                };
+                let watch = if start_watch && !token.is_cancelled() {
+                    watch::Pending::start(&path)
+                } else {
+                    watch::Pending::default()
                 };
                 let result = entries::enumerate(&path, ENUMERATION, || token.is_cancelled()).map(
                     |entries| {
@@ -1008,6 +1016,7 @@ impl Tab {
                                 TransferredRows::find(&entries, &order, &names, &token)
                             });
                         Loaded {
+                            watch,
                             transferred,
                             address_file,
                             entries: Arc::new(entries),
@@ -1089,6 +1098,7 @@ impl Tab {
                     self.horizontal_offset = 0.0;
                     self.dataset = self.dataset.wrapping_add(1);
                 }
+                self.watch.adopt(&data.watch);
                 self.folder_key = self
                     .history
                     .current()
@@ -5620,6 +5630,7 @@ mod tests {
         assert!(order.filter.is_empty());
         assert!(Arc::ptr_eq(&order.visible, &order.sorted));
         let data = Ok(Loaded {
+            watch: Default::default(),
             address_file: false,
             entries: Arc::new(entries),
             order: Arc::new(order),
@@ -5725,6 +5736,7 @@ mod tests {
         assert_eq!(tab.sort, sample_tab(1).sort);
         assert_eq!(tab.filter, "*.txt");
         let data = Ok(Loaded {
+            watch: Default::default(),
             address_file: false,
             entries: Arc::default(),
             order: Arc::new(ListOrder {

@@ -14,6 +14,10 @@ use windows::{
 };
 
 struct Notification(HANDLE);
+// 変更通知のハンドルは作成スレッドに紐付かない。列挙ワーカーから監視スレッドへ
+// 所有権を移し、複製や並列アクセスはせず、最後の所有者が必ず閉じる。
+unsafe impl Send for Notification {}
+
 impl Drop for Notification {
     fn drop(&mut self) {
         let _ = unsafe { FindCloseChangeNotification(self.0) };
@@ -50,9 +54,25 @@ impl Notification {
     }
 }
 
+// 読み込み結果は Arc で届く。採用された結果だけがハンドルを取り出せる。
+// キャンセルや失敗、古い世代の結果はそのまま破棄され、元の監視に影響しない。
+#[derive(Default)]
+pub(super) struct Pending(std::sync::Mutex<Option<Notification>>);
+
+impl Pending {
+    pub(super) fn start(path: &Path) -> Self {
+        Self(std::sync::Mutex::new(Notification::open(path)))
+    }
+}
+
 // 通知待ちのスレッドはペインに1本。タブが消えるとWeakが無効になり、
 // 次の確認時にそのタブのハンドルも解放される。
-type Request = (PathBuf, std::sync::Weak<AtomicBool>, bool);
+struct Request {
+    path: PathBuf,
+    flag: std::sync::Weak<AtomicBool>,
+    resume: bool,
+    pending: Option<Notification>,
+}
 struct Monitor(mpsc::Sender<Request>);
 
 impl Monitor {
@@ -92,13 +112,20 @@ impl Monitor {
                             }
                         }
                     };
-                    let Some((path, weak, resume)) = next else {
+                    let Some(Request {
+                        path,
+                        flag: weak,
+                        resume,
+                        pending,
+                    }) = next
+                    else {
                         break;
                     };
                     if weak.strong_count() == 0 {
                         continue;
                     }
-                    if let Some(handle) = Notification::open(&path) {
+                    // 開き直すと列挙中に届いた変更が消える。同じハンドルを引き継ぐ。
+                    if let Some(handle) = pending.or_else(|| Notification::open(&path)) {
                         if resume && let Some(flag) = weak.upgrade() {
                             flag.store(true, Ordering::Release);
                             ctx.request_repaint();
@@ -113,12 +140,23 @@ impl Monitor {
 
 #[derive(Default)]
 pub(super) struct Subscription {
+    pending: Option<Notification>,
     dirty: Option<Arc<AtomicBool>>,
     due: Option<Instant>,
     paused: bool,
 }
 
 impl Subscription {
+    pub(super) fn active(&self) -> bool {
+        self.dirty.is_some() || self.pending.is_some()
+    }
+
+    pub(super) fn adopt(&mut self, pending: &Pending) {
+        if !self.active() {
+            self.pending = pending.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    }
+
     // これから再列挙するので、操作中にまとめて届いた通知はここまでで処理済みとする。
     pub(super) fn acknowledge(&mut self) {
         self.due = None;
@@ -128,6 +166,7 @@ impl Subscription {
     }
 
     pub(super) fn pause(&mut self) {
+        self.pending = None;
         self.dirty = None;
         self.due = None;
         self.paused = true;
@@ -159,7 +198,12 @@ impl Watcher {
         }
         if let Some(monitor) = &self.monitor {
             let flag = Arc::new(AtomicBool::new(false));
-            let request = (path.to_owned(), Arc::downgrade(&flag), tab.watch.paused);
+            let request = Request {
+                path: path.to_owned(),
+                flag: Arc::downgrade(&flag),
+                resume: tab.watch.paused,
+                pending: tab.watch.pending.take(),
+            };
             if monitor.0.send(request).is_ok() {
                 tab.watch.dirty = Some(flag);
                 tab.watch.paused = false;
@@ -383,6 +427,58 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 列挙完了メッセージをあえて止め、列挙と UI への反映の間に変更する。
+    // タイミングに依存する大量ファイルや、実際のユーザーフォルダーは不要。
+    #[test]
+    fn changes_between_enumeration_and_publication_reach_the_new_tab() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Explorer::create(None);
+        let workers = Workers::new(egui::Context::default());
+        app.tabs[0].load(Destination::Visit(root.path().to_owned()), &workers);
+        let limit = Instant::now() + Duration::from_secs(10);
+        let message = loop {
+            assert!(Instant::now() < limit, "列挙の完了待ち");
+            if let Some(msg @ Message::Loaded(..)) = workers.next() {
+                break msg;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        std::fs::write(root.path().join("列挙直後.txt"), b"test").unwrap();
+        app.update(message, &workers);
+        assert!(app.tabs[0].entries.is_empty());
+        assert!(app.tabs[0].watch.pending.is_some());
+        while app.tabs[0].entries.is_empty() {
+            assert!(Instant::now() < limit, "列挙直後の通知が届きません");
+            app.watch_folder(1, &workers);
+            while let Some(msg) = workers.next() {
+                app.update(msg, &workers);
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(app.tabs[0].entries[0].name, "列挙直後.txt");
+        assert!(app.tabs[0].watch.pending.is_none());
+    }
+
+    #[test]
+    fn stale_loading_or_failed_navigation_keeps_the_previous_subscription() {
+        let root = tempfile::tempdir().unwrap();
+        let mut tab = Tab::new(2);
+        tab.history.visit(root.path().to_owned());
+        let flag = Arc::new(AtomicBool::new(false));
+        tab.watch.dirty = Some(flag.clone());
+        tab.pending = Some(Destination::Visit(root.path().join("missing")));
+        let ticket = tab.request.advance();
+        let stale = Loaded {
+            watch: Pending::start(root.path()),
+            ..Default::default()
+        };
+        tab.receive(ticket.wrapping_sub(1), &Ok(stale));
+        tab.receive(ticket, &Err(io::ErrorKind::NotFound.into()));
+        assert!(Arc::ptr_eq(&flag, tab.watch.dirty.as_ref().unwrap()));
+        assert_eq!(tab.history.current(), Some(root.path()));
+        assert!(tab.error.is_some());
+    }
     #[test]
     fn hidden_tab_gets_notifications_then_catches_up_after_pause() {
         let root = tempfile::tempdir().unwrap();
