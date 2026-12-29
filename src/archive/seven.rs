@@ -8,27 +8,7 @@ use sevenz_rust2::{
 // 書庫ヘッダーと個々の辞書に設ける上限。プロセス全体のメモリ上限とは異なる。
 const DECODER_KIB: usize = 128 * 1024;
 
-struct Source<'a> {
-    job: &'a Job,
-    file: BufReader<File>,
-    remaining: u64,
-}
-
-impl Read for Source<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.job.check()?;
-        let n = self.file.read(buf)?;
-        if n == 0 && self.remaining != 0 && !buf.is_empty() {
-            return Err(io::Error::other("圧縮中にファイルが短くなりました"));
-        }
-        self.remaining = self
-            .remaining
-            .checked_sub(n as u64)
-            .ok_or_else(|| io::Error::other("圧縮中にファイルが大きくなりました"))?;
-        self.job.bytes.fetch_add(n as u64, Relaxed);
-        Ok(n)
-    }
-}
+mod solid;
 
 fn failure(error: sevenz_rust2::Error) -> io::Error {
     match error {
@@ -132,26 +112,7 @@ impl Job {
             methods.push(lzma.into());
         }
         writer.set_content_methods(methods);
-        for input in files {
-            self.check()?;
-            let mut entry = if input.size.is_some() {
-                ArchiveEntry::new_file(&input.name)
-            } else {
-                ArchiveEntry::new_directory(&input.name)
-            };
-            entry.has_last_modified_date = true;
-            entry.last_modified_date = input.modified.into();
-            let source = match input.size {
-                Some(remaining) => Some(Source {
-                    job: self,
-                    file: BufReader::with_capacity(128 * 1024, File::open(input.path)?),
-                    remaining,
-                }),
-                None => None,
-            };
-            writer.push_archive_entry(entry, source).map_err(failure)?;
-            self.done.fetch_add(1, Relaxed);
-        }
+        solid::write(self, &mut writer, files)?;
         self.check()?;
         writer.finish()?.flush()?;
         let check = self.seven_reader(File::open(output)?)?;
