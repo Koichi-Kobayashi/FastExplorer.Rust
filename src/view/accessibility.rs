@@ -120,7 +120,14 @@ pub(super) fn selection_modifiers(response: &Response) -> egui::Modifiers {
 }
 
 impl ListView<'_> {
-    fn cell_text(&self, tab: &Tab, icons: &IconCache, index: usize, path: &Path, column: Column) -> String {
+    fn cell_text(
+        &self,
+        tab: &Tab,
+        icons: &IconCache,
+        index: usize,
+        path: &Path,
+        column: Column,
+    ) -> String {
         let entry = &tab.entries[index];
         match column {
             Column::Name => entry.name.to_string_lossy().into_owned(),
@@ -129,14 +136,24 @@ impl ListView<'_> {
             Column::Modified if entry.modified != 0 => self.clock.text(entry.modified),
             Column::Created if entry.created != 0 => self.clock.text(entry.created),
             Column::Modified | Column::Created => String::new(),
-            Column::Tags => self.tags.badges(path).map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "),
+            Column::Tags => self
+                .tags
+                .badges(path)
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
             Column::Cloud => {
                 let (status, _, badges) = icons.overlays.status(tab, index);
                 [
                     status.detail().map(|(_, tip)| tip),
                     badges.map(|b| b.labels.as_str()),
                     status.shared().then(|| tr("Windowsで共有中")),
-                ].into_iter().flatten().filter(|v| !v.is_empty()).collect::<Vec<_>>().join(", ")
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|v| !v.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
             }
         }
     }
@@ -151,7 +168,8 @@ impl ListView<'_> {
         response: &Response,
     ) {
         if !response.rect.is_positive() {
-            ui.ctx().accesskit_node_builder(response.id, |node| node.set_hidden());
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_hidden());
             return;
         }
         let index = tab.order.visible[position];

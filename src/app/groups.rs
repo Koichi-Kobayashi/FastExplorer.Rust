@@ -229,14 +229,22 @@ mod tests {
     #[test]
     fn plus_uses_selected_group_and_lock_boundary_except_at_end_of_vertical_tabs() {
         let workers = Workers::new(egui::Context::default());
-        for (vertical, after_selected) in [(false, false), (false, true), (true, true), (true, false)] {
+        for (vertical, after_selected) in
+            [(false, false), (false, true), (true, true), (true, false)]
+        {
             for group in [None, Some(1)] {
                 for expanded in [false, true] {
                     for (source, locks) in [(0, 2), (1, 2), (0, 0), (1, 0), (2, 2), (3, 0)] {
                         let mut app = Explorer::create(None);
                         app.vertical = vertical;
                         app.preferences.after_selected = after_selected;
-                        app.groups.insert(1, Group { expanded, ..Default::default() });
+                        app.groups.insert(
+                            1,
+                            Group {
+                                expanded,
+                                ..Default::default()
+                            },
+                        );
                         app.tabs = (0..4)
                             .map(|id| {
                                 let mut tab = Tab::new(id);
@@ -250,14 +258,26 @@ mod tests {
                         app.active = source;
                         app.update(Message::AddTab, &workers);
                         let after = !vertical || after_selected;
-                        let index = if after { (source + 1).max(locks as usize) } else { 4 };
+                        let index = if after {
+                            (source + 1).max(locks as usize)
+                        } else {
+                            4
+                        };
                         assert_eq!(app.active, index);
                         let added = &app.tabs[index];
                         assert_eq!(added.id, 4);
                         assert!(!added.locked);
                         assert_eq!(added.group, if after { group } else { None });
-                        assert_eq!(app.groups[&1].expanded, expanded || (after && group.is_some()));
-                        let old: Vec<_> = app.tabs.iter().filter(|t| t.id != 4).map(|t| t.id).collect();
+                        assert_eq!(
+                            app.groups[&1].expanded,
+                            expanded || (after && group.is_some())
+                        );
+                        let old: Vec<_> = app
+                            .tabs
+                            .iter()
+                            .filter(|t| t.id != 4)
+                            .map(|t| t.id)
+                            .collect();
                         assert_eq!(old, [0, 1, 2, 3]);
                     }
                 }
@@ -270,7 +290,13 @@ mod tests {
         let workers = Workers::new(egui::Context::default());
         let mut app = Explorer::create(None);
         for id in [1, 2] {
-            app.groups.insert(id, Group { expanded: false, ..Default::default() });
+            app.groups.insert(
+                id,
+                Group {
+                    expanded: false,
+                    ..Default::default()
+                },
+            );
         }
         app.tabs = (0..6)
             .map(|id| {
@@ -286,7 +312,10 @@ mod tests {
         app.update(Message::AddTab, &workers);
         assert_eq!(app.active, 2);
         assert_eq!(app.tabs[2].group, Some(1));
-        assert_eq!(app.tabs[2].history.location(), Some(Path::new("tag:読み込み中")));
+        assert_eq!(
+            app.tabs[2].history.location(),
+            Some(Path::new("tag:読み込み中"))
+        );
         assert!(app.groups[&1].expanded && !app.groups[&2].expanded);
         assert!(app.tabs[0].locked && app.tabs[1].locked && !app.tabs[2].locked);
         app.vertical = true;

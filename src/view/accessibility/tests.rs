@@ -25,7 +25,12 @@ impl List {
         );
         Arc::get_mut(&mut tab.order).unwrap().visible = Arc::new((0..count).collect());
         let workers = Workers::new(ctx.clone());
-        Self { ctx, app, screen: Screen::default(), workers }
+        Self {
+            ctx,
+            app,
+            screen: Screen::default(),
+            workers,
+        }
     }
 
     fn draw(&mut self, events: Vec<egui::Event>) -> TreeUpdate {
@@ -60,13 +65,17 @@ impl List {
 }
 
 fn by_id<'a>(tree: &'a TreeUpdate, key: &str) -> &'a (NodeId, Node) {
-    tree.nodes.iter()
+    tree.nodes
+        .iter()
         .find(|(_, node)| node.author_id() == Some(key))
         .unwrap_or_else(|| panic!("見つからない AutomationId {key}"))
 }
 
 fn row(tree: &TreeUpdate, i: usize) -> &(NodeId, Node) {
-    by_id(tree, &format!("row-key/C%3A%5C%E8%B3%87%E6%96%99%20A%5CA{i}.txt"))
+    by_id(
+        tree,
+        &format!("row-key/C%3A%5C%E8%B3%87%E6%96%99%20A%5CA{i}.txt"),
+    )
 }
 
 #[test]

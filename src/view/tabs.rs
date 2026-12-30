@@ -184,7 +184,10 @@ impl Strip {
                 modifiers,
                 ..
             } if self.focused && modifiers.is_none() => {
-                let Some(i) = self.rows.iter().position(|(row, _, _)| Some(*row) == self.focus)
+                let Some(i) = self
+                    .rows
+                    .iter()
+                    .position(|(row, _, _)| Some(*row) == self.focus)
                 else {
                     self.focused = false;
                     return false;
