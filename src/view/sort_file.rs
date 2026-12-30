@@ -136,6 +136,7 @@ impl Dialog {
     fn transfer(&self) -> Option<Transfer> {
         let dest = self.choices.get(self.selected?)?;
         Some(Transfer {
+            tab_probe: None,
             items: Items::Sort(self.source.clone(), dest.create),
             destination: dest.path.clone(),
             effect: Effect::Move,

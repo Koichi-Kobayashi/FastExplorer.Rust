@@ -1,0 +1,198 @@
+//! ホバー中と転送開始時で同じ宛先を使う。ファイルシステムへのアクセスはワーカーだけで行う。
+use super::*;
+use crate::{journal::DropLocation, language::fill, worker::Workers};
+use std::sync::OnceLock;
+
+#[derive(Clone)]
+pub(crate) struct TabProbe(Arc<Check>);
+
+struct Check {
+    folder: PathBuf,
+    items: Items,
+    result: OnceLock<Result<DropLocation, String>>,
+}
+
+impl Check {
+    fn validate(&self, cancelled: impl Fn() -> bool) -> Result<DropLocation, String> {
+        let paths = match &self.items {
+            Items::Paths(paths) => paths.clone(),
+            Items::Selection(selected) => selected.clone().collect(),
+            Items::External {
+                files,
+                policy,
+                tab: true,
+            } => {
+                let mut paths = files.paths().collect();
+                policy.filter(&mut paths, &self.folder, true);
+                paths
+            }
+            _ => return Err("転送するファイルがありません".into()),
+        };
+        DropLocation::capture(&self.folder, &paths, cancelled).map_err(|e| self.error(e))
+    }
+
+    fn error(&self, error: std::io::Error) -> String {
+        format!(
+            "{}（{error}）",
+            fill("{0} を確認できません。", self.folder.display())
+        )
+    }
+}
+
+impl TabProbe {
+    pub fn start(transfer: &Transfer, ctx: &egui::Context) -> Self {
+        let check = Arc::new(Check {
+            folder: transfer.destination.clone(),
+            items: transfer.items.clone(),
+            result: OnceLock::new(),
+        });
+        let weak = Arc::downgrade(&check);
+        let ctx = ctx.clone();
+        Workers::probe_drop(move || {
+            if let Some(check) = weak.upgrade() {
+                check
+                    .result
+                    .get_or_init(|| check.validate(|| weak.strong_count() == 1));
+                ctx.request_repaint();
+            }
+        });
+        Self(check)
+    }
+
+    pub fn matches(&self, transfer: &Transfer) -> bool {
+        self.0.folder == transfer.destination
+            && match (&self.0.items, &transfer.items) {
+                (Items::Paths(a), Items::Paths(b)) => a == b,
+                (Items::Selection(a), Items::Selection(b)) => a.same_selection(b),
+                (
+                    Items::External {
+                        files: a,
+                        policy: x,
+                        ..
+                    },
+                    Items::External {
+                        files: b,
+                        policy: y,
+                        ..
+                    },
+                ) => x == y && a.same_payload(b),
+                _ => false,
+            }
+    }
+
+    pub fn ready(&self) -> bool {
+        matches!(self.0.result.get(), Some(Ok(_)))
+    }
+
+    pub fn rejected(&self) -> bool {
+        matches!(self.0.result.get(), Some(Err(_)))
+    }
+
+    pub(super) fn plan(
+        &self,
+        paths: Vec<PathBuf>,
+        folder: PathBuf,
+        moving: bool,
+    ) -> Result<Plan, String> {
+        let check = &self.0;
+        if folder != check.folder {
+            return Err(fill("{0} を確認できません。", folder.display()));
+        }
+        // 素早く離した場合やキューが満杯の場合は、転送ワーカーで同じ検証を完了する。
+        let saved = check
+            .result
+            .get_or_init(|| check.validate(|| false))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let _leases = saved.guard(&folder).map_err(|e| check.error(e))?;
+        // ホバー中に選択元が別種類へ変わった場合も、現在の全件で権限と包含関係を再確認。
+        let current =
+            DropLocation::capture(&folder, &paths, || false).map_err(|e| check.error(e))?;
+        Ok(Plan::for_drop(paths, folder, moving, 0).checked_tab(current))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, io};
+
+    #[test]
+    fn tab_rejects_same_parent_and_descendant_under_verbatim_aliases() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let parent = dir.path().join("元");
+        let child = parent.join("子");
+        fs::create_dir_all(&child)?;
+        let file = parent.join("資料.txt");
+        fs::write(&file, "first")?;
+        let other = dir.path().join("他.txt");
+        fs::write(&other, "second")?;
+        // canonicalize の拡張パス表記は通常パスと文字列で一致しない。
+        let alias = fs::canonicalize(&parent)?;
+        assert!(!same_folder(&parent, &alias));
+        assert!(DropLocation::capture(&alias, &[other, file], || false).is_err());
+        assert!(DropLocation::capture(&alias.join("子"), &[parent], || false).is_err());
+        assert_eq!(fs::read_dir(child)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn tab_rejects_swapped_destination_even_before_conflict_discovery() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("先");
+        let file = dir.path().join("資料.txt");
+        fs::create_dir(&folder)?;
+        fs::write(&file, "test")?;
+        let mut transfer = Transfer {
+            destination: folder.clone(),
+            effect: Effect::Move,
+            items: Items::Paths(vec![file.clone()]),
+            tab_probe: None,
+        };
+        let probe = TabProbe::start(&transfer, &egui::Context::default());
+        assert!(
+            probe
+                .0
+                .result
+                .get_or_init(|| probe.0.validate(|| false))
+                .is_ok()
+        );
+        transfer.tab_probe = Some(probe);
+        fs::rename(&folder, dir.path().join("旧"))?;
+        fs::create_dir(&folder)?;
+        let Message::DropDone(outcome) = transfer.run(false) else {
+            panic!()
+        };
+        assert!(outcome.result.is_err());
+        assert!(outcome.created.is_empty());
+        assert_eq!(fs::read(&file)?, b"test");
+        assert_eq!(fs::read_dir(folder)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn quick_tab_drop_checks_mixed_files_and_folders() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("先");
+        let file = dir.path().join("資料.txt");
+        let sub = dir.path().join("新規");
+        fs::create_dir(&folder)?;
+        fs::create_dir(&sub)?;
+        fs::write(&file, "test")?;
+        let mut transfer = Transfer {
+            destination: folder.clone(),
+            effect: Effect::Copy,
+            items: Items::Paths(vec![file.clone(), sub]),
+            tab_probe: None,
+        };
+        transfer.tab_probe = Some(TabProbe::start(&transfer, &egui::Context::default()));
+        let Message::DropDone(outcome) = transfer.run(false) else {
+            panic!()
+        };
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert_eq!(fs::read(folder.join("資料.txt"))?, b"test");
+        assert!(folder.join("新規").is_dir());
+        assert!(file.exists());
+        Ok(())
+    }
+}

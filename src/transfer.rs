@@ -125,6 +125,7 @@ impl Originals {
 }
 
 pub struct Plan {
+    drop_location: Option<crate::journal::DropLocation>,
     paths: Vec<PathBuf>,
     originals: Option<Arc<Originals>>,
     routing: Routing,
@@ -158,6 +159,11 @@ impl Plan {
         Self::prepare(paths, destination, routing)
     }
 
+    pub(crate) fn checked_tab(mut self, location: crate::journal::DropLocation) -> Self {
+        self.drop_location = Some(location);
+        self
+    }
+
     fn prepare(paths: Vec<PathBuf>, destination: PathBuf, routing: Routing) -> Self {
         // 低速な転送先の照会やフォルダーの結合探索を始める前に、選択項目を固定する。
         let originals = Originals::selected(&paths);
@@ -171,6 +177,7 @@ impl Plan {
         mut originals: Originals,
     ) -> Self {
         let mut plan = Self {
+            drop_location: None,
             routing,
             originals: None,
             paths: Vec::with_capacity(paths.len()),
@@ -312,6 +319,17 @@ impl Plan {
         };
         let skipped = self.routing.skipped + choices.iter().filter(|&&c| c == Choice::Skip).count();
         let result = (|| {
+            let _leases = self
+                .drop_location
+                .as_ref()
+                .map(|location| location.guard(&self.destination))
+                .transpose()
+                .map_err(|e| {
+                    format!(
+                        "{}（{e}）",
+                        fill("{0} を確認できません。", self.destination.display())
+                    )
+                })?;
             let Batches {
                 normal,
                 both,

@@ -829,6 +829,13 @@ pub struct SelectedPaths {
 }
 
 impl SelectedPaths {
+    pub(crate) fn same_selection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.selection, &other.selection)
+            && Arc::ptr_eq(&self.entries, &other.entries)
+            && Arc::ptr_eq(&self.order, &other.order)
+            && self.parent == other.parent
+    }
+
     pub fn only_archives(&self) -> bool {
         // 右クリックのたびに10万件を走査せず、選択時の集計結果を使う。
         let count = self.selection.count(self.order.len());
@@ -3944,6 +3951,7 @@ impl Explorer {
             }
             Action::Paste => self.update(
                 Message::DropFiles(Transfer {
+                    tab_probe: None,
                     items: file_drop::Items::Clipboard,
                     destination: parent,
                     effect: file_drop::Effect::Copy,

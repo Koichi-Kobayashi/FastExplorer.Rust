@@ -87,6 +87,7 @@ fn owns_move(effect: Effect, policy: DragPolicy, multiple: bool) -> bool {
 struct Landing {
     folder: PathBuf,
     tab: bool,
+    check: Option<super::TabProbe>,
 }
 
 #[derive(Clone)]
@@ -117,6 +118,7 @@ impl Hover {
             }
         } else {
             *landing = Some(Landing {
+                check: None,
                 folder: folder.into(),
                 tab,
             });
@@ -124,12 +126,15 @@ impl Hover {
         Some(effect)
     }
 
-    pub fn transfer(&self, destination: PathBuf, tab: bool) -> Option<Transfer> {
-        if !self.released {
-            return None;
+    pub fn set_probe(&self, probe: super::TabProbe) {
+        if let Some(target) = self.drag.landing.borrow_mut().as_mut() {
+            target.check = Some(probe);
         }
-        let effect = self.confirm(&destination, tab)?;
+    }
+
+    pub fn transfer(&self, destination: PathBuf, tab: bool, effect: Effect) -> Option<Transfer> {
         Some(Transfer {
+            tab_probe: None,
             items: Items::External {
                 files: self.drag.files.clone(),
                 policy: self.drag.intent.policy(tab)?,
@@ -166,6 +171,7 @@ impl Receiver_Impl {
             drag.intent.allowed = allowed;
             drag.point = *point;
             if let Some(target) = drag.landing.borrow().as_ref()
+                && !target.check.as_ref().is_some_and(super::TabProbe::rejected)
                 && let Some(action) = drag.intent.choose(&drag.first, &target.folder, target.tab)
             {
                 *effect = native(action);
@@ -241,12 +247,15 @@ impl IDropTarget_Impl for Receiver_Impl {
         drag.intent.keys = keys;
         drag.point = *point;
         let action = drag.landing.borrow().as_ref().and_then(|target| {
+            if target.tab && target.check.as_ref().is_none_or(super::TabProbe::rejected) {
+                return None;
+            }
             let action = drag
                 .intent
                 .choose(&drag.first, &target.folder, target.tab)?;
-            Some((action, drag.intent.policy(target.tab)?))
+            Some((action, drag.intent.policy(target.tab)?, target.tab))
         });
-        let Some((action, policy)) = action else {
+        let Some((action, policy, tab)) = action else {
             return Ok(());
         };
         // 途中で内容が入れ替わったデータを処理しない。借用を解いてから外部COMを呼ぶ。
@@ -260,7 +269,7 @@ impl IDropTarget_Impl for Receiver_Impl {
             if drop_data::own_move(data).is_err() {
                 return Ok(());
             }
-        } else {
+        } else if !tab {
             *effect = DROPEFFECT_COPY;
         }
         self.state.borrow_mut().dropped = Some(drag);

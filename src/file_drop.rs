@@ -3,8 +3,10 @@ use crate::app::{SelectedPaths, Tab};
 use crate::{app::Message, transfer::Plan};
 use eframe::egui::{self, Pos2, Ui};
 pub mod ole;
+mod tab;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+pub(crate) use tab::TabProbe;
 use windows::Win32::{Foundation::HWND, Graphics::Gdi::ScreenToClient};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +93,7 @@ pub enum Items {
 
 #[derive(Clone)]
 pub struct Transfer {
+    pub tab_probe: Option<TabProbe>,
     pub items: Items,
     pub destination: PathBuf,
     pub effect: Effect,
@@ -138,6 +141,7 @@ impl Transfer {
             Items::Paths(vec![path])
         };
         Some(Self {
+            tab_probe: None,
             items,
             destination,
             effect,
@@ -199,6 +203,11 @@ impl Transfer {
             failed.result = Err("元の場所や選択したフォルダーの中には移動できません".into());
         } else if create_today && let Err(e) = prepare_today(&paths[0], &destination) {
             failed.result = Err(format!("仕分け先を準備できません（{e}）"));
+        } else if let Some(probe) = self.tab_probe {
+            match probe.plan(paths, destination, moving) {
+                Ok(plan) => return plan.start(track_moves),
+                Err(e) => failed.result = Err(e),
+            }
         } else if drag {
             return Plan::for_drop(paths, destination, moving, skipped).start(track_moves);
         } else {

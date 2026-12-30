@@ -114,6 +114,14 @@ impl Workers {
         queue
     }
 
+    // ドラッグ中の事前確認は描画スレッドも通常のファイル転送も待たせない。
+    pub(crate) fn probe_drop(work: impl FnOnce() + Send + 'static) {
+        static DROPS: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
+        let _ = DROPS
+            .get_or_init(|| Self::queue(2))
+            .try_send(Box::new(work));
+    }
+
     pub fn next(&self) -> Option<Message> {
         self.results.try_recv().ok().or_else(|| {
             if self.waiting.borrow().is_empty() {

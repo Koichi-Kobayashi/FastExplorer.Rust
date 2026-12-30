@@ -12,6 +12,11 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct FileDrag {
+    tab_probe: Option<(
+        u64,
+        fast_explorer::navigation::Generation,
+        crate::file_drop::TabProbe,
+    )>,
     press: Option<Press>,
     hover: Option<(usize, Instant)>,
     // ボタンを離すかウィンドウ内に戻ったら破棄する。準備中の処理は弱参照だけを持つ。
@@ -192,6 +197,7 @@ impl FileDrag {
 
     pub fn update(&mut self, ui: &Ui, app: &Explorer, areas: Areas<'_>, out: &mut Vec<Message>) {
         let old_hover = self.hover.take();
+        let old_probe = self.tab_probe.take();
         let mut exporting = self.exporting.take();
         if exporting
             .as_ref()
@@ -310,18 +316,50 @@ impl FileDrag {
             ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
             return;
         };
-        if released {
+        if released || on_tab {
             let transfer = if let Some((tab, index)) = source {
-                Transfer::from_row(tab, index, target.folder, effect)
+                Transfer::from_row(tab, index, target.folder.clone(), effect)
             } else {
                 areas
                     .external
-                    .and_then(|h| h.transfer(target.folder, on_tab))
+                    .and_then(|h| h.transfer(target.folder.clone(), on_tab, effect))
             };
-            if let Some(transfer) = transfer {
-                out.push(Message::DropFiles(transfer));
+            let Some(mut transfer) = transfer else { return };
+            if let Some(idx) = target.tab {
+                let dest = &app.tabs[idx];
+                let probe = match old_probe {
+                    Some((id, generation, probe))
+                        if id == dest.id
+                            && generation == dest.request
+                            && probe.matches(&transfer) =>
+                    {
+                        probe
+                    }
+                    Some(_) if released => return,
+                    _ => crate::file_drop::TabProbe::start(&transfer, ui.ctx()),
+                };
+                if let Some(hover) = areas.external {
+                    hover.set_probe(probe.clone());
+                }
+                if released {
+                    transfer.tab_probe = Some(probe);
+                } else {
+                    let ready = probe.ready();
+                    if probe.rejected() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                    }
+                    self.tab_probe = Some((dest.id, dest.request, probe));
+                    if !ready {
+                        return;
+                    }
+                }
             }
-        } else {
+            if released {
+                out.push(Message::DropFiles(transfer));
+                return;
+            }
+        }
+        {
             let p = areas.colors;
             ui.painter()
                 .rect_stroke(target.outline, 3, (2.0, p.accent), egui::StrokeKind::Inside);

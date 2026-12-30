@@ -82,6 +82,91 @@ fn chain(folder: &Path) -> impl Iterator<Item = &Path> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Location(Arc<[Parent]>);
 
+// タブのパスが同じでも、ホバーから確定までにフォルダーが替わることがある。
+// 確認を待つ間はIDだけを保持し、転送中は祖先を移動できないようにする。
+#[derive(Clone)]
+pub(crate) struct DropLocation {
+    location: Location,
+    access: u32,
+}
+
+impl DropLocation {
+    pub(crate) fn capture(
+        folder: &Path,
+        paths: &[PathBuf],
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<Self> {
+        if paths.is_empty() || !folder.is_absolute() || cancelled() {
+            return Err(changed());
+        }
+        let mut ancestors = Vec::new();
+        let mut ids = HashSet::new();
+        for part in chain(folder) {
+            if matches!(
+                part.components().next_back(),
+                Some(std::path::Component::ParentDir)
+            ) {
+                return Err(changed());
+            }
+            let (_, entry, link) = directory(part, false, false, false)?;
+            if link || cancelled() {
+                return Err(changed());
+            }
+            ids.insert((entry.volume, entry.file));
+            ancestors.push(Parent {
+                entry,
+                target: None,
+            });
+        }
+        let dest = ancestors.last().ok_or_else(changed)?.entry;
+        let mut checked = HashSet::new();
+        let mut access = 0;
+        for path in paths {
+            if cancelled()
+                || !path.is_absolute()
+                || path.file_name().is_none()
+                || crate::file_drop::blocked(path, folder)
+            {
+                return Err(changed());
+            }
+            let parent = path.parent().ok_or_else(changed)?;
+            if checked.insert(parent) {
+                let (_, id, _) = directory(parent, true, false, false)?;
+                if (id.volume, id.file) == (dest.volume, dest.file) {
+                    return Err(changed());
+                }
+            }
+            let meta = std::fs::symlink_metadata(path)?;
+            if meta.is_dir() {
+                let (_, id, _) = directory(path, true, false, false)?;
+                if ids.contains(&(id.volume, id.file)) {
+                    return Err(changed());
+                }
+                access |= FILE_ADD_SUBDIRECTORY.0;
+            } else {
+                access |= FILE_ADD_FILE.0;
+            }
+        }
+        let result = Self {
+            location: Location(ancestors.into()),
+            access,
+        };
+        result.guard(folder)?;
+        Ok(result)
+    }
+
+    pub(crate) fn guard(&self, folder: &Path) -> io::Result<Vec<File>> {
+        let mut leases = Vec::new();
+        self.location.guard_folder(folder, &mut leases)?;
+        // 実際の作成は行わず、必要な追加権限だけをOSに問い合わせる。
+        OpenOptions::new()
+            .access_mode(self.access)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(folder)?;
+        Ok(leases)
+    }
+}
+
 // 取り消し履歴を作れないハードリンクや再解析ポイントも、転送時は項目自体を照合する。
 // 親の情報は同じ場所のファイルで共有し、確認画面が開いている間はロックを持たない。
 #[derive(PartialEq, Eq)]

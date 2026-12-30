@@ -230,6 +230,7 @@ impl Explorer {
             }
             Intent::Transfer(destination, effect) => self.update(
                 Message::DropFiles(Transfer {
+                    tab_probe: None,
                     items: Items::Command(path),
                     destination: destination.clone(),
                     effect: *effect,

@@ -30,6 +30,24 @@ fn assert_rejected(plan: &Plan, choice: Choice) {
 }
 
 #[test]
+fn tab_destination_is_checked_again_after_a_conflict_prompt() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (a, b, target) = files(temp.path())?;
+    let paths = vec![a, b.clone()];
+    let location = crate::journal::DropLocation::capture(&target, &paths, || false)?;
+    let plan = Plan::for_drop(paths, target.clone(), true, 0).checked_tab(location);
+    fs::rename(&target, temp.path().join("元の宛先"))?;
+    fs::create_dir(&target)?;
+    let Message::DropDone(done) = plan.execute(&[Choice::Skip]) else {
+        panic!()
+    };
+    assert!(done.result.is_err());
+    assert_eq!(fs::read(&b)?, b"second");
+    assert_eq!(fs::read_dir(target)?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn replaced_nonconflicting_source_blocks_paste_and_drop_before_any_transfer() -> io::Result<()> {
     for moving in [false, true] {
         for dropping in [false, true] {

@@ -9,6 +9,7 @@ mod parents;
 pub(crate) mod permanent;
 pub(crate) mod publication;
 mod recycled;
+pub(crate) use parents::DropLocation;
 pub(crate) use parents::Guards;
 use parents::Location;
 pub use parents::ParentCache;
@@ -67,7 +68,7 @@ impl Version {
     }
 
     // 削除・ごみ箱移動ではリンク自体も照合する。取り消し履歴には含めない。
-    fn inspect_entry(file: &File, allow_links: bool) -> io::Result<Self> {
+    pub(crate) fn inspect_entry(file: &File, allow_links: bool) -> io::Result<Self> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         unsafe {
             GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;

@@ -60,6 +60,10 @@ pub fn preferred(data: &IDataObject) -> DROPEFFECT {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Files(Arc<[u16]>);
 impl Files {
+    pub fn same_payload(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn read(data: &IDataObject) -> Option<Self> {
         read(data, CF_HDROP.0, Self::decode)
     }
