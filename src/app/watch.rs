@@ -444,6 +444,180 @@ impl Explorer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn inline_rename_defers_watcher_during_ime_and_rejects_pre_rename_results() -> io::Result<()> {
+        use egui::{Event, ImeEvent};
+        use std::fs;
+
+        // 完了メッセージの受信と UI への反映を分け、処理の速さによらず前後関係を作る。
+        let receive = |app: &mut Explorer, workers: &Workers, wanted: fn(&Message) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(Instant::now() < deadline, "{}", app.note);
+                if let Some(message) = workers.next() {
+                    if wanted(&message) {
+                        break message;
+                    }
+                    app.update(message, workers);
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        let notify = |app: &mut Explorer, workers: &Workers| {
+            let flag = app.tabs[0].watch.dirty.as_ref().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !flag.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "監視通知が届きません");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            app.watch_folder(1, workers);
+            // 通知自体は Windows のものを使い、重複をまとめる時間だけ短縮する。
+            app.tabs[0].watch.due = Some(Instant::now());
+            app.watch_folder(1, workers);
+        };
+        for directory in [false, true] {
+            for delayed in [false, true] {
+                let root = tempfile::tempdir()?;
+                let old = root.path().join(if directory { "元" } else { "元.txt" });
+                let name = if directory {
+                    "改名📁"
+                } else {
+                    "改名📁.txt"
+                };
+                let new = root.path().join(name);
+                let child_watch = if directory {
+                    fs::create_dir(&old)?;
+                    // 別ペインが列挙を終え、監視スレッドへ渡す前のハンドル。
+                    Some(Tracked::open(&old).unwrap())
+                } else {
+                    fs::write(&old, b"original")?;
+                    None
+                };
+                let ctx = egui::Context::default();
+                view::install_fonts(&ctx);
+                let workers = Workers::new(ctx.clone());
+                let mut app = Explorer::create(None);
+                app.tabs[0].load(Destination::Visit(root.path().to_owned()), &workers);
+                let loaded = receive(&mut app, &workers, |m| matches!(m, Message::Loaded(..)));
+                app.update(loaded, &workers);
+                app.current().select(0, false, false);
+                app.watch_folder(1, &workers);
+                fs::write(root.path().join("編集前"), b"")?;
+                notify(&mut app, &workers);
+                let stale = receive(&mut app, &workers, |m| {
+                    matches!(m, Message::FolderChanged(..))
+                });
+                assert!(matches!(stale, Message::FolderChanged(_, Some(_))));
+                let mut stale = Some(stale);
+                let rows = app.tabs[0].entries.clone();
+
+                // 確定キーと変換結果が別フレームで到着する間に、外部から変更を加える。
+                let mut screen = view::Screen::default();
+                let mut draw = |app: &mut Explorer, events| {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1160., 760.),
+                        )),
+                        events,
+                        ..Default::default()
+                    };
+                    screen.edit_input(&mut input);
+                    let mut messages = Vec::new();
+                    ctx.run_ui(input, |ui| messages = screen.draw(ui, app))
+                        .textures_delta
+                        .clear();
+                    for message in messages {
+                        if matches!(
+                            message,
+                            Message::EditText(_) | Message::Submit | Message::Cancel
+                        ) {
+                            app.update(message, &workers);
+                        }
+                    }
+                };
+                let press = |key| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                };
+                app.update(Message::Keyboard(Key::Rename), &workers);
+                draw(&mut app, vec![]);
+                draw(
+                    &mut app,
+                    vec![Event::Ime(ImeEvent::Preedit {
+                        text: "かいめい".into(),
+                        active_range_chars: None,
+                    })],
+                );
+                fs::write(root.path().join("変換中"), b"")?;
+                if !delayed {
+                    app.update(stale.take().unwrap(), &workers);
+                }
+                notify(&mut app, &workers);
+                assert_eq!(app.watcher.task.is_some(), delayed);
+                draw(&mut app, vec![press(egui::Key::Enter)]);
+                assert!(app.edit.is_some() && !app.busy);
+                assert_eq!(app.current().single_path().as_ref(), Some(&old));
+                draw(
+                    &mut app,
+                    vec![Event::Ime(ImeEvent::Commit("改名📁".into()))],
+                );
+                assert_eq!(app.edit.as_ref().unwrap().text, name);
+                assert!(Arc::ptr_eq(&rows, &app.tabs[0].entries));
+
+                // 2 回目の変換だけを Esc で取り消す。確定済みの文字列と拡張子を残す。
+                draw(
+                    &mut app,
+                    vec![Event::Ime(ImeEvent::Preedit {
+                        text: "ついか".into(),
+                        active_range_chars: Some(0..3),
+                    })],
+                );
+                draw(&mut app, vec![press(egui::Key::Escape)]);
+                assert!(app.edit.is_some() && !app.busy);
+                draw(&mut app, vec![Event::Ime(ImeEvent::Commit(String::new()))]);
+                assert_eq!(app.edit.as_ref().unwrap().text, name);
+                draw(&mut app, vec![press(egui::Key::Enter)]);
+                assert!(app.edit.is_none() && app.busy);
+                app.watch_folder(1, &workers);
+                assert_eq!(app.watcher.task.is_some(), delayed);
+                let done = receive(&mut app, &workers, |m| {
+                    matches!(m, Message::OperationDone(..) | Message::RenameRejected(..))
+                });
+                app.update(done, &workers);
+                assert!(app.tabs[0].loading, "{}", app.note);
+                if let Some(child) = child_watch {
+                    assert!(child.handle.lock().unwrap().is_none());
+                    assert!(new.is_dir());
+                } else {
+                    assert_eq!(fs::read(&new)?, b"original");
+                }
+                let loaded = receive(&mut app, &workers, |m| matches!(m, Message::Loaded(..)));
+                fs::write(root.path().join("再読込完了直後"), b"")?;
+                app.update(loaded, &workers);
+                assert_eq!(app.current().single_path().as_ref(), Some(&new));
+                assert_eq!(app.tabs[0].entries.len(), 3);
+                if let Some(stale) = stale {
+                    app.update(stale, &workers);
+                    assert_eq!(app.current().single_path().as_ref(), Some(&new));
+                }
+                notify(&mut app, &workers);
+                let fresh = receive(&mut app, &workers, |m| {
+                    matches!(m, Message::FolderChanged(..))
+                });
+                app.update(fresh, &workers);
+                assert_eq!(app.tabs[0].entries.len(), 4);
+                assert_eq!(app.current().single_path(), Some(new));
+                assert!(!old.exists());
+            }
+        }
+        Ok(())
+    }
+
     // 列挙完了メッセージをあえて止め、列挙と UI への反映の間に変更する。
     // タイミングに依存する大量ファイルや、実際のユーザーフォルダーは不要。
     #[test]
