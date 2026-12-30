@@ -79,7 +79,7 @@ pub type DragTicket = std::sync::OnceLock<()>;
 
 #[derive(Clone)]
 pub enum Items {
-    Clipboard,
+    Clipboard(Option<u32>),
     Command(PathBuf),
     Sort(PathBuf, bool),
     Selection(SelectedPaths),
@@ -153,7 +153,7 @@ impl Transfer {
     pub fn run(self, track_moves: bool) -> Message {
         let destination = self.destination;
         let create_today = matches!(&self.items, Items::Sort(_, true));
-        let paste = matches!(&self.items, Items::Clipboard);
+        let paste = matches!(&self.items, Items::Clipboard(_));
         let drag = matches!(
             &self.items,
             Items::Selection(_) | Items::Paths(_) | Items::External { .. }
@@ -176,7 +176,12 @@ impl Transfer {
                 skipped = policy.filter(&mut paths, &destination, tab);
                 paths
             }
-            Items::Clipboard => match fast_explorer::shell::clipboard_read() {
+            Items::Clipboard(expected) => match fast_explorer::shell::clipboard_read() {
+                Ok((_, _, seq)) if expected.is_some_and(|number| number != seq) => {
+                    failed.result =
+                        Err("クリップボードが変更されたため、貼り付けを中止しました".into());
+                    return Message::DropDone(Arc::new(failed));
+                }
                 Ok((mut paths, cut, seq)) => {
                     moving = cut;
                     sequence = cut.then_some(seq);

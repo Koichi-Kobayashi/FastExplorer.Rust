@@ -9,6 +9,7 @@ pub mod groups;
 mod home_history;
 mod network_load;
 mod panes;
+mod paste_wait;
 mod permanent;
 mod recycle;
 #[cfg(test)]
@@ -716,6 +717,7 @@ pub struct Tab {
     pub loading: bool,
     pub error: Option<String>,
     pub pending_path: Option<PathBuf>,
+    pending_paste: Option<paste_wait::Pending>,
     deferred: bool,
     pub timing: Option<(Duration, Duration)>,
     pub request: Generation,
@@ -1026,6 +1028,7 @@ impl Tab {
             sort_request: Generation::default(),
             pending: None,
             pending_path: None,
+            pending_paste: None,
             deferred: false,
             load_task: None,
             sort_task: None,
@@ -1113,6 +1116,7 @@ impl Tab {
         };
         self.select_first = address;
         self.pending_path = Some(path.clone());
+        self.pending_paste = None;
         self.last_blank_click = None;
         self.pending = Some(target);
         self.loading = true;
@@ -2508,6 +2512,7 @@ impl Explorer {
                                     | Destination::Step(_)
                             )
                         );
+                    let paste = tab.take_pending_paste(ticket, result.as_ref());
                     let follow = self.rename_follow.before_load(tab, ticket);
                     let rename = tab.receive(ticket, &result);
                     if visit
@@ -2524,6 +2529,8 @@ impl Explorer {
                         self.start_rename(path);
                     } else if let Some(follow) = follow {
                         self.resume_rename(follow, context);
+                    } else if let Some(paste) = paste {
+                        self.finish_paste(paste, context);
                     }
                 } else {
                     // 別ペインの同じ番号・世代の古い結果では復元を完了しない。
@@ -2912,7 +2919,10 @@ impl Explorer {
             }
             Message::Submit => self.submit(context),
             Message::Cancel if self.editing_filter() => self.update(Message::ClearFilter, context),
-            Message::Cancel => self.cancel_edit(),
+            Message::Cancel => {
+                self.current().pending_paste = None;
+                self.cancel_edit();
+            }
             Message::Action(action) => self.action(action, context),
             Message::RowMenu(id, revision, index, point) => {
                 self.prepare_row_menu(id, revision, index, point, context);
@@ -3675,6 +3685,9 @@ impl Explorer {
     }
 
     fn switch(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.pending_paste = None;
+        }
         if let Some(id) = self.tabs[index].group
             && let Some(group) = self.groups.get_mut(&id)
         {
@@ -3817,9 +3830,14 @@ impl Explorer {
                 crate::archive::Mode::Choose
             })),
             Key::Cut => Message::Action(Action::Cut),
+            Key::Paste if self.current().loading => {
+                self.wait_for_paste();
+                return;
+            }
             Key::Paste => Message::Action(Action::Paste),
             Key::MouseBack
-                if self.preferences.mouse_parent && self.tabs[self.active].pending_server.is_none() =>
+                if self.preferences.mouse_parent
+                    && self.tabs[self.active].pending_server.is_none() =>
             {
                 let history = &self.tabs[self.active].history;
                 // 直前が親なら履歴を戻すと「進む」で元の子フォルダーへ戻れる。
@@ -3846,6 +3864,7 @@ impl Explorer {
             }
             Key::Recycle => Message::Action(Action::Recycle),
             Key::ClearSelection => {
+                self.current().pending_paste = None;
                 // マウス操作を Esc で中止するときは、操作前の選択を維持する。
                 let ctx = context.ctx();
                 if self.edit.is_some()
@@ -4188,7 +4207,7 @@ impl Explorer {
             Action::Paste => self.update(
                 Message::DropFiles(Transfer {
                     tab_probe: None,
-                    items: file_drop::Items::Clipboard,
+                    items: file_drop::Items::Clipboard(None),
                     destination: parent,
                     effect: file_drop::Effect::Copy,
                 }),
