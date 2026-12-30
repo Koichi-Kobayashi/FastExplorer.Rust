@@ -1,0 +1,9 @@
+Id=8307bf896d
+Rust theme=Dark tabs=1 split=True unknown=42 favorites=1
+ count=4 group=1 tag=True lock=False,True,False,False selected=0
+LeftPane count=4 group=1 tag=True lock=True,False,False,False selected=1
+RightPane count=4 group=1 tag=True lock=True,False,False,False selected=0
+WPF theme=Dark tabs=1 split=True unknown=42 favorites=1
+ count=4 group=1 tag=True lock=False,True,False,False selected=0
+LeftPane count=4 group=1 tag=True lock=True,False,False,False selected=1
+RightPane count=4 group=1 tag=True lock=True,False,False,False selected=0

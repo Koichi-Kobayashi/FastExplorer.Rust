@@ -1,0 +1,2 @@
+test desktop::tray::icon::tests::repeated_icon_loads_release_user_and_gdi_handles ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 451 filtered out; finished in 0.25s

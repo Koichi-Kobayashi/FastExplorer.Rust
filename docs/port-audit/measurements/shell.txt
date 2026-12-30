@@ -1,0 +1,16 @@
+cargo test --locked -j 3 -- --test-threads=1 shell_copies_and_renames_unicode_files shell_reports_actual_move_paths transfer::tests::merging_copies transfer::tests::nested_move transfer::tests::shell_reports transfer::tests::undo_and_redo
+test shell::transferred::shell_reports_actual_move_paths_independently_of_the_undo_history ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 39 filtered out; finished in 2.02s
+test transfer::tests::merging_copies_only_selected_files_and_preserves_the_folder_structure ... ok
+test transfer::tests::nested_move_keeps_skipped_source_and_numbers_collisions ... ok
+test transfer::tests::shell_reports_created_names_including_automatic_renames ... ok
+test transfer::tests::undo_and_redo_keep_both_leave_existing_file_untouched ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 448 filtered out; finished in 8.61s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+test shell_copies_and_renames_unicode_files ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 1.15s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

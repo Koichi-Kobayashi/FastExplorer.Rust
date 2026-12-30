@@ -1,0 +1,234 @@
+{
+  "Rust": {
+    "writer": "Rust",
+    "mode": 1,
+    "theme": "Dark",
+    "split": true,
+    "probe": 42,
+    "columns": [
+      [
+        "Name",
+        0,
+        290,
+        true
+      ],
+      [
+        "Size",
+        1,
+        100,
+        true
+      ],
+      [
+        "Extension",
+        2,
+        96,
+        true
+      ],
+      [
+        "LastModified",
+        3,
+        165,
+        true
+      ],
+      [
+        "TagsText",
+        4,
+        110,
+        true
+      ]
+    ],
+    "favorites": [
+      [
+        true,
+        true
+      ]
+    ],
+    "db": {
+      "integrity": "ok",
+      "version": 0,
+      "tables": [
+        "folder_stats",
+        "keyword_rules",
+        "meta",
+        "move_penalties",
+        "tag_assignments",
+        "tag_keys",
+        "tags"
+      ]
+    },
+    "LeftPane": {
+      "paths": [
+        1,
+        0,
+        3,
+        4
+      ],
+      "locks": [
+        true,
+        false,
+        false,
+        false
+      ],
+      "group": [
+        true,
+        true,
+        false,
+        false
+      ],
+      "groups": [
+        [
+          true,
+          true,
+          "#FF1E90FF",
+          true
+        ]
+      ],
+      "selected": 1
+    },
+    "RightPane": {
+      "paths": [
+        2,
+        0,
+        3,
+        4
+      ],
+      "locks": [
+        true,
+        false,
+        false,
+        false
+      ],
+      "group": [
+        true,
+        true,
+        false,
+        false
+      ],
+      "groups": [
+        [
+          true,
+          true,
+          "#FF1E90FF",
+          true
+        ]
+      ],
+      "selected": 2
+    }
+  },
+  "WPF": {
+    "writer": "WPF",
+    "mode": 1,
+    "theme": "Dark",
+    "split": true,
+    "probe": 42,
+    "columns": [
+      [
+        "Name",
+        0,
+        290,
+        true
+      ],
+      [
+        "Size",
+        1,
+        100,
+        true
+      ],
+      [
+        "Extension",
+        2,
+        96,
+        true
+      ],
+      [
+        "LastModified",
+        3,
+        165,
+        true
+      ],
+      [
+        "TagsText",
+        4,
+        110,
+        true
+      ]
+    ],
+    "favorites": [
+      [
+        true,
+        true
+      ]
+    ],
+    "db": {
+      "integrity": "ok",
+      "version": 0,
+      "tables": [
+        "folder_stats",
+        "keyword_rules",
+        "meta",
+        "move_penalties",
+        "tag_assignments",
+        "tag_keys",
+        "tags"
+      ]
+    },
+    "LeftPane": {
+      "paths": [
+        1,
+        0,
+        3,
+        4
+      ],
+      "locks": [
+        true,
+        false,
+        false,
+        false
+      ],
+      "group": [
+        true,
+        true,
+        false,
+        false
+      ],
+      "groups": [
+        [
+          true,
+          true,
+          "#FF1E90FF",
+          true
+        ]
+      ],
+      "selected": 1
+    },
+    "RightPane": {
+      "paths": [
+        2,
+        0,
+        3,
+        4
+      ],
+      "locks": [
+        true,
+        false,
+        false,
+        false
+      ],
+      "group": [
+        true,
+        true,
+        false,
+        false
+      ],
+      "groups": [
+        [
+          true,
+          true,
+          "#FF1E90FF",
+          true
+        ]
+      ],
+      "selected": 2
+    }
+  }
+}

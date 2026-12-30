@@ -1,0 +1,3 @@
+{"case": "environment", "sqlite": "3.53.4"}
+{"after": [["C:\\TEST\\report.txt", 2], ["C:\\Test\\report.txt", 1]], "before": [["C:\\TEST\\report.txt", 2], ["C:\\Test\\report.txt", 1]], "case": "mixed_case", "rust_changes": 0, "wpf_control_changes": 1}
+{"after": ["b", "A-edited", "#234567"], "case": "stale_draft", "changes": 1, "original_id": 6, "replacement_id": 6}
