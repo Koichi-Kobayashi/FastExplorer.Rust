@@ -5,6 +5,7 @@ mod launch;
 mod recycle;
 pub(crate) use launch::Launch;
 mod swipe;
+mod tab_transfer;
 pub(crate) mod tray;
 use crate::{
     app::{Explorer, Message, PaneAction},
@@ -12,7 +13,6 @@ use crate::{
     worker::Workers,
 };
 use eframe::egui::{self, Rect, Ui};
-use std::path::PathBuf;
 
 struct Pane {
     explorer: Explorer,
@@ -115,7 +115,7 @@ pub struct Desktop {
     right: Option<Pane>,
     incoming: Option<window_transfer::Incoming>,
     tab_inbox: window_transfer::peer::Inbox,
-    tab_receipt: Option<(bool, u64, PathBuf, std::fs::File)>,
+    tab_receipt: Option<tab_transfer::Receipt>,
     split: bool,
     right_active: bool,
     delete_held: bool,
@@ -599,13 +599,9 @@ impl eframe::App for Desktop {
         if !closing
             && self.tab_receipt.is_none()
             && let Some(hwnd) = session::hwnd(frame)
-            && let Some((session, pipe)) = self.tab_inbox.poll(hwnd, ui.ctx())
+            && let Some((session, point, pipe)) = self.tab_inbox.poll(hwnd, ui.ctx())
         {
-            let right = self.right_active;
-            let active = self.active();
-            if let Some((id, path)) = active.explorer.accept_tab(session, &active.workers) {
-                self.tab_receipt = Some((right, id, path, pipe));
-            }
+            self.receive_tab(hwnd, ui.ctx().pixels_per_point(), session, point, pipe);
         }
         view::apply_theme(ui, &self.left.explorer);
         if !self.drop_failed
@@ -673,25 +669,7 @@ impl eframe::App for Desktop {
         {
             self.incoming = None;
         }
-        if let Some((right, id, path, mut pipe)) = self.tab_receipt.take() {
-            use std::io::Write;
-            let pane = if right {
-                self.right.as_ref().filter(|_| self.split)
-            } else {
-                Some(&self.left)
-            };
-            if let Some(tab) = pane.map(|pane| &pane.explorer.tabs[pane.explorer.active])
-                && tab.id == id
-            {
-                if tab.loading || tab.filtering() {
-                    self.tab_receipt = Some((right, id, path, pipe));
-                } else {
-                    let success =
-                        tab.error.is_none() && tab.history.location() == Some(path.as_path());
-                    let _ = pipe.write_all(&[u8::from(success)]);
-                }
-            }
-        }
+        self.finish_tab_receipt(ui.ctx());
         if let Some(action) = self.left.explorer.pane_action.take() {
             self.action(false, action);
         }
@@ -805,10 +783,11 @@ mod tests {
     mod navigation;
     mod permanent;
     mod rename;
+    mod tab_drop;
     use super::*;
     use eframe::App;
     use egui::{Event, PointerButton, pos2};
-    use std::sync::Arc;
+    use std::{path::PathBuf, sync::Arc};
 
     fn split_desktop() -> Desktop {
         use fast_explorer::entries::Entry;

@@ -26,6 +26,37 @@ pub struct Strip {
 }
 
 impl Screen {
+    #[cfg(test)]
+    pub(crate) fn tab_rect(&self, index: usize) -> Rect {
+        self.tabs.areas.iter().find(|(i, _)| *i == index).unwrap().1
+    }
+
+    pub(crate) fn tab_slot(&self, app: &Explorer, pos: egui::Pos2) -> Option<crate::app::TabSlot> {
+        self.tabs.zone.filter(|zone| zone.contains(pos))?;
+        let axis = |p: egui::Pos2| if app.vertical { p.y } else { p.x };
+        // WPFのPaneTabDropと同じく、余白では一番近い見出しを基準にする。
+        // 画面外の見出しや折りたたんだグループのメンバーは対象外。
+        let nearest = self
+            .tabs
+            .areas
+            .iter()
+            .filter(|(_, area)| area.is_positive())
+            .min_by(|(_, a), (_, b)| {
+                let distance = |r: &Rect| (axis(r.center()) - axis(pos)).abs();
+                distance(a).total_cmp(&distance(b))
+            });
+        let Some(&(index, area)) = nearest else {
+            return Some(crate::app::TabSlot {
+                index: app.tabs.len(),
+                group: None,
+            });
+        };
+        Some(crate::app::TabSlot {
+            index: index + usize::from(axis(pos) > axis(area.center())),
+            group: app.tabs.get(index)?.group,
+        })
+    }
+
     pub(crate) fn dragging_tab(&self, press: Option<egui::Pos2>) -> bool {
         match press {
             Some(pos) => self.tabs.target(pos).is_some(),

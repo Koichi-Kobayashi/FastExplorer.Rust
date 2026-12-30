@@ -386,6 +386,13 @@ pub enum TabUnit {
     Group(u64),
 }
 
+/// 別ウィンドウのタブを受け取る直前に、受け側のタブ欄から決める挿入位置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TabSlot {
+    pub index: usize,
+    pub group: Option<u64>,
+}
+
 pub enum PaneAction {
     Toggle,
     Move(TabUnit),

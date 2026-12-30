@@ -25,6 +25,7 @@ impl Explorer {
     pub(crate) fn accept_tab(
         &mut self,
         session: crate::session::Session,
+        slot: TabSlot,
         context: &Workers,
     ) -> Option<(u64, PathBuf)> {
         if self.waiting_session || self.busy || self.modal_open() || self.edit.is_some() {
@@ -40,11 +41,39 @@ impl Explorer {
         tab.density = self.preferences.density;
         tab.font_size = saved.font;
         tab.filter = saved.filter;
+        tab.group = slot.group;
         tab.explorer_order = self.preferences.explorer_order;
         let id = tab.id;
         tab.load(Destination::Refresh, context);
-        self.insert_tab(self.tabs.len(), tab);
+        self.insert_tab(slot.index, tab);
         Some((id, saved.path))
+    }
+
+    // 受領通知が返せなかった場合は、未操作の受信タブだけを撤回する。
+    // 通常の「閉じる」とは異なり、閉じたタブ履歴には追加しない。
+    pub(crate) fn discard_import(&mut self, id: u64, previous: u64, request: Generation) -> bool {
+        let Some(old) = self
+            .tabs
+            .iter()
+            .position(|t| t.id == previous && t.id != id)
+        else {
+            return false;
+        };
+        let tab = &self.tabs[self.active];
+        if tab.id != id
+            || tab.locked
+            || tab.request != request
+            || self.edit.is_some()
+            || self.busy
+            || self.modal_open()
+        {
+            return false;
+        }
+        self.cancel_redirect(id);
+        self.tabs.remove(self.active).cancel_tasks();
+        self.tab_history.close(id, previous);
+        self.switch(old - usize::from(old > self.active));
+        true
     }
 
     pub(crate) fn detachable(&self, id: u64) -> Option<usize> {
@@ -121,7 +150,13 @@ impl Explorer {
                             })
                         }
                         Some(Target::At(point)) => {
-                            crate::window_transfer::send(session, Some(point))
+                            match crate::window_transfer::peer::drop_at(point, &session) {
+                                Ok(true) => Ok(()),
+                                Ok(false) => crate::window_transfer::send(session, Some(point)),
+                                Err(error) => {
+                                    Err(format!("別のウィンドウに渡せませんでした（{error}）"))
+                                }
+                            }
                         }
                         None => crate::window_transfer::send(session, None),
                     },

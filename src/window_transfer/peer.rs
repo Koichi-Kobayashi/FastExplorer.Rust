@@ -30,6 +30,10 @@ use windows::{
 
 const REQUEST: u32 = WM_APP + 0x4fd;
 const TIMEOUT: Duration = Duration::from_secs(30);
+// 通常の転送はこれまで通り、選択タブ番号から始まるテキスト。ドロップ時だけ
+// この識別子と符号付きの画面座標を先頭に付け、全体を従来の上限内に収める。
+const DROP_PREFIX: &[u8] = b"drop\0";
+type Received = (Session, Option<POINT>, File);
 
 #[derive(Clone, Copy)]
 pub struct Peer {
@@ -87,6 +91,28 @@ fn name(sender: u32, receiver: u32, token: u64) -> String {
 }
 
 pub fn send(peer: Peer, session: Session) -> io::Result<()> {
+    transfer(peer, &session, None).map(|_| ())
+}
+
+/// 新規ウィンドウを開いてよいのは、相手がいないか、タブ欄の外だと確認できたときだけ。
+/// 応答が途切れた場合は既に取り込まれた可能性があるので、別の宛先へ再送しない。
+pub fn drop_at(point: POINT, session: &Session) -> io::Result<bool> {
+    // 子コントロール上に離した場合も、同じ設定先で登録された最上位ウィンドウを探す。
+    let hit = unsafe { WindowFromPoint(point) };
+    if hit.is_invalid() {
+        return Ok(false);
+    }
+    let root = unsafe { GetAncestor(hit, GA_ROOT) };
+    let Some(peer) = targets()
+        .into_iter()
+        .find(|peer| peer.hwnd == root.0 as isize)
+    else {
+        return Ok(false);
+    };
+    transfer(peer, session, Some(point))
+}
+
+fn transfer(peer: Peer, session: &Session, point: Option<POINT>) -> io::Result<bool> {
     let hwnd = HWND(peer.hwnd as *mut _);
     if process(hwnd) != peer.pid {
         return Err(io::ErrorKind::NotFound.into());
@@ -95,7 +121,7 @@ pub fn send(peer: Peer, session: Session) -> io::Result<()> {
     let token = windows::core::GUID::new()?.to_u128() as u64;
     let pid = std::process::id();
     let path = name(pid, peer.pid, token);
-    serve(&path, peer.pid, session, || {
+    serve(&path, peer.pid, session, point, || {
         unsafe {
             PostMessageW(
                 Some(hwnd),
@@ -111,10 +137,16 @@ pub fn send(peer: Peer, session: Session) -> io::Result<()> {
 fn serve(
     path: &str,
     pid: u32,
-    session: Session,
+    session: &Session,
+    point: Option<POINT>,
     notify: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let mut bytes = Vec::new();
+    if let Some(point) = point {
+        bytes.extend_from_slice(DROP_PREFIX);
+        bytes.extend_from_slice(&point.x.to_le_bytes());
+        bytes.extend_from_slice(&point.y.to_le_bytes());
+    }
     session.write_to(&mut bytes)?;
     if bytes.len() as u64 > MAX {
         return Err(io::ErrorKind::InvalidData.into());
@@ -165,10 +197,10 @@ fn serve(
         if ready != 0 {
             let mut reply = [0];
             pipe.read_exact(&mut reply)?;
-            return if reply == [1] {
-                Ok(())
-            } else {
-                Err(io::Error::other("移動先で一覧を表示できませんでした"))
+            return match reply {
+                [1] => Ok(true),
+                [2] if point.is_some() => Ok(false),
+                _ => Err(io::Error::other("移動先で一覧を表示できませんでした")),
             };
         }
         if start.elapsed() > TIMEOUT {
@@ -178,7 +210,19 @@ fn serve(
     }
 }
 
-fn receive(path: &str, pid: u32) -> io::Result<(Session, File)> {
+fn decode_request(data: &[u8]) -> io::Result<(Session, Option<POINT>)> {
+    let Some(mut rest) = data.strip_prefix(DROP_PREFIX) else {
+        return Ok((decode(data)?, None));
+    };
+    let mut coordinate = [0; 4];
+    rest.read_exact(&mut coordinate)?;
+    let x = i32::from_le_bytes(coordinate);
+    rest.read_exact(&mut coordinate)?;
+    let y = i32::from_le_bytes(coordinate);
+    Ok((decode(rest)?, Some(POINT { x, y })))
+}
+
+fn receive(path: &str, pid: u32) -> io::Result<Received> {
     let mut pipe = OpenOptions::new()
         .read(true)
         .write(true)
@@ -198,7 +242,8 @@ fn receive(path: &str, pid: u32) -> io::Result<(Session, File)> {
     }
     let mut buf = vec![0; size];
     pipe.read_exact(&mut buf)?;
-    Ok((decode(&buf[..])?, pipe))
+    let (session, point) = decode_request(&buf)?;
+    Ok((session, point, pipe))
 }
 
 // Win32 のコールバックから直接タブを変更しない。次の描画で一件だけ受け取る。
@@ -224,11 +269,11 @@ unsafe extern "system" fn callback(
 #[derive(Default)]
 pub struct Inbox {
     owner: Option<HWND>,
-    reading: Option<mpsc::Receiver<(Session, File)>>,
+    reading: Option<mpsc::Receiver<Received>>,
 }
 
 impl Inbox {
-    pub fn poll(&mut self, hwnd: HWND, ctx: &eframe::egui::Context) -> Option<(Session, File)> {
+    pub fn poll(&mut self, hwnd: HWND, ctx: &eframe::egui::Context) -> Option<Received> {
         if self.owner.is_none()
             && unsafe { SetWindowSubclass(hwnd, Some(callback), REQUEST as usize, 0) }.as_bool()
         {
@@ -277,7 +322,16 @@ mod tests {
 
     #[test]
     fn only_acknowledged_transfers_succeed() -> io::Result<()> {
-        for ok in [true, false] {
+        let drop = Some(POINT { x: -2345, y: -67 });
+        for (point, reply, expected) in [
+            (None, 1, Some(true)),
+            (None, 0, None),
+            (None, 2, None),
+            (drop, 1, Some(true)),
+            (drop, 2, Some(false)),
+            (drop, 0, None),
+            (drop, 3, None),
+        ] {
             let pid = std::process::id();
             let path = name(pid, pid, windows::core::GUID::new()?.to_u128() as u64);
             let session = decode("0 false true\n-\n0\tfalse\t13\t\t資料😀\n".as_bytes())?;
@@ -285,17 +339,32 @@ mod tests {
             let other = path.clone();
             let reader = std::thread::spawn(move || {
                 rx.recv_timeout(Duration::from_secs(3)).unwrap();
-                let (session, mut pipe) = receive(&other, pid).unwrap();
+                let (session, received, mut pipe) = receive(&other, pid).unwrap();
                 assert_eq!(session.tabs[0].filter, "資料😀");
-                pipe.write_all(&[u8::from(ok)]).unwrap();
+                assert_eq!(received, point);
+                pipe.write_all(&[reply]).unwrap();
             });
-            let result = serve(&path, pid, session, || {
+            let result = serve(&path, pid, &session, point, || {
                 tx.send(()).unwrap();
                 Ok(())
             });
             reader.join().unwrap();
-            assert_eq!(result.is_ok(), ok, "{result:?}");
+            assert_eq!(result.ok(), expected);
         }
         Ok(())
+    }
+
+    #[test]
+    fn drop_needs_two_complete_coordinates_and_one_valid_tab() {
+        let mut bytes = DROP_PREFIX.to_vec();
+        bytes.extend_from_slice(&i32::MIN.to_le_bytes());
+        assert!(decode_request(&bytes).is_err());
+        bytes.extend_from_slice(&i32::MAX.to_le_bytes());
+        assert!(decode_request(&bytes).is_err());
+        bytes.extend_from_slice(b"0 false true\n-\n0\tfalse\t13\t\t\n");
+        let (_, point) = decode_request(&bytes).unwrap();
+        assert_eq!(point.map(|p| (p.x, p.y)), Some((i32::MIN, i32::MAX)));
+        bytes.extend_from_slice(b"0\tfalse\t13\t\t\n");
+        assert!(decode_request(&bytes).is_err());
     }
 }
