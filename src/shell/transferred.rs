@@ -18,14 +18,18 @@ pub struct Receipt {
     pub recycled: Vec<(PathBuf, super::recycle::Row)>,
 }
 
-pub(super) type Check = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+pub(super) struct RecycleCheck {
+    pub check: Box<dyn Fn(&Path) -> bool + Send + Sync>,
+    // 通知で通常のファイル項目が返った場合、移動元と移動先の組を退避する。
+    pub stored: Mutex<Vec<(PathBuf, PathBuf)>>,
+}
 
 #[implement(IFileOperationProgressSink)]
 pub(super) struct Completed {
     pub(super) destination: Arc<Path>,
     pub(super) receipt: Arc<Mutex<Receipt>>,
     pub(super) original: Option<PathBuf>,
-    pub(super) check_delete: Option<Check>,
+    pub(super) check_delete: Option<Arc<RecycleCheck>>,
 }
 
 impl Completed_Impl {
@@ -151,13 +155,13 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
         Ok(())
     }
     fn PreDeleteItem(&self, flags: u32, item: Ref<'_, IShellItem>) -> Result<()> {
-        if let Some(check) = &self.check_delete {
+        if let Some(watch) = &self.check_delete {
             let path = item.as_ref().and_then(item_path);
             if !allow_recycle(
                 flags,
                 self.original.as_deref(),
                 path.as_deref(),
-                check.as_ref(),
+                watch.check.as_ref(),
             ) {
                 // 対象が違う場合や、ごみ箱を使うフラグが消えた場合は実行前に中止する。
                 return Err(windows::Win32::Foundation::E_ABORT.into());
@@ -172,14 +176,22 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
         result: HRESULT,
         created: Ref<'_, IShellItem>,
     ) -> Result<()> {
-        // 中止や完全削除ではごみ箱の項目が返らない。時刻や同名の候補から推測しない。
+        // Shellはごみ箱の仮想項目の代わりに、移動先の実ファイルを返すこともある。
+        // COMの通知中には列挙せず、今回の操作が完了してからまとめて照合する。
         if result.is_ok()
+            && let Some(watch) = &self.check_delete
             && let Some(source) = self.original.as_ref()
             && let Some(item) = created.as_ref()
-            && let Ok(row) = super::recycle::from_notice(item)
-            && let Ok(mut receipt) = self.receipt.lock()
         {
-            receipt.recycled.push((source.clone(), row));
+            if let Ok(row) = super::recycle::from_notice(item) {
+                if let Ok(mut receipt) = self.receipt.lock() {
+                    receipt.recycled.push((source.clone(), row));
+                }
+            } else if let Some(path) = item_path(item)
+                && let Ok(mut stored) = watch.stored.lock()
+            {
+                stored.push((source.clone(), path));
+            }
         }
         Ok(())
     }

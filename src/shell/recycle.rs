@@ -152,9 +152,10 @@ pub(super) fn from_notice(item: &IShellItem) -> Result<Row> {
     describe(item, &Keys::get()?).map(|(row, _)| row)
 }
 
-fn enumerate(cancel: &impl Fn() -> bool, mut visit: impl FnMut(Row, Id)) -> Result<usize> {
-    let keys = Keys::get()?;
-    let mut skipped = 0;
+fn for_each_item(
+    cancel: &impl Fn() -> bool,
+    mut visit: impl FnMut(&IShellItem) -> Result<()>,
+) -> Result<()> {
     unsafe {
         let root: IShellItem =
             SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)?;
@@ -169,13 +170,67 @@ fn enumerate(cancel: &impl Fn() -> bool, mut visit: impl FnMut(Row, Id)) -> Resu
             if fetched == 0 {
                 break;
             }
-            match describe(&item, &keys) {
-                Ok((row, id)) => visit(row, id),
-                Err(_) => skipped += 1,
-            }
+            visit(&item)?;
         }
     }
+    Ok(())
+}
+
+fn enumerate(cancel: &impl Fn() -> bool, mut visit: impl FnMut(Row, Id)) -> Result<usize> {
+    let keys = Keys::get()?;
+    let mut skipped = 0;
+    for_each_item(cancel, |item| {
+        match describe(item, &keys) {
+            Ok((row, id)) => visit(row, id),
+            Err(_) => skipped += 1,
+        }
+        Ok(())
+    })?;
     Ok(skipped)
+}
+
+// PostDeleteItemの実パスに一致した項目だけ、通常の一覧と同じ方法でPIDLを取得する。
+// パスから直接作り直したPIDLは一覧とバイト列が異なる場合があり、復元には使えない。
+pub(super) fn resolve_stored(
+    stored: Vec<(PathBuf, PathBuf)>,
+    same_file: impl Fn(&Path, &Path) -> bool,
+) -> Result<Vec<(PathBuf, Row)>> {
+    let _com = ComApartment::initialize()?;
+    let keys = Keys::get()?;
+    match_stored(stored, same_file, |wanted| {
+        for_each_item(&|| false, |item| {
+            if let Some(path) = item_path(item)
+                && let Some(slot) = wanted.get_mut(&path)
+            {
+                if slot.is_some() {
+                    return Err(E_INVALIDARG.into());
+                }
+                *slot = Some(describe(item, &keys)?.0);
+            }
+            Ok(())
+        })
+    })
+}
+
+fn match_stored(
+    stored: Vec<(PathBuf, PathBuf)>,
+    same_file: impl Fn(&Path, &Path) -> bool,
+    scan: impl FnOnce(&mut std::collections::HashMap<PathBuf, Option<Row>>) -> Result<()>,
+) -> Result<Vec<(PathBuf, Row)>> {
+    let mut wanted = std::collections::HashMap::with_capacity(stored.len());
+    for (_, path) in &stored {
+        if !path.is_absolute() || wanted.insert(path.clone(), None).is_some() {
+            return Err(E_INVALIDARG.into());
+        }
+    }
+    scan(&mut wanted)?;
+    Ok(stored
+        .into_iter()
+        .filter_map(|(source, path)| {
+            let row = wanted.remove(&path)??;
+            same_file(&source, &path).then_some((source, row))
+        })
+        .collect())
 }
 
 #[derive(Default)]
@@ -365,6 +420,55 @@ pub fn apply(command: Command, targets: &[&Row]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stored_notices_match_only_the_exact_paths_and_verified_files() -> Result<()> {
+        // 同名・同時刻の行があっても、通知先の実パスと実体の両方で照合する。
+        let pairs: Vec<(PathBuf, PathBuf)> = ["a", "b", "c", "d"]
+            .map(|key| {
+                (
+                    PathBuf::from(r"C:\元").join(key).join("同名"),
+                    PathBuf::from(r"C:\保管").join(key),
+                )
+            })
+            .into();
+        let verified = match_stored(
+            pairs.clone(),
+            |source, path| {
+                assert_eq!(source.parent().unwrap().file_name(), path.file_name());
+                !path.ends_with("b")
+            },
+            |wanted| {
+                assert_eq!(wanted.len(), 4);
+                // c は一覧にない。b は実体が異なる。並び順には依存しない。
+                for i in [3, 1, 0] {
+                    *wanted.get_mut(&pairs[i].1).unwrap() = Some(Row {
+                        name: "同名".into(),
+                        identity: vec![i as u8].into(),
+                        ..Default::default()
+                    });
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(verified.len(), 2);
+        for ((path, row), i) in verified.iter().zip([0, 3]) {
+            assert_eq!(path, &pairs[i].0);
+            assert_eq!(row.identity.as_ref(), &[i as u8]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_or_relative_storage_paths_fail_before_enumeration() {
+        let pair = (PathBuf::from(r"C:\元\名前"), PathBuf::from(r"C:\保管\a"));
+        for input in [
+            vec![pair.clone(), pair],
+            vec![(PathBuf::from(r"C:\元\名前"), PathBuf::from("relative"))],
+        ] {
+            assert!(match_stored(input, |_, _| unreachable!(), |_| unreachable!()).is_err());
+        }
+    }
+
     #[test]
     fn resolve_property_names_without_opening_recycle_bin() -> Result<()> {
         let _com = ComApartment::initialize()?;

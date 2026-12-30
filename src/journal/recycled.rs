@@ -131,6 +131,11 @@ impl RecyclePlan {
                         .can_recycle(path, target.reversible, &mut Guards::default())
                 })
             },
+            |source, stored| {
+                self.targets
+                    .get(source)
+                    .is_some_and(|t| t.step.matches_stored(stored))
+            },
             &mut receipt,
         )
         .err();
@@ -180,6 +185,11 @@ impl RecyclePlan {
 }
 
 impl Step {
+    // 元の名前や削除日時だけでは特定できない。ごみ箱に移った実体のIDも照合する。
+    fn matches_stored(&self, stored: &Path) -> bool {
+        identify(stored).is_ok_and(|(v, _)| v == self.version)
+    }
+
     fn can_recycle(&self, path: &Path, reversible: bool, guards: &mut Guards) -> bool {
         path.as_os_str() == self.from.as_os_str()
             && guards.check(self).is_ok()
@@ -229,6 +239,7 @@ impl Step {
             let result = shell::recycle_recorded(
                 std::slice::from_ref(&self.from),
                 move |path| expected.can_recycle(path, true, &mut Guards::default()),
+                |source, stored| source == self.from && self.matches_stored(stored),
                 &mut receipt,
             );
             if receipt.recycled.len() == 1
@@ -245,12 +256,35 @@ impl Step {
 }
 
 #[cfg(test)]
+mod live;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
 
     fn prepare_recycle(paths: Vec<PathBuf>) -> Result<RecyclePlan, String> {
         super::prepare_recycle(paths, || false)
+    }
+
+    #[test]
+    fn stored_file_must_still_be_the_original_file() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("テスト");
+        let stored = dir.path().join("保管");
+        let replacement = dir.path().join("別物");
+        fs::write(&source, b"sample")?;
+        fs::write(&replacement, b"sample")?;
+        let step = ParentCache::default()
+            .prepare(&source, &source, Version::read(&source)?)
+            .unwrap();
+        fs::rename(&source, &stored)?;
+        assert!(step.matches_stored(&stored));
+        fs::rename(&stored, &source)?;
+        assert!(!step.matches_stored(&stored));
+        fs::rename(&replacement, &stored)?;
+        assert!(!step.matches_stored(&stored));
+        Ok(())
     }
 
     #[test]

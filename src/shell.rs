@@ -764,14 +764,19 @@ fn transfer_items(
 
 /// 項目ごとの通知で、実際にごみ箱に入ったものと移動前のパスを対応付ける。
 /// Windowsによる警告を維持し、直前の照合に失敗したら処理を中止する。
+/// 通知が実ファイルを指す場合は same_file で元の項目と同じ実体か検証する。
 pub fn recycle_recorded(
     paths: &[PathBuf],
     check: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    same_file: impl Fn(&Path, &Path) -> bool,
     receipt: &mut Receipt,
 ) -> std::result::Result<(), String> {
     use std::sync::{Arc, Mutex};
     let result = Arc::new(Mutex::new(Receipt::default()));
-    let check: transferred::Check = Arc::new(check);
+    let watch = Arc::new(transferred::RecycleCheck {
+        check: Box::new(check),
+        stored: Mutex::default(),
+    });
     let status = with_file_operation(
         FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_WANTNUKEWARNING,
         |operation| unsafe {
@@ -780,7 +785,7 @@ pub fn recycle_recorded(
                     destination: Arc::from(Path::new("")),
                     receipt: result.clone(),
                     original: Some(path.clone()),
-                    check_delete: Some(check.clone()),
+                    check_delete: Some(watch.clone()),
                 }
                 .into();
                 operation.DeleteItem(&item(path)?, &observer)?;
@@ -790,6 +795,19 @@ pub fn recycle_recorded(
     );
     if let Ok(mut completed) = result.lock() {
         receipt.recycled.append(&mut completed.recycled);
+    }
+    // コールバックのロックを解放してからShellの一覧を取得する。
+    let stored = watch
+        .stored
+        .lock()
+        .map(|mut items| std::mem::take(&mut *items))
+        .unwrap_or_default();
+    if !stored.is_empty() {
+        match recycle::resolve_stored(stored, same_file) {
+            Ok(rows) => receipt.recycled.extend(rows),
+            Err(_) if status.is_ok() => return Err("ごみ箱への移動を確認できません".into()),
+            Err(_) => return status,
+        }
     }
     status
 }
