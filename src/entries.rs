@@ -247,6 +247,11 @@ pub fn reverse_sections(entries: &[Entry], sorted: &[usize]) -> Vec<usize> {
     order
 }
 
+// WPF の AttributesToSkip = FileAttributes.System と同じく、隠し属性だけの行は残す。
+fn listed(attributes: u32) -> bool {
+    attributes & FILE_ATTRIBUTE_SYSTEM.0 == 0
+}
+
 /// 指定フォルダーの直下だけを読み込む。列挙中は行ごとに中止要求を確認する。
 pub fn enumerate(
     path: &Path,
@@ -254,21 +259,24 @@ pub fn enumerate(
     cancelled: impl Fn() -> bool,
 ) -> io::Result<Vec<Entry>> {
     check_cancelled(&cancelled)?;
+    let mut entries = Vec::new();
     if method == Method::Std {
-        return fs::read_dir(path)?
-            .map(|result| {
-                check_cancelled(&cancelled)?;
-                let item = result?;
-                let metadata = item.metadata()?;
-                Ok(Entry::with_times(
+        for result in fs::read_dir(path)? {
+            check_cancelled(&cancelled)?;
+            let item = result?;
+            let metadata = item.metadata()?;
+            let attributes = metadata.file_attributes();
+            if listed(attributes) {
+                entries.push(Entry::with_times(
                     item.file_name(),
-                    metadata.file_attributes(),
+                    attributes,
                     metadata.file_size(),
                     metadata.last_write_time(),
                     metadata.creation_time(),
-                ))
-            })
-            .collect();
+                ));
+            }
+        }
+        return Ok(entries);
     }
 
     let absolute = std::path::absolute(path)?;
@@ -312,7 +320,6 @@ pub fn enumerate(
         }
     };
 
-    let mut entries = Vec::new();
     loop {
         check_cancelled(&cancelled)?;
         let len = data
@@ -321,7 +328,7 @@ pub fn enumerate(
             .position(|&c| c == 0)
             .unwrap_or(data.cFileName.len());
         let name = &data.cFileName[..len];
-        if name != [46] && name != [46, 46] {
+        if name != [46] && name != [46, 46] && listed(data.dwFileAttributes) {
             entries.push(Entry::with_times(
                 OsString::from_wide(name),
                 data.dwFileAttributes,
@@ -499,6 +506,37 @@ fn user_locale_value(kind: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enumeration_skips_system_files_and_folders_but_keeps_hidden_items() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        for (name, flags) in [
+            ("normal", FILE_ATTRIBUTE_NORMAL),
+            ("hidden", FILE_ATTRIBUTE_HIDDEN),
+            ("system", FILE_ATTRIBUTE_SYSTEM),
+            ("both", FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM),
+        ] {
+            let folder = temp.path().join(name);
+            let file = folder.with_extension("txt");
+            fs::create_dir(&folder)?;
+            fs::write(&file, b"x")?;
+            for item in [folder, file] {
+                let path = wide(item.as_os_str());
+                // テスト専用の項目にだけ属性を付ける。終端を含むパスは呼び出し中有効。
+                unsafe { SetFileAttributesW(PCWSTR(path.as_ptr()), flags) }?;
+            }
+        }
+        for method in [Method::Std, Method::Find, Method::Basic, Method::Large] {
+            let rows = enumerate(temp.path(), method, || false)?;
+            assert_eq!(rows.len(), 4, "{method:?}");
+            for name in ["normal", "normal.txt", "hidden", "hidden.txt"] {
+                let row = rows.iter().find(|row| row.name == name).unwrap();
+                assert_eq!(row.hidden, name.starts_with("hidden"));
+                assert_eq!(row.directory, !name.ends_with(".txt"));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn reversing_each_section_matches_sorting_again() {
