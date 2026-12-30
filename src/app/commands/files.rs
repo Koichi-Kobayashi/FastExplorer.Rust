@@ -55,6 +55,20 @@ fn create(path: &Path, folder: bool) -> io::Result<crate::journal::Group> {
     Ok(crate::journal::Step::created(path, file))
 }
 
+// 「.\名前」や絶対パスも受け付けるが、別の親を指定したパスの末尾だけを
+// 取り出して現在のフォルダーの同名項目を操作しない。可視行との照合は従来どおり。
+fn current_name<'a>(parent: &Path, input: &'a str) -> Result<&'a str, String> {
+    let leaf = input.rsplit(['\\', '/']).next().unwrap_or_default();
+    shell::validate_name(leaf).map_err(|e| e.to_string())?;
+    if leaf != input {
+        let path = resolve(Some(parent), input).ok_or("有効なパスを入力してください")?;
+        if path.parent() != Some(parent) || path.file_name() != Some(OsStr::new(leaf)) {
+            return Err("現在のフォルダー内の項目を指定してください".into());
+        }
+    }
+    Ok(leaf)
+}
+
 impl Explorer {
     pub(super) fn file_command(
         &mut self,
@@ -71,10 +85,9 @@ impl Explorer {
         }
         let parent = tab.history.current().ok_or("フォルダーを開いてください")?;
         let args = arguments(args)?;
-        let valid = |s: &str| shell::validate_name(s).map_err(|e| e.to_string());
         let (query, intent) = match (name, args.as_slice()) {
             ("mkdir" | "touch", [leaf]) => {
-                valid(leaf)?;
+                let leaf = current_name(parent, leaf)?;
                 let path = parent.join(leaf);
                 let file_name = OsString::from(leaf);
                 let folder = name == "mkdir";
@@ -112,10 +125,7 @@ impl Explorer {
             }
             ("select", [pattern]) => (*pattern, Intent::Select),
             ("del", [leaf]) => (*leaf, Intent::Recycle),
-            ("ren", [old, new]) => {
-                valid(new)?;
-                (*old, Intent::Rename((*new).into()))
-            }
+            ("ren", [old, new]) => (*old, Intent::Rename(current_name(parent, new)?.into())),
             ("move" | "copy", [source, destination]) => {
                 let to = resolve(Some(parent), destination)
                     .filter(|p| p.is_absolute())
@@ -133,9 +143,11 @@ impl Explorer {
                 );
             }
         };
-        if !matches!(intent, Intent::Select) {
-            valid(query)?;
-        }
+        let query = if matches!(intent, Intent::Select) {
+            query
+        } else {
+            current_name(parent, query)?
+        };
         let query = query.to_owned();
         let prior = tab.selection.clone();
         let (id, revision) = (tab.id, tab.order_revision);
@@ -355,6 +367,66 @@ mod tests {
         ));
         app.update(Message::Cancel, &workers);
         assert!(root.path().join("資料/複製.txt").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn absolute_and_relative_paths_still_require_the_exact_visible_source() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let workers = Workers::new(Default::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(root.path().into());
+        let source = root.path().join("資料 1.txt");
+        let other = root.path().join("other");
+        run(&mut app, &workers, r"/mkdir .\other");
+        run(
+            &mut app,
+            &workers,
+            &format!(r#"/touch "{}""#, source.display()),
+        );
+        assert!(source.is_file());
+        let hidden = other.join("資料 1.txt");
+        std::fs::write(&hidden, b"KEEP")?;
+        for command in [
+            r#"/del "other\資料 1.txt""#,
+            r#"/del ".\資料 1.TXT""#,
+            r#"/ren ".\資料 1.txt" other\new.txt"#,
+            r#"/move "other\資料 1.txt" new.txt"#,
+            r#"/copy "other\資料 1.txt" new.txt"#,
+        ] {
+            run(&mut app, &workers, command);
+            assert!(app.edit.is_none(), "{command}");
+            assert!(source.is_file() && !root.path().join("new.txt").exists());
+            assert_eq!(std::fs::read(&hidden)?, b"KEEP");
+        }
+        run(&mut app, &workers, "/filter *.png");
+        run(
+            &mut app,
+            &workers,
+            &format!(r#"/del "{}""#, source.display()),
+        );
+        assert!(app.edit.is_none());
+        run(&mut app, &workers, "/filter");
+        run(
+            &mut app,
+            &workers,
+            &format!(r#"/copy "{}" other\copy.txt"#, source.display()),
+        );
+        assert!(other.join("copy.txt").is_file());
+        run(&mut app, &workers, r#"/ren ".\資料 1.txt" .\new.txt"#);
+        let renamed = root.path().join("new.txt");
+        assert!(renamed.is_file());
+        run(
+            &mut app,
+            &workers,
+            &format!(r#"/del "{}""#, renamed.display()),
+        );
+        assert!(matches!(
+            app.edit.as_ref().map(|e| &e.kind),
+            Some(EditKind::Recycle(_))
+        ));
+        app.update(Message::Cancel, &workers);
+        assert!(renamed.is_file());
         Ok(())
     }
 }

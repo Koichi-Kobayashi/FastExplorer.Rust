@@ -2,6 +2,8 @@
 use super::*;
 use crate::language::tr;
 mod files;
+#[cfg(test)]
+mod path_tests;
 pub use files::Rows;
 
 const COMMANDS: &[(&str, &str)] = &[
@@ -77,6 +79,70 @@ fn unquote(text: &str) -> &str {
     text.trim().trim_matches('"')
 }
 
+// WPF の IsPathInput と同様に、単独のパスは空白もアポストロフィーも含めて1つの値。
+// Rust では / から始まる組み込みコマンドがあるため、その名前だけを優先する。
+fn direct_path(text: &str, completing: bool) -> Option<&str> {
+    let explicit = |s: &str| {
+        matches!(s.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..])
+            || s.starts_with(['\\', '%'])
+            || [r".\", r"..\", "./", "../"]
+                .into_iter()
+                .any(|p| s.starts_with(p))
+            || fast_explorer::navigation::virtual_place(Path::new(s)).is_some()
+    };
+    let text = text.trim();
+    // 「/」でコマンド欄を開き、続けてパスを貼り付けた場合も扱う。//server は UNC。
+    let text = text
+        .strip_prefix('/')
+        .filter(|rest| !rest.starts_with('/') && (rest.starts_with(['"', '\'']) || explicit(rest)))
+        .unwrap_or(text);
+    let quoted = text.starts_with(['"', '\'']);
+    let value = if quoted {
+        let quote = text.chars().next()?;
+        let rest = &text[1..];
+        match rest.strip_suffix(quote) {
+            Some(value) => value,
+            None if completing => rest,
+            None => return None,
+        }
+    } else {
+        text
+    };
+    if value.contains('"') {
+        return None;
+    }
+    if let Some(root) = value.strip_prefix('/') {
+        let first = root.split(char::is_whitespace).next()?;
+        if !quoted
+            && (first.is_empty()
+                || first.eq_ignore_ascii_case("L")
+                || first.eq_ignore_ascii_case("R")
+                || COMMANDS
+                    .iter()
+                    .any(|(name, _)| name.trim().eq_ignore_ascii_case(first)))
+        {
+            return None;
+        }
+        return Some(value);
+    }
+    explicit(value).then_some(value)
+}
+
+fn command_parts(text: &str) -> (&str, &str) {
+    if let Some(path) = direct_path(text, false) {
+        return ("cd", path);
+    }
+    let text = text.trim().trim_start_matches('/');
+    let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let args = args.trim_start();
+    // 引数なしは WPF と同じく現在地を Explorer に渡す。ファイル指定時は既定アプリを維持。
+    if name.eq_ignore_ascii_case("open") && args.is_empty() {
+        ("explorer", "")
+    } else {
+        (name, args)
+    }
+}
+
 fn resolve(base: Option<&Path>, value: &str) -> Option<PathBuf> {
     let value = unquote(value);
     if value.is_empty() {
@@ -97,6 +163,9 @@ fn resolve(base: Option<&Path>, value: &str) -> Option<PathBuf> {
     }
     expanded.push(rest);
     let path = PathBuf::from(expanded);
+    if fast_explorer::navigation::virtual_place(&path).is_some() {
+        return Some(path);
+    }
     let path = if path.is_absolute() {
         path
     } else {
@@ -222,7 +291,7 @@ fn pane_option(input: &str) -> Result<Option<(bool, String)>, &'static str> {
         } else if ch.is_whitespace() {
             let word = &input[start..index];
             let flag = if start == 0 {
-                word.trim_start_matches('/')
+                word.strip_prefix('/').unwrap_or(word)
             } else {
                 word.strip_prefix('/').unwrap_or_default()
             };
@@ -235,14 +304,16 @@ fn pane_option(input: &str) -> Result<Option<(bool, String)>, &'static str> {
             start = index + ch.len_utf8();
         }
     }
-    if quote.is_some() {
-        return Err("引用符を閉じてください");
-    }
-    Ok(option.map(|(right, start, end)| {
+    let routed = option.map(|(right, start, end)| {
         let mut value = input.to_owned();
         value.replace_range(start..end, "");
         (right, value.trim().to_owned())
-    }))
+    });
+    let text = routed.as_ref().map_or(input, |(_, text)| text.as_str());
+    if quote.is_some() && direct_path(text, false).is_none() {
+        return Err("引用符を閉じてください");
+    }
+    Ok(routed)
 }
 
 fn options(text: &str) -> Vec<Choice> {
@@ -304,7 +375,8 @@ impl Completion {
             if !matches!(
                 command.as_deref(),
                 Some("cd" | "newtab" | "open" | "code" | "explorer")
-            ) {
+            ) && (!self.choices.is_empty() || direct_path(text, true).is_none())
+            {
                 return;
             }
         }
@@ -332,6 +404,11 @@ impl Completion {
         let ticket = self.generation.advance();
         self.task = Some(ctx.submit(
             move |token| {
+                if command && let Some(path) = direct_path(&text, true) {
+                    let mut rows = paths(base.as_deref(), path, "", &token);
+                    rows.retain(|c| matches!(c.kind, ChoiceKind::Folder));
+                    return Message::Suggestions(ticket, Arc::new(rows));
+                }
                 let offset = if command {
                     text.find(' ').map_or(0, |i| i + 1)
                 } else {
@@ -456,9 +533,7 @@ impl Explorer {
             self.note = "操作が終わってから実行してください".into();
             return;
         }
-        let text = text.trim().trim_start_matches('/');
-        let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-        let args = args.trim_start();
+        let (name, args) = command_parts(text);
         let name = name.to_ascii_lowercase();
         if matches!(
             name.as_str(),
@@ -605,6 +680,12 @@ pub fn guide(ui: &mut egui::Ui) {
     ));
     ui.label("/sort    name / date / type / size");
     ui.label("/view    details / list / tiles / large / medium / small / content");
+    ui.label(r".\folder    ..\folder    C:\folder    %TEMP%");
+    ui.label(format!(
+        "/open    /explorer    {}",
+        tr("エクスプローラーで表示")
+    ));
+    ui.label(r#"/open "file name.txt""#);
     ui.label("/select    *.txt    /select    file?.txt");
     ui.label(tr("空白入りの名前は二重引用符で囲みます。"));
     ui.label(r#"/ren "old name.txt" "new name.txt""#);
