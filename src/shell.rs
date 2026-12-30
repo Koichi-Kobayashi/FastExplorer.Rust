@@ -17,7 +17,7 @@ use std::{
     os::windows::ffi::OsStringExt,
     path::{Component, Path, PathBuf},
 };
-pub use transferred::Receipt;
+pub use transferred::{Receipt, SourceCheck};
 use windows::{
     Win32::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
@@ -697,7 +697,10 @@ fn transfer_items(
     if keep_both {
         flags |= FOF_RENAMEONCOLLISION | FOFX_PRESERVEFILEEXTENSIONS;
     }
-    let created = std::sync::Arc::new(std::sync::Mutex::new(Receipt::default()));
+    let created = std::sync::Arc::new(std::sync::Mutex::new(Receipt {
+        track_moves: receipt.track_moves,
+        ..Default::default()
+    }));
     let result = with_file_operation(flags, |operation| unsafe {
         let target = item(destination)?;
         let destination: std::sync::Arc<Path> = item_path(&target)
@@ -709,6 +712,7 @@ fn transfer_items(
                 receipt: created.clone(),
                 original,
                 check_delete: None,
+                check_source: receipt.check_source.clone(),
             }
             .into()
         };
@@ -719,8 +723,8 @@ fn transfer_items(
         for path in paths {
             let source = item(path)?;
             if cut {
-                // タグを引き継ぐ場合だけ項目別に移動元を控える。コピー時は共通の通知先を使う。
-                let specific = receipt.track_moves.then(|| observer(Some(path.clone())));
+                let specific = (receipt.track_moves || receipt.check_source.is_some())
+                    .then(|| observer(Some(path.clone())));
                 operation.MoveItem(
                     &source,
                     &target,
@@ -728,7 +732,8 @@ fn transfer_items(
                     specific.as_ref().unwrap_or(&common),
                 )?;
             } else {
-                let specific = staging.then(|| observer(Some(path.clone())));
+                let specific = (staging || receipt.check_source.is_some())
+                    .then(|| observer(Some(path.clone())));
                 operation.CopyItem(
                     &source,
                     &target,
@@ -776,6 +781,7 @@ pub fn recycle_recorded(
                     receipt: result.clone(),
                     original: Some(path.clone()),
                     check_delete: Some(watch.clone()),
+                    check_source: None,
                 }
                 .into();
                 operation.DeleteItem(&item(path)?, &observer)?;

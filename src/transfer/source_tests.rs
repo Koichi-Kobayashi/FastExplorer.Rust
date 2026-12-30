@@ -1,0 +1,142 @@
+use super::*;
+use std::{fs, io};
+
+// A だけが競合し、B は比較画面に出ない。
+fn files(root: &Path) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
+    let source = root.join("転送元");
+    let target = root.join("転送先");
+    fs::create_dir(&source)?;
+    fs::create_dir(&target)?;
+    let a = source.join("A.txt");
+    let b = source.join("B.txt");
+    fs::write(&a, b"first")?;
+    fs::write(&b, b"second")?;
+    fs::write(target.join("A.txt"), b"existing")?;
+    Ok((a, b, target))
+}
+
+fn assert_rejected(plan: &Plan, choice: Choice) {
+    // 未回答や比較待ちではなく、実行前の再照合で全体を止める。
+    assert!(plan.ready(&[choice]));
+    assert!(plan.batches(&[choice]).is_err());
+    let Message::DropDone(done) = plan.execute(&[choice]) else {
+        panic!("転送結果がありません");
+    };
+    assert!(done.result.is_err());
+    assert!(done.created.is_empty());
+    assert!(done.history.is_empty());
+    assert!(done.tag_paths.is_empty());
+    assert_eq!(done.unrecorded, 0);
+}
+
+#[test]
+fn replaced_nonconflicting_source_blocks_paste_and_drop_before_any_transfer() -> io::Result<()> {
+    for moving in [false, true] {
+        for dropping in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let (a, b, target) = files(temp.path())?;
+            let c = b.with_file_name("C.txt");
+            fs::write(&c, b"unchanged")?;
+            // B より前の有効な C も転送しない。競合が最後に見つかる順序も試す。
+            let plan = if dropping {
+                Plan::for_drop(
+                    vec![c.clone(), b.clone(), a.clone()],
+                    target.clone(),
+                    moving,
+                    0,
+                )
+            } else {
+                Plan::new(
+                    vec![a.clone(), c.clone(), b.clone()],
+                    target.clone(),
+                    moving,
+                    moving.then_some(7),
+                )
+            };
+            assert_eq!(
+                plan.batches(&[Choice::Skip]).unwrap(),
+                (vec![c.clone(), b.clone()], vec![])
+            );
+            let original = b.with_extension("original");
+            fs::rename(&b, &original)?;
+            fs::write(&b, b"switch")?;
+            assert_rejected(&plan, Choice::Skip);
+            assert_eq!(fs::read(&original)?, b"second");
+            assert_eq!(fs::read(&b)?, b"switch");
+            assert_eq!(fs::read(&c)?, b"unchanged");
+            assert_eq!(fs::read(&a)?, b"first");
+            assert_eq!(fs::read(target.join("A.txt"))?, b"existing");
+            assert!(!target.join("B.txt").try_exists()?);
+            assert!(!target.join("C.txt").try_exists()?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn replaced_source_parent_blocks_transfer_even_when_file_identity_matches() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (a, initial, target) = files(temp.path())?;
+    let parent = temp.path().join("別の転送元");
+    fs::create_dir(&parent)?;
+    let b = parent.join("B.txt");
+    fs::rename(initial, &b)?;
+    let old = temp.path().join("元の親");
+    let before = Version::read(&b)?;
+    let plan = Plan::for_drop(vec![a, b.clone()], target.clone(), true, 0);
+    fs::rename(&parent, &old)?;
+    fs::create_dir(&parent)?;
+    fs::rename(old.join("B.txt"), &b)?;
+    assert_eq!(Version::read(&b)?, before);
+    assert_rejected(&plan, Choice::Skip);
+    assert_eq!(fs::read(&b)?, b"second");
+    assert!(!target.join("B.txt").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn replacement_before_details_load_cannot_be_authorized_by_late_comparison() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (a, b, target) = files(temp.path())?;
+    let plan = Plan::new(vec![a.clone(), b.clone()], target.clone(), false, None);
+    let original = a.with_extension("original");
+    fs::rename(&a, &original)?;
+    fs::write(&a, b"other")?;
+    // 比較ワーカーが差し替え後のファイルを読んだ場合、比較情報の再読込だけでは検出できない。
+    let conflict = &plan.conflicts[0];
+    conflict.details.set(conflict.read(&a)).unwrap();
+    assert_rejected(&plan, Choice::Replace);
+    assert_rejected(&plan, Choice::Both);
+    assert_eq!(fs::read(original)?, b"first");
+    assert_eq!(fs::read(a)?, b"other");
+    assert_eq!(fs::read(b)?, b"second");
+    assert_eq!(fs::read(target.join("A.txt"))?, b"existing");
+    assert!(!target.join("B.txt").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn changed_skipped_source_does_not_block_an_unrelated_copy() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (a, b, target) = files(temp.path())?;
+    let plan = Plan::new(vec![a.clone(), b.clone()], target.clone(), false, None);
+    let original = a.with_extension("original");
+    fs::rename(&a, &original)?;
+    fs::write(&a, b"other")?;
+    assert_eq!(
+        plan.batches(&[Choice::Skip]).unwrap(),
+        (vec![b.clone()], vec![])
+    );
+    let Message::DropDone(done) = plan.execute(&[Choice::Skip]) else {
+        panic!("転送結果がありません");
+    };
+    assert!(done.result.is_ok(), "{:?}", done.result);
+    assert_eq!(done.skipped, 1);
+    assert_eq!(done.created.len(), 1);
+    assert_eq!(fs::read(original)?, b"first");
+    assert_eq!(fs::read(a)?, b"other");
+    assert_eq!(fs::read(b)?, b"second");
+    assert_eq!(fs::read(target.join("A.txt"))?, b"existing");
+    assert_eq!(fs::read(target.join("B.txt"))?, b"second");
+    Ok(())
+}

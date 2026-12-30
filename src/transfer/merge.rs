@@ -33,6 +33,7 @@ struct Folder {
 
 #[derive(Default)]
 pub(super) struct Completed {
+    pub check_source: Option<shell::SourceCheck>,
     pub history: Vec<Step>,
     pub budget: crate::journal::copies::Budget,
     pub nested: Vec<Step>,
@@ -266,6 +267,7 @@ impl Completed {
                 &fresh,
                 folder,
                 None,
+                self.check_source.clone(),
                 &mut self.budget,
                 &mut self.history,
                 &mut names,
@@ -295,6 +297,7 @@ impl Completed {
         }
         let mut receipt = shell::Receipt {
             track_moves: self.track_moves,
+            check_source: self.check_source.clone(),
             ..Default::default()
         };
         let result = shell::transfer_recorded(paths, folder, moving, keep_both, &mut receipt);

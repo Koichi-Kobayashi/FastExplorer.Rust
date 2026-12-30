@@ -79,8 +79,29 @@ fn chain(folder: &Path) -> impl Iterator<Item = &Path> {
     folder.ancestors().collect::<Vec<_>>().into_iter().rev()
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Location(Arc<[Parent]>);
+
+// 取り消し履歴を作れないハードリンクや再解析ポイントも、転送時は項目自体を照合する。
+// 親の情報は同じ場所のファイルで共有し、確認画面が開いている間はロックを持たない。
+#[derive(PartialEq, Eq)]
+pub(crate) struct TransferSource {
+    parent: Location,
+    entry: Identity,
+    kind: u32,
+}
+
+impl TransferSource {
+    pub(crate) fn capture(path: &Path, parents: &mut ParentCache) -> Option<Self> {
+        let parent = parents.capture(path.parent()?)?;
+        let version = Version::inspect_entry(&handle(path, false).ok()?, true).ok()?;
+        Some(Self {
+            parent,
+            entry: version.into(),
+            kind: version.attrs & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0),
+        })
+    }
+}
 
 #[derive(Default)]
 pub struct ParentCache(HashMap<PathBuf, Option<Location>>);

@@ -3,11 +3,18 @@
 use crate::language::{fill, tr};
 mod merge;
 mod paste;
-use crate::{app::Message, file_drop::Outcome, journal::Version};
+#[cfg(test)]
+mod source_tests;
+use crate::{
+    app::Message,
+    file_drop::Outcome,
+    journal::{ParentCache, TransferSource, Version},
+};
 use eframe::egui::{self, Ui};
 pub(crate) use paste::same_root;
 use paste::{Mode, Routing, Source};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -50,6 +57,7 @@ impl Conflict {
 
 pub struct Plan {
     paths: Vec<PathBuf>,
+    originals: Option<Arc<HashMap<PathBuf, TransferSource>>>,
     routing: Routing,
     destination: PathBuf,
     track_moves: bool,
@@ -84,6 +92,7 @@ impl Plan {
     fn prepare(paths: Vec<PathBuf>, destination: PathBuf, routing: Routing) -> Self {
         let mut plan = Self {
             routing,
+            originals: None,
             paths: Vec::with_capacity(paths.len()),
             destination,
             track_moves: false,
@@ -117,6 +126,18 @@ impl Plan {
                 }
             }
             plan.paths.push(source);
+        }
+        // 競合の比較情報は画面表示後に届く。通常行も含め、それより前に
+        // 元のファイルと親を記録する。取得できない行はスキップ以外を許さない。
+        if !plan.conflicts.is_empty() || plan.paths.len() > 1 {
+            let mut parents = ParentCache::default();
+            let mut originals = HashMap::with_capacity(plan.paths.len());
+            for path in &plan.paths {
+                if let Some(source) = TransferSource::capture(path, &mut parents) {
+                    originals.insert(path.clone(), source);
+                }
+            }
+            plan.originals = Some(Arc::new(originals));
         }
         plan
     }
@@ -155,11 +176,23 @@ impl Plan {
         let mut normal = Vec::new();
         let mut both = Vec::new();
         let mut conflicts = self.conflicts.iter().zip(choices).peekable();
+        let mut parents = ParentCache::default();
         for (i, path) in self.paths.iter().enumerate() {
-            if let Some((c, &choice)) = conflicts.next_if(|(c, _)| c.index == i) {
-                if choice == Choice::Skip {
-                    continue;
-                }
+            let conflict = conflicts.next_if(|(c, _)| c.index == i);
+            if matches!(conflict, Some((_, Choice::Skip))) {
+                continue;
+            }
+            if let Some(originals) = &self.originals
+                && !originals.get(path).is_some_and(|source| {
+                    TransferSource::capture(path, &mut parents).as_ref() == Some(source)
+                })
+            {
+                return Err(fill(
+                    "転送元の項目または親フォルダーを再確認できません。{0}",
+                    path.display(),
+                ));
+            }
+            if let Some((c, &choice)) = conflict {
                 // ファイル名だけでなく、確認画面が使用したID、更新日時、長さ、属性を再照合。
                 let now = c.read(path)?;
                 if c.details.get() != Some(&Ok(now)) {
@@ -180,6 +213,15 @@ impl Plan {
 
     fn execute(&self, choices: &[Choice]) -> Message {
         let mut completed = merge::Completed {
+            check_source: self.originals.as_ref().map(|originals| {
+                let originals = originals.clone();
+                Arc::new(move |path: &Path| {
+                    originals.get(path).is_some_and(|source| {
+                        TransferSource::capture(path, &mut ParentCache::default()).as_ref()
+                            == Some(source)
+                    })
+                }) as fast_explorer::shell::SourceCheck
+            }),
             track_moves: self.track_moves || self.routing.needs_receipts(),
             ..Default::default()
         };

@@ -323,6 +323,7 @@ pub(crate) fn copy_new(
     paths: &[PathBuf],
     parent: &Path,
     requested: Option<&std::ffi::OsStr>,
+    check_source: Option<shell::SourceCheck>,
     budget: &mut Budget,
     history: &mut Vec<Step>,
     created: &mut HashSet<OsString>,
@@ -335,7 +336,10 @@ pub(crate) fn copy_new(
             .map_err(|e| e.to_string())?;
     }
     let stage = Stage::create(parent).map_err(|e| e.to_string())?;
-    let mut receipt = shell::Receipt::default();
+    let mut receipt = shell::Receipt {
+        check_source,
+        ..Default::default()
+    };
     let mut result = shell::stage_copies(paths, &stage.0, &mut receipt);
     let mut parents = ParentCache::default();
     for (source, path) in receipt.copies {
@@ -404,6 +408,7 @@ mod tests {
         copy_new(
             &[source.into()],
             destination,
+            None,
             None,
             &mut Budget::default(),
             &mut history,
@@ -495,6 +500,7 @@ mod tests {
                             &paths,
                             target.path(),
                             None,
+                            None,
                             &mut Budget::default(),
                             &mut steps,
                             &mut created,
@@ -544,6 +550,7 @@ mod tests {
         copy_new(
             &paths,
             &target,
+            None,
             None,
             &mut Budget::default(),
             &mut steps,

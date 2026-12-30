@@ -8,9 +8,12 @@ use std::{
 };
 use windows::core::{HRESULT, PCWSTR, Ref, Result, implement};
 
+pub type SourceCheck = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
 /// コピー先の選択には名前だけ、タグの移動にはShellが通知した移動元と移動先の組を使う。
 #[derive(Default)]
 pub struct Receipt {
+    pub check_source: Option<SourceCheck>,
     pub names: HashSet<OsString>,
     pub moves: Vec<(PathBuf, PathBuf)>,
     pub track_moves: bool,
@@ -30,9 +33,21 @@ pub(super) struct Completed {
     pub(super) receipt: Arc<Mutex<Receipt>>,
     pub(super) original: Option<PathBuf>,
     pub(super) check_delete: Option<Arc<RecycleCheck>>,
+    pub(super) check_source: Option<SourceCheck>,
 }
 
 impl Completed_Impl {
+    fn verify_source(&self) -> Result<()> {
+        // Shellが前の項目を処理している間にも、次の転送元は差し替わり得る。
+        // 再帰通知でも照合する対象は、この操作に登録した最上位の項目。
+        if let Some(check) = &self.check_source
+            && !self.original.as_deref().is_some_and(|path| check(path))
+        {
+            return Err(windows::Win32::Foundation::E_ABORT.into());
+        }
+        Ok(())
+    }
+
     fn record(
         &self,
         result: HRESULT,
@@ -58,7 +73,7 @@ impl Completed_Impl {
             if let Some(source) = original {
                 if copying {
                     receipt.copies.push((source, path));
-                } else {
+                } else if receipt.track_moves {
                     receipt.moves.push((source, path));
                 }
             }
@@ -85,7 +100,7 @@ fn matching_source<'a>(source: Option<&'a Path>, actual: Option<&Path>) -> Optio
         .then_some(source)
 }
 
-// Shellの確認や進捗画面はWindowsに任せ、移動・コピー完了時の通知だけ利用する。
+// 確認と進捗はWindowsに任せ、実行直前の照合と完了通知を受け取る。
 impl IFileOperationProgressSink_Impl for Completed_Impl {
     fn StartOperations(&self) -> Result<()> {
         Ok(())
@@ -118,7 +133,7 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
         _psidestinationfolder: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
     ) -> Result<()> {
-        Ok(())
+        self.verify_source()
     }
     fn PostMoveItem(
         &self,
@@ -140,7 +155,7 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
         _psidestinationfolder: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
     ) -> Result<()> {
-        Ok(())
+        self.verify_source()
     }
     fn PostCopyItem(
         &self,
@@ -244,6 +259,37 @@ fn delete_guard_rejects_permanent_or_unverified_targets() {
         &check
     ));
     assert!(!allow_recycle(128, good, good, &|_| false));
+}
+
+#[test]
+fn shell_rechecks_sources_before_copy_and_move() -> std::io::Result<()> {
+    use std::fs;
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("変更されたファイル.txt");
+    let target = root.path().join("先");
+    fs::create_dir(&target)?;
+    fs::write(&source, b"replacement")?;
+    for moving in [false, true] {
+        let mut receipt = Receipt {
+            check_source: Some(Arc::new(|_| false)),
+            track_moves: true,
+            ..Default::default()
+        };
+        assert!(
+            super::transfer_recorded(
+                std::slice::from_ref(&source),
+                &target,
+                moving,
+                false,
+                &mut receipt
+            )
+            .is_err()
+        );
+        assert!(receipt.moves.is_empty() && receipt.copies.is_empty() && receipt.names.is_empty());
+        assert_eq!(fs::read(&source)?, b"replacement");
+        assert_eq!(fs::read_dir(&target)?.count(), 0);
+    }
+    Ok(())
 }
 
 #[test]

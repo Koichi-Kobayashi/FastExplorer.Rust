@@ -230,6 +230,7 @@ fn transfer_as(path: PathBuf, target: PathBuf, moving: bool, track_moves: bool) 
             &[path],
             parent,
             target.file_name(),
+            None,
             &mut budget,
             Arc::make_mut(&mut outcome.history),
             Arc::make_mut(&mut outcome.created),
