@@ -330,6 +330,62 @@ fn rename_dismissal_keeps_ime_and_ignores_simultaneous_confirmation() {
 }
 
 #[test]
+fn ime_commit_and_cancel_do_not_finish_rename_at_different_scales() {
+    // 日本語IMEの確定キーと変換結果が同じフレームで届く場合を再現する。
+    // 名前変更の対象は専用の一時フォルダーだけにする。
+    for scale in [1., 1.25, 1.5, 2.] {
+        for commit in [true, false] {
+            let (root, mut d) = edit_first_folder("A");
+            let ctx = d.left.workers.ctx();
+            let mut frame = |events: Vec<Event>| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1340., 760.),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&input.viewport_id)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                d.raw_input_hook(&ctx, &mut input);
+                ctx.run_ui(input, |ui| d.draw_content(ui))
+                    .textures_delta
+                    .clear();
+                assert_eq!(ctx.pixels_per_point(), scale);
+                assert!(!d.left.explorer.busy);
+                d.left.explorer.edit.as_ref().map(|e| e.text.clone())
+            };
+            frame(vec![]);
+            frame(vec![Event::Ime(ImeEvent::Preedit {
+                text: "かな".into(),
+                active_range_chars: None,
+            })]);
+            let (key, value) = if commit {
+                (Key::Enter, "仮名📁")
+            } else {
+                (Key::Escape, "")
+            };
+            let text = frame(vec![
+                press(key, Modifiers::NONE),
+                Event::Ime(ImeEvent::Commit(value.into())),
+            ])
+            .expect("変換操作だけで名前変更が終了しました");
+            if commit {
+                assert_eq!(text, value);
+            } else {
+                assert!(!text.contains("かな"));
+            }
+            assert!(frame(vec![press(Key::Escape, Modifiers::NONE)]).is_none());
+            assert!(root.path().join("A").is_dir());
+        }
+    }
+}
+
+#[test]
 fn rename_inside_and_outside_clicks_in_each_view_mode() {
     for (mode, _) in view::grid::Mode::CHOICES {
         let mut d = split_desktop();
