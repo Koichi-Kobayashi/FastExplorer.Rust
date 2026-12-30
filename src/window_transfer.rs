@@ -1,7 +1,7 @@
 //! 別ウィンドウには選んだタブ1件、言語変更による再起動には現在のウィンドウ全体を渡す。
 //! どちらも親子間のパイプを使い、他のウィンドウのセッションファイルを上書きしない。
 pub mod peer;
-use crate::{app::Explorer, session::Session};
+use crate::{app::Explorer, interop::tabs::Baseline, session::Session};
 use std::{
     io::{self, Read, Write},
     process::{Command, Stdio},
@@ -20,15 +20,31 @@ pub enum Incoming {
     Restart,
 }
 
-pub fn decode_restart(input: impl Read) -> io::Result<(Session, bool)> {
+fn read_restart<T>(
+    input: impl Read,
+    header: impl FnOnce(&str) -> io::Result<T>,
+) -> io::Result<(Session, T)> {
     let mut text = String::new();
     input.take(MAX_SESSION + 1).read_to_string(&mut text)?;
     if text.len() as u64 > MAX_SESSION {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let (role, session) = text.split_once('\n').ok_or(io::ErrorKind::InvalidData)?;
-    let primary = role.parse().map_err(|_| io::ErrorKind::InvalidData)?;
-    Ok((Session::parse(session)?, primary))
+    Ok((Session::parse(session)?, header(role)?))
+}
+
+// Store 更新券の保存形式は変えない。
+pub fn decode_restart(input: impl Read) -> io::Result<(Session, bool)> {
+    read_restart(input, |role| {
+        role.parse().map_err(|_| io::ErrorKind::InvalidData.into())
+    })
+}
+
+pub fn decode_language_restart(input: impl Read) -> io::Result<(Session, Option<Baseline>)> {
+    read_restart(input, |header| match header {
+        "false" => Ok(None),
+        _ => Baseline::from_restart(header).map(Some),
+    })
 }
 
 pub fn decode(input: impl Read) -> io::Result<Session> {
@@ -72,8 +88,9 @@ pub fn send(session: Session, position: Option<POINT>) -> Result<(), TransferErr
     launch(session, None, position).map_err(|e| TransferError::Launch(e.to_string()))
 }
 
-pub fn restart(session: Session, primary: bool) -> io::Result<()> {
-    launch(session, Some(primary), None)
+pub fn restart(session: Session, baseline: Option<&Baseline>) -> io::Result<()> {
+    let header = baseline.map(Baseline::restart_header).transpose()?;
+    launch(session, Some(header.as_deref().unwrap_or("false")), None)
 }
 
 pub fn position(args: impl Iterator<Item = std::ffi::OsString>) -> Option<POINT> {
@@ -89,7 +106,7 @@ pub fn position(args: impl Iterator<Item = std::ffi::OsString>) -> Option<POINT>
     })
 }
 
-fn launch(session: Session, restart: Option<bool>, position: Option<POINT>) -> io::Result<()> {
+fn launch(session: Session, restart: Option<&str>, position: Option<POINT>) -> io::Result<()> {
     // フィルターやパスをコマンドラインや一時ファイルに残さず、子プロセスに直接渡す。
     let mut command = Command::new(std::env::current_exe()?);
     command.arg(if restart.is_some() { RESTART } else { ARG });
@@ -103,8 +120,8 @@ fn launch(session: Session, restart: Option<bool>, position: Option<POINT>) -> i
         .stdout(Stdio::piped())
         .spawn()?;
     let mut input = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
-    if let Some(primary) = restart {
-        writeln!(input, "{primary}")?;
+    if let Some(header) = restart {
+        writeln!(input, "{header}")?;
     }
     session.write_to(&mut input)?;
     drop(input);
@@ -178,6 +195,25 @@ mod tests {
         }
         assert!(decode(text.as_bytes()).is_err());
         assert!(decode_restart(text.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn language_restart_requires_a_baseline_for_the_saving_window() -> io::Result<()> {
+        let text = "0 false true\n-\n0\tfalse\t13\t\t資料\n";
+        let (_, source) = decode_language_restart(format!("false\n{text}").as_bytes())?;
+        assert!(source.is_none());
+        for bad in [
+            "true",
+            "[]",
+            "[null,null]",
+            r#"[{"LanguageCode":"en-US"},null]"#,
+        ] {
+            assert!(decode_language_restart(format!("{bad}\n{text}").as_bytes()).is_err());
+        }
+        let first = Baseline::new(&serde_json::json!({})).restart_header()?;
+        let (_, source) = decode_language_restart(format!("{first}\n{text}").as_bytes())?;
+        assert_eq!(source.unwrap().restart_header()?, first);
+        Ok(())
     }
 
     #[test]

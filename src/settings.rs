@@ -41,6 +41,7 @@ pub fn lock(path: &Path) -> io::Result<fs::File> {
 pub enum Save {
     SidebarWidth(u16),
     Language(crate::language::Language, mpsc::Sender<io::Result<()>>),
+    InheritSession(crate::interop::tabs::Baseline),
     Restart {
         preferences: Option<(crate::preferences::Preferences, crate::background::Design)>,
         session: crate::session::Session,
@@ -211,6 +212,7 @@ impl Store {
                             let _ = done.send(result);
                             ctx.request_repaint();
                         }
+                        Save::InheritSession(baseline) => shared.baseline = baseline,
                         Save::Restart {
                             preferences: draft,
                             session,
@@ -223,7 +225,10 @@ impl Store {
                                     shared.save_preferences(&prefs, &design)?;
                                     prefs.save(&preferences, &design)?;
                                 }
-                                crate::window_transfer::restart(session, primary)
+                                crate::window_transfer::restart(
+                                    session,
+                                    primary.then_some(&shared.baseline),
+                                )
                             })();
                             let _ = done.send(result);
                             ctx.request_repaint();

@@ -56,7 +56,7 @@ pub fn ticks() -> i64 {
 pub struct Shared {
     pub root: PathBuf,
     pub data: Value,
-    baseline: tabs::Baseline,
+    pub(crate) baseline: tabs::Baseline,
     previous: Value,
     read_error: Option<String>,
     // 復元できなかった要素を含む配列は、部分的な表示結果で書き戻さない。

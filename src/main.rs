@@ -64,20 +64,21 @@ fn main() {
     let mut drop_position = None;
     let received = if let Some(session) = resumed {
         // 更新中に別窓が保存した通常設定を、以前の再開券で上書きしない。
-        Some((session, None, false))
+        Some((session, None, None))
     } else if arg.as_deref() == Some(std::ffi::OsStr::new(window_transfer::ARG)) {
         drop_position = window_transfer::position(std::env::args_os().skip(2));
         let Ok(session) = window_transfer::decode(std::io::stdin().lock()) else {
             return;
         };
         let source = window_transfer::Incoming::Tab(session.tabs[0].path.clone());
-        Some((session, Some(source), false))
+        Some((session, Some(source), None))
     } else if arg.as_deref() == Some(std::ffi::OsStr::new(window_transfer::RESTART)) {
-        let Ok((session, primary)) = window_transfer::decode_restart(std::io::stdin().lock())
+        let Ok((session, baseline)) =
+            window_transfer::decode_language_restart(std::io::stdin().lock())
         else {
             return;
         };
-        Some((session, Some(window_transfer::Incoming::Restart), primary))
+        Some((session, Some(window_transfer::Incoming::Restart), baseline))
     } else {
         None
     };
@@ -130,11 +131,12 @@ fn main() {
     // GPU・ウィンドウの初期化と並行して、フォルダー列挙、設定読み込み、ドライブ取得を進める。
     let workers = Workers::prepare();
     let restored_window = received.as_ref().and_then(|(session, _, _)| session.window);
-    let (mut explorer, incoming) = if let Some((session, source, primary)) = received {
-        (
-            Explorer::receive_session(session, primary, &workers),
-            source,
-        )
+    let (mut explorer, incoming) = if let Some((session, source, baseline)) = received {
+        let Some(explorer) = Explorer::receive_session(session, baseline, &workers) else {
+            // 比較基準の引き継ぎに失敗したら受領通知を返さず、元の窓を維持する。
+            return;
+        };
+        (explorer, source)
     } else {
         let mut explorer = Explorer::create(initial);
         explorer.update(Message::Start, &workers);

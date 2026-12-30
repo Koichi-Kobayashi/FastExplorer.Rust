@@ -56,13 +56,29 @@ fn copy_part(from: &Value, to: &mut Value, keys: &[&str]) {
 }
 
 #[derive(Clone)]
-pub(super) struct Baseline {
+pub(crate) struct Baseline {
     // 元の型・省略状態は他窓との比較に、復元後の表現は自分が変更した項目の判別に使う。
     original: Value,
     restored: Option<Value>,
 }
 
 impl Baseline {
+    // 言語変更の再起動は同じ窓の続き。元の比較基準と復元後の表現の両方を
+    // 1 行の JSON で渡し、子プロセス起動までに他窓が保存した更新も保護する。
+    pub(crate) fn restart_header(&self) -> io::Result<String> {
+        Ok(serde_json::to_string(&(&self.original, &self.restored))?)
+    }
+
+    pub(crate) fn from_restart(header: &str) -> io::Result<Self> {
+        let (original, restored): (Value, Option<Value>) = serde_json::from_str(header)?;
+        for data in std::iter::once(&original).chain(restored.as_ref()) {
+            if !data.is_object() || Self::new(data).original != *data {
+                return Err(invalid());
+            }
+        }
+        Ok(Self { original, restored })
+    }
+
     pub fn new(data: &Value) -> Self {
         let mut original = json!({});
         for keys in PARTS {

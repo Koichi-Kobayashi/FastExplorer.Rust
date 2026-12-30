@@ -11,15 +11,21 @@ pub(super) enum Target {
 impl Explorer {
     pub fn receive_session(
         session: crate::session::Session,
-        primary: bool,
+        baseline: Option<crate::interop::tabs::Baseline>,
         context: &Workers,
-    ) -> Self {
+    ) -> Option<Self> {
         let mut app = Self::create(None);
         app.waiting_session = false;
-        app.save_session_on_close = primary;
         app.update(Message::Start, context);
+        if let Some(baseline) = baseline {
+            // 設定スレッドは直列処理。終了や次の再起動の依頼より先に旧基準を渡す。
+            if !app.store.as_ref()?.save(Save::InheritSession(baseline)) {
+                return None;
+            }
+            app.save_session_on_close = true;
+        }
         app.restore_session(session);
-        app
+        Some(app)
     }
 
     // 別ウィンドウからは1タブ分の表示設定だけ受け取る。現在の分割や他のタブには触れない。

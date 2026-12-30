@@ -8,6 +8,84 @@ fn open(root: &Path) -> io::Result<(Shared, Session)> {
 }
 
 #[test]
+fn language_restart_keeps_the_original_comparison_through_handoff() -> io::Result<()> {
+    use crate::settings::{Save, Store};
+    use crate::window_transfer::decode_language_restart;
+    use std::sync::mpsc;
+
+    #[derive(Clone, Copy)]
+    enum Peer {
+        None,
+        EarlierTabs,
+        LaterTabs,
+        Placement,
+    }
+    let workers = crate::worker::Workers::new(eframe::egui::Context::default());
+    for peer in [
+        Peer::None,
+        Peer::EarlierTabs,
+        Peer::LaterTabs,
+        Peer::Placement,
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let path = root.join("window_settings.json");
+        let local = root.join("session-v1.txt");
+        fs::write(
+            &path,
+            json!({"TabPaths":[""], "Width":900, "LanguageCode":"ja-JP", "Future":42}).to_string(),
+        )?;
+        let (mut parent, mut state) = open(root)?;
+        let (mut other, mut newer) = open(root)?;
+        state.tabs[0].path = root.join("再起動した窓");
+        if matches!(peer, Peer::Placement) {
+            newer.window.as_mut().unwrap().bounds[2] += 120;
+        } else {
+            newer.tabs[0].path = root.join("別の窓");
+        }
+        if matches!(peer, Peer::EarlierTabs | Peer::Placement) {
+            other.persist_session(&newer, &local)?;
+        }
+        // 言語の保存で parent.data が再読込されても比較元は更新しない。
+        parent.preferences(&root.join("preferences-v1.txt"))?;
+        parent.save_language(crate::language::Language::parse("en-US"))?;
+        let mut payload = format!("{}\n", parent.baseline.restart_header()?).into_bytes();
+        state.write_to(&mut payload)?;
+        let (received, baseline) = decode_language_restart(&payload[..])?;
+        assert_eq!(received, state);
+        let child = Store::start_in(workers.for_pane(), false, root.into(), root.into())?;
+        assert!(child.save(Save::InheritSession(baseline.unwrap())));
+        if matches!(peer, Peer::LaterTabs) {
+            // 子が設定を開いた後、終了直前にも別窓から保存する。
+            let end = Instant::now() + Duration::from_secs(10);
+            while child.poll().is_none() {
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            other.persist_session(&newer, &local)?;
+        }
+        let prior = fs::read(&local).ok();
+        let (tx, rx) = mpsc::channel();
+        assert!(child.save(Save::FinishSession(received, tx)));
+        drop(child);
+        let result = rx.try_recv().unwrap();
+        let (latest, saved) = open(root)?;
+        assert_eq!(latest.data["Future"], 42);
+        assert_eq!(latest.data["LanguageCode"], "en-US");
+        if matches!(peer, Peer::EarlierTabs | Peer::LaterTabs) {
+            assert!(result.is_err());
+            assert_eq!(saved.tabs[0].path, newer.tabs[0].path);
+            assert_eq!(fs::read(&local)?, prior.unwrap());
+        } else {
+            result?;
+            assert_eq!(saved.tabs[0].path, state.tabs[0].path);
+            assert_eq!(saved.window, newer.window);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn placement_and_tabs_survive_in_either_save_order() -> io::Result<()> {
     for placement_first in [true, false] {
         let tmp = tempfile::tempdir()?;
