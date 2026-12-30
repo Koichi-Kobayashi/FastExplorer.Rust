@@ -1120,41 +1120,21 @@ impl Tab {
         self.sort_request.advance();
         let ticket = self.request.advance();
         let special = fast_explorer::navigation::virtual_place(&path);
-        // PCを開くときは共有の一覧を取得してから履歴を進める。認証や接続に
-        // 失敗しても、移動元を失わず別のPCやフォルダーを選び直せる。
-        if special == Some(Virtual::Server)
-            && self
-                .history
-                .location()
-                .is_some_and(|old| !same_location(old, &path))
-        {
-            self.pending_server = Some(Box::new((
-                ticket,
-                crate::network::Browser::open(&path, false, None),
-            )));
-            context.wake.request_repaint();
+        if matches!(special, Some(Virtual::Network | Virtual::Server)) {
+            // ルートもPC直下も、探索中は元の一覧を保ち、戻るで中止できるようにする。
+            let refresh = matches!(self.pending, Some(Destination::Refresh)) && !restoring;
+            let browser = crate::network::Browser::open(&path, refresh, self.network.as_mut());
+            self.show_or_wait_for_network(ticket, &path, browser, context);
             return;
         }
         if path.as_os_str().is_empty() || special.is_some() {
             // 仮想フォルダーでは履歴だけを先に切り替え、Shellの列挙結果は後で受け取る。
-            let refresh = matches!(self.pending, Some(Destination::Refresh)) && !restoring;
             self.receive(ticket, &Ok(Loaded::default()));
             self.timing = None;
-            match special {
-                Some(Virtual::RecycleBin) => {
-                    let bin = self.bin.get_or_insert_with(Default::default);
-                    bin.set_explorer_order(self.explorer_order);
-                    bin.start(context, false);
-                }
-                Some(Virtual::Network | Virtual::Server) => {
-                    self.network = Some(crate::network::Browser::open(
-                        &path,
-                        refresh,
-                        self.network.take(),
-                    ));
-                }
-                // タグの定義はセッションの後に届く。ペインの描画前に最新の定義と照合する。
-                Some(Virtual::Tag) | None => {}
+            if special == Some(Virtual::RecycleBin) {
+                let bin = self.bin.get_or_insert_with(Default::default);
+                bin.set_explorer_order(self.explorer_order);
+                bin.start(context, false);
             }
             return;
         }
@@ -2366,6 +2346,11 @@ impl Explorer {
             }
             Message::History(direction) => {
                 self.cancel_edit();
+                if matches!(direction, Direction::Back)
+                    && self.current().cancel_network_search(context)
+                {
+                    return;
+                }
                 if self.current().locked {
                     let history = &self.tabs[self.active].history;
                     let target = match direction {
@@ -3495,7 +3480,7 @@ impl Explorer {
     fn backspace(&mut self, context: &Workers) {
         self.stop_typing();
         let tab = &self.tabs[self.active];
-        if tab.history.back().is_some() {
+        if tab.can_go_back() {
             self.update(Message::History(Direction::Back), context);
         } else if tab.history.location().is_some() && !tab.history.is_home() {
             // ドライブ直下からはホームへ。ロック中は元タブの履歴を変更しない。
@@ -3834,7 +3819,9 @@ impl Explorer {
             })),
             Key::Cut => Message::Action(Action::Cut),
             Key::Paste => Message::Action(Action::Paste),
-            Key::MouseBack if self.preferences.mouse_parent => {
+            Key::MouseBack
+                if self.preferences.mouse_parent && self.tabs[self.active].pending_server.is_none() =>
+            {
                 let history = &self.tabs[self.active].history;
                 // 直前が親なら履歴を戻すと「進む」で元の子フォルダーへ戻れる。
                 if history.back().is_some()

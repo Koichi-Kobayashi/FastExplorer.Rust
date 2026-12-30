@@ -10,6 +10,52 @@ use std::{
 // パス入力やタブ復元のたびにUIスレッドでネットワークへ問い合わせない。
 static MAPPED: AtomicU32 = AtomicU32::new(0);
 
+impl Tab {
+    pub(crate) fn can_go_back(&self) -> bool {
+        self.pending_server.is_some() || self.history.back().is_some()
+    }
+
+    pub(super) fn show_or_wait_for_network(
+        &mut self,
+        ticket: u64,
+        path: &Path,
+        browser: crate::network::Browser,
+        context: &Workers,
+    ) {
+        if self
+            .history
+            .location()
+            .is_some_and(|old| !same_location(old, path) || self.network.is_some())
+        {
+            self.pending_server = Some(Box::new((ticket, browser)));
+            context.wake.request_repaint();
+        } else {
+            // 新規・復元直後のタブには移動元がない。専用画面で待機・再試行する。
+            self.receive(ticket, &Ok(Loaded::default()));
+            self.timing = None;
+            self.network = Some(browser);
+        }
+    }
+
+    pub(super) fn cancel_network_search(&mut self, context: &Workers) -> bool {
+        if self.pending_server.take().is_none() {
+            return false;
+        }
+        // 探索は他のタブと共有される。このタブだけを切り離し、遅れた応答を無効にする。
+        self.request.advance();
+        self.pending = None;
+        self.pending_path = None;
+        self.pending_view = None;
+        self.loading = false;
+        self.select_first = false;
+        if self.history.current().is_some() {
+            // 探索を始める直前に中断した絞り込みや並べ替えがあれば再開する。
+            self.request_order(context);
+        }
+        true
+    }
+}
+
 impl Explorer {
     // 共有一覧の取得には既存の子プロセスを使う。列挙待ちに追加のスレッドを占有しない。
     pub(crate) fn poll_servers(&mut self, workers: &Workers) {
@@ -101,6 +147,140 @@ pub(super) fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::Browser;
+
+    fn start_search(tab: &mut Tab, path: &Path, browser: Browser, workers: &Workers) -> u64 {
+        let ticket = tab.request.advance();
+        tab.loading = true;
+        tab.pending = Some(Destination::Visit(path.into()));
+        tab.pending_path = Some(path.into());
+        tab.show_or_wait_for_network(ticket, path, browser, workers);
+        ticket
+    }
+
+    #[test]
+    fn toolbar_back_at_home_detaches_only_its_own_pending_network_search() {
+        let ctx = egui::Context::default();
+        view::install_fonts(&ctx);
+        let workers = Workers::new(ctx.clone());
+        let mut app = Explorer::create(None);
+        app.tabs.push(Tab::new(1));
+        let path = Path::new(fast_explorer::navigation::NETWORK);
+        let (browsers, complete) = Browser::simulated_shared(path);
+        for (tab, browser) in app.tabs.iter_mut().zip(browsers) {
+            tab.history.visit(PathBuf::new());
+            start_search(tab, path, browser, &workers);
+        }
+        app.poll_servers(&workers);
+        assert!(
+            app.tabs
+                .iter()
+                .all(|t| t.can_go_back() && t.loading && t.history.is_home())
+        );
+
+        // 実際の操作バーの先頭ボタンを押す。ウィンドウ、Shell、実機器は使わない。
+        let mut screen = view::Screen::default();
+        screen.split = true;
+        let pos = egui::pos2(24., 104.);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![],
+            vec![egui::Event::PointerMoved(pos), button(true)],
+            vec![button(false)],
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(820., 520.),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut messages = Vec::new();
+            ctx.run_ui(input, |ui| messages = screen.draw(ui, &mut app))
+                .textures_delta
+                .clear();
+            for message in messages {
+                assert!(matches!(message, Message::History(Direction::Back)));
+                app.update(message, &workers);
+            }
+        }
+        assert!(!app.tabs[0].can_go_back() && !app.tabs[0].loading);
+        assert!(app.tabs[0].history.is_home() && app.tabs[1].loading);
+        complete();
+        app.poll_servers(&workers);
+        assert!(app.tabs[0].history.is_home() && app.tabs[0].network.is_none());
+        assert_eq!(app.tabs[1].history.location(), Some(path));
+        assert_eq!(app.tabs[1].history.back(), Some(Path::new("")));
+        app.active = 1;
+        app.update(Message::History(Direction::Back), &workers);
+        assert!(app.tabs[1].history.is_home());
+        assert_eq!(app.tabs[1].history.forward(), Some(path));
+    }
+
+    #[test]
+    fn back_during_server_search_keeps_both_history_stacks_and_ignores_late_replies() {
+        let workers = Workers::new(egui::Context::default());
+        let server = Path::new(r"\\test-server");
+        for back in [
+            Message::Keyboard(Key::Back),
+            Message::Keyboard(Key::MouseBack),
+            Message::TypeAhead(Input::Backspace, Instant::now()),
+        ] {
+            let mut app = Explorer::create(None);
+            app.preferences.mouse_parent = true;
+            let tab = app.current();
+            tab.history.visit(PathBuf::new());
+            tab.history.visit("tag:元".into());
+            tab.history.visit("tag:次".into());
+            tab.history.step(Direction::Back);
+            let before = tab.entries.clone();
+            let selection = tab.selection.clone();
+            let ([browser, _], complete) = Browser::simulated_shared(server);
+            let ticket = start_search(tab, server, browser, &workers);
+            app.update(back, &workers);
+            complete();
+            app.poll_servers(&workers);
+            app.update(
+                Message::Loaded(0, ticket, Arc::new(Ok(Loaded::default()))),
+                &workers,
+            );
+            let tab = app.current();
+            assert!(!tab.loading && tab.pending_path.is_none() && tab.pending.is_none());
+            assert!(!tab.request.accepts(ticket));
+            assert_eq!(tab.history.location(), Some(Path::new("tag:元")));
+            assert_eq!(tab.history.forward(), Some(Path::new("tag:次")));
+            assert_eq!(tab.history.back(), Some(Path::new("")));
+            assert!(Arc::ptr_eq(&before, &tab.entries) && Arc::ptr_eq(&selection, &tab.selection));
+            assert!(tab.network.is_none() && tab.error.is_none());
+        }
+    }
+
+    #[test]
+    fn cancelling_network_refresh_keeps_the_committed_browser_even_if_locked() {
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        let tab = app.current();
+        let path = Path::new(fast_explorer::navigation::NETWORK);
+        tab.history.visit(path.into());
+        tab.locked = true;
+        tab.network = Some(Browser::simulated_server(path, None));
+        let ([browser, _], complete) = Browser::simulated_shared(path);
+        start_search(tab, path, browser, &workers);
+        tab.pending = Some(Destination::Refresh);
+        app.update(Message::History(Direction::Back), &workers);
+        complete();
+        app.poll_servers(&workers);
+        let tab = app.current();
+        assert!(!tab.loading && !tab.can_go_back() && tab.locked);
+        assert_eq!(tab.history.location(), Some(path));
+        assert!(tab.network.as_mut().unwrap().poll().is_some());
+    }
 
     #[test]
     fn server_failure_preserves_the_previous_location_and_forward_history_until_retry() {
@@ -165,6 +345,38 @@ mod tests {
         ] {
             assert!(!remote(Path::new(path), mask), "{path}");
         }
+    }
+
+    #[test]
+    fn remote_retry_commits_only_its_own_result_after_a_timeout() {
+        // 実際の共有に触れず、45秒経過後の失敗、再試行、旧応答の順で注入する。
+        let mut tab = Tab::new(10);
+        let source = Path::new("tag:元");
+        let share = Path::new(r"\\mock\共有");
+        assert_eq!(limit(share), Some(Duration::from_secs(45)));
+        tab.history.visit(source.into());
+        tab.history.visit("tag:次".into());
+        tab.history.step(Direction::Back);
+        let start = |tab: &mut Tab| {
+            tab.pending = Some(Destination::Visit(share.into()));
+            tab.pending_path = Some(share.into());
+            tab.loading = true;
+            tab.error = None;
+            tab.request.advance()
+        };
+        let expired = start(&mut tab);
+        tab.receive(expired, &Err(io::ErrorKind::TimedOut.into()));
+        assert!(tab.error.is_some() && !tab.loading);
+        let retry = start(&mut tab);
+        tab.receive(expired, &Ok(Loaded::default()));
+        assert!(tab.loading && tab.pending_path.as_deref() == Some(share));
+        assert_eq!(tab.history.location(), Some(source));
+        assert_eq!(tab.history.forward(), Some(Path::new("tag:次")));
+        tab.receive(retry, &Ok(Loaded::default()));
+        assert!(tab.error.is_none() && !tab.loading);
+        assert_eq!(tab.history.location(), Some(share));
+        assert_eq!(tab.history.back(), Some(source));
+        assert!(tab.history.forward().is_none());
     }
 
     #[test]

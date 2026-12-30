@@ -364,14 +364,31 @@ impl Browser {
         }
     }
 
-    pub fn open(folder: &Path, refresh: bool, previous: Option<Self>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn simulated_shared(folder: &Path) -> ([Self; 2], impl FnOnce()) {
+        let job = Arc::new(Request::new(folder));
+        let tabs = std::array::from_fn(|_| Self {
+            job: job.clone(),
+            opening: Opening::Ready,
+            previous: None,
+            merged: false,
+        });
+        (tabs, move || {
+            job.finish(Ok(()));
+        })
+    }
+
+    pub fn open(folder: &Path, refresh: bool, previous: Option<&mut Self>) -> Self {
         let mut cache = REQUESTS.lock().unwrap_or_else(|err| err.into_inner());
         let name = key(folder);
         let previous = previous
             .filter(|browser| refresh && browser.job.key == name)
             .and_then(|browser| {
+                // 更新待ちの間も元の一覧を表示し、取り消した場合はそのまま使う。
+                browser.opening = Opening::Ready;
                 browser
                     .previous
+                    .clone()
                     .or_else(|| browser.job.result.get().map(|r| r.rows.clone()))
             });
         if let Some(job) = cached(&mut cache, Instant::now(), &name, refresh) {

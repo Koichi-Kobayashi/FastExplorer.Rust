@@ -15,7 +15,7 @@ impl Bar<'_> {
     fn enabled(&self, b: Button) -> bool {
         let history = &self.tab.history;
         match b {
-            Back => history.back().is_some(),
+            Back => self.tab.can_go_back(),
             Up => history.parent().is_some(),
             Forward => history.forward().is_some(),
             Refresh => history.location().is_some(),
