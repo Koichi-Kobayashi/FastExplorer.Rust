@@ -14,9 +14,10 @@ pub struct Strip {
     pub(super) areas: Vec<(usize, Rect)>,
     active: Option<(u64, bool)>,
     pub(super) focused: bool,
-    // 縦タブではグループ見出しにもフォーカスできる。非表示のメンバーは含めない。
-    rows: Vec<(TabUnit, Rect)>,
+    // 画面外の見出しも移動先に含め、折りたたんだグループのメンバーは除く。
+    rows: Vec<(TabUnit, Rect, Id)>,
     focus: Option<TabUnit>,
+    keyboard_focus: Option<Id>,
     reveal_focus: bool,
     headers: Vec<(usize, Rect)>,
     zone: Option<Rect>,
@@ -153,7 +154,7 @@ impl Strip {
             .find(|(_, area)| area.contains(pos))
     }
 
-    // 縦タブにフォーカスがある間だけ上下キーを使う。一覧を押したら通常の行移動へ戻す。
+    // 見出し上では横は左右、縦は上下で移動する。一覧を押したら行移動へ戻す。
     pub(super) fn handle(&mut self, event: &egui::Event, out: &mut Vec<Message>) -> bool {
         match event {
             egui::Event::PointerButton {
@@ -165,46 +166,61 @@ impl Strip {
                 self.focus = self
                     .rows
                     .iter()
-                    .find(|(_, r)| r.contains(*pos))
-                    .map(|(unit, _)| *unit);
+                    .find(|(_, r, _)| r.contains(*pos))
+                    .map(|(unit, _, _)| *unit);
                 self.focused = *button == egui::PointerButton::Primary && self.focus.is_some();
                 self.reveal_focus = false;
             }
+            egui::Event::WindowFocused(false) => self.focused = false,
+            egui::Event::Key {
+                key: egui::Key::Tab,
+                pressed: true,
+                modifiers,
+                ..
+            } if !modifiers.ctrl => self.focused = false,
             egui::Event::Key {
                 key,
                 pressed: true,
                 modifiers,
                 ..
             } if self.focused && modifiers.is_none() => {
-                if matches!(key, egui::Key::Space | egui::Key::Enter)
-                    && let Some(TabUnit::Group(id)) = self.focus
-                {
-                    if !matches!(event, egui::Event::Key { repeat: true, .. }) {
-                        out.push(Message::Group(GroupAction::Toggle(id)));
+                let Some(i) = self.rows.iter().position(|(row, _, _)| Some(*row) == self.focus)
+                else {
+                    self.focused = false;
+                    return false;
+                };
+                if matches!(key, egui::Key::Space | egui::Key::Enter) {
+                    let message = match self.rows[i].0 {
+                        TabUnit::Group(id) => Some(Message::Group(GroupAction::Toggle(id))),
+                        TabUnit::Single(id) if !self.was_vertical => Some(Message::FocusTab(id)),
+                        _ => None,
+                    };
+                    if let Some(message) = message {
+                        if !matches!(event, egui::Event::Key { repeat: true, .. }) {
+                            out.push(message);
+                        }
+                        return true;
                     }
-                    return true;
                 }
-                let direction = match key {
-                    egui::Key::ArrowUp => -1,
-                    egui::Key::ArrowDown => 1,
+                let count = self.rows.len();
+                let next = match key {
+                    egui::Key::ArrowUp if self.was_vertical => i.saturating_sub(1),
+                    egui::Key::ArrowDown if self.was_vertical => (i + 1).min(count - 1),
+                    egui::Key::ArrowLeft if !self.was_vertical => (i + count - 1) % count,
+                    egui::Key::ArrowRight if !self.was_vertical => (i + 1) % count,
+                    egui::Key::Home if !self.was_vertical => 0,
+                    egui::Key::End if !self.was_vertical => count - 1,
                     egui::Key::Enter | egui::Key::Escape => {
                         self.focused = false;
                         return true;
                     }
                     _ => return false,
                 };
-                if let Some((next, _)) = self
-                    .rows
-                    .iter()
-                    .position(|(row, _)| Some(*row) == self.focus)
-                    .and_then(|i| i.checked_add_signed(direction))
-                    .and_then(|i| self.rows.get(i))
-                {
-                    self.focus = Some(*next);
-                    self.reveal_focus = true;
-                    if let TabUnit::Single(id) = next {
-                        out.push(Message::FocusTab(*id));
-                    }
+                let target = self.rows[next].0;
+                self.focus = Some(target);
+                self.reveal_focus = true;
+                if let TabUnit::Single(id) = target {
+                    out.push(Message::FocusTab(id));
                 }
                 return true;
             }
@@ -236,15 +252,15 @@ impl Strip {
         let selected = (app.tabs[app.active].id, app.vertical);
         let reveal = self.active != Some(selected);
         self.active = Some(selected);
-        if reveal && self.focused {
+        if reveal && self.focused && !self.reveal_focus {
             self.focus = Some(TabUnit::Single(selected.0));
         }
-        if !app.vertical || app.edit.is_some() {
+        if self.was_vertical != app.vertical || app.edit.is_some() || !ui.is_enabled() {
             self.focused = false;
-            if !app.vertical {
-                self.was_vertical = false;
-                self.titles = Default::default();
-            }
+        }
+        if !app.vertical && self.was_vertical {
+            self.was_vertical = false;
+            self.titles = Default::default();
         }
         let button = |x| rect(x, bar.top() + 4.0, 32.0, 32.0);
         let left = bar.left() + 6.0;
@@ -350,9 +366,27 @@ impl Strip {
             for (_, rect) in self.areas.iter_mut().chain(&mut self.headers) {
                 rect.max[edge] = rect.max[edge].min(track.rect.min[edge]);
             }
+            for (_, rect, _) in &mut self.rows {
+                rect.max[edge] = rect.max[edge].min(track.rect.min[edge]);
+            }
         }
-        if self.focused && !self.rows.iter().any(|(row, _)| Some(*row) == self.focus) {
-            self.focus = Some(TabUnit::Single(selected.0));
+        // Tab / Shift+Tab でフォーカスした実際のボタンも拾う。閉じるボタンは除く。
+        let keyboard = ui.memory(|m| m.focused());
+        if self.keyboard_focus != keyboard
+            && let Some(id) = keyboard
+            && ui.is_enabled()
+            && app.edit.is_none()
+        {
+            self.focus = self.rows.iter().find(|row| row.2 == id).map(|row| row.0);
+            self.focused = self.focus.is_some();
+        }
+        self.keyboard_focus = keyboard;
+        if self.focused && !self.rows.iter().any(|row| Some(row.0) == self.focus) {
+            self.focus = app.tabs[app.active]
+                .group
+                .filter(|id| app.groups.get(id).is_some_and(|g| !g.expanded))
+                .map(TabUnit::Group)
+                .or(Some(TabUnit::Single(selected.0)));
         }
         self.reveal_focus = false;
         self.reorder(ui, app, p, out);
@@ -462,11 +496,18 @@ impl Strip {
 
     fn register_row(&mut self, ui: &mut Ui, unit: TabUnit, bounds: Rect, p: Palette) {
         let clipped = bounds.intersect(ui.clip_rect());
-        self.rows.push((unit, clipped));
+        let id = ui.scope_id().with(match unit {
+            TabUnit::Single(id) => ("tab", id),
+            TabUnit::Group(id) => ("group", id),
+        });
+        self.rows.push((unit, clipped, id));
         if self.focused && self.focus == Some(unit) {
             let rect = bounds.shrink(2.0);
-            if self.reveal_focus && !ui.clip_rect().contains_rect(rect) {
-                ui.scroll_to_rect(rect, None);
+            if self.reveal_focus {
+                ui.memory_mut(|m| m.request_focus(id));
+                if !ui.clip_rect().contains_rect(rect) {
+                    ui.scroll_to_rect(rect, None);
+                }
             }
             if matches!(unit, TabUnit::Group(_)) {
                 ui.painter()
@@ -520,9 +561,7 @@ impl Strip {
         };
         let resp = hit(ui, body, ui.scope_id().with(("tab", t.id)), &title);
         self.areas.push((idx, body.intersect(ui.clip_rect())));
-        if app.vertical {
-            self.register_row(ui, TabUnit::Single(t.id), body, p);
-        }
+        self.register_row(ui, TabUnit::Single(t.id), body, p);
         if idx == app.active {
             ui.painter()
                 .rect_filled(r, 6, if app.vertical { p.active_tab } else { p.bar });
@@ -675,9 +714,128 @@ fn show_member(
     if idx == 0 || app.tabs[idx - 1].group != Some(id) {
         let r = groups::header(ui, p, id, group, size, out);
         strip.headers.push((idx, r.intersect(ui.clip_rect())));
-        if app.vertical {
-            strip.register_row(ui, TabUnit::Group(id), r, p);
-        }
+        strip.register_row(ui, TabUnit::Group(id), r, p);
     }
     group.expanded
+}
+
+#[cfg(test)]
+mod navigation {
+    use super::*;
+    use crate::app::groups::Group;
+    use crate::worker::Workers;
+    use egui::{Event, Key, Modifiers, RawInput};
+
+    fn key(key: Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn horizontal_headers_wrap_skip_folded_members_and_toggle_without_moving_selection() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let workers = Workers::new(ctx.clone());
+        let mut app = Explorer::create(None);
+        let mut screen = Screen::default();
+        app.vertical = false;
+        app.tabs[0].history.visit(PathBuf::new());
+        for _ in 0..3 {
+            app.update(Message::AddTab, &workers);
+        }
+        app.active = 0;
+        app.groups.insert(7, Group::default());
+        app.tabs[1].group = Some(7);
+        app.tabs[2].group = Some(7);
+        let draw = |screen: &mut Screen, app: &mut Explorer| {
+            let input = RawInput {
+                screen_rect: Some(rect(0., 0., 900., 400.)),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                screen.tabs.draw(
+                    ui,
+                    app,
+                    Palette::themed(false, app.preferences.scheme),
+                    rect(0., 0., 900., TABS),
+                    None,
+                    &mut Vec::new(),
+                );
+            })
+            .textures_delta
+            .clear();
+        };
+        draw(&mut screen, &mut app);
+        let pos = screen.tab_rect(0).center();
+        screen.tabs.handle(
+            &Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            &mut Vec::new(),
+        );
+        use TabUnit::{Group as Header, Single};
+        for (pressed, focus, selected, expanded) in [
+            (Key::ArrowRight, Header(7), 0, true),
+            (Key::Space, Header(7), 0, false),
+            (Key::ArrowRight, Single(3), 3, false),
+            (Key::ArrowRight, Single(0), 0, false),
+            (Key::ArrowLeft, Single(3), 3, false),
+            (Key::Home, Single(0), 0, false),
+            (Key::End, Single(3), 3, false),
+            (Key::ArrowLeft, Header(7), 3, false),
+            (Key::Enter, Header(7), 3, true),
+            (Key::ArrowRight, Single(1), 1, true),
+        ] {
+            let mut input = RawInput {
+                events: vec![key(pressed)],
+                ..Default::default()
+            };
+            screen.shortcuts(&mut input, &ctx);
+            assert!(input.events.is_empty());
+            for message in screen.shortcuts.drain(..) {
+                assert!(matches!(message, Message::FocusTab(_) | Message::Group(_)));
+                app.update(message, &workers);
+            }
+            draw(&mut screen, &mut app);
+            assert!(screen.tabs.focus == Some(focus), "{pressed:?}");
+            assert_eq!(app.active, selected);
+            assert_eq!(app.groups[&7].expanded, expanded);
+        }
+    }
+
+    #[test]
+    fn tab_navigation_respects_axis_modifiers_repeat_and_focus_loss() {
+        let mut strip = Strip::default();
+        let group = TabUnit::Group(7);
+        let area = rect(5., 10., 100., 30.);
+        strip.rows.push((group, area, Id::unique("header-test")));
+        strip.focused = true;
+        strip.focus = Some(group);
+        let mut out = Vec::new();
+        let mut shifted = key(Key::End);
+        if let Event::Key { modifiers, .. } = &mut shifted {
+            *modifiers = Modifiers::SHIFT;
+        }
+        assert!(!strip.handle(&shifted, &mut out));
+        assert!(!strip.handle(&key(Key::ArrowUp), &mut out));
+        let mut held = key(Key::Space);
+        if let Event::Key { repeat, .. } = &mut held {
+            *repeat = true;
+        }
+        assert!(strip.handle(&held, &mut out));
+        strip.was_vertical = true;
+        assert!(!strip.handle(&key(Key::ArrowLeft), &mut out));
+        assert!(strip.handle(&key(Key::ArrowDown), &mut out));
+        strip.handle(&Event::WindowFocused(false), &mut out);
+        assert!(!strip.handle(&key(Key::Enter), &mut out));
+        assert!(out.is_empty());
+    }
 }

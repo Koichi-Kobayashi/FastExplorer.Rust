@@ -2392,15 +2392,7 @@ impl Explorer {
                 }
                 self.current().load(Destination::Refresh, context);
             }
-            Message::AddTab => {
-                let path = self
-                    .current()
-                    .history
-                    .location()
-                    .unwrap_or(Path::new(""))
-                    .to_owned();
-                self.add_tab(Some(path), context);
-            }
+            Message::AddTab => self.add_tab(None, context),
             Message::ClosedTabMenu if !self.restoring_tab() => {
                 let item = {
                     let closed = self.closed.borrow();
@@ -2486,10 +2478,13 @@ impl Explorer {
                 }
             }
             Message::FocusTab(id) => {
-                // キー入力後に並べ替えやクローズがあっても、同じ番号の別タブを選ばない。
-                if self.vertical
-                    && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
+                // 縦横とも見出しのIDで移動する。入力後に隠れたメンバーは展開しない。
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
                     && self.active != index
+                    && self.tabs[index]
+                        .group
+                        .and_then(|group| self.groups.get(&group))
+                        .is_none_or(|g| g.expanded)
                 {
                     self.switch(index);
                 }
@@ -3557,16 +3552,28 @@ impl Explorer {
     }
 
     fn add_tab(&mut self, path: Option<PathBuf>, context: &Workers) {
+        let (path, index, group) = if let Some(path) = path {
+            // フォルダーを指定して別タブで開く場合は、選択タブの所属を継承しない。
+            let index = if self.vertical && self.preferences.after_selected {
+                self.active + 1
+            } else {
+                self.tabs.len()
+            };
+            (path, index, None)
+        } else {
+            let source = &self.tabs[self.active];
+            let path = source
+                .pending_path
+                .clone()
+                .or_else(|| source.history.location().map(Path::to_owned))
+                .unwrap_or_default();
+            let (index, group) = self.new_tab_position();
+            (path, index, group)
+        };
         let mut tab = Tab::new(self.next_tab);
         self.next_tab = self.next_tab.wrapping_add(1);
-        if let Some(path) = path {
-            tab.load(Destination::Visit(path), context);
-        }
-        let index = if self.vertical && self.preferences.after_selected {
-            self.active + 1
-        } else {
-            self.tabs.len()
-        };
+        tab.group = group;
+        tab.load(Destination::Visit(path), context);
         self.insert_tab(index, tab);
     }
 

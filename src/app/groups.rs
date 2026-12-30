@@ -33,6 +33,25 @@ pub enum GroupAction {
 }
 
 impl Explorer {
+    /// ＋の追加位置。縦タブの末尾設定だけはグループ外に作る。
+    pub(super) fn new_tab_position(&self) -> (usize, Option<u64>) {
+        if self.vertical && !self.preferences.after_selected {
+            return (self.tabs.len(), None);
+        }
+        let source = &self.tabs[self.active];
+        let group = source.group.filter(|id| self.groups.contains_key(id));
+        // 新規タブ自体は常に未ロック。同じグループのロック領域を分断しない。
+        let after = if source.locked {
+            self.tabs
+                .iter()
+                .rposition(|tab| tab.locked && tab.group == group)
+                .unwrap_or(self.active)
+        } else {
+            self.active
+        };
+        (after + 1, group)
+    }
+
     pub(super) fn unit_range(&self, unit: TabUnit) -> Option<std::ops::Range<usize>> {
         let member = |t: &Tab| match unit {
             TabUnit::Single(id) => t.id == id,
@@ -206,6 +225,81 @@ impl Explorer {
 mod tests {
     use super::*;
     use crate::context_menu::TabCommand;
+
+    #[test]
+    fn plus_uses_selected_group_and_lock_boundary_except_at_end_of_vertical_tabs() {
+        let workers = Workers::new(egui::Context::default());
+        for (vertical, after_selected) in [(false, false), (false, true), (true, true), (true, false)] {
+            for group in [None, Some(1)] {
+                for expanded in [false, true] {
+                    for (source, locks) in [(0, 2), (1, 2), (0, 0), (1, 0), (2, 2), (3, 0)] {
+                        let mut app = Explorer::create(None);
+                        app.vertical = vertical;
+                        app.preferences.after_selected = after_selected;
+                        app.groups.insert(1, Group { expanded, ..Default::default() });
+                        app.tabs = (0..4)
+                            .map(|id| {
+                                let mut tab = Tab::new(id);
+                                tab.history.visit(PathBuf::new());
+                                tab.group = group;
+                                tab.locked = id < locks;
+                                tab
+                            })
+                            .collect();
+                        app.next_tab = 4;
+                        app.active = source;
+                        app.update(Message::AddTab, &workers);
+                        let after = !vertical || after_selected;
+                        let index = if after { (source + 1).max(locks as usize) } else { 4 };
+                        assert_eq!(app.active, index);
+                        let added = &app.tabs[index];
+                        assert_eq!(added.id, 4);
+                        assert!(!added.locked);
+                        assert_eq!(added.group, if after { group } else { None });
+                        assert_eq!(app.groups[&1].expanded, expanded || (after && group.is_some()));
+                        let old: Vec<_> = app.tabs.iter().filter(|t| t.id != 4).map(|t| t.id).collect();
+                        assert_eq!(old, [0, 1, 2, 3]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plus_uses_pending_location_and_only_the_source_groups_locks() {
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        for id in [1, 2] {
+            app.groups.insert(id, Group { expanded: false, ..Default::default() });
+        }
+        app.tabs = (0..6)
+            .map(|id| {
+                let mut tab = Tab::new(id);
+                tab.group = Some(1 + id / 3);
+                tab.locked = id % 3 != 2;
+                tab.history.visit(PathBuf::new());
+                tab
+            })
+            .collect();
+        app.next_tab = 6;
+        app.tabs[0].pending_path = Some("tag:読み込み中".into());
+        app.update(Message::AddTab, &workers);
+        assert_eq!(app.active, 2);
+        assert_eq!(app.tabs[2].group, Some(1));
+        assert_eq!(app.tabs[2].history.location(), Some(Path::new("tag:読み込み中")));
+        assert!(app.groups[&1].expanded && !app.groups[&2].expanded);
+        assert!(app.tabs[0].locked && app.tabs[1].locked && !app.tabs[2].locked);
+        app.vertical = true;
+        app.preferences.after_selected = false;
+        app.tab_command(4, TabCommand::Duplicate, &workers);
+        assert_eq!(app.active, 6);
+        assert_eq!(app.tabs[6].group, Some(2));
+        assert!(app.groups[&2].expanded && !app.tabs[6].locked);
+        app.update(Message::OpenInTab(PathBuf::new()), &workers);
+        assert_eq!(app.active, app.tabs.len() - 1);
+        assert_eq!(app.tabs[app.active].group, None);
+    }
+
     #[test]
     fn groups_keep_selection_and_locks_when_moving_closing_and_restoring() {
         let context = Workers::new(egui::Context::default());
