@@ -1,9 +1,12 @@
 //! 一時展開した出力のうち、既存フォルダーと重なる部分だけを調べる。
-//! 確認待ちの間は元ファイルをロックせず、反映前に全件の識別子と更新日時を再検査する。
+//! 確認待ちの間は元ファイルをロックせず、反映前に本文と名前付きストリームも再検査する。
 use super::*;
 use crate::{
     interop::file::upper,
-    journal::{self, Version, publication::Batch},
+    journal::{
+        self, Version,
+        publication::{Batch, TargetVersion, VerifiedTarget},
+    },
     language::{fill, tr},
 };
 use eframe::egui;
@@ -67,21 +70,50 @@ impl Question {
     }
 }
 
-struct Item {
+struct Item<T> {
     staged: PathBuf,
     target: PathBuf,
-    replacement: Option<Replacement>,
+    // 上書き対象の版（確認後は照合済みハンドル）と一時出力の版。
+    replacement: Option<(T, Version)>,
 }
 
-struct Replacement {
-    previous: Version,
-    incoming: Version,
+impl Item<TargetVersion> {
+    fn lock(self, job: &Job) -> io::Result<Item<VerifiedTarget>> {
+        let replacement = if let Some((previous, incoming)) = self.replacement {
+            let locked = previous.lock(&self.target, || job.check()).map_err(|e| {
+                if e.kind() == io::ErrorKind::Interrupted {
+                    e
+                } else if e.kind() == io::ErrorKind::Other {
+                    io::Error::other(fill(
+                        "確認中に展開先が変更されました。{0}",
+                        self.target.display(),
+                    ))
+                } else {
+                    io::Error::new(
+                        e.kind(),
+                        format!(
+                            "{} {e}",
+                            fill("{0} を確認できません。", self.target.display())
+                        ),
+                    )
+                }
+            })?;
+            Some((locked, incoming))
+        } else {
+            None
+        };
+        Ok(Item {
+            staged: self.staged,
+            target: self.target,
+            replacement,
+        })
+    }
 }
 
-impl Item {
+impl Item<VerifiedTarget> {
     fn apply(self, batch: &mut Batch) -> io::Result<()> {
         if let Some(r) = self.replacement {
-            return batch.file(&self.staged, self.target, Some((r.previous, r.incoming)));
+            return batch.file(&self.staged, self.target, Some(r));
         }
         // フォルダーを丸ごと反映してから再帰削除すると、別アプリが書き込んだ
         // データまで消してしまう。上書きがある場合だけ、作成した実体を個別に記録する。
@@ -108,7 +140,7 @@ impl Item {
 #[derive(Default)]
 struct Plan {
     folders: Vec<(PathBuf, Version)>,
-    items: Vec<Item>,
+    items: Vec<Item<TargetVersion>>,
     conflicts: Vec<String>,
 }
 
@@ -246,10 +278,22 @@ impl Plan {
                 let parent = target.parent().unwrap_or(dest);
                 plan.conflicts
                     .push(format!("{archive} → {name}  ({})", parent.display()));
-                Some(Replacement {
-                    previous: v,
-                    incoming: Version::read(&staged)?,
-                })
+                // 既存の内容を読めない場合は上書き候補にしない。直接展開は
+                // 従来の連番保存に戻せるが、中止要求はそのまま呼び出し元へ返す。
+                let saved = TargetVersion::capture(&target, v, || job.check()).map_err(|e| {
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        e
+                    } else {
+                        io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!(
+                                "{} {e}",
+                                fill("{0} の上書き保護ができません。", target.display())
+                            ),
+                        )
+                    }
+                })?;
+                Some((saved, Version::read(&staged)?))
             } else {
                 None
             };
@@ -281,14 +325,14 @@ impl Plan {
         }
         for item in &self.items {
             job.check()?;
-            if current(&item.target)? != item.replacement.as_ref().map(|r| r.previous) {
+            if current(&item.target)? != item.replacement.as_ref().map(|(r, _)| r.entry) {
                 return Err(io::Error::other(fill(
                     "確認中に展開先が変更されました。{0}",
                     item.target.display(),
                 )));
             }
-            if let Some(r) = &item.replacement
-                && Version::read(&item.staged)? != r.incoming
+            if let Some((_, incoming)) = &item.replacement
+                && Version::read(&item.staged)? != *incoming
             {
                 return Err(io::Error::other("確認中に一時ファイルが変更されました"));
             }
@@ -298,10 +342,18 @@ impl Plan {
 
     fn publish(self, job: &Job) -> io::Result<()> {
         job.check()?;
-        job.finishing.store(true, Relaxed);
         if self.items.iter().any(|item| item.replacement.is_some()) {
+            // すべての展開先が確認時と同じと分かるまで、1件目も書き換えない。
+            // 読取り中は中止可能。照合したハンドルはそのまま退避にも使う。
+            let ready = self
+                .items
+                .into_iter()
+                .map(|item| item.lock(job))
+                .collect::<io::Result<Vec<_>>>()?;
+            job.check()?;
+            job.finishing.store(true, Relaxed);
             return Batch::run(|batch| {
-                for item in self.items {
+                for item in ready {
                     let target = item.target.clone();
                     item.apply(batch).map_err(|e| {
                         io::Error::other(format!(
@@ -314,6 +366,7 @@ impl Plan {
             });
         }
         // 上書き対象がなければ、従来どおり最上位をまとめて移動する。
+        job.finishing.store(true, Relaxed);
         for (n, item) in self.items.into_iter().enumerate() {
             move_without_replace(&item.staged, &item.target).map_err(|e| {
                 let message = fill("{0}件反映後に展開を中止しました。", n);
@@ -375,6 +428,85 @@ impl Job {
 mod tests {
     use super::*;
 
+    fn confirmed(path: &Path) -> io::Result<VerifiedTarget> {
+        TargetVersion::capture(path, Version::read(path)?, || Ok(()))?.lock(path, || Ok(()))
+    }
+
+    #[test]
+    fn unavailable_content_allows_only_non_overwriting_direct_extraction() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("出力");
+        fs::create_dir(&dest)?;
+        let target = dest.join("資料.txt");
+        fs::write(&target, "old")?;
+        let _writer = File::options().write(true).open(&target)?;
+        let staged = dir.path().join("staged");
+        fs::write(&staged, "new")?;
+        let outputs = vec![(0, staged, "資料".into(), ".txt".to_owned())];
+        let sources = [dir.path().join("test.zip")];
+        let mut explicit = Job::new(Mode::Here);
+        explicit.extraction.collision = Some(extraction::Collision::Ask);
+        let error = explicit
+            .publish_confirmed(outputs.clone(), &dest, &sources)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        let name = Job::new(Mode::Here).publish_confirmed(outputs, &dest, &sources)?;
+        assert_ne!(name, "資料.txt");
+        assert_eq!(fs::read(dest.join(name))?, b"new");
+        assert_eq!(fs::read(target)?, b"old");
+        Ok(())
+    }
+
+    #[test]
+    fn content_changed_after_metadata_check_blocks_the_entire_batch() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("出力");
+        fs::create_dir(&dest)?;
+        let mut outputs = Vec::new();
+        for name in ["first", "last"] {
+            let staged = dir.path().join(name);
+            fs::write(&staged, "new")?;
+            fs::write(dest.join(name), "old")?;
+            outputs.push((0, staged, name.into(), String::new()));
+        }
+        let job = Job::new(Mode::Here);
+        let plan = Plan::prepare(&job, &outputs, &dest, &[dir.path().join("test.zip")])?;
+        let _guards = plan.verify(&job)?;
+        let last = dest.join("last");
+        let time = fs::metadata(&last)?.modified()?;
+        fs::write(&last, "own")?;
+        File::options()
+            .write(true)
+            .open(&last)?
+            .set_modified(time)?;
+        assert!(plan.publish(&job).is_err());
+        assert!(!job.finishing.load(Relaxed));
+        assert_eq!(fs::read(dest.join("first"))?, b"old");
+        assert_eq!(fs::read(last)?, b"own");
+        assert!(outputs.iter().all(|(_, path, _, _)| path.is_file()));
+        assert_eq!(fs::read_dir(dest)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_content_check_releases_the_original() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("既存");
+        fs::write(&target, vec![1; 192 * 1024])?;
+        let version = TargetVersion::capture(&target, Version::read(&target)?, || Ok(()))?;
+        let job = Job::new(Mode::Here);
+        let error = version
+            .lock(&target, || {
+                let status = job.check();
+                job.cancelled.store(true, Relaxed);
+                status
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        fs::rename(target, dir.path().join("元"))?;
+        Ok(())
+    }
+
     #[test]
     fn a_late_collision_rolls_back_replacements_and_new_tree_but_not_the_new_save() -> io::Result<()>
     {
@@ -435,7 +567,7 @@ mod tests {
             batch.file(
                 &staged,
                 target.clone(),
-                Some((old, Version::read(&staged)?)),
+                Some((confirmed(&target)?, Version::read(&staged)?)),
             )?;
             batch.directory(tree.clone())?;
             fs::write(tree.join("external"), "created outside")?;
@@ -505,7 +637,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("資料.txt");
         fs::write(&path, "original").unwrap();
-        journal::publication::replace_confirmed(&path, Version::read(&path).unwrap(), || {
+        journal::publication::replace_confirmed(&path, confirmed(&path).unwrap(), || {
             assert!(!path.exists());
             Err(io::Error::other("反映失敗"))
         })
@@ -519,12 +651,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("資料.txt");
         fs::write(&path, "original").unwrap();
-        let err =
-            journal::publication::replace_confirmed(&path, Version::read(&path).unwrap(), || {
-                fs::write(&path, "concurrent save")?;
-                Err(io::Error::other("反映失敗"))
-            })
-            .unwrap_err();
+        let err = journal::publication::replace_confirmed(&path, confirmed(&path).unwrap(), || {
+            fs::write(&path, "concurrent save")?;
+            Err(io::Error::other("反映失敗"))
+        })
+        .unwrap_err();
         assert_eq!(fs::read_to_string(&path).unwrap(), "concurrent save");
         let backup = fs::read_dir(temp.path())
             .unwrap()

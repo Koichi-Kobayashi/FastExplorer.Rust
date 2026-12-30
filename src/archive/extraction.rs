@@ -329,6 +329,85 @@ mod tests {
     }
 
     #[test]
+    fn overwrite_rejects_same_version_edits_to_contents_and_named_streams() -> io::Result<()> {
+        use crate::journal::Version;
+
+        let input = tempfile::tempdir()?;
+        let source = input.path().join("資料.txt");
+        fs::write(&source, "new")?;
+        for mode in [Mode::Zip(1), Mode::Seven(1)] {
+            let archive = input
+                .path()
+                .join(Job::new(mode).process(vec![source.clone()])?);
+            // 本体だけの編集、名前付きストリームの編集・追加・削除を独立に試す。
+            for (before, after) in [
+                (None, None),
+                (Some("abc"), Some("xyz")),
+                (None, Some("xyz")),
+                (Some("abc"), None),
+            ] {
+                let dest = tempfile::tempdir()?;
+                let target = dest.path().join("資料.txt");
+                let stream = dest.path().join("資料.txt:extra");
+                fs::write(&target, "old")?;
+                if let Some(data) = before {
+                    fs::write(&stream, data)?;
+                }
+                let version = Version::read(&target)?;
+                let modified = fs::metadata(&target)?.modified()?;
+                let result = answered(std::slice::from_ref(&archive), dest.path(), |_| {
+                    match (before, after) {
+                        (None, None) => fs::write(&target, "own").unwrap(),
+                        (_, Some(data)) => fs::write(&stream, data).unwrap(),
+                        (Some(_), None) => fs::remove_file(&stream).unwrap(),
+                    }
+                    // 更新日時を戻し、従来のファイルID・サイズ等の比較では見分けられない
+                    // 変更を、確認ダイアログを開いている間に発生させる。
+                    File::options()
+                        .write(true)
+                        .open(&target)
+                        .unwrap()
+                        .set_modified(modified)
+                        .unwrap();
+                    assert_eq!(Version::read(&target).unwrap(), version);
+                    overwrite::Answer::Replace
+                });
+                result.unwrap_err();
+                let changed_body = before.is_none() && after.is_none();
+                let expected = if changed_body { "own" } else { "old" };
+                assert_eq!(fs::read_to_string(&target)?, expected);
+                if let Some(data) = after {
+                    assert_eq!(fs::read_to_string(&stream)?, data);
+                } else {
+                    assert!(!stream.try_exists()?);
+                }
+                assert_eq!(dest.path().read_dir()?.count(), 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overwrite_accepts_unchanged_destination_with_a_named_stream() -> io::Result<()> {
+        let input = tempfile::tempdir()?;
+        let source = input.path().join("資料.txt");
+        fs::write(&source, "new")?;
+        for mode in [Mode::Zip(1), Mode::Seven(1)] {
+            let archive = input
+                .path()
+                .join(Job::new(mode).process(vec![source.clone()])?);
+            let dest = tempfile::tempdir()?;
+            let target = dest.path().join("資料.txt");
+            fs::write(&target, "old")?;
+            fs::write(dest.path().join("資料.txt:extra"), "abc")?;
+            answered(&[archive], dest.path(), |_| overwrite::Answer::Replace)?;
+            assert_eq!(fs::read_to_string(target)?, "new");
+            assert_eq!(dest.path().read_dir()?.count(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn overwrite_detects_an_exchanged_parent_and_a_late_new_file() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();

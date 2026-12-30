@@ -1,17 +1,104 @@
 //! 書庫に上書き対象があるときだけ、全件の反映が終わるまで元ファイルを保管する。
 //! 通常の「元に戻す」の履歴には追加しない。削除や名前変更には照合済みのハンドルを使う。
 use super::*;
+use copies::streams;
+
+// 同じファイルを同じ長さで編集し、更新日時を元に戻した場合も検出する。
+// 確認画面を出す前に読み、利用者の回答を待つ間はハンドルを持たない。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TargetVersion {
+    pub(crate) entry: Version,
+    content: [u8; 32],
+    streams: streams::Streams,
+}
+
+impl TargetVersion {
+    fn read(
+        path: &Path,
+        file: &mut File,
+        entry: Version,
+        locks: &mut Vec<File>,
+        check: &impl Fn() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        if entry.attrs & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_READONLY.0) != 0
+            || Version::inspect(file)? != entry
+        {
+            return Err(changed());
+        }
+        let content = copies::digest_checked(file, entry, check)?;
+        let streams = streams::capture_with(path, file, locks, |stream, version| {
+            copies::digest_checked(stream, version, check)
+        })?;
+        let saved = Self {
+            entry,
+            content,
+            streams,
+        };
+        saved.check_entry(file)?;
+        Ok(saved)
+    }
+
+    fn check_entry(&self, file: &File) -> io::Result<()> {
+        let names = streams::names(file)?;
+        if Version::inspect(file)? != self.entry
+            || names.len() != self.streams.len()
+            || names.iter().any(|name| !self.streams.contains_key(name))
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn capture(
+        path: &Path,
+        entry: Version,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::read(
+            path,
+            &mut copies::open(path, false)?,
+            entry,
+            &mut Vec::new(),
+            &check,
+        )
+    }
+
+    pub(crate) fn lock(
+        self,
+        path: &Path,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<VerifiedTarget> {
+        let mut original = copies::open(path, true)?;
+        let mut locks = Vec::new();
+        if Self::read(path, &mut original, self.entry, &mut locks, &check)? != self {
+            return Err(changed());
+        }
+        Ok(VerifiedTarget {
+            original,
+            version: self,
+            _streams: locks,
+        })
+    }
+}
+
+// 最終照合に使ったハンドルをそのまま退避・復元に使う。
+#[derive(Debug)]
+pub(crate) struct VerifiedTarget {
+    original: File,
+    version: TargetVersion,
+    _streams: Vec<File>,
+}
 
 #[derive(Debug)]
 pub(crate) struct Backup {
     path: PathBuf,
-    original: File,
+    verified: VerifiedTarget,
 }
 
 impl Backup {
     fn restore(self, target: &Path) -> io::Result<()> {
         // 退避中に同じ名前で保存されたファイルは置き換えない。
-        rename_handle(&self.original, target).map_err(|e| {
+        rename_handle(&self.verified.original, target).map_err(|e| {
             io::Error::other(format!(
                 "元の内容を {} に保管しました。復元エラー: {e}",
                 self.path.display()
@@ -20,32 +107,32 @@ impl Backup {
     }
 
     fn discard(self) -> io::Result<()> {
-        dispose(&self.original).map_err(|e| {
-            io::Error::other(format!(
-                "退避ファイル {} が残っています。{e}",
-                self.path.display()
-            ))
-        })
+        let original = &self.verified.original;
+        self.verified
+            .version
+            .check_entry(original)
+            .and_then(|()| dispose(original))
+            .map_err(|e| {
+                io::Error::other(format!(
+                    "退避ファイル {} が残っています。{e}",
+                    self.path.display()
+                ))
+            })
     }
 }
 
 pub(crate) fn replace_confirmed(
     target: &Path,
-    expected: Version,
+    verified: VerifiedTarget,
     publish: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Backup> {
-    let original = handle(target, true)?;
-    if expected.attrs & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_READONLY.0) != 0
-        || Version::inspect(&original)? != expected
-    {
-        return Err(io::Error::other("上書き先が変更されたか、読み取り専用です"));
-    }
+    verified.version.check_entry(&verified.original)?;
     let path = target.with_file_name(format!(
         ".fastexplorer-replaced-{}.tmp",
         crate::interop::file::guid()?
     ));
-    rename_handle(&original, &path)?;
-    let backup = Backup { path, original };
+    rename_handle(&verified.original, &path)?;
+    let backup = Backup { path, verified };
     if let Err(error) = publish() {
         if let Err(restore) = backup.restore(target) {
             return Err(io::Error::other(format!("{error}。{restore}")));
@@ -140,7 +227,7 @@ impl Batch {
         &mut self,
         staged: &Path,
         target: PathBuf,
-        expected: Option<(Version, Version)>,
+        expected: Option<(VerifiedTarget, Version)>,
     ) -> io::Result<()> {
         let output = handle(staged, true)?;
         let version = Version::inspect(&output)?;

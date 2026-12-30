@@ -3,9 +3,9 @@
 use super::*;
 use std::os::windows::ffi::OsStringExt;
 
-pub(super) type Streams = BTreeMap<OsString, [u8; 32]>;
+pub(in crate::journal) type Streams = BTreeMap<OsString, [u8; 32]>;
 
-fn names(file: &File) -> io::Result<Vec<OsString>> {
+pub(in crate::journal) fn names(file: &File) -> io::Result<Vec<OsString>> {
     let mut buffer = [0u64; 512];
     // 8バイト境界に揃えたバッファに、可変長のレコードをまとめて受け取る。
     unsafe {
@@ -67,6 +67,19 @@ pub(super) fn capture(
     budget: &mut Budget,
     locks: &mut Vec<File>,
 ) -> io::Result<Streams> {
+    capture_with(path, file, locks, |stream, version| {
+        budget.charge(version)?;
+        digest(stream, version)
+    })
+}
+
+// コピー履歴の容量上限と、書庫展開の中止判定はそれぞれ呼び出し元で扱う。
+pub(in crate::journal) fn capture_with(
+    path: &Path,
+    file: &File,
+    locks: &mut Vec<File>,
+    mut hash: impl FnMut(&mut File, Version) -> io::Result<[u8; 32]>,
+) -> io::Result<Streams> {
     let mut data = Streams::new();
     for name in names(file)? {
         let mut full = path.as_os_str().to_owned();
@@ -77,8 +90,7 @@ pub(super) fn capture(
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(full)?;
         let version = Version::inspect(&stream)?;
-        budget.charge(version)?;
-        if data.insert(name, digest(&mut stream, version)?).is_some() {
+        if data.insert(name, hash(&mut stream, version)?).is_some() {
             return Err(changed());
         }
         locks.push(stream);

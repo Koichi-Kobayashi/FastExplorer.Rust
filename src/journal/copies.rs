@@ -1,6 +1,6 @@
 //! 新しいコピーを公開する前に、作業場所で内容とファイルIDを記録する。
 //! 「元に戻す」で現在の中身を一括検証するまで、子は一つも取り除かない。
-mod streams;
+pub(super) mod streams;
 use super::*;
 use fast_explorer::shell;
 use sha2::{Digest, Sha256};
@@ -38,10 +38,19 @@ struct Entry {
 pub(super) struct Snapshot(BTreeMap<PathBuf, Entry>);
 
 fn digest(file: &mut File, version: Version) -> io::Result<[u8; 32]> {
+    digest_checked(file, version, &|| Ok(()))
+}
+
+pub(super) fn digest_checked(
+    file: &mut File,
+    version: Version,
+    check: &impl Fn() -> io::Result<()>,
+) -> io::Result<[u8; 32]> {
     let mut digest = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     let mut read = 0u64;
     loop {
+        check()?;
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
@@ -58,7 +67,7 @@ fn digest(file: &mut File, version: Version) -> io::Result<[u8; 32]> {
     Ok(digest.finalize().into())
 }
 
-fn open(path: &Path, undo: bool) -> io::Result<File> {
+pub(super) fn open(path: &Path, undo: bool) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(FILE_READ_DATA.0 | FILE_READ_ATTRIBUTES.0 | if undo { DELETE.0 } else { 0 })
         .custom_flags(
