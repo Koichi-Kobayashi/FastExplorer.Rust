@@ -5,6 +5,7 @@
 
 pub mod commands;
 pub mod cut;
+mod filtered_selection;
 pub mod groups;
 mod home_history;
 pub(crate) mod network_load;
@@ -205,7 +206,12 @@ pub enum Message {
     GroupMenu(u64, POINT),
     FocusTab(u64),
     Loaded(u64, u64, Arc<io::Result<Loaded>>),
-    Sorted(u64, u64, Option<Arc<ListOrder>>),
+    Sorted(
+        u64,
+        u64,
+        Option<Arc<ListOrder>>,
+        Option<Arc<filtered_selection::Restored>>,
+    ),
     Filter,
     ClearFilter,
     Sort(Column),
@@ -1521,6 +1527,10 @@ impl Tab {
         };
         let pending = Arc::new(request);
         let request = pending.clone();
+        let restore = (self.order.filter != request.filter
+            && self.order.grouping == request.grouping
+            && !self.select_first)
+            .then(|| filtered_selection::Restored::prepare(self));
         let task = context.submit(
             move |token| {
                 // 絞り込みだけなら共有、向きだけなら区間ごとに反転、別の列なら比較し直す。
@@ -1543,9 +1553,10 @@ impl Tab {
                 order.group(&entries, request.grouping.clone(), None, || {
                     token.is_cancelled()
                 });
-                Message::Sorted(id, ticket, Some(Arc::new(order)))
+                let rows = restore.and_then(|prepare| prepare(&order, &entries, &token));
+                Message::Sorted(id, ticket, Some(Arc::new(order)), rows.map(Arc::new))
             },
-            Message::Sorted(id, ticket, None),
+            Message::Sorted(id, ticket, None, None),
         );
         self.sort_task = Some((task, pending));
     }
@@ -2575,7 +2586,7 @@ impl Explorer {
                     }
                 }
             }
-            Message::Sorted(id, ticket, order) => {
+            Message::Sorted(id, ticket, order, restored) => {
                 if let Some(tab) = self
                     .tabs
                     .iter_mut()
@@ -2583,7 +2594,7 @@ impl Explorer {
                 {
                     tab.sort_task = None;
                     if let Some(order) = order {
-                        tab.set_order(&order);
+                        tab.apply_order(&order, restored.as_deref());
                     } else {
                         tab.filter.clone_from(&tab.order.filter);
                         tab.grouping.clone_from(&tab.order.grouping);
@@ -6607,8 +6618,14 @@ mod tests {
             String::new(),
             || false,
         );
-        tab.set_order(&Arc::new(cleared));
+        let restore = filtered_selection::Restored::prepare(&tab);
+        let restored = restore(&cleared, &tab.entries, &Task::default());
+        tab.apply_order(&Arc::new(cleared), restored.as_ref());
         assert!(Arc::ptr_eq(&tab.order.visible, &sorted));
-        assert_eq!(tab.selection.count(tab.order.visible.len()), 0);
+        assert_eq!(tab.selection.count(tab.order.visible.len()), 1);
+        assert_eq!(
+            tab.selected_paths(root.clone()).collect(),
+            [root.join("app.rs")]
+        );
     }
 }

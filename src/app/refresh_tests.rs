@@ -20,6 +20,58 @@ fn index(tab: &Tab, name: &str) -> usize {
 }
 
 #[test]
+fn filter_preserves_only_matching_rows_and_watch_does_not_expand_an_old_selection() -> io::Result<()>
+{
+    let root = tempfile::tempdir()?;
+    for name in ["a.txt", "b.log", "c.txt", "d.txt"] {
+        fs::write(root.path().join(name), b"file")?;
+    }
+    let ctx = Workers::new(egui::Context::default());
+    let mut app = Explorer::create(None);
+    app.navigate(root.path().into(), &ctx);
+    wait(&mut app, &ctx);
+    app.watch_folder(1, &ctx);
+    let tab = app.current();
+    let a = index(tab, "a.txt");
+    let b = index(tab, "b.log");
+    let c = index(tab, "c.txt");
+    tab.select(a, false, false);
+    tab.select(b, true, false);
+    tab.select(c, true, false);
+    tab.filter = "*.log".into();
+    tab.request_order(&ctx);
+    fs::write(root.path().join("新着.txt"), b"new")?;
+    tab.filter = "*.txt".into();
+    tab.request_order(&ctx);
+    wait(&mut app, &ctx);
+    let end = Instant::now() + Duration::from_secs(10);
+    while app.current().entries.len() != 5 {
+        assert!(Instant::now() < end);
+        app.watch_folder(1, &ctx);
+        while let Some(message) = ctx.next() {
+            app.update(message, &ctx);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let paths = |tab: &Tab| tab.selected_paths(root.path().into()).collect();
+    let expected = [root.path().join("a.txt"), root.path().join("c.txt")];
+    let tab = app.current();
+    assert_eq!(tab.order.filter, "*.txt");
+    assert_eq!(tab.order.visible.len(), 4);
+    assert_eq!(paths(tab), expected);
+    tab.offset = 22.;
+    tab.filter.clear();
+    tab.request_order(&ctx);
+    wait(&mut app, &ctx);
+    let tab = app.current();
+    assert_eq!(paths(tab), expected);
+    assert_eq!(tab.cursor, Some(index(tab, "c.txt")));
+    assert_eq!(tab.offset, 22.);
+    assert_eq!(tab.reveal_position, Some(2));
+    Ok(())
+}
+
+#[test]
 fn group_keys_reopen_and_select_only_the_focused_heading() -> io::Result<()> {
     use eframe::egui::{Event, Key as K, Modifiers};
     let dir = tempfile::tempdir()?;
