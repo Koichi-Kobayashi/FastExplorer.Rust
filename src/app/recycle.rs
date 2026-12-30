@@ -6,6 +6,16 @@ use crate::{
     language::{fill, selected_count, tr},
 };
 
+type Captured = Result<Arc<RecyclePlan>, String>;
+
+pub(super) struct PendingMenu {
+    token: Arc<()>,
+    prompt: Prompt,
+    revision: u64,
+    index: usize,
+    point: POINT,
+}
+
 pub struct Prompt {
     task: Task,
     tab: u64,
@@ -21,6 +31,16 @@ impl Drop for Prompt {
 }
 
 impl Prompt {
+    fn pending(tab: &Tab, task: Task) -> Self {
+        Self {
+            task,
+            tab: tab.id,
+            generation: tab.request,
+            selection: tab.selection.clone(),
+            plan: None,
+        }
+    }
+
     pub fn ready(&self) -> bool {
         self.plan.is_some()
     }
@@ -47,39 +67,148 @@ impl Prompt {
     }
 }
 
+fn capture(paths: &SelectedPaths, task: &Task) -> Captured {
+    // 1件の右クリックで、表示中の全行を2回走査しない。
+    if paths.selection.count(paths.order.len()) == 1 {
+        let index = paths.selection.totals.index_xor;
+        let entry = paths
+            .entries
+            .get(index)
+            .filter(|_| paths.selection.contains(index))
+            .ok_or("選択内容を確認してください")?;
+        let plan = prepare_recycle(vec![paths.parent.join(&entry.name)], || task.is_cancelled())?;
+        if !plan.matches_rows(std::iter::once(entry)) {
+            return Err("削除対象を確認できないか、項目が変更されました".into());
+        }
+        return Ok(Arc::new(plan));
+    }
+    let mut names = Vec::new();
+    for entry in paths.rows() {
+        if task.is_cancelled() {
+            return Err("選択内容を確認してください".into());
+        }
+        names.push(paths.parent.join(&entry.name));
+    }
+    let plan = prepare_recycle(names, || task.is_cancelled())?;
+    if !plan.matches_rows(paths.rows()) {
+        return Err("削除対象を確認できないか、項目が変更されました".into());
+    }
+    Ok(Arc::new(plan))
+}
+
 impl Explorer {
+    // 同じフレームでは描画時の選択変更よりワーカーの応答が先に処理される。
+    pub(crate) fn row_menu_input(&mut self, input: &egui::RawInput, frame_pressed: bool) {
+        use egui::Event;
+        if self.pending_row_menu.is_some()
+            && (frame_pressed
+                || !input.focused
+                || input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        Event::PointerButton { pressed: true, .. }
+                            | Event::WindowFocused(false)
+                            | Event::Key { pressed: true, .. }
+                            | Event::MouseWheel { .. }
+                            | Event::Text(_)
+                            | Event::Ime(_)
+                    )
+                }))
+        {
+            self.pending_row_menu = None;
+        }
+    }
+
     pub(super) fn prepare_recycle(&mut self, paths: SelectedPaths, context: &Workers) {
         let tab = &self.tabs[self.active];
-        let selection = paths.selection.clone();
         let id = self.edit_id.wrapping_add(1);
         let task = context.submit(
-            move |task| {
-                let prepare = || -> Result<_, String> {
-                    let mut names = Vec::new();
-                    for entry in paths.rows() {
-                        if task.is_cancelled() {
-                            return Err("選択内容を確認してください".into());
-                        }
-                        names.push(paths.parent.join(&entry.name));
-                    }
-                    let plan = prepare_recycle(names, || task.is_cancelled())?;
-                    if !plan.matches_rows(paths.rows()) {
-                        return Err("削除対象を確認できないか、項目が変更されました".into());
-                    }
-                    Ok(Arc::new(plan))
-                };
-                Message::RecycleReady(id, prepare())
-            },
+            move |task| Message::RecycleReady(id, capture(&paths, &task)),
             Message::RecycleReady(id, Err("選択内容を確認してください".into())),
         );
-        let prompt = Prompt {
-            task,
-            tab: tab.id,
-            generation: tab.request,
-            selection,
-            plan: None,
-        };
+        let prompt = Prompt::pending(tab, task);
         self.begin_edit(EditKind::Recycle(prompt), String::new());
+    }
+
+    // メニューを開いている間に同名の別物に替わっても、選択時にIDを取り直さない。
+    // 準備できなかった場合も他の操作は使えるよう、エラーは削除を選んだ時だけ示す。
+    pub(super) fn prepare_row_menu(
+        &mut self,
+        id: u64,
+        revision: u64,
+        index: usize,
+        point: POINT,
+        context: &Workers,
+    ) {
+        if self.modal_open() {
+            return;
+        }
+        self.cancel_edit();
+        let tab = self.current();
+        if tab.id != id
+            || tab.order_revision != revision
+            || tab.filtering()
+            || tab.loading
+            || index >= tab.entries.len()
+        {
+            return;
+        }
+        tab.last_click = None;
+        if !tab.selection.contains(index) {
+            tab.select(index, false, false);
+        }
+        let Some(folder) = tab.history.current() else {
+            return;
+        };
+        let paths = tab.selected_paths(folder.into());
+        let token = Arc::new(());
+        let reply = token.clone();
+        let failed = Message::RowMenuReady(token.clone(), Err("選択内容を確認してください".into()));
+        let work = move |task: Task| Message::RowMenuReady(reply, capture(&paths, &task));
+        let task = if let Some(limit) = network_load::limit(folder) {
+            let timeout = Message::RowMenuReady(
+                token.clone(),
+                Err("ネットワークへの接続がタイムアウトしました。".into()),
+            );
+            context.submit_share(limit, work, failed, timeout)
+        } else {
+            context.submit(work, failed)
+        };
+        self.pending_row_menu = Some(PendingMenu {
+            token,
+            prompt: Prompt::pending(tab, task),
+            revision,
+            index,
+            point,
+        });
+    }
+
+    pub(super) fn take_row_menu(&mut self, token: &Arc<()>) -> Option<(usize, POINT, Prompt)> {
+        if !Arc::ptr_eq(&self.pending_row_menu.as_ref()?.token, token) {
+            return None;
+        }
+        let pending = self.pending_row_menu.take()?;
+        let tab = &self.tabs[self.active];
+        if !pending.prompt.current(tab)
+            || tab.order_revision != pending.revision
+            || tab.filtering()
+            || tab.loading
+            || pending.index >= tab.entries.len()
+            || !tab.selection.contains(pending.index)
+            || self.edit.is_some()
+            || self.modal_open()
+        {
+            return None;
+        }
+        Some((pending.index, pending.point, pending.prompt))
+    }
+
+    pub(super) fn context_recycle(&mut self, prompt: Prompt, plan: Captured) {
+        if self.busy || !prompt.current(&self.tabs[self.active]) {
+            return;
+        }
+        self.begin_edit(EditKind::Recycle(prompt), String::new());
+        self.recycle_ready(self.edit_id, plan);
     }
 
     pub(super) fn recycle_ready(&mut self, id: u64, result: Result<Arc<RecyclePlan>, String>) {
@@ -157,6 +286,150 @@ pub(super) fn notice(done: &Recycled) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    fn menu_app(path: &Path) -> Explorer {
+        let mut app = Explorer::create(None);
+        let tab = app.current();
+        tab.history.visit(path.into());
+        tab.entries = Arc::new(vec![
+            Entry::new("folder".into(), 0x10, 0, 0),
+            Entry::new("b.txt".into(), 0, 1, 0),
+        ]);
+        tab.order = Arc::new(ListOrder::new(
+            &tab.entries,
+            Arc::new(vec![0, 1]),
+            Sort::default(),
+            String::new(),
+            || false,
+        ));
+        app
+    }
+
+    fn request_menu(app: &mut Explorer, workers: &Workers, index: usize) {
+        let tab = app.current();
+        let request = Message::RowMenu(tab.id, tab.order_revision, index, POINT::default());
+        app.update(request, workers);
+    }
+
+    // Windowsのメニューを表示せず、表示直前と選択後の受け渡しを検証する。
+    fn menu_reply(workers: &Workers) -> (Arc<()>, Captured) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline);
+            if let Some(Message::RowMenuReady(token, result)) = workers.next() {
+                return (token, result);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn row_menu_reuses_the_entire_pre_menu_plan_after_replacement() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("folder");
+        let b = temp.path().join("b.txt");
+        let old = temp.path().join("old");
+        fs::create_dir(&folder)?;
+        fs::write(&b, "B")?;
+        let workers = Workers::new(egui::Context::default());
+        let mut app = menu_app(temp.path());
+        app.current().select_all();
+        request_menu(&mut app, &workers, 1);
+        assert!(!app.busy && !app.modal_open());
+        let (token, result) = menu_reply(&workers);
+        let (index, _, prompt) = app.take_row_menu(&token).unwrap();
+        let original = result.as_ref().unwrap().clone();
+        assert_eq!(index, 1);
+        assert_eq!(original.paths(), &[folder.clone(), b.clone()]);
+
+        // メニューを開いている間に、同名の別の空フォルダーに置換する。
+        fs::rename(&folder, &old)?;
+        fs::create_dir(&folder)?;
+        app.context_recycle(prompt, result);
+        let Some(EditKind::Recycle(question)) = app.edit.as_ref().map(|edit| &edit.kind) else {
+            panic!("削除確認が表示されていません");
+        };
+        assert!(Arc::ptr_eq(question.plan.as_ref().unwrap(), &original));
+        app.update(Message::Cancel, &workers);
+        assert!(folder.is_dir() && old.is_dir());
+        assert_eq!(fs::read(&b)?, b"B");
+        Ok(())
+    }
+
+    #[test]
+    fn row_menu_keeps_other_commands_when_capture_fails_without_retrying_delete() -> io::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("folder");
+        let b = temp.path().join("b.txt");
+        fs::write(&b, "B")?;
+        let workers = Workers::new(egui::Context::default());
+        let mut app = menu_app(temp.path());
+        app.current().select(1, false, false);
+        request_menu(&mut app, &workers, 0);
+        let (token, result) = menu_reply(&workers);
+        assert!(result.is_err());
+        let (_, _, prompt) = app.take_row_menu(&token).unwrap();
+        assert_eq!(app.current().single_path().as_ref(), Some(&folder));
+        assert!(!app.modal_open());
+        fs::create_dir(&folder)?;
+        app.context_recycle(prompt, result);
+        assert!(matches!(
+            app.edit.as_ref().map(|edit| &edit.kind),
+            Some(EditKind::DeleteFailure)
+        ));
+        assert!(!app.busy);
+        assert!(folder.is_dir());
+        assert_eq!(fs::read(b)?, b"B");
+        Ok(())
+    }
+
+    #[test]
+    fn row_menu_rejects_superseded_cancelled_and_stale_responses() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workers = Workers::new(egui::Context::default());
+        let mut app = menu_app(temp.path());
+        request_menu(&mut app, &workers, 0);
+        let (old, _) = menu_reply(&workers);
+        request_menu(&mut app, &workers, 1);
+        let (token, _) = menu_reply(&workers);
+        assert!(app.take_row_menu(&old).is_none());
+        assert_eq!(app.take_row_menu(&token).unwrap().0, 1);
+        assert!(app.take_row_menu(&token).is_none());
+
+        request_menu(&mut app, &workers, 1);
+        let (token, _) = menu_reply(&workers);
+        app.current().select(1, false, false);
+        assert!(app.take_row_menu(&token).is_none());
+        request_menu(&mut app, &workers, 1);
+        let (token, _) = menu_reply(&workers);
+        app.current().invalidate_order();
+        assert!(app.take_row_menu(&token).is_none());
+        request_menu(&mut app, &workers, 1);
+        let (token, _) = menu_reply(&workers);
+        app.current().request.advance();
+        assert!(app.take_row_menu(&token).is_none());
+        request_menu(&mut app, &workers, 1);
+        let (token, _) = menu_reply(&workers);
+        app.update(Message::Cancel, &workers);
+        assert!(app.take_row_menu(&token).is_none());
+
+        request_menu(&mut app, &workers, 1);
+        let (token, _) = menu_reply(&workers);
+        let input = egui::RawInput {
+            focused: true,
+            events: vec![egui::Event::Text("a".into())],
+            ..Default::default()
+        };
+        app.row_menu_input(&input, false);
+        assert!(app.take_row_menu(&token).is_none());
+
+        app.current().history.visit(PathBuf::new());
+        request_menu(&mut app, &workers, 0);
+        assert!(app.pending_row_menu.is_none());
+        Ok(())
+    }
 
     #[test]
     fn recycle_confirmation_ignores_late_and_unrelated_events() -> io::Result<()> {

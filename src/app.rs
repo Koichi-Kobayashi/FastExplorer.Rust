@@ -230,6 +230,7 @@ pub enum Message {
     Cancel,
     Action(Action),
     RowMenu(u64, u64, usize, POINT),
+    RowMenuReady(Arc<()>, Result<Arc<crate::journal::RecyclePlan>, String>),
     OperationDone(u64, Generation, bool, Arc<OperationResult>),
     RenameRejected(u64, Generation, PathBuf, String, String),
     WindowReady(
@@ -438,6 +439,7 @@ pub struct Explorer {
     pub(crate) rename_delay: rename_delay::Delay,
     rename_follow: rename_follow::Follow,
     edit_id: u64,
+    pending_row_menu: Option<recycle::PendingMenu>,
     pub busy: bool,
     transfer_target: Option<(u64, Generation)>,
     journal: crate::journal::History,
@@ -1607,6 +1609,7 @@ impl Explorer {
             rename_delay: rename_delay::Delay::default(),
             rename_follow: Default::default(),
             edit_id: 0,
+            pending_row_menu: None,
             busy: false,
             transfer_target: None,
             journal: Default::default(),
@@ -1931,7 +1934,9 @@ impl Explorer {
                 | Message::PropertyReady(..)
                 | Message::SortFolders(..)
                 | Message::ClassicReady(..)
+                | Message::RowMenuReady(..)
         ) {
+            self.pending_row_menu = None;
             self.address_retry = None;
             self.rename_delay.cancel();
             if !matches!(message, Message::Keyboard(_)) {
@@ -1983,6 +1988,7 @@ impl Explorer {
                 }
             }
             Message::TypeAhead(input, when) => {
+                self.pending_row_menu = None;
                 self.last_space = None;
                 let tab = &self.tabs[self.active];
                 if self.edit.is_some() || self.modal_open() || self.busy {
@@ -2695,22 +2701,15 @@ impl Explorer {
             Message::Cancel => self.cancel_edit(),
             Message::Action(action) => self.action(action, context),
             Message::RowMenu(id, revision, index, point) => {
-                self.cancel_edit();
+                self.prepare_row_menu(id, revision, index, point, context);
+            }
+            Message::RowMenuReady(token, plan) => {
+                let Some((index, point, prompt)) = self.take_row_menu(&token) else {
+                    return;
+                };
                 let prefs = self.preferences;
                 let tags = self.tags.clone();
                 let tab = self.current();
-                if tab.id != id
-                    || tab.order_revision != revision
-                    || tab.filtering()
-                    || tab.loading
-                    || index >= tab.entries.len()
-                {
-                    return;
-                }
-                tab.last_click = None;
-                if !tab.selection.contains(index) {
-                    tab.select(index, false, false);
-                }
                 let single = tab.selection.count(tab.order.visible.len()) == 1;
                 let path = if single { tab.path(index) } else { None };
                 let Some(folder) = tab.history.current() else {
@@ -2813,6 +2812,7 @@ impl Explorer {
                         }
                     }
                     Ok(Some(RowCommand::Action(Action::Open))) => self.open_row(index, context),
+                    Ok(Some(RowCommand::Recycle)) => self.context_recycle(prompt, plan),
                     Ok(Some(RowCommand::Action(action))) => {
                         if matches!(action, Action::Rename) {
                             tab.select(index, false, false);

@@ -49,6 +49,8 @@ pub enum RowCommand {
     Classic,
     OpenInNewTab,
     NewWindow,
+    // 右クリック前後で選択パスを取り直さず、表示前に取得した削除計画を使う。
+    Recycle,
     Shell(Command),
     Action(Action),
 }
@@ -116,7 +118,7 @@ fn entries(directory: bool, single: bool) -> Vec<(Item, RowCommand)> {
         items.push((Item::Rename, Act(Action::Rename)));
         items.push((Item::PinToStart, RowCommand::PinToStart));
     }
-    items.push((Item::Delete, Act(Action::Recycle)));
+    items.push((Item::Delete, RowCommand::Recycle));
     items.push((Item::Properties, Shell(Command::Properties)));
     items
 }
@@ -900,6 +902,25 @@ mod tests {
         let mut menu = PopupMenu::new()?;
         background_favorites(&mut menu, prefs, paste)?;
         assert!(matches!(menu.commands.as_slice(), [Action::Refresh]));
+        Ok(())
+    }
+
+    #[test]
+    fn delete_and_favorite_use_the_prepared_row_command() -> Result<()> {
+        let mut prefs = Preferences::default();
+        prefs.menu.add(Item::Delete);
+        for directory in [true, false] {
+            for single in [true, false] {
+                let items = entries(directory, single);
+                assert!(matches!(
+                    items.iter().find(|(item, _)| *item == Item::Delete),
+                    Some((_, RowCommand::Recycle))
+                ));
+                let mut menu = PopupMenu::new()?;
+                frequent(&mut menu, prefs, &items, &[], |_, _| unreachable!())?;
+                assert!(matches!(menu.commands.as_slice(), [RowCommand::Recycle]));
+            }
+        }
         Ok(())
     }
 
