@@ -70,6 +70,7 @@ pub enum ResultMessage {
     Widths(Vec<(u64, crate::columns::Widths)>),
     Library(io::Result<Library>),
     Tags(io::Result<crate::tags::Tags>),
+    TagMove(io::Result<crate::tags::Tags>),
     Session(
         io::Result<Option<crate::session::Session>>,
         Option<crate::app::Prefetch>,
@@ -269,14 +270,26 @@ impl Store {
                         Save::Tags(before, edit) => {
                             // 別窓で保存直後にさらに更新された可能性があるため、次の復帰時に読み直す。
                             tag_stamp = None;
-                            let result = tag_db.save(&shared.root, &before, edit);
+                            let relocation = matches!(
+                                edit,
+                                crate::tags::Edit::Rename(..)
+                                    | crate::tags::Edit::Moved(..)
+                                    | crate::tags::Edit::Transferred(..)
+                            );
+                            let result = tag_db.save_with_status(&shared.root, &before, edit);
                             if result.is_err() {
                                 // 競合した操作を再実行せず、最新の一覧と失敗理由を順に返す。
                                 if let Ok(current) = tag_db.read(&shared.root, &tags) {
                                     let _ = tx.send(ResultMessage::Tags(Ok(current)));
                                 }
                             }
-                            let _ = tx.send(ResultMessage::Tags(result));
+                            let message = match result {
+                                Ok((tags, true)) => ResultMessage::TagMove(Ok(tags)),
+                                Ok((tags, false)) => ResultMessage::Tags(Ok(tags)),
+                                Err(e) if relocation => ResultMessage::TagMove(Err(e)),
+                                Err(e) => ResultMessage::Tags(Err(e)),
+                            };
+                            let _ = tx.send(message);
                             ctx.request_repaint();
                         }
                         Save::Width(folder, change, stamp) => {

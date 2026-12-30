@@ -189,6 +189,25 @@ impl Step {
         Version::read(&self.to).ok() == Some(self.version)
     }
 
+    // タグ保存の再試行では、取り消し・再移動・元の名前の再利用を見逃さない。
+    // DB 確定まで移動先の差し替えを防ぎ、ファイルの内容には触れない。
+    pub(crate) fn guard_tag_move(&self, forward: bool) -> io::Result<File> {
+        let (from, to) = self.paths(forward);
+        let file = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .open(to)?;
+        if Version::inspect(&file)? != self.version
+            || !from
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(changed());
+        }
+        Ok(file)
+    }
+
     // 「両方保持」の移動先はShellが決める。通知順も名前の採番規則も仮定せず、
     // 移動前のファイルIDと属性が一致したものだけを、元の選択順で記録する。
     pub fn renamed_moves(

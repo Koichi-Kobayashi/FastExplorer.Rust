@@ -9,6 +9,15 @@ use std::{
     time::Duration,
 };
 
+mod retry;
+
+fn busy(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
 fn db(e: rusqlite::Error) -> io::Error {
     io::Error::other(e)
 }
@@ -67,18 +76,7 @@ fn connect(path: &Path) -> io::Result<Connection> {
         for retry in 0..=3 {
             match c.execute_batch("PRAGMA journal_mode=WAL;") {
                 Ok(()) => break,
-                Err(e)
-                    if retry < 3
-                        && matches!(
-                            e.sqlite_error_code(),
-                            Some(
-                                rusqlite::ErrorCode::DatabaseBusy
-                                    | rusqlite::ErrorCode::DatabaseLocked
-                            )
-                        ) =>
-                {
-                    std::thread::sleep(Duration::from_millis(25))
-                }
+                Err(e) if retry < 3 && busy(&e) => std::thread::sleep(Duration::from_millis(25)),
                 Err(e) => return Err(db(e)),
             }
         }
@@ -453,11 +451,32 @@ impl Database {
         Ok(result)
     }
 
+    #[cfg(test)]
     pub fn save(&mut self, root: &Path, before: &Tags, edit: Edit) -> io::Result<Tags> {
+        self.save_with_status(root, before, edit)
+            .map(|(tags, _)| tags)
+    }
+
+    pub fn save_with_status(
+        &mut self,
+        root: &Path,
+        before: &Tags,
+        edit: Edit,
+    ) -> io::Result<(Tags, bool)> {
+        self.save_with_pause(root, before, edit, || {
+            std::thread::sleep(Duration::from_millis(25))
+        })
+    }
+
+    fn save_with_pause(
+        &mut self,
+        root: &Path,
+        before: &Tags,
+        edit: Edit,
+        pause: impl FnOnce(),
+    ) -> io::Result<(Tags, bool)> {
         let c = self.connection(&root.join("data.db"))?;
-        let tx = c
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db)?;
+        let (tx, guards) = retry::begin(c, before, &edit, pause)?;
         if !version(&tx)? {
             return Err(invalid());
         }
@@ -471,7 +490,7 @@ impl Database {
         };
         load_usage(&tx, &mut tags)?;
         tx.commit().map_err(db)?;
-        Ok(tags)
+        Ok((tags, guards.is_some()))
     }
 }
 

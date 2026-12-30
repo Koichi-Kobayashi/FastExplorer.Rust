@@ -418,6 +418,33 @@ mod tests {
             ..Default::default()
         }
     }
+
+    // 削除後のパスの再利用を隔離ファイルとメモリ上のタグで再現する。
+    // 現行の互換形式はパスだけを保存し、ごみ箱からの復元と新規作成を区別できない。
+    #[test]
+    fn missing_then_recreated_path_inherits_the_existing_assignment() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("資料.txt");
+        fs::write(&path, "元")?;
+        let original = crate::journal::Version::read(&path)?;
+        let mut tags = Tags::default();
+        tags.apply(Edit::Add(tag("確認"), Some(Targets::Single(path.clone()))))?;
+        let visible = || {
+            tags.search(Some(1), "")
+                .iter()
+                .any(|p| p.metadata().is_ok())
+        };
+        assert!(visible());
+        fs::rename(&path, tmp.path().join("退避"))?;
+        assert!(!visible());
+        assert!(tags.has(&path, 1));
+        fs::write(&path, "別のファイル")?;
+        assert_ne!(original, crate::journal::Version::read(&path)?);
+        assert!(visible());
+        assert_eq!(tags.badges(&path).next().unwrap().name, "確認");
+        Ok(())
+    }
+
     #[test]
     fn tags_follow_renamed_parent_and_search_by_name_or_path() -> io::Result<()> {
         let mut tags = Tags::default();

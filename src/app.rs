@@ -1963,6 +1963,24 @@ impl Explorer {
                     }
                 }
                 ResultMessage::Tags(Ok(tags)) => self.tags = Arc::new(tags),
+                ResultMessage::TagMove(result) => {
+                    let notice = match result {
+                        Ok(tags) => {
+                            self.tags = Arc::new(tags);
+                            self.display_language.with_active(|| {
+                                crate::language::tr("再試行でタグの移動を保存しました").to_owned()
+                            })
+                        }
+                        Err(e) => self.display_language.setting_error(
+                            "ファイル操作後にタグの移動を確認できません。割り当てを確認してください（{0}）",
+                            &e,
+                        ),
+                    };
+                    if !self.note.is_empty() {
+                        self.note.push(' ');
+                    }
+                    self.note.push_str(&notice);
+                }
                 ResultMessage::Tags(Err(e)) => {
                     self.note = self
                         .display_language
@@ -3176,7 +3194,11 @@ impl Explorer {
                 }
                 if let Ok(Some(ItemChange::Renamed(old, name, change))) = result.as_ref() {
                     self.journal.record(change.record.clone());
-                    self.save_tags(tags::Edit::Rename(old.clone(), old.with_file_name(name)));
+                    self.save_tags(if change.record.is_empty() {
+                        tags::Edit::Rename(old.clone(), old.with_file_name(name))
+                    } else {
+                        tags::Edit::Moved(change.record.clone(), true)
+                    });
                 }
                 if let Ok(Some(ItemChange::Opened(path))) = result.as_ref()
                     && let Some(store) = &self.store
