@@ -900,7 +900,8 @@ impl Screen {
         }
         .draw(list_ui, tab, &mut app.icons, &mut out);
         if details
-            && let Some(column) = columns.header(list_ui, tab, p, header, self.column_drag, &mut out)
+            && let Some(column) =
+                columns.header(list_ui, tab, p, header, self.column_drag, &mut out)
             && can_resize
         {
             // show_rowsは画面外の予備の行も返す。実際に見える範囲に限って幅を測る。
@@ -2230,6 +2231,12 @@ impl ListView<'_> {
         if let Some(pos) = tab.reveal_position.take() {
             tab.offset = reveal_offset(tab.offset, viewport_height, tab.order.line(pos), row);
         }
+        if let Some(focus) = &mut tab.section_focus
+            && std::mem::take(&mut focus.reveal)
+            && let Some(group) = tab.order.sections.get(focus.index)
+        {
+            tab.offset = reveal_offset(tab.offset, viewport_height, group.row, row);
+        }
         // 一覧内の行高を統一すると、画面に必要な範囲だけがクロージャに渡される。
         let scroll = ScrollArea::both()
             .id_salt(("files", tab.id))
@@ -2284,6 +2291,14 @@ impl ListView<'_> {
         let fold = hit(ui, area, id, &title);
         if fold.hovered() {
             ui.painter().rect_filled(area, 2, p.hover);
+        }
+        if tab
+            .section_focus
+            .as_ref()
+            .is_some_and(|focus| focus.index == index)
+        {
+            ui.painter()
+                .rect_stroke(line, 2., (1., p.accent), egui::StrokeKind::Inside);
         }
         glyph(
             ui,
@@ -2390,6 +2405,14 @@ impl ListView<'_> {
                     ),
                     1,
                     p.accent,
+                );
+            }
+            if details && tab.row_focus && tab.cursor == Some(index) {
+                ui.painter().rect_stroke(
+                    self.columns.selection_rect(line),
+                    3.,
+                    (1., p.accent),
+                    egui::StrokeKind::Inside,
                 );
             }
             let pos = response.interact_pointer_pos().unwrap_or(first.center());

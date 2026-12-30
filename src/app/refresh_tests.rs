@@ -20,6 +20,54 @@ fn index(tab: &Tab, name: &str) -> usize {
 }
 
 #[test]
+fn group_keys_reopen_and_select_only_the_focused_heading() -> io::Result<()> {
+    use eframe::egui::{Event, Key as K, Modifiers};
+    let dir = tempfile::tempdir()?;
+    for name in ["a.log", "b.txt", "c.txt", "d.zip"] {
+        fs::write(dir.path().join(name), b"file")?;
+    }
+    let ctx = Workers::new(egui::Context::default());
+    let mut app = Explorer::create(None);
+    app.navigate(dir.path().into(), &ctx);
+    wait(&mut app, &ctx);
+    app.current().grouping.by = sections::By::Kind;
+    app.current().request_order(&ctx);
+    wait(&mut app, &ctx);
+    let first = index(app.current(), "a.log");
+    app.current().select(first, false, false);
+    let send = |app: &mut Explorer, key| {
+        let event = Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL | Modifiers::SHIFT,
+        };
+        let key = crate::keyboard::command(&event, 5, 0).unwrap();
+        app.update(Message::Keyboard(key), &ctx);
+        wait(app, &ctx);
+    };
+    send(&mut app, K::ArrowDown);
+    assert_eq!(app.current().section_focus.as_ref().unwrap().index, 1);
+    assert_eq!(app.current().single_index(), Some(first));
+    send(&mut app, K::ArrowLeft);
+    assert!(app.current().order.sections[1].folded);
+    send(&mut app, K::Enter);
+    let tab = app.current();
+    assert!(!tab.order.sections[1].folded);
+    assert_eq!(tab.selection.count(4), 2);
+    assert!(tab.selection.contains(index(tab, "b.txt")));
+    assert!(tab.selection.contains(index(tab, "c.txt")));
+    send(&mut app, K::ArrowUp);
+    send(&mut app, K::ArrowUp);
+    send(&mut app, K::ArrowRight);
+    assert_eq!(app.current().section_focus.as_ref().unwrap().index, 0);
+    app.update(Message::Keyboard(Key::ClearSelection), &ctx);
+    assert!(app.current().section_focus.is_none());
+    Ok(())
+}
+
+#[test]
 fn f5_preserves_selection_primary_shift_anchor_and_scroll_without_revealing_first() -> io::Result<()>
 {
     let dir = tempfile::tempdir()?;

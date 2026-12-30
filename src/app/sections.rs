@@ -1,6 +1,7 @@
 //! 一覧のグループ分け。タブ自体のグループとは独立した機能。
 //! 並び順が決まった後、ワーカーで同じ見出しの項目をまとめる。
 use super::*;
+use crate::keyboard::{GroupKey, Movement};
 use windows::Win32::{
     Foundation::{FILETIME, SYSTEMTIME},
     System::Time::SystemTimeToFileTime,
@@ -32,6 +33,127 @@ pub(super) fn opening_sort(current: Sort, downloads: bool, keep_order: bool) -> 
         }
     } else {
         current
+    }
+}
+
+// 折りたたみの反映は非同期。表示順が変わっても別の見出しを選ばないよう名前も持つ。
+pub struct Focus {
+    pub index: usize,
+    label: String,
+    pub reveal: bool,
+    select_on_open: bool,
+}
+
+impl Tab {
+    pub(super) fn clear_list_focus(&mut self) {
+        self.section_focus = None;
+        self.row_focus = false;
+    }
+
+    fn accepts_list_keys(&self) -> bool {
+        !self.loading
+            && !self.filtering()
+            && self.bin.is_none()
+            && self.mode == view::grid::Mode::Details
+    }
+
+    pub(super) fn focus_row(&mut self, motion: Movement) {
+        if self.bin.is_some() || self.mode != view::grid::Mode::Details {
+            if matches!(motion, Movement::First | Movement::Last) {
+                self.move_cursor(motion, false);
+            }
+            return;
+        }
+        if !self.accepts_list_keys() {
+            return;
+        }
+        let Some((position, index)) = self.cursor_target(motion) else {
+            return;
+        };
+        // Ctrlで動かすのは現在行だけ。複数選択と次のShift選択の始点は変えない。
+        self.cursor = Some(index);
+        self.reveal_position = Some(position);
+        self.last_click = None;
+        self.row_focus = true;
+    }
+
+    pub(super) fn toggle_cursor(&mut self) {
+        if self.accepts_list_keys()
+            && let Some(index) = self.cursor
+            && self.order.visible.contains(&index)
+        {
+            self.select(index, true, false);
+            self.row_focus = true;
+        }
+    }
+
+    pub(super) fn group_key(&mut self, action: GroupKey, ctx: &Workers) {
+        let groups = &self.order.sections;
+        if !self.accepts_list_keys() || groups.is_empty() {
+            return;
+        }
+        if self.section_focus.is_none() && matches!(action, GroupKey::Select) {
+            return;
+        }
+        let mut index = self
+            .section_focus
+            .as_ref()
+            .map(|f| f.index)
+            .or_else(|| {
+                let cursor = self.cursor?;
+                let pos = self.order.visible.iter().position(|&i| i == cursor)?;
+                groups.partition_point(|s| s.start <= pos).checked_sub(1)
+            })
+            .unwrap_or(0);
+        if let GroupKey::Step(delta) = action {
+            index = index.saturating_add_signed(delta).min(groups.len() - 1);
+        }
+        let Some(section) = groups.get(index) else {
+            return;
+        };
+        self.row_focus = false;
+        self.reveal_position = None;
+        self.section_focus = Some(Focus {
+            index,
+            label: section.label.clone(),
+            reveal: true,
+            select_on_open: matches!(action, GroupKey::Select),
+        });
+        let expand = match action {
+            GroupKey::Step(_) => return,
+            GroupKey::Expand(expand) => expand,
+            GroupKey::Select => true,
+        };
+        if expand == section.folded {
+            if expand {
+                self.grouping.folded.remove(&section.label);
+            } else {
+                self.grouping.folded.insert(section.label.clone());
+            }
+            self.request_order(ctx);
+        } else {
+            self.restore_section_focus();
+        }
+    }
+
+    pub(super) fn restore_section_focus(&mut self) {
+        let Some(mut focus) = self.section_focus.take() else {
+            return;
+        };
+        let Some(index) = self
+            .order
+            .sections
+            .iter()
+            .position(|s| s.label == focus.label)
+        else {
+            return;
+        };
+        focus.index = index;
+        let section = &self.order.sections[index];
+        if std::mem::take(&mut focus.select_on_open) && !section.folded {
+            self.select_marquee(section.start..section.start + section.count, false, false);
+        }
+        self.section_focus = Some(focus);
     }
 }
 

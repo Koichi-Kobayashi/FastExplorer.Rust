@@ -40,7 +40,17 @@ pub enum Key {
     Recycle,
     PermanentDelete,
     Move(Movement, bool),
+    FocusRow(Movement),
+    ToggleRow,
+    Group(GroupKey),
     Zoom(i8),
+}
+
+#[derive(Clone, Copy)]
+pub enum GroupKey {
+    Step(isize),
+    Expand(bool),
+    Select,
 }
 
 // ファイルの貼り付けではテキストがなくてもCtrl+Vを受け取る必要がある。
@@ -125,7 +135,31 @@ pub fn command(event: &Event, page: isize, stride: isize) -> Option<Key> {
         (false, false, false, K::Enter) => Key::Enter,
         (false, true, false, K::Enter) => Key::Properties,
         (false, false, false, K::Escape) => Key::ClearSelection,
-        // 一覧では Ctrl の有無にかかわらず先頭・末尾へ移動し、Shift で範囲を選ぶ。
+        (true, false, true, key)
+            if stride == 0
+                && matches!(
+                    key,
+                    K::ArrowUp | K::ArrowDown | K::ArrowLeft | K::ArrowRight | K::Enter
+                ) =>
+        {
+            Key::Group(match key {
+                K::ArrowUp => GroupKey::Step(-1),
+                K::ArrowDown => GroupKey::Step(1),
+                K::ArrowLeft => GroupKey::Expand(false),
+                K::ArrowRight => GroupKey::Expand(true),
+                _ => GroupKey::Select,
+            })
+        }
+        (true, false, false, K::Space) if stride == 0 => Key::ToggleRow,
+        (true, false, false, key) if stride == 0 => Key::FocusRow(match key {
+            K::Home => Movement::First,
+            K::End => Movement::Last,
+            K::ArrowUp => Movement::By(-1),
+            K::ArrowDown => Movement::By(1),
+            K::PageUp => Movement::By(-page),
+            K::PageDown => Movement::By(page),
+            _ => return None,
+        }),
         (_, false, shift, K::Home) => Key::Move(Movement::First, shift),
         (_, false, shift, K::End) => Key::Move(Movement::Last, shift),
         (false, false, shift, key) => Key::Move(
@@ -142,5 +176,10 @@ pub fn command(event: &Event, page: isize, stride: isize) -> Option<Key> {
         ),
         _ => return None,
     };
-    (!repeat || matches!(command, Key::Move(..))).then_some(command)
+    (!repeat
+        || matches!(
+            command,
+            Key::Move(..) | Key::FocusRow(_) | Key::Group(GroupKey::Step(_))
+        ))
+    .then_some(command)
 }

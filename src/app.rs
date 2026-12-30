@@ -709,6 +709,8 @@ pub struct Tab {
     explorer_order: bool,
     pub reveal_position: Option<usize>,
     pub cursor: Option<usize>,
+    pub section_focus: Option<sections::Focus>,
+    pub row_focus: bool,
     pub selection: Arc<Selection>,
     pub loading: bool,
     pub error: Option<String>,
@@ -1034,6 +1036,8 @@ impl Tab {
             explorer_order: false,
             reveal_position: None,
             cursor: None,
+            section_focus: None,
+            row_focus: false,
             selection: Arc::default(),
             anchor: None,
             last_click: None,
@@ -1390,6 +1394,7 @@ impl Tab {
                 if data.order.grouping.downloads {
                     self.sort = data.order.sort;
                 }
+                self.clear_list_focus();
                 self.set_order(&data.order);
                 if !moved && let Some(state) = view {
                     self.offset = state.y;
@@ -1432,6 +1437,9 @@ impl Tab {
 
     fn set_order(&mut self, order: &Arc<ListOrder>) {
         self.reveal_position = None;
+        if self.order.filter != order.filter || self.order.grouping.by != order.grouping.by {
+            self.clear_list_focus();
+        }
         if self.order.filter != order.filter || self.order.grouping != order.grouping {
             self.selection = Arc::default();
             self.anchor = None;
@@ -1449,6 +1457,7 @@ impl Tab {
         self.grouping.clone_from(&order.grouping);
         self.order = Arc::clone(order);
         self.invalidate_order();
+        self.restore_section_focus();
         if self.select_first {
             self.select_first = false;
             self.select_top();
@@ -1647,6 +1656,7 @@ impl Tab {
     }
 
     fn select_marquee(&mut self, rows: std::ops::Range<usize>, append: bool, upwards: bool) {
+        self.clear_list_focus();
         self.last_click = None;
         self.last_blank_click = None;
         if rows.is_empty() && append {
@@ -1666,6 +1676,7 @@ impl Tab {
     }
 
     fn select(&mut self, index: usize, control: bool, shift: bool) {
+        self.clear_list_focus();
         self.cursor = Some(index);
         if !control {
             self.selection = Arc::default();
@@ -1694,10 +1705,19 @@ impl Tab {
     }
 
     fn move_in_order(&mut self, movement: crate::keyboard::Movement, extend: bool) {
+        let Some((to, index)) = self.cursor_target(movement) else {
+            return;
+        };
+        self.select(index, false, extend);
+        self.reveal_position = Some(to);
+        self.last_click = None;
+    }
+
+    fn cursor_target(&self, movement: crate::keyboard::Movement) -> Option<(usize, usize)> {
         use crate::keyboard::Movement::*;
         let rows = &self.order.visible;
         if self.filtering() || rows.is_empty() {
-            return;
+            return None;
         }
         let last = rows.len() - 1;
         let position = self
@@ -1710,10 +1730,7 @@ impl Tab {
                 pos.saturating_add_signed(delta).min(last)
             }),
         };
-        let index = rows[to];
-        self.select(index, false, extend);
-        self.reveal_position = Some(to);
-        self.last_click = None;
+        Some((to, rows[to]))
     }
 
     pub fn path(&self, index: usize) -> Option<PathBuf> {
@@ -2817,6 +2834,7 @@ impl Explorer {
                 {
                     return;
                 }
+                tab.clear_list_focus();
                 let Some(section) = tab.order.sections.get(index) else {
                     return;
                 };
@@ -3683,7 +3701,13 @@ impl Explorer {
         if self.follow_rename_key(key) {
             return;
         }
+        if !matches!(key, Key::Group(_)) {
+            self.current().section_focus = None;
+        }
         let message = match key {
+            Key::Group(action) => return self.current().group_key(action, context),
+            Key::FocusRow(movement) => return self.current().focus_row(movement),
+            Key::ToggleRow => return self.current().toggle_cursor(),
             Key::Undo | Key::Redo => {
                 if self.busy
                     || self.edit.is_some()
@@ -4613,9 +4637,17 @@ mod tests {
         send(&mut app, K::End, true, true);
         assert_eq!(app.current().selection.count(4), 4);
         send(&mut app, K::Home, true, false);
-        assert_eq!(app.current().single_index(), Some(5));
+        assert_eq!(app.current().cursor, Some(5));
+        assert_eq!(app.current().selection.count(4), 4);
         send(&mut app, K::End, true, false);
-        assert_eq!(app.current().single_index(), Some(0));
+        assert_eq!(app.current().cursor, Some(0));
+        assert_eq!(app.current().selection.count(4), 4);
+        send(&mut app, K::ArrowUp, true, false);
+        assert_eq!(app.current().cursor, Some(2));
+        assert_eq!(app.current().anchor, Some(5));
+        send(&mut app, K::Space, true, false);
+        assert!(!app.current().selection.contains(2));
+        assert_eq!(app.current().selection.count(4), 3);
     }
 
     #[test]
