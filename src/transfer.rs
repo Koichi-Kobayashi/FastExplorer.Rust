@@ -1,6 +1,6 @@
 //! 転送先の同名ファイルを比較してからShellに渡す。UIはファイルを開かず、
 //! 比較結果の届いていない行でもスキップやキャンセルを選べる。
-use crate::language::tr;
+use crate::language::{fill, tr};
 mod merge;
 mod paste;
 use crate::{app::Message, file_drop::Outcome, journal::Version};
@@ -286,9 +286,9 @@ impl Review {
                 let size = ui.ctx().content_rect().size();
                 ui.set_width((size.x - 74.).clamp(430., 896.));
                 ui.spacing_mut().item_spacing = egui::vec2(8., 6.);
-                ui.heading(format!(
-                    "同じ名前のファイルが {} 件あります",
-                    self.choices.len()
+                ui.heading(fill(
+                    "同じ名前のファイルが {0} 件あります",
+                    self.choices.len(),
                 ));
                 let verb = match self.plan.routing.mode {
                     Mode::Move => tr("移動先"),
@@ -298,7 +298,8 @@ impl Review {
                 let path = format!("{verb}　{}", self.plan.destination.display());
                 ui.add(egui::Label::new(path.as_str()).truncate())
                     .on_hover_text(&path);
-                ui.horizontal(|ui| {
+                // 一括操作は言語によって長くなる。比較行の高さを変えず、ここだけ折り返す。
+                ui.horizontal_wrapped(|ui| {
                     ui.strong(tr("すべてに適用"));
                     for (choice, text) in OPTIONS {
                         if ui.button(tr(text)).clicked() {
@@ -306,7 +307,7 @@ impl Review {
                             self.pending = 0;
                         }
                     }
-                    if ui.button("選択を解除").clicked() {
+                    if ui.button(tr("選択を解除")).clicked() {
                         self.choices.fill(Choice::Pending);
                         self.pending = self.choices.len();
                     }
@@ -340,15 +341,15 @@ impl Review {
                         }
                     });
                 ui.separator();
-                ui.weak("置換時にはWindowsから再度確認されることがあります。");
+                ui.weak(tr("置換時にはWindowsから再度確認されることがあります。"));
                 ui.horizontal(|ui| {
                     let ready = self.pending == 0 && self.plan.ready(&self.choices);
                     if self.pending != 0 {
-                        ui.label(format!("未選択 {} 件", self.pending));
+                        ui.label(fill("未選択 {0} 件", self.pending));
                     } else if !ready {
-                        ui.label("比較情報を確認してください");
+                        ui.label(tr("比較情報を確認してください"));
                     } else {
-                        ui.label("すべて選択済み");
+                        ui.label(tr("すべて選択済み"));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(tr("キャンセル")).clicked() {
@@ -393,37 +394,42 @@ impl Conflict {
             .unwrap_or(&self.target)
             .display()
             .to_string();
+        let from = tr("元");
+        let to = tr("先");
         ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate())
             .on_hover_text(format!(
-                "元　{}\n先　{}",
+                "{from}　{}\n{to}　{}",
                 source.display(),
                 self.target.display()
             ));
-        let line = |v: Version| format!("{} バイト　{}", v.size, clock.text(v.modified));
         match self.details.get() {
             Some(Ok(Details(a, b))) => {
-                let newer = |left: Version, right: Version| {
-                    if left.modified > right.modified {
-                        "　新しい"
-                    } else {
-                        ""
+                let line = |label: &str, item: &Version, other: &Version| {
+                    let mut text = format!(
+                        "{label}　{} {}　{}",
+                        item.size,
+                        tr("バイト"),
+                        clock.text(item.modified)
+                    );
+                    if item.modified > other.modified {
+                        text.push('　');
+                        text.push_str(tr("新しい"));
                     }
+                    egui::Label::new(text).truncate()
                 };
-                ui.add(egui::Label::new(format!("元　{}{}", line(*a), newer(*a, *b))).truncate())
+                ui.add(line(from, a, b))
                     .on_hover_text(source.display().to_string());
-                ui.add(egui::Label::new(format!("先　{}{}", line(*b), newer(*b, *a))).truncate())
+                ui.add(line(to, b, a))
                     .on_hover_text(self.target.display().to_string());
             }
             Some(Err(e)) => {
-                ui.add(
-                    egui::Label::new("比較できません。スキップまたはキャンセルしてください。")
-                        .truncate(),
-                )
-                .on_hover_text(e);
+                let message = tr("比較できません。スキップまたはキャンセルしてください。");
+                ui.add(egui::Label::new(message).truncate())
+                    .on_hover_text(format!("{message}\n{e}"));
                 ui.add_space(19.);
             }
             None => {
-                ui.label("比較情報を取得中…");
+                ui.label(tr("比較情報を取得中…"));
                 ui.add_space(19.);
             }
         }
@@ -438,6 +444,70 @@ impl Conflict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflict_review_keeps_names_and_localizes_counts_at_minimum_size() -> std::io::Result<()> {
+        use crate::language::{Language, current};
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("先");
+        let name = "資料{0}.txt";
+        let source = dir.path().join(name);
+        std::fs::create_dir(&folder)?;
+        std::fs::write(&source, b"source")?;
+        std::fs::write(folder.join(name), b"dest")?;
+        let plan = Plan::new(vec![source.clone()], folder, false, None);
+        let conflict = &plan.conflicts[0];
+        // ワーカーを起動せず、ファイルシステムの時刻精度によらない比較結果を渡す。
+        let Details(mut a, b) = conflict.read(&source).unwrap();
+        a.modified = b.modified + 1;
+        conflict.details.set(Ok(Details(a, b))).unwrap();
+        let mut review = Review {
+            plan: Arc::new(plan),
+            choices: vec![Choice::Pending],
+            pending: 1,
+            cancel: Arc::default(),
+        };
+        let previous = current();
+        let ctx = egui::Context::default();
+        crate::view::install_fonts(&ctx);
+        for language in Language::all() {
+            language.activate();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(770., 440.));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut draw = |ui: &mut Ui| review.show(ui, &mut Vec::new());
+            ctx.run_ui(input.clone(), &mut draw).textures_delta.clear();
+            let mut frame = ctx.run_ui(input, draw);
+            frame.textures_delta.clear();
+            let from = format!("{}　6 {}", tr("元"), tr("バイト"));
+            for expected in [
+                fill("同じ名前のファイルが {0} 件あります", 1),
+                fill("未選択 {0} 件", 1),
+                tr("選択を解除").to_owned(),
+                tr("キャンセル").to_owned(),
+                name.to_owned(),
+                from.clone(),
+                format!("{}　4 {}", tr("先"), tr("バイト")),
+            ] {
+                assert!(
+                    frame.shapes.iter().any(|shape| {
+                        matches!(&shape.shape, egui::Shape::Text(t)
+                        if t.galley.text().starts_with(&expected)
+                            && (expected != from || t.galley.text().ends_with(tr("新しい")))
+                            && screen.contains(t.pos)
+                            && t.pos.x + t.galley.size().x <= screen.right())
+                    }),
+                    "{} {expected}",
+                    language.code()
+                );
+            }
+        }
+        previous.activate();
+        Ok(())
+    }
+
     #[test]
     fn shell_reports_created_names_including_automatic_renames() -> std::io::Result<()> {
         let temp = tempfile::tempdir()?;

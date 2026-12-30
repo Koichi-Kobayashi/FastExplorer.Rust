@@ -399,7 +399,8 @@ impl Explorer {
             return;
         }
         let Some(next) = next else {
-            self.tabs[index].error = Some("自動更新できませんでした。F5で再試行できます".into());
+            self.tabs[index].error =
+                Some(crate::language::tr("自動更新できませんでした。F5で再試行できます").into());
             return;
         };
         // 処理中にユーザーが選択などを変えた場合は、最新の状態でやり直す。

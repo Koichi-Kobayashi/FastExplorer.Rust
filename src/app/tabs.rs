@@ -1,6 +1,7 @@
 //! タブの右クリック操作と、ロック中のフォルダー移動。
 use super::*;
 use crate::context_menu::TabCommand;
+use crate::window_transfer::TransferError;
 
 pub(super) enum Target {
     Peer(crate::window_transfer::peer::Peer),
@@ -145,24 +146,21 @@ impl Explorer {
                     source,
                     match target {
                         Some(Target::Peer(peer)) => {
-                            crate::window_transfer::peer::send(peer, session).map_err(|error| {
-                                format!("別のウィンドウに渡せませんでした（{error}）")
-                            })
+                            crate::window_transfer::peer::send(peer, session)
+                                .map_err(|error| TransferError::Peer(error.to_string()))
                         }
                         Some(Target::At(point)) => {
                             match crate::window_transfer::peer::drop_at(point, &session) {
                                 Ok(true) => Ok(()),
                                 Ok(false) => crate::window_transfer::send(session, Some(point)),
-                                Err(error) => {
-                                    Err(format!("別のウィンドウに渡せませんでした（{error}）"))
-                                }
+                                Err(error) => Err(TransferError::Peer(error.to_string())),
                             }
                         }
                         None => crate::window_transfer::send(session, None),
                     },
                 )
             },
-            Message::WindowReady(source, Err("別ウィンドウへの受け渡しに失敗しました".into())),
+            Message::WindowReady(source, Err(TransferError::Interrupted)),
         );
     }
 

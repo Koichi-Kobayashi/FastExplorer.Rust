@@ -49,9 +49,27 @@ pub fn decode(input: impl Read) -> io::Result<Session> {
     Ok(session)
 }
 
-pub fn send(session: Session, position: Option<POINT>) -> Result<(), String> {
-    launch(session, None, position)
-        .map_err(|e| format!("新しいウィンドウで開けませんでした（{e}）"))
+// 転送はワーカーで行う。エラーの区分と詳細を分け、画面に戻ってから翻訳する。
+#[derive(Clone)]
+pub enum TransferError {
+    Peer(String),
+    Launch(String),
+    Interrupted,
+}
+
+impl TransferError {
+    pub fn message(&self) -> String {
+        use crate::language::{fill, tr};
+        match self {
+            Self::Peer(detail) => fill("別のウィンドウに渡せませんでした（{0}）", tr(detail)),
+            Self::Launch(detail) => fill("新しいウィンドウで開けませんでした（{0}）", tr(detail)),
+            Self::Interrupted => tr("別ウィンドウへの受け渡しに失敗しました").into(),
+        }
+    }
+}
+
+pub fn send(session: Session, position: Option<POINT>) -> Result<(), TransferError> {
+    launch(session, None, position).map_err(|e| TransferError::Launch(e.to_string()))
 }
 
 pub fn restart(session: Session, primary: bool) -> io::Result<()> {
@@ -124,6 +142,20 @@ pub fn acknowledge(app: &Explorer, incoming: &Incoming) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tab_failure_uses_the_language_at_display_time() {
+        let local = TransferError::Launch("一覧の表示を確認できません".into());
+        let remote = TransferError::Peer("移動先で一覧を表示できませんでした".into());
+        let detail = TransferError::Peer(r"C:\資料\文書{0}.txt".into());
+        let previous = crate::language::current();
+        for lang in crate::language::Language::all().skip(1) {
+            lang.activate();
+            assert!(!local.message().contains("確認できません"));
+            assert!(!remote.message().contains("表示できません"));
+            assert!(detail.message().contains(r"C:\資料\文書{0}.txt"));
+        }
+        previous.activate();
+    }
     #[test]
     fn detached_tab_uses_signed_screen_coordinates() {
         let parse = |s: &str| position(["--position".into(), s.into()].into_iter());

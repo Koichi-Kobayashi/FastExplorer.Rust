@@ -229,7 +229,10 @@ pub enum Message {
     RowMenu(u64, u64, usize, POINT),
     OperationDone(u64, Generation, bool, Arc<OperationResult>),
     RenameRejected(u64, Generation, PathBuf, String, String),
-    WindowReady(Option<(u64, Generation)>, Result<(), String>),
+    WindowReady(
+        Option<(u64, Generation)>,
+        Result<(), crate::window_transfer::TransferError>,
+    ),
     ClassicReady(
         u64,
         Generation,
@@ -707,7 +710,10 @@ impl ClosedTabs {
         };
         // フォルダーが見つからない場合などは履歴を残し、後から再試行できるようにする。
         if let Err(error) = value {
-            return Err(format!("タブを復元できませんでした（{error}）"));
+            return Err(crate::language::fill(
+                "タブを復元できませんでした（{0}）",
+                error,
+            ));
         }
         tab.receive(ticket, value);
         let Some(position) = self.recent.iter().position(|entry| entry.id == closed_id) else {
@@ -2778,7 +2784,7 @@ impl Explorer {
             Message::WindowReady(source, result) => {
                 self.busy = false;
                 match result {
-                    Err(e) => self.note = e,
+                    Err(e) => self.note = e.message(),
                     Ok(()) => {
                         if let Some((id, generation)) = source {
                             // 待ち時間中にロック、移動、編集を始めたタブは閉じない。
@@ -2794,8 +2800,10 @@ impl Explorer {
                                 // 最後の1枚も受領通知が届いてからホームに差し替える。
                                 self.remove_tab(index);
                             } else {
-                                self.note =
-                                    "別のウィンドウに複製しました。元のタブは保持します".into();
+                                self.note = crate::language::tr(
+                                    "別のウィンドウに複製しました。元のタブは保持します",
+                                )
+                                .into();
                             }
                         }
                     }
@@ -2842,7 +2850,7 @@ impl Explorer {
                         edit.text = attempted;
                     }
                 }
-                self.note = error;
+                self.note = crate::language::tr(&error).into();
             }
             Message::OperationDone(id, generation, refresh, result) => {
                 self.busy = false;
@@ -2878,12 +2886,8 @@ impl Explorer {
                     store.save(Save::Library(library::Edit::File(path.clone())));
                 }
                 if let Err(error) = result.as_ref() {
-                    // ワーカー側では表示言語が未設定。書庫の中止通知はUI側で翻訳する。
-                    self.note = if archive.is_some() {
-                        crate::language::tr(error).to_owned()
-                    } else {
-                        error.clone()
-                    };
+                    // ワーカーでは言語が未設定。固定の文言だけを翻訳し、OSの詳細は保つ。
+                    self.note = crate::language::tr(error).to_owned();
                     self.rename_follow.cancel();
                 }
                 // 操作中に別の場所へ移動したら、移動先の一覧や選択には触れない。
@@ -3108,7 +3112,7 @@ impl Explorer {
                         crate::language::tr("移動しました").into()
                     }
                     Ok(()) => crate::language::tr("コピーしました").into(),
-                    Err(error) => error.clone(),
+                    Err(error) => crate::language::tr(error).into(),
                 };
                 if outcome.unrecorded > 0 {
                     self.note.push_str("  ");
@@ -3656,7 +3660,7 @@ impl Explorer {
                 return;
             }
             if let Err(error) = shell::validate_name(text.trim()) {
-                self.note = error.to_string();
+                self.note = crate::language::tr(&error.to_string()).to_owned();
                 self.edit_id = self.edit_id.wrapping_add(1);
                 if let Some(edit) = self.edit.as_mut() {
                     edit.id = self.edit_id;
@@ -4016,7 +4020,13 @@ mod tests {
         let mut app = Explorer::create(None);
         app.tabs.push(Tab::new(9));
         let source = Some((9, app.tabs[1].request));
-        app.update(Message::WindowReady(source, Err("失敗".into())), &workers);
+        app.update(
+            Message::WindowReady(
+                source,
+                Err(crate::window_transfer::TransferError::Interrupted),
+            ),
+            &workers,
+        );
         assert_eq!(app.tabs.len(), 2);
         app.tabs[1].locked = true;
         app.update(Message::WindowReady(source, Ok(())), &workers);
@@ -4040,7 +4050,13 @@ mod tests {
         let source = Some((0, app.current().request));
         assert_eq!(app.detachable(0), Some(0));
         app.update(Message::CloseTab(0), &workers);
-        app.update(Message::WindowReady(source, Err("中断".into())), &workers);
+        app.update(
+            Message::WindowReady(
+                source,
+                Err(crate::window_transfer::TransferError::Interrupted),
+            ),
+            &workers,
+        );
         app.update(Message::WindowReady(None, Ok(())), &workers);
         assert_eq!(app.tabs[0].id, 0);
         assert!(!app.can_restore());

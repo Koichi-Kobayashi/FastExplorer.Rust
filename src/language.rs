@@ -166,6 +166,46 @@ mod tests {
     }
 
     #[test]
+    fn file_and_tab_messages_translate_without_changing_details() {
+        let previous = current();
+        let long_name = "文".repeat(256);
+        let detail = r"C:\検証\名前{0}😀.txt";
+        for lang in Language::all().skip(1) {
+            lang.activate();
+            // 実際の検証処理が返すエラーを使い、文言の変更による翻訳漏れも検出する。
+            for name in ["", "末尾.", "NUL.txt", "a?b", long_name.as_str()] {
+                let error = fast_explorer::shell::validate_name(name)
+                    .unwrap_err()
+                    .to_string();
+                assert_ne!(tr(&error), error, "{} {name}", lang.code());
+            }
+            for key in [
+                "同期状態とローカルの情報が一致しません",
+                "別のウィンドウに複製しました。元のタブは保持します",
+                "同じ名前のファイルまたはフォルダーが既に存在します。",
+                "比較できません。スキップまたはキャンセルしてください。",
+                "結合元フォルダーのアクセス権が異なります",
+                "移動元のフォルダーが入れ替わりました",
+            ] {
+                assert_ne!(tr(key), key, "{} {key}", lang.code());
+            }
+            for key in [
+                "別のウィンドウに渡せませんでした（{0}）",
+                "新しいウィンドウで開けませんでした（{0}）",
+                "タブを復元できませんでした（{0}）",
+            ] {
+                assert_ne!(tr(key), key, "{} {key}", lang.code());
+                assert!(fill(key, detail).contains(detail));
+            }
+            for key in ["同じ名前のファイルが {0} 件あります", "未選択 {0} 件"] {
+                assert_ne!(tr(key), key, "{} {key}", lang.code());
+                assert!(fill(key, 27).contains("27"));
+            }
+        }
+        previous.activate();
+    }
+
+    #[test]
     fn localized_controls_leave_substitutions_untouched() {
         let previous = Language::parse("en-US").activate();
         assert_eq!(tr("設定"), "Settings");
