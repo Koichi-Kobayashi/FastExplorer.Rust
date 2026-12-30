@@ -21,7 +21,10 @@ fn failure(error: sevenz_rust2::Error) -> io::Error {
             io::Error::other("パスワードまたは7zファイルを確認してください")
         }
         sevenz_rust2::Error::Io(e, _) => e,
-        other => io::Error::other(format!("7zを処理できませんでした。{other}")),
+        other => io::Error::other(crate::language::fill(
+            "7zを処理できませんでした。{0}",
+            other,
+        )),
     }
 }
 

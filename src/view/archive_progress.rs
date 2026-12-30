@@ -1,6 +1,6 @@
 //! 圧縮・展開の進捗。進捗率はバー、直近の処理速度はグラフで別々に表す。
 use super::{Palette, scaled_size, status_size, tr};
-use crate::{archive::Job, preferences::colors::Scheme};
+use crate::{archive::Job, language::fill, preferences::colors::Scheme};
 use eframe::egui::{self, Align2, Color32 as Color, FontId, Id, Pos2, Rect, Sense, Ui, pos2, vec2};
 use std::{sync::atomic::Ordering::Relaxed, time::Instant};
 
@@ -129,7 +129,7 @@ fn chart(
         }
         let value = top * f64::from(fraction);
         let label = if i == 4 {
-            format!("{value} {unit}/秒")
+            format!("{value} {unit}/{}", tr("秒"))
         } else {
             value.to_string()
         };
@@ -224,22 +224,27 @@ fn content(ui: &mut Ui, job: &Job, scheme: Scheme, elapsed: f64) {
     if pending {
         ui.label(tr("中止しています…"));
     } else if job.finishing.load(Relaxed) {
-        ui.label("出力を確定しています…");
+        ui.label(tr("出力を確定しています…"));
     } else if job.split_total.load(Relaxed) != 0 {
         let total = job.split_total.load(Relaxed);
         let copied = job.split_done.load(Relaxed);
         ui.label(format!(
-            "書庫を分割中…　{} / {}",
+            "{}　{} / {}",
+            tr("書庫を分割中…"),
             status_size(copied.into()),
             status_size(total.into())
         ));
         progress(ui, copied as f32 / total as f32, color);
     } else if job.confirm.load(Relaxed) {
-        ui.label(format!(
-            "展開後の容量は {}（{total} 項目）です。続けますか？",
-            status_size(size.into())
+        ui.label(fill(
+            "展開後の容量は {0} です。続けますか？",
+            format_args!(
+                "{} ({})",
+                status_size(size.into()),
+                crate::language::item_count(total as usize)
+            ),
         ));
-        if ui.button("展開を続ける").clicked() {
+        if ui.button(tr("展開を続ける")).clicked() {
             job.approved.store(true, Relaxed);
         }
     } else if job.ready.load(Relaxed) {
@@ -251,7 +256,7 @@ fn content(ui: &mut Ui, job: &Job, scheme: Scheme, elapsed: f64) {
         progress(ui, fraction, color);
         details(
             ui,
-            format!("{done} / {total} 項目"),
+            format!("{done} / {}", crate::language::item_count(total as usize)),
             format!(
                 "{} / {}",
                 status_size(bytes.into()),
@@ -260,21 +265,25 @@ fn content(ui: &mut Ui, job: &Job, scheme: Scheme, elapsed: f64) {
         );
         let current = chart(ui, job, elapsed, bytes, p, color).map_or_else(
             || "—".into(),
-            |rate| format!("{}/秒", status_size(rate as u128)),
+            |rate| format!("{}/{}", status_size(rate as u128), tr("秒")),
         );
         details(
             ui,
-            egui::RichText::new(format!("現在 {current}")).color(color.lerp_to_gamma(p.text, 0.18)),
-            format!("平均 {}/秒", status_size(speed as u128)),
+            egui::RichText::new(format!("{} {current}", tr("現在")))
+                .color(color.lerp_to_gamma(p.text, 0.18)),
+            format!("{} {}/{}", tr("平均"), status_size(speed as u128), tr("秒")),
         );
         let eta = if speed > 0.0 {
-            format!("残り約 {:.0} 秒", size.saturating_sub(bytes) as f64 / speed)
+            fill(
+                "残り約 {0} 秒",
+                format_args!("{:.0}", size.saturating_sub(bytes) as f64 / speed),
+            )
         } else {
             String::new()
         };
-        details(ui, format!("経過 {elapsed:.0} 秒"), eta);
+        details(ui, fill("経過 {0} 秒", format_args!("{elapsed:.0}")), eta);
     } else {
-        ui.label(format!("項目を確認しています…　{total} 件"));
+        ui.label(fill("項目を確認しています…　{0} 件", total));
     }
     ui.separator();
     ui.allocate_ui_with_layout(
@@ -297,6 +306,38 @@ fn content(ui: &mut Ui, job: &Job, scheme: Scheme, elapsed: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extraction_progress_translates_counts_and_times() {
+        let ctx = egui::Context::default();
+        for language in crate::language::Language::all() {
+            language.with_active(|| {
+                let job = Job::new(crate::archive::Mode::Here);
+                job.total.store(1, Relaxed);
+                job.size.store(4096, Relaxed);
+                job.bytes.store(1024, Relaxed);
+                job.ready.store(true, Relaxed);
+                let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    content(ui, &job, crate::preferences::colors::COLORS[0], 2.);
+                });
+                frame.textures_delta.clear();
+                for label in [
+                    format!("0 / {}", tr("1 項目")),
+                    format!("{} 512 B/{}", tr("平均"), tr("秒")),
+                    fill("残り約 {0} 秒", 6),
+                    fill("経過 {0} 秒", 2),
+                ] {
+                    assert!(
+                        frame.shapes.iter().any(|shape| {
+                            matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == label)
+                        }),
+                        "{} {label}",
+                        language.code()
+                    );
+                }
+            });
+        }
+    }
 
     #[test]
     fn transfer_rate_is_bounded_and_resets_for_the_next_job() {

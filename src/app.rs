@@ -1718,7 +1718,9 @@ impl Explorer {
                 }
                 ResultMessage::Preferences(Err(e)) => {
                     self.waiting_preferences = false;
-                    self.note = format!("表示設定を読み書きできません（{e}）")
+                    self.note = self
+                        .display_language
+                        .setting_error("表示設定を読み書きできません（{0}）", &e)
                 }
                 ResultMessage::RestoreWarning(warning) => {
                     self.note = warning.lines().next().unwrap_or_default().to_owned();
@@ -1731,7 +1733,11 @@ impl Explorer {
                             window = session.window;
                             self.restore_with_prefetch(session, prefetch);
                         }
-                        Err(e) => self.note = format!("前回の状態を復元できません（{e}）"),
+                        Err(e) => {
+                            self.note = self
+                                .display_language
+                                .setting_error("前回の状態を復元できません（{0}）", &e)
+                        }
                         _ => {}
                     }
                     self.waiting_session = false;
@@ -1747,12 +1753,18 @@ impl Explorer {
                     self.columns_loading = false;
                     match result {
                         Ok(settings) => self.columns = settings,
-                        Err(e) => self.note = format!("列設定を読み書きできません（{e}）"),
+                        Err(e) => {
+                            self.note = self
+                                .display_language
+                                .setting_error("列設定を読み書きできません（{0}）", &e)
+                        }
                     }
                 }
                 ResultMessage::Tags(Ok(tags)) => self.tags = Arc::new(tags),
                 ResultMessage::Tags(Err(e)) => {
-                    self.note = format!("タグを読み書きできません（{e}）")
+                    self.note = self
+                        .display_language
+                        .setting_error("タグを読み書きできません（{0}）", &e)
                 }
                 ResultMessage::Library(Ok(list)) => {
                     if list.files != self.library.files || !self.library_ready {
@@ -1765,7 +1777,9 @@ impl Explorer {
                     self.library_ready = true;
                 }
                 ResultMessage::Library(Err(e)) => {
-                    self.note = format!("お気に入り・履歴を読み書きできません（{e}）")
+                    self.note = self
+                        .display_language
+                        .setting_error("お気に入り・履歴を読み書きできません（{0}）", &e)
                 }
             }
         }
@@ -2019,7 +2033,11 @@ impl Explorer {
                         self.columns_loading = true;
                         self.waiting_preferences = true;
                     }
-                    Err(e) => self.note = format!("設定を保存できません（{e}）"),
+                    Err(e) => {
+                        self.note = self
+                            .display_language
+                            .setting_error("設定を保存できません（{0}）", &e)
+                    }
                 }
                 self.refresh_places(context);
             }
@@ -3834,9 +3852,10 @@ impl Explorer {
                 || (job.mode == crate::archive::Mode::Choose
                     && tab.selection.count(tab.order.visible.len()) != 1))
         {
-            self.note =
-                "展開するZIPまたは7zを選択してください。展開先を指定する場合は1件だけ選択します"
-                    .into();
+            self.note = crate::language::tr(
+                "展開するZIPまたは7zを選択してください。展開先を指定する場合は1件だけ選択します",
+            )
+            .into();
             return;
         }
         let owner = shell::picker::Owner::current();

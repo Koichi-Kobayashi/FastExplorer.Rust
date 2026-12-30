@@ -79,6 +79,7 @@ impl Mode {
 // 大きなファイルでも、1回の読み書きごとにメッセージを送ったり画面を再描画したりしない。
 pub struct Job {
     pub mode: Mode,
+    language: crate::language::Language,
     password: zeroize::Zeroizing<String>,
     part_size: u64,
     seven: seven::Settings,
@@ -109,6 +110,7 @@ impl Job {
     pub fn new(mode: Mode) -> Self {
         Self {
             mode,
+            language: crate::language::current(),
             password: Default::default(),
             part_size: 0,
             seven: Default::default(),
@@ -146,6 +148,15 @@ impl Job {
     }
 
     pub fn run(
+        self: &std::sync::Arc<Self>,
+        paths: SelectedPaths,
+        owner: fast_explorer::shell::picker::Owner,
+    ) -> Result<Option<OsString>, String> {
+        // パスやOSの詳細を含むエラーは、値を埋め込む前に固定文言だけを翻訳する。
+        self.language.with_active(|| self.execute(paths, owner))
+    }
+
+    fn execute(
         self: &std::sync::Arc<Self>,
         paths: SelectedPaths,
         owner: fast_explorer::shell::picker::Owner,
@@ -391,7 +402,10 @@ impl Job {
                 archive
                     .by_index_decrypt(i, password.as_bytes())
                     .map_err(|e| {
-                        io::Error::other(format!("パスワードまたはZIPを確認してください。{e}"))
+                        io::Error::other(crate::language::fill(
+                            "パスワードまたはZIPを確認してください。{0}",
+                            e,
+                        ))
                     })?
             } else {
                 archive.by_index(i)?

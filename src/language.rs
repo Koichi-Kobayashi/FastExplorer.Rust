@@ -51,6 +51,30 @@ impl Language {
     pub fn activate(self) -> Self {
         CURRENT.replace(self)
     }
+
+    // 同じワーカーが別の処理にも使われるので、依頼された言語はこの操作だけに適用する。
+    pub fn with_active<T>(self, work: impl FnOnce() -> T) -> T {
+        struct Restore(Language);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                self.0.activate();
+            }
+        }
+        let _restore = Restore(self.activate());
+        work()
+    }
+
+    // 起動直後は、表示言語の読み込みと他の設定のエラーが同じフレームで届く。
+    // その場合も読み込んだ言語で表示し、OSが返すエラーやパスはそのまま残す。
+    pub fn setting_error(self, label: &str, error: &std::io::Error) -> String {
+        self.with_active(|| {
+            if error.raw_os_error().is_some() {
+                fill(label, error)
+            } else {
+                fill(label, tr(&error.to_string()))
+            }
+        })
+    }
 }
 
 const LABELS: &str = include_str!("labels.txt");
@@ -203,6 +227,53 @@ mod tests {
             }
         }
         previous.activate();
+    }
+
+    #[test]
+    fn worker_language_is_scoped_and_keeps_archive_error_details() {
+        let request = Language::parse("en-US");
+        std::thread::spawn(move || {
+            let before = current();
+            let detail = r"C:\検証\{0}😀.txt";
+            let message =
+                request.with_active(|| fill("確認中に展開先が変更されました。{0}", detail));
+            assert_eq!(
+                message,
+                format!("The destination changed during confirmation. {detail}")
+            );
+            assert_eq!(current(), before);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn setting_errors_use_display_language_without_changing_the_cause() {
+        let before = current();
+        let os = std::io::Error::from_raw_os_error(5);
+        let path = r"C:\検証\{0}😀.db";
+        for language in Language::all().skip(1) {
+            for key in [
+                "表示設定を読み書きできません（{0}）",
+                "前回の状態を復元できません（{0}）",
+                "列設定を読み書きできません（{0}）",
+                "タグを読み書きできません（{0}）",
+                "お気に入り・履歴を読み書きできません（{0}）",
+                "設定を保存できません（{0}）",
+            ] {
+                let message = language.setting_error(key, &std::io::Error::other(path));
+                assert!(message.contains(path));
+                assert_ne!(message, key.replace("{0}", path));
+                assert!(language.setting_error(key, &os).contains(&os.to_string()));
+            }
+            let key = "同じ名前のタグがあります";
+            let message = language.setting_error(
+                "タグを読み書きできません（{0}）",
+                &std::io::Error::other(key),
+            );
+            assert!(message.contains(language.with_active(|| tr(key))));
+            assert_eq!(current(), before);
+        }
     }
 
     #[test]

@@ -35,14 +35,18 @@ impl Resources {
             .available
             .map_or_else(|| "—".into(), |n| format!("{} MiB", n / MIB));
         ui.label(format!(
-            "圧縮用メモリの目安　{} MiB　　利用可能　{available}",
-            estimate.div_ceil(MIB)
+            "{}　{} MiB　　{}　{available}",
+            tr("圧縮用メモリの目安"),
+            estimate.div_ceil(MIB),
+            tr("利用可能"),
         ));
-        ui.weak("全スレッドの LZMA2 と入力バッファ分です。出力や暗号化は含みません。");
+        ui.weak(tr(
+            "全スレッドの LZMA2 と入力バッファ分です。出力や暗号化は含みません。",
+        ));
         if self.available.is_some_and(|bytes| estimate > bytes) {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
-                "空きメモリを超える見込みです。辞書やスレッド数を減らしてください。",
+                tr("空きメモリを超える見込みです。辞書やスレッド数を減らしてください。"),
             );
         }
     }
@@ -159,26 +163,26 @@ impl Options {
             ui.separator();
             if pack {
                 ui.horizontal(|ui| {
-                    ui.label("名前");
+                    ui.label(tr("名前"));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.name)
                             .desired_width(300.)
-                            .hint_text("空欄なら自動で決定"),
+                            .hint_text(tr("空欄なら自動で決定")),
                     );
                     ui.label(self.mode.extension().unwrap_or_default());
                 });
                 ui.horizontal(|ui| {
-                    ui.label("形式");
+                    ui.label(tr("形式"));
                     ui.selectable_value(&mut self.mode, Mode::Zip(6), "ZIP");
                     ui.selectable_value(&mut self.mode, Mode::Seven(5), "7z");
                 });
-                ui.horizontal(|ui| {
-                    ui.label("圧縮レベル");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr("圧縮レベル"));
                     for (level, label) in ["無圧縮", "最速", "低", "標準", "高", "最高"]
                         .into_iter()
                         .enumerate()
                     {
-                        ui.selectable_value(&mut self.level, level, label);
+                        ui.selectable_value(&mut self.level, level, tr(label));
                     }
                 });
                 ui.horizontal(|ui| {
@@ -195,7 +199,7 @@ impl Options {
                 });
                 if matches!(self.mode, Mode::Seven(_)) && self.level > 0 {
                     let resources = self.resources.get_or_insert_with(Resources::new);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         choice(
                             ui,
                             "辞書",
@@ -224,13 +228,13 @@ impl Options {
                     resources.show_memory(ui, self.seven.estimated_bytes(SEVEN_LEVELS[self.level]));
                 }
                 if let Err(error) = self.check_name() {
-                    ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                    ui.colored_label(ui.visuals().error_fg_color, tr(&error.to_string()));
                 }
-                ui.weak(if matches!(self.mode, Mode::Zip(_)) {
+                ui.weak(tr(if matches!(self.mode, Mode::Zip(_)) {
                     "空欄なら暗号化しません。ZIPではファイル名は表示されます。"
                 } else {
                     "空欄なら暗号化しません。7zではファイル名も暗号化します。"
-                });
+                }));
             } else {
                 ui.horizontal_wrapped(|ui| {
                     for (mode, label) in [
@@ -271,11 +275,11 @@ impl Options {
                     egui::TextEdit::singleline(&mut *self.repeat)
                         .id(repeat_id)
                         .password(true)
-                        .hint_text("もう一度入力")
+                        .hint_text(tr("もう一度入力"))
                         .desired_width(f32::INFINITY),
                 );
                 if self.password != self.repeat {
-                    ui.colored_label(ui.visuals().error_fg_color, "パスワードが一致しません");
+                    ui.colored_label(ui.visuals().error_fg_color, tr("パスワードが一致しません"));
                 }
             }
             ui.separator();
@@ -316,12 +320,12 @@ fn choice(
 ) {
     let text = |v| {
         if v == 0 {
-            default.to_owned()
+            tr(default).to_owned()
         } else {
             format!("{v}{unit}")
         }
     };
-    ui.label(label);
+    ui.label(tr(label));
     egui::ComboBox::from_id_salt(label)
         .width(82.)
         .selected_text(text(*current))
@@ -335,6 +339,57 @@ fn choice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compression_dialog_translates_options_and_input_errors() {
+        let ctx = egui::Context::default();
+        for language in crate::language::Language::all() {
+            language.with_active(|| {
+                let mut dialog = Options::new(Mode::Seven(5), true);
+                dialog.name = "NUL".into();
+                dialog.password.push_str("private-test-value");
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(980., 840.),
+                    )),
+                    ..Default::default()
+                };
+                let mut draw = |ui: &mut egui::Ui| {
+                    assert!(dialog.show(ui).is_none());
+                };
+                ctx.run_ui(input.clone(), &mut draw).textures_delta.clear();
+                let mut frame = ctx.run_ui(input, draw);
+                frame.textures_delta.clear();
+                let labels = frame
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) => Some(t.galley.text()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                for key in [
+                    "圧縮レベル",
+                    "分割サイズ",
+                    "スレッド",
+                    "Windowsの予約名は使用できません",
+                    "パスワードが一致しません",
+                ] {
+                    if language != crate::language::Language::default() {
+                        assert_ne!(tr(key), key);
+                    }
+                    assert!(labels.contains(&tr(key)), "{} {key}", language.code());
+                }
+                assert!(
+                    labels
+                        .iter()
+                        .all(|label| !label.contains("private-test-value"))
+                );
+                assert!(dialog.into_job().is_none());
+            });
+        }
+    }
 
     #[test]
     fn wpf_archive_default_names_prefill_the_dialog_and_allow_custom_names() {

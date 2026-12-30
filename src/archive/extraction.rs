@@ -206,7 +206,7 @@ impl Job {
                 if !names.insert(name.to_uppercase()) || destination.join(name).try_exists()? {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
-                        format!("同じ名前があるため展開を中止しました。{name}"),
+                        crate::language::fill("同じ名前があるため展開を中止しました。{0}", name),
                     ));
                 }
             }
@@ -225,7 +225,9 @@ impl Job {
                 publish_unique(&output, destination, stem, &ext)
             }
             .map_err(|e| {
-                io::Error::other(format!("最上位の{n}件を展開後、出力に失敗しました。{e}"))
+                let message =
+                    crate::language::fill("最上位の{0}件を展開後、出力に失敗しました。", n);
+                io::Error::other(format!("{message} {e}"))
             })?;
             selected.get_or_insert(name);
         }

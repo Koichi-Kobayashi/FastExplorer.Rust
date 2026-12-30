@@ -96,10 +96,11 @@ impl Job {
                     &numbered(&base, index),
                 )
                 .map_err(|e| {
-                    io::Error::other(format!(
-                        "分割書庫の確定中に失敗しました。公開済み {} 件は残ります。{e}",
-                        count - index
-                    ))
+                    let message = crate::language::fill(
+                        "分割書庫の確定中に失敗しました。公開済み {0} 件は残ります。",
+                        count - index,
+                    );
+                    io::Error::other(format!("{message} {e}"))
                 })?;
             }
             name.push(".001");

@@ -118,11 +118,11 @@ fn current(path: &Path) -> io::Result<Option<Version>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) if e.kind() == io::ErrorKind::Other => Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("{} は置換できません。{e}", path.display()),
+            format!("{} {e}", fill("{0} は置換できません。", path.display())),
         )),
         Err(e) => Err(io::Error::new(
             e.kind(),
-            format!("{} を確認できません。{e}", path.display()),
+            format!("{} {e}", fill("{0} を確認できません。", path.display())),
         )),
     }
 }
@@ -177,7 +177,10 @@ impl Plan {
             let version = Version::read(ancestor).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::Unsupported,
-                    format!("{} の上書き保護ができません。{e}", ancestor.display()),
+                    format!(
+                        "{} {e}",
+                        fill("{0} の上書き保護ができません。", ancestor.display())
+                    ),
                 )
             })?;
             plan.folders.push((ancestor.to_owned(), version));
@@ -207,9 +210,9 @@ impl Plan {
                 if folder != source.is_dir() {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
-                        format!(
-                            "ファイルとフォルダーの名前が重なります。{}",
-                            target.display()
+                        fill(
+                            "ファイルとフォルダーの名前が重なります。{0}",
+                            target.display(),
                         ),
                     ));
                 }
@@ -229,9 +232,9 @@ impl Plan {
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
-                        format!(
-                            "読み取り専用ファイルと展開元の書庫は上書きできません。{}",
-                            target.display()
+                        fill(
+                            "読み取り専用ファイルと展開元の書庫は上書きできません。{0}",
+                            target.display(),
                         ),
                     ));
                 }
@@ -254,9 +257,9 @@ impl Plan {
             if !seen.insert(key) {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    format!(
-                        "書庫間で展開先が重複しています。「連番を付ける」を選んでください。{}",
-                        target.display()
+                    fill(
+                        "書庫間で展開先が重複しています。「連番を付ける」を選んでください。{0}",
+                        target.display(),
                     ),
                 ));
             }
@@ -279,9 +282,9 @@ impl Plan {
         for item in &self.items {
             job.check()?;
             if current(&item.target)? != item.replacement.as_ref().map(|r| r.previous) {
-                return Err(io::Error::other(format!(
-                    "確認中に展開先が変更されました。{}",
-                    item.target.display()
+                return Err(io::Error::other(fill(
+                    "確認中に展開先が変更されました。{0}",
+                    item.target.display(),
                 )));
             }
             if let Some(r) = &item.replacement
@@ -301,7 +304,10 @@ impl Plan {
                 for item in self.items {
                     let target = item.target.clone();
                     item.apply(batch).map_err(|e| {
-                        io::Error::other(format!("展開を中止しました。{}。{e}", target.display()))
+                        io::Error::other(format!(
+                            "{}  {e}",
+                            fill("展開を中止しました。{0}", target.display())
+                        ))
                     })?;
                 }
                 Ok(())
@@ -310,10 +316,8 @@ impl Plan {
         // 上書き対象がなければ、従来どおり最上位をまとめて移動する。
         for (n, item) in self.items.into_iter().enumerate() {
             move_without_replace(&item.staged, &item.target).map_err(|e| {
-                io::Error::other(format!(
-                    "{n}件反映後に展開を中止しました。{}。{e}",
-                    item.target.display()
-                ))
+                let message = fill("{0}件反映後に展開を中止しました。", n);
+                io::Error::other(format!("{message} {}  {e}", item.target.display()))
             })?;
         }
         Ok(())
