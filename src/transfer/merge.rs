@@ -1,4 +1,4 @@
-//! 同名フォルダーを結合する部分だけを展開する。新しいフォルダーの中は列挙しない。
+//! 同名フォルダーを結合する部分だけを展開する。未展開部分の安全確認は実行前に行う。
 //! 移動後は元のフォルダーの同一性を確認して空のものだけを子から順に片付ける。
 use crate::journal::{Step, Version, inspect_merge_folder};
 use fast_explorer::shell;
@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+mod safety;
 
 // WPF版 TransferConflicts.Discover と同じ探索上限。途中までの結果は採用しない。
 const ENTRY_LIMIT: usize = 512;
@@ -20,6 +21,9 @@ const TIME_LIMIT: Duration = Duration::from_millis(150);
 pub(super) struct Layout {
     targets: BTreeMap<PathBuf, PathBuf>,
     folders: Vec<Folder>,
+    delegated: BTreeMap<PathBuf, Folder>,
+    unchecked: Vec<(PathBuf, PathBuf)>,
+    pub(super) blocked: Option<String>,
     started: Option<Instant>,
     visited: usize,
 }
@@ -41,6 +45,7 @@ pub(super) struct Completed {
     pub track_moves: bool,
     pub tag_paths: Vec<(PathBuf, PathBuf)>,
     pub created: HashSet<OsString>,
+    pub submitted: usize,
 }
 
 pub(super) struct Item {
@@ -52,13 +57,56 @@ pub(super) fn plain_dir(metadata: &fs::Metadata) -> bool {
     metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
 }
 
+pub(super) fn collision_link<'a>(
+    source: &'a Path,
+    metadata: Option<&fs::Metadata>,
+    target: &'a Path,
+    existing: &fs::Metadata,
+) -> Option<&'a Path> {
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+    let from = metadata.map_or(0, MetadataExt::file_attributes);
+    let to = existing.file_attributes();
+    if (from | to) & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+        return None;
+    }
+    if from & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        Some(source)
+    } else {
+        (to & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0).then_some(target)
+    }
+}
+
 impl Layout {
+    pub(super) fn delegated(&self) -> impl ExactSizeIterator<Item = &Path> {
+        self.delegated.keys().map(PathBuf::as_path)
+    }
+
+    pub(super) fn reject_link(&mut self, path: &Path) {
+        self.blocked = Some(safety::link_error(path));
+    }
+
     pub(super) fn expand(&mut self, source: &Path, target: &Path) -> Option<Vec<Item>> {
+        let root = match safety::root(source, target) {
+            Ok(folder) => folder,
+            Err(error) => {
+                self.blocked = Some(error);
+                return None;
+            }
+        };
+        let result = self.preview(source, target);
+        if result.is_none() && self.blocked.is_none() {
+            self.delegated.insert(source.into(), root);
+        }
+        result
+    }
+
+    fn preview(&mut self, source: &Path, target: &Path) -> Option<Vec<Item>> {
         let start = *self.started.get_or_insert_with(Instant::now);
         let mut stack = vec![(source.to_owned(), target.to_owned())];
         let mut folders = Vec::new();
         let mut leaves = Vec::new();
         let mut targets = BTreeMap::new();
+        let mut unchecked = Vec::new();
         let mut has_conflict = false;
         while let Some((from, to)) = stack.pop() {
             if self.visited >= ENTRY_LIMIT || start.elapsed() >= TIME_LIMIT {
@@ -84,23 +132,29 @@ impl Layout {
                 let item = item.ok()?;
                 let metadata = item.metadata().ok()?;
                 if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                    self.reject_link(&item.path());
                     return None;
                 }
                 let dest = to.join(item.file_name());
                 let conflict = match dest.symlink_metadata() {
+                    Ok(other) if other.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 => {
+                        self.reject_link(&dest);
+                        return None;
+                    }
                     Ok(other) if plain_dir(&metadata) && plain_dir(&other) => {
                         stack.push((item.path(), dest));
                         continue;
                     }
-                    Ok(other)
-                        if metadata.is_file()
-                            && other.is_file()
-                            && other.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 =>
-                    {
+                    Ok(other) if metadata.is_file() && other.is_file() => {
                         has_conflict = true;
                         Some(dest)
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if plain_dir(&metadata) {
+                            unchecked.push((item.path(), dest));
+                        }
+                        None
+                    }
                     _ => return None,
                 };
                 let path = item.path();
@@ -117,6 +171,7 @@ impl Layout {
         }
         self.folders.extend(folders);
         self.targets.extend(targets);
+        self.unchecked.extend(unchecked);
         Some(leaves)
     }
 
@@ -125,8 +180,12 @@ impl Layout {
     }
 
     pub(super) fn validate(&self, mode: super::Mode) -> Result<(), String> {
-        for folder in &self.folders {
+        if let Some(error) = &self.blocked {
+            return Err(error.clone());
+        }
+        for folder in self.folders.iter().chain(self.delegated.values()) {
             for (path, expected) in [(&folder.source, folder.from), (&folder.target, folder.to)] {
+                safety::ancestors(path)?;
                 if Version::read(path).ok() != Some(expected) {
                     return Err(format!(
                         "確認中にフォルダーが変更されました。{}",
@@ -139,6 +198,13 @@ impl Layout {
                     format!("移動を中止しました。{}（{e}）", folder.source.display())
                 })?;
             }
+        }
+        for folder in self.delegated.values() {
+            let moving = mode.moves(&folder.source, &folder.target);
+            safety::tree(&folder.source, &folder.target, moving)?;
+        }
+        for (source, target) in &self.unchecked {
+            safety::tree(source, target, mode.moves(source, target))?;
         }
         Ok(())
     }
@@ -156,6 +222,11 @@ impl Layout {
             // スキップしたファイル、転送中に追加されたファイルがある階層はそのまま残す。
             let source = &folder.source;
             let cleanup = || -> std::io::Result<Option<Step>> {
+                if !Version::read(source)?.same_directory(folder.from) {
+                    return Err(std::io::Error::other(
+                        "移動元のフォルダーが入れ替わりました",
+                    ));
+                }
                 if fs::read_dir(source)?.next().transpose()?.is_some() {
                     return Ok(None);
                 }
@@ -185,6 +256,35 @@ impl Layout {
         Ok(())
     }
 
+    // 同じ照会で新規コピーかを判定し、確認後に出現したフォルダーへの結合は拒否する。
+    fn fresh(&self, path: &Path, target: &Path, keep_both: bool) -> Result<bool, String> {
+        if keep_both || crate::file_drop::same_folder(path, target) {
+            return Ok(true);
+        }
+        let listed = self.delegated.get(path);
+        match target.symlink_metadata() {
+            Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 => {
+                Err(safety::link_error(target))
+            }
+            Ok(meta) if meta.is_dir() || listed.is_some() => {
+                safety::ancestors(target)?;
+                if listed.is_some_and(|entry| {
+                    entry.target == target && Version::read(target).ok() == Some(entry.to)
+                }) {
+                    Ok(false)
+                } else {
+                    Err(crate::language::fill(
+                        "{0} を確認できません。",
+                        target.display(),
+                    ))
+                }
+            }
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && listed.is_none() => Ok(true),
+            Err(e) => Err(format!("{}（{e}）", target.display())),
+        }
+    }
+
     pub(super) fn transfer(
         &self,
         paths: &[PathBuf],
@@ -194,7 +294,7 @@ impl Layout {
         completed: &mut Completed,
     ) -> Result<(), String> {
         if self.targets.is_empty() {
-            return completed.batch(paths, root, root, moving, keep_both);
+            return completed.batch(self, paths, root, root, moving, keep_both);
         }
         let mut groups = BTreeMap::<&Path, Vec<PathBuf>>::new();
         for path in paths {
@@ -204,7 +304,7 @@ impl Layout {
                 .push(path.clone());
         }
         for (folder, group) in groups {
-            completed.batch(&group, folder, root, moving, keep_both)?;
+            completed.batch(self, &group, folder, root, moving, keep_both)?;
         }
         Ok(())
     }
@@ -216,6 +316,7 @@ impl Completed {
         let folder = target.parent().ok_or("置換先を確認できません")?;
         let name = target.file_name().ok_or("置換先を確認できません")?;
         let moved = (item.moving && self.track_moves).then(|| item.from.clone());
+        self.submitted += 1;
         let backup = item
             .publish()
             .map_err(|e| format!("{}（{e}）", target.display()))?;
@@ -251,6 +352,7 @@ impl Completed {
 
     fn batch(
         &mut self,
+        layout: &Layout,
         paths: &[PathBuf],
         folder: &Path,
         root: &Path,
@@ -269,17 +371,14 @@ impl Completed {
         } else {
             let mut fresh = Vec::new();
             for path in paths {
-                let new = path.file_name().is_some_and(|name| {
-                    let target = folder.join(name);
-                    keep_both || crate::file_drop::same_folder(path, &target)
-                        || matches!(target.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-                });
-                if new {
+                let name = path.file_name().ok_or("保存する名前を指定してください")?;
+                if layout.fresh(path, &folder.join(name), keep_both)? {
                     fresh.push(path.clone());
                 } else {
                     regular.push(path.clone());
                 }
             }
+            self.submitted += fresh.len();
             let published = crate::journal::copies::copy_new(
                 &fresh,
                 folder,
@@ -303,8 +402,7 @@ impl Completed {
                     continue;
                 };
                 // 置換したファイルは元の内容を復元できないので履歴を作らない。
-                if (keep_both
-                    || matches!(folder.join(name).symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound))
+                if layout.fresh(path, &folder.join(name), keep_both)?
                     && let Ok(version) = Version::read(path)
                     && let Some(step) = parents.prepare(path, &folder.join(name), version)
                 {
@@ -317,7 +415,14 @@ impl Completed {
             check_source: self.check_source.clone(),
             ..Default::default()
         };
+        self.submitted += paths.len();
         let result = shell::transfer_recorded(paths, folder, moving, keep_both, &mut receipt);
+        if !moving {
+            // Windowsに委ねた結合では子別の履歴は作れない。完了通知のある名前だけを報告する。
+            for name in &receipt.names {
+                self.budget.omit(folder, name);
+            }
+        }
         names.extend(receipt.names);
         self.tag_paths.extend(receipt.moves);
         // Shell側の一部成功でも、実際の出力と移動前のIDを照合できた項目だけを反映する。
@@ -380,6 +485,7 @@ mod tests {
         ] {
             assert!(layout.expand(&from, &to).is_none());
             assert!(layout.targets.is_empty() && layout.folders.is_empty());
+            assert_eq!(layout.delegated().next(), Some(from.as_path()));
         }
         Ok(())
     }

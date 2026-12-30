@@ -3287,8 +3287,9 @@ impl Explorer {
                     .map(|_| (tab.id, tab.request));
                 let failed = Outcome::failed(transfer.destination.clone());
                 let track_moves = !self.tags.empty();
+                let language = crate::language::current();
                 _ = context.submit(
-                    move |_| transfer.run(track_moves),
+                    move |_| language.with_active(|| transfer.run(track_moves)),
                     Message::DropDone(Arc::new(failed)),
                 );
             }
@@ -3365,7 +3366,7 @@ impl Explorer {
                 self.busy = false;
                 if !outcome.history.is_empty() {
                     self.journal.record(outcome.history.clone());
-                } else if outcome.result.is_ok() && !outcome.created.is_empty() {
+                } else if !outcome.created.is_empty() {
                     self.journal.invalidate_redo();
                 }
                 if !outcome.sources.is_empty()
@@ -3390,11 +3391,7 @@ impl Explorer {
                     Err(error) => crate::language::tr(error).into(),
                 };
                 if outcome.unrecorded > 0 {
-                    self.note.push_str("  ");
-                    self.note.push_str(&crate::language::fill(
-                        "取り消し対象外のコピーが {0} 件あります",
-                        outcome.unrecorded,
-                    ));
+                    self.note = crate::transfer::history_note(&self.note, &outcome);
                 }
                 let target = self.transfer_target.take();
                 // タブの切り替え後や一部だけ転送された場合も、関係する一覧を更新する。

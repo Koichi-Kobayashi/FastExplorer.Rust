@@ -2707,6 +2707,10 @@ fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messag
         crate::language::selected_count(n)
     };
     label(ui, area, &status, p.muted, 13.0);
+    if area.is_positive() && !app.note.is_empty() && status == app.note {
+        ui.interact(area, ui.scope_id().with("status-note"), Sense::hover())
+            .on_hover_ui(|ui| crate::transfer::details(ui, &status));
+    }
 }
 
 #[cfg(test)]

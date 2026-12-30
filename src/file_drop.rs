@@ -110,6 +110,7 @@ pub struct Outcome {
     pub created: Arc<std::collections::HashSet<std::ffi::OsString>>,
     pub skipped: usize,
     pub unrecorded: usize,
+    pub unrecorded_paths: Vec<PathBuf>,
 }
 
 impl Outcome {
@@ -124,6 +125,7 @@ impl Outcome {
             created: Arc::default(),
             skipped: 0,
             unrecorded: 0,
+            unrecorded_paths: Vec::new(),
         }
     }
 }
@@ -245,6 +247,7 @@ fn transfer_as(path: PathBuf, target: PathBuf, moving: bool, track_moves: bool) 
             Arc::make_mut(&mut outcome.created),
         );
         outcome.unrecorded = budget.unrecorded;
+        outcome.unrecorded_paths = budget.examples;
     } else {
         let before = Version::read(&path).ok().and_then(|version| {
             crate::journal::ParentCache::default().prepare(&path, &target, version)

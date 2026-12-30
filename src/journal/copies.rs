@@ -9,18 +9,29 @@ use streams::Streams;
 
 // 転送そのものは制限しない。大量のファイルに対して履歴用の追加読み込みや
 // 取り消し時に同時に開くハンドルの数が増え過ぎないよう、1操作の予算を決める。
+pub(crate) const MAX_ITEMS: usize = 4096;
+pub(crate) const MAX_BYTES: u64 = 256 * 1024 * 1024;
+
 #[derive(Default)]
 pub(crate) struct Budget {
     items: usize,
     bytes: u64,
     pub unrecorded: usize,
+    pub examples: Vec<PathBuf>,
 }
 
 impl Budget {
+    pub(crate) fn omit(&mut self, parent: &Path, name: &std::ffi::OsStr) {
+        self.unrecorded += 1;
+        if self.examples.len() < 3 {
+            self.examples.push(parent.join(name));
+        }
+    }
+
     fn charge(&mut self, version: Version) -> io::Result<()> {
         self.items += 1;
         let bytes = self.bytes.saturating_add(version.size);
-        if self.items > 4096 || bytes > 256 * 1024 * 1024 {
+        if self.items > MAX_ITEMS || bytes > MAX_BYTES {
             return Err(io::Error::other("コピー履歴の上限を超えています"));
         }
         self.bytes = bytes;
@@ -95,7 +106,7 @@ impl Snapshot {
             let hash = if version.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
                 directory_streams(&file)?;
                 for child in fs::read_dir(&path)? {
-                    if pending.len() + budget.items >= 4096 {
+                    if pending.len() + budget.items >= MAX_ITEMS {
                         return Err(io::Error::other("コピー履歴の上限を超えています"));
                     }
                     pending.push(child?.path());
@@ -388,7 +399,7 @@ pub(crate) fn copy_new(
                 }) {
                     history.push(step);
                 } else {
-                    budget.unrecorded += 1;
+                    budget.omit(parent, &name);
                 }
                 created.insert(name);
             }

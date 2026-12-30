@@ -1,6 +1,8 @@
 //! 転送先の同名ファイルを比較してからShellに渡す。UIはファイルを開かず、
 //! 比較結果の届いていない行でもスキップやキャンセルを選べる。
 use crate::language::{fill, tr};
+mod notice;
+pub(crate) use notice::{details, history_note};
 mod merge;
 mod paste;
 #[cfg(test)]
@@ -133,6 +135,7 @@ pub struct Plan {
     track_moves: bool,
     conflicts: Vec<Conflict>,
     layout: merge::Layout,
+    estimate: notice::Estimate,
 }
 
 impl Plan {
@@ -185,6 +188,7 @@ impl Plan {
             track_moves: false,
             conflicts: Vec::new(),
             layout: merge::Layout::default(),
+            estimate: notice::Estimate::default(),
         };
         for source in paths {
             let Some(name) = source.file_name() else {
@@ -192,23 +196,41 @@ impl Plan {
                 continue;
             };
             let target = plan.destination.join(name);
-            if !crate::file_drop::same_folder(&source, &target)
-                && let Ok(existing) = target.symlink_metadata()
-            {
-                if existing.is_file() && source.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            let moving = plan.routing.mode.moves(&source, &target);
+            let existing = if crate::file_drop::same_folder(&source, &target) {
+                None
+            } else {
+                target.symlink_metadata().ok()
+            };
+            let info = if moving && existing.is_none() {
+                None
+            } else {
+                source.symlink_metadata().ok()
+            };
+            if !moving && let Some(meta) = info.as_ref() {
+                plan.estimate.add(&source, meta.len());
+            }
+            if let Some(existing) = existing {
+                if let Some(path) =
+                    merge::collision_link(&source, info.as_ref(), &target, &existing)
+                {
+                    plan.layout.reject_link(path);
+                    break;
+                }
+                if existing.is_file() && info.as_ref().is_some_and(|m| m.is_file()) {
                     if originals.entries.is_empty() {
                         originals.capture(&source, &mut ParentCache::default());
                     }
                     plan.conflict(target);
-                } else if merge::plain_dir(&existing)
-                    && source
-                        .symlink_metadata()
-                        .is_ok_and(|m| merge::plain_dir(&m))
-                    && let Some(files) = plan.layout.expand(&source, &target)
+                } else if merge::plain_dir(&existing) && info.as_ref().is_some_and(merge::plain_dir)
                 {
                     // 結合後も最上位の同一性は捨てない。展開で増えた子だけ追加する。
                     let mut parents = ParentCache::default();
                     originals.capture(&source, &mut parents);
+                    let Some(files) = plan.layout.expand(&source, &target) else {
+                        plan.paths.push(source);
+                        continue;
+                    };
                     originals.merged.push(source);
                     for file in files {
                         originals.capture(&file.source, &mut parents);
@@ -219,6 +241,9 @@ impl Plan {
                     }
                     continue;
                 }
+            }
+            if plan.estimate.exceeded() && originals.entries.is_empty() {
+                originals.capture(&source, &mut ParentCache::default());
             }
             plan.paths.push(source);
         }
@@ -238,7 +263,12 @@ impl Plan {
 
     pub fn start(mut self, track_moves: bool) -> Message {
         self.track_moves = track_moves;
-        if self.conflicts.is_empty() {
+        if let Some(error) = &self.layout.blocked {
+            let mut outcome = Outcome::failed(self.destination.clone());
+            outcome.result = Err(error.clone());
+            return Message::DropDone(Arc::new(outcome));
+        }
+        if self.conflicts.is_empty() && !self.has_notice() {
             self.execute(&[])
         } else {
             Message::ReviewTransfer(Arc::new(self))
@@ -362,6 +392,16 @@ impl Plan {
         })();
         completed.finish_history();
         self.routing.finish(&completed.tag_paths);
+        let result = result.map_err(|error: String| {
+            notice::failure(
+                &error,
+                completed.created.len(),
+                self.paths.len().saturating_sub(
+                    completed.submitted + choices.iter().filter(|&&c| c == Choice::Skip).count(),
+                ),
+                &self.destination,
+            )
+        });
         Message::DropDone(Arc::new(Outcome {
             sources: self.routing.sources.clone(),
             mixed: self.routing.mode == Mode::Mixed,
@@ -372,12 +412,14 @@ impl Plan {
             created: Arc::new(completed.created),
             skipped,
             unrecorded: completed.budget.unrecorded,
+            unrecorded_paths: completed.budget.examples,
         }))
     }
 }
 
 pub struct Review {
     plan: Arc<Plan>,
+    acknowledged: bool,
     choices: Vec<Choice>,
     pending: usize,
     cancel: Arc<AtomicBool>,
@@ -391,6 +433,16 @@ impl Drop for Review {
 impl Review {
     pub fn new(plan: Arc<Plan>, ctx: egui::Context) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
+        let review = Self {
+            choices: vec![Choice::Pending; plan.conflicts.len()],
+            pending: plan.conflicts.len(),
+            acknowledged: false,
+            plan: plan.clone(),
+            cancel: cancel.clone(),
+        };
+        if plan.conflicts.is_empty() {
+            return review;
+        }
         let stop = cancel.clone();
         let lookup = plan.clone();
         let worker = std::thread::Builder::new()
@@ -416,23 +468,33 @@ impl Review {
                 let _ = conflict.details.set(Err(e.to_string()));
             }
         }
-        Self {
-            choices: vec![Choice::Pending; plan.conflicts.len()],
-            pending: plan.conflicts.len(),
-            plan,
-            cancel,
-        }
+        review
     }
     pub fn submit(mut self, ctx: &crate::worker::Workers) {
         let failed = Outcome::failed(self.plan.destination.clone());
         let plan = self.plan.clone();
         let choices = std::mem::take(&mut self.choices);
+        let language = crate::language::current();
+        let acknowledged = self.acknowledged;
         _ = ctx.submit(
-            move |_| plan.execute(&choices),
+            move |_| {
+                language.with_active(|| {
+                    if plan.has_notice() && !acknowledged {
+                        return Message::DropDone(Arc::new(Outcome::failed(
+                            plan.destination.clone(),
+                        )));
+                    }
+                    plan.execute(&choices)
+                })
+            },
             Message::DropDone(Arc::new(failed)),
         );
     }
     pub fn show(&mut self, ui: &Ui, out: &mut Vec<Message>) {
+        if !self.acknowledged && self.plan.has_notice() {
+            self.show_notice(ui, out);
+            return;
+        }
         let mut cancel = false;
         let response =
             egui::Modal::new(egui::Id::unique("transfer-conflicts")).show(ui.ctx(), |ui| {
@@ -623,6 +685,7 @@ mod tests {
         conflict.details.set(Ok(Details(a, b, proof))).unwrap();
         let mut review = Review {
             plan: Arc::new(plan),
+            acknowledged: false,
             choices: vec![Choice::Pending],
             pending: 1,
             cancel: Arc::default(),
