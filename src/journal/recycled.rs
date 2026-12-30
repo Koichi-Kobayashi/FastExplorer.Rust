@@ -8,6 +8,7 @@ use fast_explorer::{
 
 const CHANGED: &str = "削除対象を確認できないか、項目が変更されました";
 const UNCONFIRMED: &str = "ごみ箱への移動を確認できません";
+const RESTORE_BLOCKED: &str = "復元先に同名の項目があるか、確認できません";
 
 struct Target {
     step: Step,
@@ -61,12 +62,18 @@ impl RestoreCheck {
     fn capture(row: &recycle::Row, stored: &Path) -> Option<Self> {
         let folder = Path::new(&row.origin);
         let name = row.display_name();
-        if !folder.is_absolute() || Path::new(name).file_name() != Some(name) {
+        if !folder.is_absolute()
+            || !stored.is_absolute()
+            || Path::new(name).file_name() != Some(name)
+            || name.encode_wide().any(|c| c == b':' as u16)
+        {
             return None;
         }
         let mut original = folder.join(name);
+        let version = identify(stored).ok()?.0;
         // Windowsが既知の拡張子を表示名から省略している場合に補う。
-        if !row.directory
+        // ZIP等はShell上でフォルダー扱いになるため実体の属性で判定する。
+        if version.attrs & FILE_ATTRIBUTE_DIRECTORY.0 == 0
             && let Some(ext) = stored.extension()
             && original
                 .extension()
@@ -76,8 +83,21 @@ impl RestoreCheck {
         }
         Some(Self {
             original: fast_explorer::entries::extended(&original),
-            version: identify(stored).ok()?.0,
+            version,
         })
+    }
+
+    fn reserve(self, destinations: &mut HashSet<OsString>) -> Option<Self> {
+        // WPF版と同じく既存項目は置き換えない。一括依頼ではまだ先の復元が
+        // 実行されていないので、同じ場所を指す別の削除世代もここで除く。
+        if !absent(&self.original) {
+            return None;
+        }
+        let key = match self.original.to_str() {
+            Some(path) => OsString::from(crate::interop::file::upper(path)),
+            None => self.original.as_os_str().to_ascii_uppercase(),
+        };
+        destinations.insert(key).then_some(self)
     }
 }
 
@@ -104,12 +124,19 @@ fn verify_restoration(mut checks: Vec<RestoreCheck>, mut wait: impl FnMut()) -> 
 }
 
 pub fn restore_from_bin(targets: &[&recycle::Row]) -> Result<bool, String> {
-    let checks =
-        recycle::restore_with_receipt(targets, RestoreCheck::capture).map_err(|e| e.to_string())?;
-    Ok(checks.len() == targets.len()
-        && verify_restoration(checks, || {
-            std::thread::sleep(std::time::Duration::from_millis(50))
-        }))
+    let mut destinations = HashSet::new();
+    let checks = recycle::restore_with_receipt(targets, |row, stored| {
+        RestoreCheck::capture(row, stored)?.reserve(&mut destinations)
+    })
+    .map_err(|e| e.to_string())?;
+    let skipped = checks.len() != targets.len();
+    let verified = verify_restoration(checks, || {
+        std::thread::sleep(std::time::Duration::from_millis(50))
+    });
+    if skipped {
+        return Err(RESTORE_BLOCKED.into());
+    }
+    Ok(verified)
 }
 
 // 確認ダイアログを出す前にワーカーで記録する。確認中にハンドルは保持しない。
@@ -260,9 +287,7 @@ impl Step {
 
     fn restore_checked(&self, restore: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         if !absent(&self.from) {
-            return Err(io::Error::other(
-                "復元先に同名の項目があるか、確認できません",
-            ));
+            return Err(io::Error::other(RESTORE_BLOCKED));
         }
         restore()?;
         self.wait_for_restore(|| std::thread::sleep(std::time::Duration::from_millis(50)))
@@ -288,10 +313,21 @@ impl Step {
         action(self.clone())
     }
 
+    fn can_restore(&self, stored: &Path) -> bool {
+        identify(stored).ok() == Some((self.version, true)) && absent(&self.from)
+    }
+
     pub(super) fn replay_recycle(&self, redo: bool, row: &recycle::Row) -> io::Result<Self> {
         if !redo {
             self.restore_checked(|| {
-                recycle::apply(recycle::Command::Restore, &[row])?;
+                // ごみ箱の再列挙中にも同名ファイルが作られ得る。復元依頼の直前に
+                // 保管実体と復元先の両方を再照合し、失敗時は取り消し履歴を残す。
+                let receipts = recycle::restore_with_receipt(&[row], |_, stored| {
+                    self.can_restore(stored).then_some(())
+                })?;
+                if receipts.is_empty() {
+                    return Err(io::Error::other(RESTORE_BLOCKED));
+                }
                 Ok(())
             })?;
             return Ok(self.clone());
@@ -327,6 +363,60 @@ mod tests {
 
     fn prepare_recycle(paths: Vec<PathBuf>) -> Result<RecyclePlan, String> {
         super::prepare_recycle(paths, || false)
+    }
+
+    #[test]
+    fn restore_reserves_only_free_distinct_destinations_before_shell_access() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path();
+        let mut destinations = HashSet::new();
+        let mut row = recycle::Row::default();
+        row.origin = folder.into();
+        // Shellの表示上はフォルダーでも、保管されているのは拡張子付きの書庫。
+        row.directory = true;
+        row.name = "資料".into();
+        let stored = folder.join("$R1.zip");
+        fs::write(&stored, b"archived")?;
+        let original = folder.join("資料.zip");
+        fs::write(&original, b"keep")?;
+        let reserve = |row: &recycle::Row, path: &Path, seen: &mut HashSet<OsString>| {
+            RestoreCheck::capture(row, path)?.reserve(seen)
+        };
+        assert!(reserve(&row, &stored, &mut destinations).is_none());
+        assert!(destinations.is_empty());
+        let second = folder.join("$R2.zip");
+        fs::write(&second, b"second")?;
+        row.name = "別の資料A.zip".into();
+        let accepted = reserve(&row, &second, &mut destinations).unwrap();
+        assert!(accepted.original.ends_with("別の資料A.zip"));
+        row.name = "別の資料a".into();
+        assert!(reserve(&row, &stored, &mut destinations).is_none());
+        assert_eq!(destinations.len(), 1);
+        fs::rename(&second, &accepted.original)?;
+        assert!(verify_restoration(vec![accepted], || panic!("反映済み")));
+        assert_eq!(fs::read(original)?, b"keep");
+        assert_eq!(fs::read(stored)?, b"archived");
+        Ok(())
+    }
+
+    #[test]
+    fn undo_rechecks_stored_identity_and_conflict_after_enumeration() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("元の名前");
+        let stored = temp.path().join("保管中");
+        let replacement = temp.path().join("別物");
+        fs::write(&source, b"same")?;
+        fs::write(&replacement, b"same")?;
+        let plan = prepare_recycle(vec![source.clone()]).unwrap();
+        let step = &plan.targets[&source].step;
+        fs::rename(&source, &stored)?;
+        assert!(step.can_restore(&stored));
+        assert!(!step.can_restore(&replacement));
+        fs::create_dir(&source)?;
+        assert!(!step.can_restore(&stored));
+        assert!(source.is_dir());
+        assert_eq!(fs::read(stored)?, b"same");
+        Ok(())
     }
 
     #[test]

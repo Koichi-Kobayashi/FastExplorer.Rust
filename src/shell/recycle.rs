@@ -414,23 +414,24 @@ pub fn delete_confirmed(targets: &[&Row]) -> std::result::Result<(), String> {
     })
 }
 
-/// 復元前の実体を記録できた項目だけを返す。操作自体はShellの復元動詞に任せる。
+/// 検証に通った項目だけを元の順に復元する。操作先は常にShellのPIDLで指定する。
 pub fn restore_with_receipt<T>(
     targets: &[&Row],
-    capture: impl Fn(&Row, &Path) -> Option<T>,
+    mut capture: impl FnMut(&Row, &Path) -> Option<T>,
 ) -> Result<Vec<T>> {
     let _com = ComApartment::initialize()?;
     let ids = checked_ids(targets)?;
-    let receipts = targets
-        .iter()
-        .zip(&ids)
-        .filter_map(|(row, id)| {
-            // checked_ids が所有する有効な絶対PIDLを、所有者の生存中にだけ参照する。
-            let item: IShellItem = unsafe { SHCreateItemFromIDList(id.0) }.ok()?;
-            capture(row, &item_path(&item)?)
-        })
-        .collect();
-    invoke(Command::Restore, &ids)?;
+    let checked = targets.iter().zip(ids).filter_map(|(row, id)| {
+        // checked_ids が所有する有効な絶対PIDLを、所有者の生存中にだけ参照する。
+        let item: IShellItem = unsafe { SHCreateItemFromIDList(id.0) }.ok()?;
+        let receipt = capture(row, &item_path(&item)?)?;
+        Some((id, receipt))
+    });
+    // 照合できない項目を元の配列から復元してしまわないよう、対象と記録を同時に絞る。
+    let (accepted, receipts): (Vec<_>, Vec<_>) = checked.unzip();
+    if !accepted.is_empty() {
+        invoke(Command::Restore, &accepted)?;
+    }
     Ok(receipts)
 }
 

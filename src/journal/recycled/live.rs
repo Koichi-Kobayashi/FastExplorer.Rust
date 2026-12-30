@@ -33,6 +33,10 @@ impl Probe {
 
     // 既存の項目は読み取り比較だけに使う。失敗時も内容をログに出さない。
     fn check(&self, wanted: Option<&recycle::Row>) -> io::Result<()> {
+        self.check_many(wanted.as_slice())
+    }
+
+    fn check_many(&self, wanted: &[&recycle::Row]) -> io::Result<()> {
         let dir = self.path.parent().unwrap();
         let baseline: HashSet<_> = self.before.rows.iter().collect();
         assert_eq!(baseline.len(), self.before.rows.len());
@@ -46,7 +50,7 @@ impl Probe {
                     && others.into_iter().collect::<HashSet<_>>() == baseline,
                 "テスト対象以外の一覧情報が変化したため中止"
             );
-            if ours.as_slice() == wanted.as_slice() {
+            if ours.len() == wanted.len() && wanted.iter().all(|row| ours.contains(row)) {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -147,5 +151,58 @@ fn windows_recycle_roundtrip() -> io::Result<()> {
     assert!(absent(&test.path));
     fs::remove_dir(test.path.parent().unwrap())?;
     eprintln!("PASS 完全削除、元の場所とごみ箱に残存なし、既存項目の一覧一致");
+    Ok(())
+}
+
+#[test]
+#[ignore = "専用のファイルと空フォルダーだけを実際のごみ箱に移し、競合を解消して両方を復元する"]
+fn windows_restore_skips_an_occupied_destination() -> io::Result<()> {
+    assert_eq!(
+        std::env::var("FAST_EXPLORER_TEST_RECYCLE").as_deref(),
+        Ok("live-conflict")
+    );
+    let test = Probe::create()?;
+    let root = test.path.parent().unwrap();
+    let folder = root.join("復元対象の空フォルダー");
+    fs::create_dir(&folder)?;
+    let version = Version::read(&folder)?;
+    test.restored()?;
+    let plan = prepare_recycle(vec![test.path.clone(), folder.clone()], || false)
+        .map_err(io::Error::other)?;
+    let result = plan.execute();
+    assert_eq!(result.failure, None);
+    assert_eq!(result.record.len(), 2);
+    let row = |path: &Path| {
+        let step = result.record.iter().find(|step| step.from == path).unwrap();
+        let Kind::Recycled(row) = &step.kind else {
+            panic!("移動通知なし")
+        };
+        assert!(Path::new(&row.origin) == root && row.display_name() == path.file_name().unwrap());
+        row.as_ref()
+    };
+    let file_row = row(&test.path);
+    let dir_row = row(&folder);
+    assert!(dir_row.directory && absent(&folder) && absent(&test.path));
+    test.check_many(&[file_row, dir_row])?;
+
+    // 同名ファイルを先に作る。競合側には上書きも自動改名も行わず、フォルダーだけ戻る。
+    let marker = b"Fast Explorer temporary conflict";
+    File::create_new(&test.path)?.write_all(marker)?;
+    let occupied = Version::read(&test.path)?;
+    let outcome = restore_from_bin(&[file_row, dir_row]);
+    test.check(Some(file_row))?;
+    assert_eq!(outcome, Err(RESTORE_BLOCKED.into()));
+    assert_eq!(Version::read(&folder)?, version);
+    assert!(fs::read_dir(&folder)?.next().is_none());
+    assert_eq!(Version::read(&test.path)?, occupied);
+    assert_eq!(fs::read(&test.path)?, marker);
+    eprintln!("PASS 同名のファイルを変更せず、空フォルダーだけを復元");
+    fs::remove_file(&test.path)?;
+    assert!(restore_from_bin(&[file_row]).map_err(io::Error::other)?);
+    test.restored()?;
+    fs::remove_file(&test.path)?;
+    fs::remove_dir(&folder)?;
+    fs::remove_dir(root)?;
+    eprintln!("PASS 競合解消後に本来のファイルを復元、内容・ファイルID・既存項目の一覧一致");
     Ok(())
 }
