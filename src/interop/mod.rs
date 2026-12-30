@@ -56,11 +56,13 @@ pub fn ticks() -> i64 {
 pub struct Shared {
     pub root: PathBuf,
     pub data: Value,
-    baseline: Value,
+    baseline: tabs::Baseline,
     previous: Value,
     read_error: Option<String>,
     // 復元できなかった要素を含む配列は、部分的な表示結果で書き戻さない。
     pub session_warning: Option<String>,
+    // 修復候補は存在しないグループを指す文字列だけ。未知の値そのものは通知しない。
+    orphan_groups: Vec<(String, usize)>,
     pub warnings: Vec<String>,
 }
 
@@ -76,11 +78,12 @@ impl Shared {
             warnings.push("window_settings.json の DetailsColumns（配列が必要です）".into());
         }
         Self {
-            baseline: tabs::snapshot(&data),
+            baseline: tabs::Baseline::new(&data),
             data,
             root,
             read_error,
             session_warning: None,
+            orphan_groups: Vec::new(),
             warnings,
             previous: Value::Null,
         }
@@ -143,21 +146,88 @@ impl Shared {
             }
             Err(e) => return Err(e),
         };
-        tabs::restore(&self.data, local, &mut self.session_warning)
+        let mut orphans = Vec::new();
+        let state = tabs::restore(&self.data, local, &mut self.session_warning, &mut orphans)?;
+        if let Some(s) = &state
+            && self.session_warning.is_none()
+        {
+            self.baseline.remember(s)?;
+            if let Some((key, index)) = orphans.first() {
+                self.session_warning = Some(format!(
+                    "window_settings.json の {key}[{index}]（対応するグループがありません）"
+                ));
+                self.orphan_groups = orphans;
+            }
+        }
+        Ok(state)
+    }
+
+    pub fn can_repair_session(&self) -> bool {
+        !self.orphan_groups.is_empty()
+    }
+
+    // 明示的な修復操作でだけ、読み込み時に孤立していた所属を外す。
+    // 元の BOM、コメント、未知の項目も含む復旧用ファイルを先に確定する。
+    pub fn repair_session(&mut self) -> io::Result<PathBuf> {
+        if !self.can_repair_session() {
+            return Err(invalid());
+        }
+        let path = self.path()?;
+        let mut backup = None;
+        self.data = file::update(&path, json!({}), |disk| {
+            if !self.baseline.matches(disk) {
+                return Err(io::Error::other("他のウィンドウのセッションを保持しました"));
+            }
+            for (key, index) in &self.orphan_groups {
+                let item = disk
+                    .get_mut(key)
+                    .and_then(|v| v.get_mut(*index))
+                    .ok_or_else(invalid)?;
+                if !item.is_string() {
+                    return Err(invalid());
+                }
+                *item = Value::Null;
+            }
+            let mut copy = tempfile::Builder::new()
+                .prefix("window_settings.json.")
+                .suffix(".bak")
+                .tempfile_in(&self.root)?;
+            io::copy(&mut fs::File::open(&path)?, &mut copy)?;
+            copy.as_file().sync_all()?;
+            let (_, saved) = copy.keep().map_err(|e| e.error)?;
+            backup = Some(saved);
+            Ok(())
+        })?;
+        self.baseline.repaired(&self.data);
+        self.orphan_groups.clear();
+        self.session_warning = None;
+        backup.ok_or_else(invalid)
     }
 
     pub fn save_session(&mut self, state: &Session) -> io::Result<()> {
         if let Some(reason) = &self.session_warning {
             return Err(io::Error::new(io::ErrorKind::InvalidData, reason.clone()));
         }
-        self.data = file::update(&self.path()?, json!({}), |d| {
-            // 他の窓が先に保存した場合、その窓のセッション全体を優先する。
-            if tabs::snapshot(d) != self.baseline {
-                return Err(io::Error::other("他のウィンドウのセッションを保持しました"));
-            }
-            tabs::save(state, d)
+        let mut baseline = self.baseline.clone();
+        let mut conflict = false;
+        self.data = file::update(&self.path()?, json!({}), |disk| {
+            conflict = baseline.merge(state, disk)?;
+            Ok(())
         })?;
-        self.baseline = tabs::snapshot(&self.data);
+        self.baseline = baseline;
+        // 競合しなかった配置などの保存を終えてから、採用できなかった変更を通知する。
+        if conflict {
+            return Err(io::Error::other("他のウィンドウのセッションを保持しました"));
+        }
+        Ok(())
+    }
+
+    pub fn persist_session(&mut self, state: &Session, local: &Path) -> io::Result<()> {
+        self.save_session(state)?;
+        // タブを更新したのが別窓なら、Rust 固有の表示状態もその窓のものを残す。
+        if self.baseline.owns_tabs(&self.data) {
+            state.save(local)?;
+        }
         Ok(())
     }
 

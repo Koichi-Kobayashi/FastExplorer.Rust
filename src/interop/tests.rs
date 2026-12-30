@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 mod quick_access;
 mod restore;
+mod session_merge;
+mod session_repair;
 
 #[test]
 fn saving_only_language_preserves_other_settings_and_unknown_keys() -> io::Result<()> {

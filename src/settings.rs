@@ -60,6 +60,8 @@ pub enum Save {
     Tags(std::sync::Arc<crate::tags::Tags>, crate::tags::Edit),
     RefreshTags,
     Session(crate::session::Session),
+    FinishSession(crate::session::Session, mpsc::Sender<io::Result<()>>),
+    RepairSession(mpsc::Sender<io::Result<PathBuf>>),
 }
 pub enum ResultMessage {
     RestoreWarning(String),
@@ -71,6 +73,7 @@ pub enum ResultMessage {
     Session(
         io::Result<Option<crate::session::Session>>,
         Option<crate::app::Prefetch>,
+        bool,
         bool,
     ),
 }
@@ -133,7 +136,8 @@ impl Store {
                     {
                         shared.warnings.push(format!("セッション（{e}）"));
                     }
-                    let _ = tx.send(ResultMessage::Session(saved, pending, writable));
+                    let repairable = saved.is_ok() && shared.can_repair_session();
+                    let _ = tx.send(ResultMessage::Session(saved, pending, writable, repairable));
                 }
                 ctx.request_repaint();
                 let local = Library::read(&library).unwrap_or_else(|e| {
@@ -233,12 +237,17 @@ impl Store {
                             }
                         }
                         Save::Session(state) => {
-                            if let Err(e) = shared
-                                .save_session(&state)
-                                .and_then(|()| state.save(&session))
-                            {
+                            if let Err(e) = shared.persist_session(&state, &session) {
                                 eprintln!("セッションを保存できません（{e}）");
                             }
+                        }
+                        Save::FinishSession(state, done) => {
+                            let _ = done.send(shared.persist_session(&state, &session));
+                            ctx.request_repaint();
+                        }
+                        Save::RepairSession(done) => {
+                            let _ = done.send(shared.repair_session());
+                            ctx.request_repaint();
                         }
                         Save::Library(edit) => {
                             let _ = tx

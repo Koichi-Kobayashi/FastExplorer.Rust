@@ -13,35 +13,117 @@ fn dpi() -> f64 {
     if dpi == 0 { 1. } else { dpi as f64 / 96. }
 }
 
-pub fn snapshot(d: &Value) -> Value {
-    let mut out = json!({});
-    for (name, value) in d.as_object().into_iter().flatten() {
-        if matches!(
-            name.as_str(),
-            "Width"
-                | "Height"
-                | "Left"
-                | "Top"
-                | "State"
-                | "IsSplitPaneEnabled"
-                | "TabDisplayMode"
-                | "IsNavigationPaneOpen"
-        ) || [
-            "TabGroups",
-            "TabPaths",
-            "TabLocks",
-            "TabGroupIds",
-            "TabIndex",
-            "SideTabWidth",
-            "SideTabVerticalOffset",
-        ]
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
-        {
-            out[name] = value.clone();
+// SharedPersistence.Save と同じ単位で比較する。左右の配列と選択位置は分割しない。
+const TABS: &[&str] = &[
+    "IsSplitPaneEnabled",
+    "TabPaths",
+    "TabLocks",
+    "TabGroupIds",
+    "TabGroups",
+    "SelectedTabIndex",
+    "LeftPaneTabPaths",
+    "LeftPaneTabLocks",
+    "LeftPaneTabGroupIds",
+    "LeftPaneTabGroups",
+    "SelectedLeftPaneTabIndex",
+    "RightPaneTabPaths",
+    "RightPaneTabLocks",
+    "RightPaneTabGroupIds",
+    "RightPaneTabGroups",
+    "SelectedRightPaneTabIndex",
+    "LeftSideTabWidth",
+    "RightSideTabWidth",
+    "LeftSideTabVerticalOffset",
+    "RightSideTabVerticalOffset",
+];
+const PARTS: [&[&str]; 4] = [
+    TABS,
+    &["Width", "Height", "Left", "Top", "State"],
+    &["TabDisplayMode"],
+    &["IsNavigationPaneOpen"],
+];
+
+fn same(a: &Value, b: &Value, keys: &[&str]) -> bool {
+    keys.iter().all(|&k| a.get(k) == b.get(k))
+}
+
+fn copy_part(from: &Value, to: &mut Value, keys: &[&str]) {
+    for &k in keys {
+        if let Some(value) = from.get(k) {
+            to[k] = value.clone();
         }
     }
-    out
+}
+
+#[derive(Clone)]
+pub(super) struct Baseline {
+    // 元の型・省略状態は他窓との比較に、復元後の表現は自分が変更した項目の判別に使う。
+    original: Value,
+    restored: Option<Value>,
+}
+
+impl Baseline {
+    pub fn new(data: &Value) -> Self {
+        let mut original = json!({});
+        for keys in PARTS {
+            copy_part(data, &mut original, keys);
+        }
+        Self {
+            original,
+            restored: None,
+        }
+    }
+
+    fn project(&self, state: &Session) -> io::Result<Value> {
+        let mut next = self.original.clone();
+        save(state, &mut next)?;
+        Ok(next)
+    }
+
+    pub fn remember(&mut self, state: &Session) -> io::Result<()> {
+        self.restored = Some(self.project(state)?);
+        Ok(())
+    }
+
+    pub fn owns_tabs(&self, data: &Value) -> bool {
+        same(&self.original, data, TABS)
+    }
+
+    pub fn matches(&self, data: &Value) -> bool {
+        PARTS.iter().all(|keys| same(&self.original, data, keys))
+    }
+
+    pub fn repaired(&mut self, data: &Value) {
+        copy_part(data, &mut self.original, TABS);
+    }
+
+    // 他の窓の変更がある部分は次回の比較元も進めない。古い窓を閉じ直しても
+    // 最初に保護した分割セッションを上書きしないため。
+    pub fn merge(&mut self, state: &Session, disk: &mut Value) -> io::Result<bool> {
+        let next = self.project(state)?;
+        let changed = PARTS.map(|keys| {
+            self.restored
+                .as_ref()
+                .is_none_or(|old| !same(old, &next, keys))
+        });
+        let unchanged = !changed.contains(&true);
+        let mut conflict = false;
+        for (keys, modified) in PARTS.into_iter().zip(changed) {
+            if !same(&self.original, disk, keys) && !same(&next, disk, keys) {
+                conflict |= modified || (unchanged && keys == TABS);
+                continue;
+            }
+            // 配置だけ変えた窓が、タブの省略値を新しい書き込みに見せないようにする。
+            if modified || unchanged {
+                copy_part(&next, disk, keys);
+                copy_part(&next, &mut self.original, keys);
+                if let Some(old) = &mut self.restored {
+                    copy_part(&next, old, keys);
+                }
+            }
+        }
+        Ok(conflict)
+    }
 }
 
 fn number(d: &Value, key: &str, default: f64) -> f64 {
@@ -144,6 +226,7 @@ fn pane(
     prefix: &str,
     local: Option<&Session>,
     issue: &mut Option<String>,
+    orphans: &mut Vec<(String, usize)>,
 ) -> Option<Session> {
     let property = |what: &str| format!("{prefix}Tab{what}");
     let side = if prefix == "RightPane" {
@@ -189,14 +272,21 @@ fn pane(
         let group = match group_ids.get(i) {
             None | Some(Value::Null) => None,
             Some(v) if v == "" => None,
-            Some(v) => v.as_str().and_then(|id| ids.get(id).copied()).or_else(|| {
+            Some(Value::String(id)) => {
+                let found = ids.get(id).copied();
+                if found.is_none() {
+                    orphans.push((property("GroupIds"), i));
+                }
+                found
+            }
+            Some(_) => {
                 warn(
                     issue,
                     &format!("{prefix}TabGroupIds[{i}]"),
-                    "対応するグループがありません",
+                    "グループ ID が無効です",
                 );
                 None
-            }),
+            }
         };
         let locked = locks.get(i).is_some_and(|v| {
             super::boolean(v).unwrap_or_else(|| {
@@ -248,23 +338,30 @@ pub fn restore(
     d: &Value,
     local: Option<Session>,
     issue: &mut Option<String>,
+    orphans: &mut Vec<(String, usize)>,
 ) -> io::Result<Option<Session>> {
     if d.as_object().is_some_and(|o| o.is_empty()) {
         return Ok(local);
     }
     let split = flag(&d["IsSplitPaneEnabled"], false, issue, "IsSplitPaneEnabled");
     let left = if split { "LeftPane" } else { "" };
-    let mut main = pane(d, left, local.as_ref(), issue);
+    let mut main = pane(d, left, local.as_ref(), issue, orphans);
     if split && main.is_none() {
         warn(
             issue,
             "LeftPaneTabPaths",
             "左ペインに復元できるタブがありません",
         );
-        main = pane(d, "", None, issue);
+        main = pane(d, "", None, issue, orphans);
     }
     let old = local.as_ref().and_then(|s| s.split.as_ref());
-    let mut right = pane(d, "RightPane", old.map(|s| s.right.as_ref()), issue);
+    let mut right = pane(
+        d,
+        "RightPane",
+        old.map(|s| s.right.as_ref()),
+        issue,
+        orphans,
+    );
     if split && right.is_none() {
         warn(
             issue,

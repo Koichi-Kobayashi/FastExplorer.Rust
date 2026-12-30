@@ -454,6 +454,8 @@ pub struct Explorer {
     waiting_session: bool,
     waiting_preferences: bool,
     save_session_on_close: bool,
+    pub can_repair_session: bool,
+    pub repair_requested: bool,
     pub library: Arc<Library>,
     pub tags: Arc<Tags>,
     pub tag_view: Option<tag_view::Results>,
@@ -1593,6 +1595,8 @@ impl Explorer {
             restored_split: None,
             column_version: 0,
             save_session_on_close: false,
+            can_repair_session: false,
+            repair_requested: false,
             typing: TypeAhead::default(),
             tabs: vec![Tab::new(0)],
             active: 0,
@@ -1740,7 +1744,8 @@ impl Explorer {
                     self.note = warning.lines().next().unwrap_or_default().to_owned();
                     self.restore_warning = Some(warning);
                 }
-                ResultMessage::Session(result, prefetch, writable) => {
+                ResultMessage::Session(result, prefetch, writable, repairable) => {
+                    self.can_repair_session = repairable && self.waiting_session;
                     self.save_session_on_close = writable && self.waiting_session;
                     match result {
                         Ok(Some(session)) if self.waiting_session => {
@@ -1865,6 +1870,26 @@ impl Explorer {
 
     pub fn saves_session(&self) -> bool {
         self.save_session_on_close
+    }
+
+    pub(crate) fn session_repaired(&mut self, backup: &Path) {
+        self.can_repair_session = false;
+        self.save_session_on_close = true;
+        self.note = crate::language::fill(
+            "タブの所属を修復しました。バックアップ先 {0}",
+            backup.display(),
+        );
+        // ほかの読み込み警告は残す。
+        if let Some(warning) = self.restore_warning.take() {
+            let remaining = warning
+                .lines()
+                .filter(|line| !line.contains("対応するグループがありません"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !remaining.is_empty() {
+                self.restore_warning = Some(remaining);
+            }
+        }
     }
 
     pub fn save_session(&self, session: crate::session::Session) {

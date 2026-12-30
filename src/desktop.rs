@@ -3,6 +3,7 @@ pub(crate) mod identity;
 mod interaction;
 mod launch;
 mod recycle;
+mod session_gate;
 pub(crate) use launch::Launch;
 mod swipe;
 mod tab_transfer;
@@ -103,6 +104,7 @@ impl Pane {
 }
 
 pub struct Desktop {
+    session_gate: session_gate::Gate,
     launch: Option<Launch>,
     caption: view::title::Caption,
     identity: identity::Identity,
@@ -133,6 +135,7 @@ impl Desktop {
         launch: Option<Launch>,
     ) -> Self {
         Self {
+            session_gate: Default::default(),
             launch,
             caption: Default::default(),
             identity: Default::default(),
@@ -465,6 +468,9 @@ impl eframe::App for Desktop {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.session_gate.blocked() {
+            return;
+        }
         // egui が repeat を判定する前に一覧のショートカットを取り出す。
         // ダイアログを閉じても Delete を離すまでは次の削除を始めない。
         for event in &mut input.events {
@@ -551,6 +557,19 @@ impl eframe::App for Desktop {
                 }
                 return;
             }
+        }
+        if self.session_gate.blocked() {
+            if closing {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            ui.scope(|ui| {
+                view::disable_background(ui);
+                self.draw_content(ui);
+            });
+            self.session_gate
+                .show(ui.ctx(), &mut self.left.explorer, closing);
+            return;
         }
         // 独自の確認画面での Alt+F4 は「いいえ」と同じ。背後の本体を閉じない。
         if closing && let Some(right) = self.modal_owner() {
@@ -667,6 +686,17 @@ impl eframe::App for Desktop {
         }
         self.caption.attach(frame);
         self.draw_content(ui);
+        if std::mem::take(&mut self.left.explorer.repair_requested)
+            && self.left.explorer.can_repair_session
+        {
+            self.session_gate = session_gate::Gate::RepairPrompt;
+            ui.ctx().request_repaint();
+            if closing {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            return;
+        }
         if self.launch.is_none()
             && self
                 .incoming
@@ -741,9 +771,14 @@ impl eframe::App for Desktop {
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 return;
             }
-            // 画面を隠す前に一度だけ保存。待機解除を伴わない終了時に再保存しない。
-            if self.left.explorer.saves_session() {
-                self.left.explorer.save_session(self.session(frame));
+            // 保存競合の通知を読めるように、応答を受けてから終了・トレイ格納する。
+            if self.left.explorer.saves_session() && !self.session_gate.take_approval() {
+                let state = self.session(frame);
+                self.session_gate.begin(&self.left.explorer, state);
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ui.ctx().request_repaint();
+                return;
             }
             let number = self.identity.number().unwrap_or(1);
             let tab_count = if self.split {

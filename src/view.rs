@@ -2558,7 +2558,7 @@ fn scaled_size(mut size: f64) -> (f64, &'static str) {
     (size, unit)
 }
 
-fn restore_warning(ui: &Ui, app: &Explorer, p: Palette, mut area: Rect) -> Rect {
+fn restore_warning(ui: &Ui, app: &mut Explorer, p: Palette, mut area: Rect) -> Rect {
     // 通常のステータスが更新された後も、復元に失敗した項目を確認できるようにする。
     if let Some(warning) = &app.restore_warning {
         let icon = Rect::from_min_size(area.min + vec2(12., 0.), vec2(20., area.height()));
@@ -2573,6 +2573,14 @@ fn restore_warning(ui: &Ui, app: &Explorer, p: Palette, mut area: Rect) -> Rect 
             .show(|ui| {
                 ui.set_width(360.);
                 ui.add(egui::Label::new(warning).wrap().selectable(true));
+                if app.can_repair_session
+                    && ui
+                        .add_enabled(!app.busy, egui::Button::new(tr("タブの所属を修復")))
+                        .clicked()
+                {
+                    app.repair_requested = true;
+                    ui.close();
+                }
             });
         area.min.x += 24.;
     }
