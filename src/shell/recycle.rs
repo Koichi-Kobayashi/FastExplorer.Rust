@@ -184,7 +184,7 @@ pub fn list(cancel: impl Fn() -> bool) -> Result<Snapshot> {
 
 // 同名・同日時の別項目や、列挙中に置き換わった項目は渡さない。
 // 1 件でも欠落・重複・属性の不一致があれば選択全体を無効にする。
-fn match_drag_items<T>(
+fn match_items<T>(
     targets: &[&Row],
     scan: impl FnOnce(&mut dyn FnMut(Row, T)) -> Result<usize>,
 ) -> Result<Vec<T>> {
@@ -192,7 +192,7 @@ fn match_drag_items<T>(
         .iter()
         .map(|&row| (row.identity.as_ref(), (row, None)))
         .collect();
-    if wanted.is_empty() || wanted.len() != targets.len() {
+    if wanted.is_empty() || wanted.len() != targets.len() || wanted.contains_key(&[][..]) {
         return Err(E_INVALIDARG.into());
     }
     let mut invalid = false;
@@ -233,7 +233,7 @@ unsafe impl Sync for PreparedDrag {}
 
 pub fn prepare_drag(targets: &[&Row], cancel: impl Fn() -> bool) -> Result<PreparedDrag> {
     let _com = ComApartment::initialize()?;
-    let ids = match_drag_items(targets, |visit| enumerate(&cancel, visit))?;
+    let ids = match_items(targets, |visit| enumerate(&cancel, visit))?;
     let root = Id(unsafe { SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, 0, None)? });
     let mut children = Vec::with_capacity(ids.len());
     for id in &ids {
@@ -315,20 +315,9 @@ impl PreparedDrag {
 pub fn apply(command: Command, targets: &[&Row]) -> Result<()> {
     // Windowsのごみ箱を再列挙し、選択時と識別子・削除日時・元の場所が全て一致する項目だけを使用。
     // 1件でも失われていたら何も実行しない。選択が空のときにフォルダー全体を渡さない。
-    let mut wanted: std::collections::HashSet<&Row> = targets.iter().copied().collect();
-    if wanted.is_empty() || wanted.len() != targets.len() {
-        return Err(E_INVALIDARG.into());
-    }
     let _com = ComApartment::initialize()?;
-    let mut found = Vec::new();
-    enumerate(&|| false, |row, id| {
-        if wanted.remove(&row) {
-            found.push(id);
-        }
-    })?;
-    if !wanted.is_empty() {
-        return Err(E_INVALIDARG.into());
-    }
+    // ドラッグと同じく、同じ識別子が複数返された場合も最初の1件で決めない。
+    let found = match_items(targets, |visit| enumerate(&|| false, visit))?;
     let ids: Vec<_> = found.iter().map(|id| id.0.cast_const()).collect();
     unsafe {
         let items = SHCreateShellItemArrayFromIDLists(&ids)?;
@@ -393,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn drag_matches_all_selected_identifiers_or_rejects_the_whole_request() {
+    fn all_commands_match_every_identifier_or_reject_the_whole_request() {
         // 仮の識別子だけで照合を検証。実際のごみ箱や元の場所に触れない。
         let row = |id: u8| Row {
             identity: vec![id].into(),
@@ -406,7 +395,7 @@ mod tests {
         let a = row(1);
         let b = row(2);
         let scan = |entries: Vec<Row>| {
-            match_drag_items(&[&a, &b], |visit| {
+            match_items(&[&a, &b], |visit| {
                 for item in entries {
                     let id = item.identity[0];
                     visit(item, id);
@@ -420,8 +409,12 @@ mod tests {
         let mut changed = row(2);
         changed.deleted += 1;
         assert!(scan(vec![row(1), changed]).is_err());
-        assert!(match_drag_items::<u8>(&[&a, &a], |_| unreachable!()).is_err());
-        assert!(match_drag_items::<u8>(&[], |_| unreachable!()).is_err());
+        let mut reused = row(1);
+        reused.origin = r"D:\別の場所".into();
+        assert!(match_items::<u8>(&[&a, &reused], |_| unreachable!()).is_err());
+        assert!(scan(vec![row(1), row(2), reused]).is_err());
+        assert!(match_items::<u8>(&[&a, &a], |_| unreachable!()).is_err());
+        assert!(match_items::<u8>(&[], |_| unreachable!()).is_err());
     }
 
     #[test]
