@@ -330,7 +330,10 @@ type Cached = (
     Option<egui::TextureHandle>,
     Status,
     Option<Strip<egui::TextureHandle>>,
+    Instant,
 );
+// Shell の共有・同期状態は、ファイルの属性が変わらずに更新される場合がある。
+const CLOUD_REFRESH: Duration = Duration::from_secs(15);
 pub type Pictures = Vec<(usize, Decoded)>;
 
 fn read_icon(input: &mut impl Read) -> io::Result<egui::ColorImage> {
@@ -458,7 +461,7 @@ impl Cache {
         Option<&Strip<egui::TextureHandle>>,
     ) {
         if self.source == Some((tab.id, tab.request, true, tab.mode.large_shell_icon()))
-            && let Some((_, state, strip)) = self.items.get(&index)
+            && let Some((_, state, strip, _)) = self.items.get(&index)
         {
             let sync = state
                 .sync_code()
@@ -516,13 +519,18 @@ impl Cache {
         let Some(visible) = tab.order.visible.get(rows) else {
             return;
         };
+        let now = Instant::now();
+        let mut next = None;
         let paths = visible
             .iter()
-            .filter(|idx| !self.items.contains_key(*idx))
+            .filter(|idx| self.needs_fetch(**idx, cloud, now, &mut next))
             .take(24)
             .map(|&idx| (idx, parent.join(&tab.entries[idx].name)))
             .collect::<Vec<_>>();
         if paths.is_empty() {
+            if let Some(delay) = next {
+                workers.ctx().request_repaint_after(delay);
+            }
             return;
         }
         if self.items.len() + paths.len() > 512 {
@@ -559,12 +567,34 @@ impl Cache {
         ));
     }
 
+    fn needs_fetch(
+        &self,
+        index: usize,
+        cloud: bool,
+        now: Instant,
+        next: &mut Option<Duration>,
+    ) -> bool {
+        let Some(item) = self.items.get(&index) else {
+            return true;
+        };
+        if !cloud {
+            return false;
+        }
+        let delay = CLOUD_REFRESH.saturating_sub(now.saturating_duration_since(item.3));
+        if delay.is_zero() {
+            return true;
+        }
+        *next = Some(next.map_or(delay, |old| old.min(delay)));
+        false
+    }
+
     pub fn receive(&mut self, ticket: u64, pictures: &Pictures, ok: bool, ctx: &egui::Context) {
         if !self.ticket.accepts(ticket) {
             return;
         }
         self.task = None;
         self.retry = (!ok).then(|| Instant::now() + Duration::from_secs(30));
+        let now = Instant::now();
         for (idx, (image, status, sync, strip)) in pictures {
             if let (Some(code), Some(icon)) = (status.sync_code(), sync) {
                 self.sync_icons[code].get_or_insert_with(|| {
@@ -585,7 +615,7 @@ impl Cache {
                 sync_last: s.sync_last,
                 includes_sync: s.includes_sync,
             });
-            self.items.insert(*idx, (texture, *status, badges));
+            self.items.insert(*idx, (texture, *status, badges, now));
         }
     }
 }
@@ -749,6 +779,23 @@ mod tests {
             assert!(receive_strip(&mut [byte].as_slice(), Status(0), &mut images).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn visible_cloud_status_expires_without_clearing_the_displayed_badge() {
+        let mut cache = Cache::default();
+        let ctx = egui::Context::default();
+        cache.receive(0, &vec![(7, (None, Status(3), None, None))], true, &ctx);
+        let at = cache.items[&7].3;
+        let mut next = None;
+        assert!(!cache.needs_fetch(7, false, at + CLOUD_REFRESH, &mut next));
+        assert_eq!(next, None);
+        assert!(!cache.needs_fetch(7, true, at, &mut next));
+        assert_eq!(next, Some(CLOUD_REFRESH));
+        assert!(cache.needs_fetch(7, true, at + CLOUD_REFRESH, &mut next));
+        assert_eq!(cache.items[&7].1.0, 3);
+        cache.receive(0, &vec![(7, (None, Status(1), None, None))], true, &ctx);
+        assert_eq!(cache.items[&7].1.0, 1);
     }
 
     #[test]
