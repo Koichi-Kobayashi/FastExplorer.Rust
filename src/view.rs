@@ -1,5 +1,6 @@
 //! eguiの座標はDPI補正済み。見出しと各行は同じ列幅を使う。
 use crate::language::tr;
+mod accessibility;
 mod archive_progress;
 mod cloud_status;
 mod delete;
@@ -880,7 +881,11 @@ impl Screen {
             );
         }
         let clock = crate::dates::Clock::new(app.preferences.dates);
+        let mut table = accessibility::table(ui, tab, &columns, header.union(list));
+        let accessible = table.is_some();
+        let list_ui = table.as_mut().unwrap_or(&mut *ui);
         let range = ListView {
+            accessible,
             clock: &clock,
             tags: &app.tags,
             preferences: app.preferences,
@@ -893,9 +898,9 @@ impl Screen {
             edit: app.edit.as_ref(),
             rename_field: &self.rename_field,
         }
-        .draw(ui, tab, &mut app.icons, &mut out);
+        .draw(list_ui, tab, &mut app.icons, &mut out);
         if details
-            && let Some(column) = columns.header(ui, tab, p, header, self.column_drag, &mut out)
+            && let Some(column) = columns.header(list_ui, tab, p, header, self.column_drag, &mut out)
             && can_resize
         {
             // show_rowsは画面外の予備の行も返す。実際に見える範囲に限って幅を測る。
@@ -1969,6 +1974,7 @@ impl Columns {
         let mut fit = None;
         let mut sub = child(ui, area, "column-headers");
         let ui = &mut sub;
+        let accessible = accessibility::headers(ui, area);
         let r = area.translate(vec2(-tab.horizontal_offset, 0.0));
         let resizing = drag.filter(|d| d.resize).map(|d| d.column);
         for column in self.layout.order {
@@ -1985,6 +1991,9 @@ impl Columns {
             };
             let resp = ui.interact(cell, id, sense);
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+            if accessible {
+                accessibility::header(&resp, tab.sort, self.layout, column);
+            }
             if resp.hovered() {
                 ui.painter().rect_filled(cell, 3, p.hover);
             }
@@ -2162,6 +2171,7 @@ fn reveal_offset(offset: f32, height: f32, position: usize, row: f32) -> f32 {
 }
 
 struct ListView<'a> {
+    accessible: bool,
     clock: &'a crate::dates::Clock,
     tags: &'a crate::tags::Tags,
     preferences: crate::preferences::Preferences,
@@ -2240,8 +2250,12 @@ impl ListView<'_> {
                 }
                 tab.order.before(range.start)..tab.order.before(range.end)
             });
-        tab.offset = scroll.state.clamped_offset().y;
-        tab.horizontal_offset = scroll.state.clamped_offset().x;
+        let mut offset = scroll.state.clamped_offset();
+        if self.accessible {
+            accessibility::scrollbars(&mut sub, &scroll, &mut offset);
+        }
+        tab.offset = offset.y;
+        tab.horizontal_offset = offset.x;
         let y = list.top() + lines as f32 * row - tab.offset;
         // eguiは前フレームの領域を使ってクリックを判定するため、選択中も余白を登録する。
         if y < self.body.bottom() {
@@ -2348,6 +2362,9 @@ impl ListView<'_> {
             response.widget_info(|| {
                 egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &name)
             });
+            if self.accessible {
+                self.publish_row(ui, tab, icons, position, line, &response);
+            }
             if response.contains_pointer() {
                 hovered_row = Some(response.id);
             }
@@ -2386,7 +2403,7 @@ impl ListView<'_> {
                     out.push(Message::BlankMenu(tab.id, tab.dataset, point));
                 }
             } else if self.preview.is_none() && response.clicked() {
-                let m = ui.ctx().input(|i| i.modifiers);
+                let m = accessibility::selection_modifiers(&response);
                 out.push(Message::Row(
                     tab.id,
                     tab.order_revision,

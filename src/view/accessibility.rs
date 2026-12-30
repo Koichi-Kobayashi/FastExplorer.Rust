@@ -1,0 +1,260 @@
+//! 詳細一覧のアクセシビリティ。表示用に列挙した行と列だけを公開する。
+//! UI Automation を使っていないときはセルや識別子を生成しない。
+use super::*;
+use egui::accesskit::{self, Action, ActionData, Orientation, Role, SortDirection};
+use fast_explorer::entries::Sort;
+
+#[cfg(test)]
+mod tests;
+
+fn bounds(r: Rect) -> accesskit::Rect {
+    accesskit::Rect {
+        x0: r.left().into(),
+        y0: r.top().into(),
+        x1: r.right().into(),
+        y1: r.bottom().into(),
+    }
+}
+
+fn columns(layout: Layout) -> impl Iterator<Item = Column> {
+    layout.order.into_iter().filter(move |&c| layout.visible(c))
+}
+
+fn column_key(column: Column) -> &'static str {
+    match column {
+        Column::Name => "column-key/name",
+        Column::Size => "column-key/size",
+        Column::Kind => "column-key/type",
+        Column::Modified => "column-key/modified",
+        Column::Created => "column-key/created",
+        Column::Tags => "column-key/tags",
+        Column::Cloud => "column-key/CloudStatus",
+    }
+}
+
+// FastDataGrid の RowAutomationIdSelector と Uri.EscapeDataString に合わせる。
+fn row_key(path: &Path) -> String {
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let mut id = String::from("row-key/");
+    for byte in path.to_string_lossy().bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'~') {
+            id.push(byte as char);
+        } else {
+            id.push('%');
+            id.push(HEX[(byte >> 4) as usize] as char);
+            id.push(HEX[(byte & 15) as usize] as char);
+        }
+    }
+    id
+}
+
+pub(super) fn table(ui: &mut Ui, tab: &Tab, fields: &Columns, area: Rect) -> Option<Ui> {
+    if !ui.ctx().has_accesskit_node(ui.unique_id()) {
+        return None;
+    }
+    let details = tab.mode == grid::Mode::Details;
+    let id = ui.scope_id().with(("file-list", tab.id));
+    let table = ui.new_child(
+        UiBuilder::new()
+            .scope_id(id)
+            .max_rect(area)
+            .accessibility_role(if details { Role::Grid } else { Role::ListBox })
+            .accessibility_label(tr(if details { "詳細" } else { "一覧" })),
+    );
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_bounds(bounds(area));
+        node.set_multiselectable();
+        node.set_size_of_set(tab.order.visible.len());
+        if details {
+            node.set_author_id("FastDataGridTrial");
+            node.set_row_count(tab.order.visible.len());
+            node.set_column_count(columns(fields.layout).count());
+        } else {
+            node.set_author_id("FileList");
+        }
+    });
+    Some(table)
+}
+
+pub(super) fn headers(ui: &Ui, area: Rect) -> bool {
+    ui.ctx()
+        .accesskit_node_builder(ui.unique_id(), |node| {
+            node.set_role(Role::RowGroup);
+            node.set_bounds(bounds(area));
+            node.set_author_id("column-headers");
+        })
+        .is_some()
+}
+
+pub(super) fn header(response: &Response, sort: Sort, layout: Layout, column: Column) {
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        node.set_role(Role::ColumnHeader);
+        node.set_author_id(column_key(column));
+        if let Some(index) = columns(layout).position(|c| c == column) {
+            node.set_column_index(index);
+        }
+        if sort.column == column {
+            node.set_sort_direction(if sort.descending {
+                SortDirection::Descending
+            } else {
+                SortDirection::Ascending
+            });
+        }
+        if column == Column::Cloud {
+            node.remove_action(Action::Click);
+        }
+    });
+}
+
+pub(super) fn selection_modifiers(response: &Response) -> egui::Modifiers {
+    response.ctx.input(|input| {
+        // Windows アダプターは Select と AddToSelection を区別せず、
+        // 選択状態を変える場合だけ Click を送る。解除も同じ通知。
+        // Ctrl相当で対象行だけを反転させ、ダブルクリックで開く処理に進ませない。
+        if input.has_accesskit_action_request(response.id, Action::Click) {
+            egui::Modifiers::CTRL
+        } else {
+            input.modifiers
+        }
+    })
+}
+
+impl ListView<'_> {
+    fn cell_text(&self, tab: &Tab, icons: &IconCache, index: usize, path: &Path, column: Column) -> String {
+        let entry = &tab.entries[index];
+        match column {
+            Column::Name => entry.name.to_string_lossy().into_owned(),
+            Column::Size => display_size(entry),
+            Column::Kind => kind_text(entry).unwrap_or_default(),
+            Column::Modified if entry.modified != 0 => self.clock.text(entry.modified),
+            Column::Created if entry.created != 0 => self.clock.text(entry.created),
+            Column::Modified | Column::Created => String::new(),
+            Column::Tags => self.tags.badges(path).map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "),
+            Column::Cloud => {
+                let (status, _, badges) = icons.overlays.status(tab, index);
+                [
+                    status.detail().map(|(_, tip)| tip),
+                    badges.map(|b| b.labels.as_str()),
+                    status.shared().then(|| tr("Windowsで共有中")),
+                ].into_iter().flatten().filter(|v| !v.is_empty()).collect::<Vec<_>>().join(", ")
+            }
+        }
+    }
+
+    pub(super) fn publish_row(
+        &self,
+        ui: &mut Ui,
+        tab: &Tab,
+        icons: &IconCache,
+        position: usize,
+        line: Rect,
+        response: &Response,
+    ) {
+        if !response.rect.is_positive() {
+            ui.ctx().accesskit_node_builder(response.id, |node| node.set_hidden());
+            return;
+        }
+        let index = tab.order.visible[position];
+        let Some(path) = tab.path(index) else { return };
+        let key = row_key(&path);
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            // accesskit_windows は ListItem に SelectionItem を提供する。
+            // WidgetInfo::selected の既定値は Toggle なので、実際の行選択に置き換える。
+            node.clear_toggled();
+            node.set_selected(tab.selection.contains(index));
+            node.set_author_id(key.as_str());
+            node.set_position_in_set(position);
+            node.set_size_of_set(tab.order.visible.len());
+            node.set_row_index(position);
+            node.add_action(Action::ScrollIntoView);
+        });
+        if tab.mode != grid::Mode::Details {
+            return;
+        }
+        for (number, column) in columns(self.columns.layout).enumerate() {
+            let cell = self.columns.cell(line, column);
+            let value = self.cell_text(tab, icons, index, &path, column);
+            let id = response.id.with(("cell", column));
+            let _cell = ui.new_child(
+                UiBuilder::new()
+                    .scope_id(id)
+                    .max_rect(cell)
+                    .accessibility_parent(response.id)
+                    .accessibility_role(Role::Cell),
+            );
+            ui.ctx().accesskit_node_builder(id, |node| {
+                node.set_bounds(bounds(cell));
+                node.set_author_id(format!("{key}/{}", column_key(column)));
+                node.set_row_index(position);
+                node.set_column_index(number);
+                node.set_label(value.as_str());
+                node.set_description(columns::title(column));
+                node.set_value(value);
+                node.set_read_only();
+            });
+        }
+    }
+}
+
+// Windows 版 AccessKit は ScrollPattern を提供していない。既存バーの子に
+// RangeValue 対応の位置指定を置き、全行を生成せずに末尾にも到達できるようにする。
+pub(super) fn scrollbars<R>(
+    ui: &mut Ui,
+    scroll: &egui::scroll_area::ScrollAreaOutput<R>,
+    offset: &mut egui::Vec2,
+) {
+    for (axis, (name, orientation)) in [
+        ("horizontal-scroll", Orientation::Horizontal),
+        ("vertical-scroll", Orientation::Vertical),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Some(track) = scroll::track(ui, scroll, axis) else {
+            continue;
+        };
+        let id = track.id.with("position");
+        let viewport = scroll.inner_rect.size()[axis];
+        let max = (scroll.content_size[axis] - viewport).max(0.);
+        if ui.is_enabled() {
+            ui.input_mut(|input| {
+                input.consume_accesskit_action_requests(id, |request| {
+                    if request.action == Action::SetValue
+                        && let Some(ActionData::NumericValue(value)) = &request.data
+                        && value.is_finite()
+                    {
+                        offset[axis] = (*value as f32).clamp(0., max);
+                        return true;
+                    }
+                    false
+                });
+            });
+            if offset[axis] != scroll.state.clamped_offset()[axis] {
+                ui.ctx().request_repaint();
+            }
+        }
+        let _position = ui.new_child(
+            UiBuilder::new()
+                .scope_id(id)
+                .max_rect(track.rect)
+                .accessibility_parent(track.id)
+                .accessibility_role(Role::Slider),
+        );
+        ui.ctx().accesskit_node_builder(id, |node| {
+            node.set_author_id(name);
+            node.set_label(tr("一覧"));
+            node.set_orientation(orientation);
+            node.set_bounds(bounds(track.rect));
+            node.set_min_numeric_value(0.);
+            node.set_max_numeric_value(max.into());
+            node.set_numeric_value(offset[axis].into());
+            node.set_numeric_value_step(1.);
+            node.set_numeric_value_jump(viewport.into());
+            if ui.is_enabled() {
+                node.add_action(Action::SetValue);
+            } else {
+                node.set_disabled();
+            }
+        });
+    }
+}
