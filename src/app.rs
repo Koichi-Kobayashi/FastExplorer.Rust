@@ -558,6 +558,7 @@ pub struct Explorer {
     address_retry: Option<(u64, Generation, String)>,
     pub(crate) rename_delay: rename_delay::Delay,
     rename_follow: rename_follow::Follow,
+    rename_hint: Option<crate::journal::rename::Hint>,
     edit_id: u64,
     pending_row_menu: Option<recycle::PendingMenu>,
     pub busy: bool,
@@ -1793,6 +1794,7 @@ impl Explorer {
             address_retry: None,
             rename_delay: rename_delay::Delay::default(),
             rename_follow: Default::default(),
+            rename_hint: None,
             edit_id: 0,
             pending_row_menu: None,
             busy: false,
@@ -3913,6 +3915,10 @@ impl Explorer {
     fn begin_edit(&mut self, kind: EditKind, text: String) {
         self.completion.clear();
         self.typing.reset();
+        self.rename_hint = match &kind {
+            EditKind::Rename(path) => rename_paths::hint(&self.tabs[self.active], path),
+            _ => None,
+        };
         self.edit_id = self.edit_id.wrapping_add(1);
         self.edit = Some(Edit {
             id: self.edit_id,
@@ -3923,6 +3929,7 @@ impl Explorer {
 
     fn cancel_edit(&mut self) {
         self.completion.clear();
+        self.rename_hint = None;
         if self
             .edit
             .as_ref()
@@ -3982,6 +3989,8 @@ impl Explorer {
                 let name = edit.text.trim();
                 if path.file_name() != Some(OsStr::new(name)) {
                     self.rename(path, name.to_owned(), context);
+                } else {
+                    self.rename_hint = None;
                 }
                 for key in std::mem::take(&mut self.rename_follow.after_submit) {
                     self.keyboard(key, context);
@@ -3991,43 +4000,41 @@ impl Explorer {
     }
 
     fn rename(&mut self, path: PathBuf, text: String, context: &Workers) {
+        let hint = self.rename_hint.take();
         if self.busy {
             return;
         }
-        self.busy = true;
         let tab = &self.tabs[self.active];
+        // /ren は編集欄を経由しない。コマンドで確定した一覧の行を同様に照合する。
+        let Some(hint) = hint.or_else(|| rename_paths::hint(tab, &path)) else {
+            self.note = "対象を確認できませんでした".into();
+            return;
+        };
+        self.busy = true;
         self.rename_follow.begin(tab, &path);
         let (id, generation) = (tab.id, tab.request);
         let done = move |result| Message::OperationDone(id, generation, true, Arc::new(result));
         _ = context.submit(
             move |_| {
-                use crate::journal::{ParentCache, Step, Version};
-                let before = Version::read(&path).ok();
-                let directory = rename_paths::is_directory(&path, before);
-                let pending = before.and_then(|version| {
-                    ParentCache::default().prepare(&path, &path.with_file_name(&text), version)
-                });
-                if let Err(error) = watch::during_rename(&path, directory, || {
-                    Operation::Rename(path.clone(), text.clone()).run()
-                }) {
-                    // 対象の消失や差し替えが判明したら一覧から読み直す。
-                    let unchanged = match before {
-                        Some(version) => Version::read(&path).ok() == Some(version),
-                        None => path.symlink_metadata().is_ok(),
-                    };
-                    if unchanged {
-                        return Message::RenameRejected(id, generation, path, text, error);
+                let pending = match crate::journal::rename::Pending::capture(&path, &text, hint) {
+                    Ok(pending) => pending,
+                    Err(error) => return done(Err(shell::rename_error(&path, error))),
+                };
+                let directory = pending.directory();
+                let record = match watch::during_rename(&path, directory, || pending.execute()) {
+                    Ok(record) => record,
+                    Err(error) => {
+                        let error = shell::rename_error(&path, error);
+                        if pending.still_current() {
+                            return Message::RenameRejected(id, generation, path, text, error);
+                        }
+                        return done(Err(error));
                     }
-                    return done(Err(error));
-                }
-                let step = pending.filter(Step::confirmed);
+                };
                 done(Ok(Some(ItemChange::Renamed(
                     path,
                     text.into(),
-                    rename_paths::Completion {
-                        record: Arc::new(step.into_iter().collect()),
-                        directory,
-                    },
+                    rename_paths::Completion { record, directory },
                 ))))
             },
             done(Err("名前変更の結果を受信できませんでした".into())),

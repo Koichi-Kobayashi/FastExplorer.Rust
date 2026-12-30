@@ -8,15 +8,12 @@ pub struct Completion {
     pub(super) directory: bool,
 }
 
-// ワーカーで取得した属性を再利用する。リンクなどで取り消し用の記録を作れない場合も、
-// UI スレッドからディスクやネットワークに問い合わせない。
-pub(super) fn is_directory(path: &Path, version: Option<crate::journal::Version>) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
-    version
-        .map(|v| v.attrs)
-        .or_else(|| path.symlink_metadata().ok().map(|m| m.file_attributes()))
-        .is_some_and(|attrs| attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0)
+pub(super) fn hint(tab: &Tab, path: &Path) -> Option<crate::journal::rename::Hint> {
+    let index = tab.single_index()?;
+    if tab.path(index).as_deref() != Some(path) {
+        return None;
+    }
+    tab.entries.get(index).map(Into::into)
 }
 
 impl Explorer {
@@ -143,6 +140,36 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
+    }
+
+    #[test]
+    fn replacing_the_edited_row_before_submit_never_renames_the_new_item() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("folder");
+        fs::create_dir(&folder)?;
+        let source = folder.join("資料.txt");
+        fs::write(&source, b"original")?;
+        let ctx = Workers::new(egui::Context::default());
+        let other = ctx.for_pane();
+        let mut app = Explorer::create(None);
+        let mut peer = app.other_pane(&other);
+        app.navigate(folder.clone(), &ctx);
+        settle(&mut app, &ctx, &mut peer, &other);
+        app.current().select(0, false, false);
+        app.update(Message::Keyboard(Key::Rename), &ctx);
+        assert!(app.edit.is_some());
+        fs::rename(&source, root.path().join("old.txt"))?;
+        fs::write(&source, b"replacement")?;
+        // 編集中に一覧だけが新しい情報に更新されても、編集開始時の行を照合する。
+        app.current().entries = Arc::new(entries::enumerate(&folder, ENUMERATION, || false)?);
+        app.update(Message::EditText("new.txt".into()), &ctx);
+        app.update(Message::Submit, &ctx);
+        settle(&mut app, &ctx, &mut peer, &other);
+        assert!(app.edit.is_none());
+        assert_eq!(fs::read(source)?, b"replacement");
+        assert_eq!(fs::read(root.path().join("old.txt"))?, b"original");
+        assert!(!folder.join("new.txt").try_exists()?);
+        Ok(())
     }
 
     #[test]

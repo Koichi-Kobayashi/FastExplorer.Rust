@@ -7,6 +7,7 @@ pub use network::{NetworkCategory, NetworkItem, open_network_device, visit_netwo
 mod onedrive;
 pub mod picker;
 pub mod recycle;
+pub mod rename;
 pub mod shortcut;
 pub mod terminal;
 mod transferred;
@@ -232,8 +233,11 @@ impl Operation {
             Self::CopyTo(paths, destination, cut) => transfer(&paths, &destination, cut, false),
             Self::Rename(path, name) => {
                 validate_name(&name).map_err(|e| e.to_string())?;
+                let path = std::path::absolute(&path).map_err(|e| rename_error(&path, e))?;
                 let target = path.with_file_name(name);
-                move_without_replace(&path, &target).map_err(|e| rename_error(&path, e))
+                rename::open(&path)
+                    .and_then(|file| rename::rename_handle(&file, &target))
+                    .map_err(|e| rename_error(&path, e))
             }
             Self::NewFolder(parent, name) => {
                 validate_name(&name).map_err(|e| e.to_string())?;
@@ -268,10 +272,12 @@ pub fn move_without_replace(source: &Path, target: &Path) -> Result<()> {
     }
 }
 
-fn rename_error(path: &Path, error: windows::core::Error) -> String {
-    // MoveFileExW の失敗は HRESULT に格納された Win32 エラーとして返る。
-    let code = error.code().0 as u32;
-    if code >> 16 != 0x8007 {
+pub fn rename_error(path: &Path, error: io::Error) -> String {
+    // OpenOptions は Win32 の番号、windows クレートは HRESULT を返す。
+    let Some(code) = error.raw_os_error().map(|code| code as u32) else {
+        return error.to_string();
+    };
+    if !matches!(code >> 16, 0 | 0x8007) {
         return format!("名前を変更できませんでした。{error}");
     }
     match code & 0xffff {

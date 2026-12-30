@@ -9,6 +9,8 @@ mod parents;
 pub(crate) mod permanent;
 pub(crate) mod publication;
 mod recycled;
+pub(crate) mod rename;
+use fast_explorer::shell::rename::rename_handle;
 pub(crate) use parents::DropLocation;
 pub(crate) use parents::Guards;
 use parents::Location;
@@ -251,38 +253,6 @@ impl Step {
         })?;
         Ok(self.clone())
     }
-}
-
-// 履歴の移動と書庫の上書きで共用する。開いて照合した実体だけを移動する。
-fn rename_handle(file: &File, dest: &Path) -> io::Result<()> {
-    if !dest.is_absolute() {
-        return Err(io::Error::other("移動先のパスが不正です"));
-    }
-    let name: Vec<u16> = dest.as_os_str().encode_wide().collect();
-    if name.is_empty() || name.len() > 32767 || name.contains(&0) {
-        return Err(io::Error::other("移動先のパスが不正です"));
-    }
-    let bytes = name.len() * 2;
-    let size = size_of::<FILE_RENAME_INFO>() + bytes;
-    // FILE_RENAME_INFOの末尾に可変長のUTF-16配列を配置する。64ビット境界に揃え、
-    // ReplaceIfExistsは0のまま、検証したファイルハンドルそのものに操作する。
-    let mut storage = vec![0u64; size.div_ceil(8)];
-    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    unsafe {
-        (*info).FileNameLength = bytes as u32;
-        std::ptr::copy_nonoverlapping(
-            name.as_ptr(),
-            std::ptr::addr_of_mut!((*info).FileName).cast(),
-            name.len(),
-        );
-        SetFileInformationByHandle(
-            HANDLE(file.as_raw_handle()),
-            FileRenameInfo,
-            info.cast(),
-            size as u32,
-        )?;
-    }
-    Ok(())
 }
 
 // 展開時の親のすり替えを防ぐ。子ファイルへの書き込みは妨げない。
