@@ -219,7 +219,9 @@ mod tests {
     #[test]
     fn merged_parents_restore_creation_times_and_inherited_permissions_on_each_undo()
     -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
+        // ユーザーのTEMPには個別のアクセス許可が付く環境もある。
+        // 継承だけの条件が必要な試験はビルド先に専用ディレクトリを作る。
+        let dir = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
         let root = dir.path().join("資料");
         let child = root.join("月別");
         let paths = [&root, &child];
@@ -227,7 +229,12 @@ mod tests {
         for (index, path) in paths.iter().enumerate() {
             let folder = create_directory(path)?;
             set_created(&folder, 132_314_950_000_000_000 + index as u64 * 10_000_000)?;
-            original.push((Version::inspect(&folder)?, Access::read(&folder)?.unwrap()));
+            original.push((
+                Version::inspect(&folder)?,
+                Access::read(&folder)?.ok_or_else(|| {
+                    io::Error::other("target配下で継承のみのアクセス権を確認できません")
+                })?,
+            ));
         }
         let from = child.join("一覧.txt");
         let to = dir.path().join("退避.txt");
@@ -261,11 +268,55 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "scripts/Test-MergedPermissions.ps1 から2種類の継承元を用意して実行する"]
+    fn merged_parent_checks_two_real_inheritance_sources() -> io::Result<()> {
+        // このテストでは権限を変更しない。独立に作成した2か所の子が実際に継承した
+        // 権限を使い、別の継承元の権限が混ざる場合に復元を拒否できるかを確認する。
+        let a = tempfile::tempdir_in(
+            std::env::var_os("FAST_EXPLORER_TEST_INHERITANCE")
+                .ok_or_else(|| io::Error::other("専用の継承元が必要です"))?,
+        )?;
+        let b = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
+        let paths = [a.path().join("結合元"), b.path().join("結合元")];
+        let mut steps = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            let directory = create_directory(path)?;
+            set_created(
+                &directory,
+                132_314_950_000_000_000 + index as u64 * 10_000_000,
+            )?;
+            let version = Version::inspect(&directory)?;
+            let access = Access::read(&directory)?
+                .ok_or_else(|| io::Error::other("継承を確認できません"))?;
+            drop(directory);
+            let step = Step::remove_merged(path, version)?.ok_or_else(changed)?;
+            steps.push((step, version.created, access));
+        }
+        assert!(steps[0].2 != steps[1].2, "2か所で継承した権限が同一です");
+        for (index, (step, created, access)) in steps.iter().enumerate() {
+            let other = &steps[1 - index].2;
+            let path = &paths[index];
+            assert!(step.replay_merged(false, other).is_err());
+            assert!(!path.try_exists()?);
+            let restored = step.execute(false, &mut Guards::default())?;
+            let version = Version::read(path)?;
+            assert_eq!(version.created, *created);
+            access.verify(&open_source(path, version)?)?;
+            assert!(restored.replay_merged(true, other).is_err());
+            assert!(path.is_dir());
+            restored.execute(true, &mut Guards::default())?;
+            assert!(!path.try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mismatched_permissions_refuse_both_restoration_and_cleanup() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
         let path = dir.path().join("元");
         fs::create_dir(&path)?;
-        let step = Step::remove_merged(&path, Version::read(&path)?)?.unwrap();
+        let step = Step::remove_merged(&path, Version::read(&path)?)?
+            .ok_or_else(|| io::Error::other("結合元のアクセス権を記録できません"))?;
         // 実際のアクセス権は変更せず、保存した照合データだけ異なる状態にする。
         let mismatch = Access(Vec::new());
         assert!(step.replay_merged(false, &mismatch).is_err());
