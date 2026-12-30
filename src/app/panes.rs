@@ -49,6 +49,18 @@ impl Explorer {
         }
     }
 
+    // 最後のタブを別ペイン・別ウィンドウへ渡した場合も、元のペインはホームで使える。
+    pub(super) fn ensure_home_if_empty(&mut self) {
+        if self.tabs.is_empty() {
+            let mut home = Tab::new(self.next_tab);
+            self.next_tab = self.next_tab.wrapping_add(1);
+            home.history.visit(PathBuf::new());
+            home.set_density(self.preferences.density);
+            home.explorer_order = self.preferences.explorer_order;
+            self.tabs.push(home);
+        }
+    }
+
     pub fn move_to(
         &mut self,
         unit: TabUnit,
@@ -109,14 +121,7 @@ impl Explorer {
             0
         };
         let mut moving = self.tabs.drain(range.clone()).collect::<Vec<_>>();
-        if self.tabs.is_empty() {
-            let mut home = Tab::new(self.next_tab);
-            self.next_tab = self.next_tab.wrapping_add(1);
-            home.history.visit(PathBuf::new());
-            home.set_density(self.preferences.density);
-            home.explorer_order = self.preferences.explorer_order;
-            self.tabs.push(home);
-        }
+        self.ensure_home_if_empty();
         let next = if self.active >= range.end {
             self.active - range.len()
         } else {

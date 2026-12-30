@@ -48,7 +48,7 @@ impl Explorer {
     }
 
     pub(crate) fn detachable(&self, id: u64) -> Option<usize> {
-        if self.tabs.len() <= 1 || self.busy || self.edit.is_some() || self.modal_open() {
+        if self.busy || self.edit.is_some() || self.modal_open() {
             return None;
         }
         self.tabs.iter().position(|tab| {
@@ -152,11 +152,14 @@ impl Explorer {
             OtherPane => self.pane_action = Some(PaneAction::Move(TabUnit::Single(tab.id))),
             Vertical(vertical) => self.vertical = vertical,
             NewWindow | MoveWindow | Existing(..) => {
-                if let Some(path) = tab.history.location() {
+                let moving = matches!(action, MoveWindow | Existing(_, true));
+                if (!moving || self.detachable(tab.id).is_some())
+                    && let Some(path) = tab.history.location()
+                {
                     self.launch_tab(
                         Some(index),
                         path.into(),
-                        matches!(action, MoveWindow | Existing(_, true)),
+                        moving,
                         if let Existing(peer, _) = action {
                             Some(Target::Peer(peer))
                         } else {

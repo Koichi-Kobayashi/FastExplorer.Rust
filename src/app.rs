@@ -2125,24 +2125,10 @@ impl Explorer {
             }
             Message::CloseTab(id) => {
                 // Ctrl+W・中クリック・メニューのどこからでもロックを守る。
-                if let Some(index) = self.tabs.iter().position(|t| t.id == id && !t.locked) {
-                    if self.tabs.len() == 1 {
-                        return;
-                    }
-                    self.cancel_redirect(id);
-                    self.closed.borrow_mut().record(
-                        self.tabs.remove(index),
-                        index,
-                        self.right_pane,
-                    );
-                    self.prune_groups();
-                    let next = if index < self.active {
-                        self.active - 1
-                    } else {
-                        self.active.min(self.tabs.len() - 1)
-                    };
-                    self.tab_history.close(id, self.tabs[next].id);
-                    self.switch(next);
+                if self.tabs.len() > 1
+                    && let Some(index) = self.tabs.iter().position(|t| t.id == id && !t.locked)
+                {
+                    self.remove_tab(index);
                 }
             }
             Message::Vertical(vertical) => self.vertical = vertical,
@@ -2789,15 +2775,17 @@ impl Explorer {
                     Ok(()) => {
                         if let Some((id, generation)) = source {
                             // 待ち時間中にロック、移動、編集を始めたタブは閉じない。
-                            if self.tabs.len() > 1
-                                && self.edit.is_none()
+                            if self.edit.is_none()
                                 && !self.modal_open()
-                                && self
-                                    .tabs
-                                    .iter()
-                                    .any(|t| !t.locked && t.accepts_operation(id, generation))
+                                && let Some(index) = self.tabs.iter().position(|t| {
+                                    !t.locked
+                                        && !t.loading
+                                        && !t.filtering()
+                                        && t.accepts_operation(id, generation)
+                                })
                             {
-                                self.update(Message::CloseTab(id), context);
+                                // 最後の1枚も受領通知が届いてからホームに差し替える。
+                                self.remove_tab(index);
                             } else {
                                 self.note =
                                     "別のウィンドウに複製しました。元のタブは保持します".into();
@@ -3276,6 +3264,23 @@ impl Explorer {
             self.tabs.len()
         };
         self.insert_tab(index, tab);
+    }
+
+    fn remove_tab(&mut self, index: usize) {
+        let id = self.tabs[index].id;
+        self.cancel_redirect(id);
+        self.closed
+            .borrow_mut()
+            .record(self.tabs.remove(index), index, self.right_pane);
+        self.ensure_home_if_empty();
+        self.prune_groups();
+        let next = if index < self.active {
+            self.active - 1
+        } else {
+            self.active.min(self.tabs.len() - 1)
+        };
+        self.tab_history.close(id, self.tabs[next].id);
+        self.switch(next);
     }
 
     fn insert_tab(&mut self, index: usize, mut tab: Tab) {
@@ -4015,6 +4020,34 @@ mod tests {
         app.update(Message::WindowReady(source, Ok(())), &workers);
         assert_eq!(app.tabs.len(), 1);
         assert_eq!(app.tabs[0].id, 0);
+    }
+
+    #[test]
+    fn last_tab_becomes_home_only_after_an_acknowledged_move() {
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(r"C:\資料".into());
+        app.current().filter = "検索".into();
+        assert!(app.detachable(0).is_none());
+        app.current().filter.clear();
+        let source = Some((0, app.current().request));
+        assert_eq!(app.detachable(0), Some(0));
+        app.update(Message::CloseTab(0), &workers);
+        app.update(Message::WindowReady(source, Err("中断".into())), &workers);
+        app.update(Message::WindowReady(None, Ok(())), &workers);
+        assert_eq!(app.tabs[0].id, 0);
+        assert!(!app.can_restore());
+        app.current().request.advance();
+        app.update(Message::WindowReady(source, Ok(())), &workers);
+        assert_eq!(app.tabs[0].id, 0);
+        let current = Some((0, app.current().request));
+        app.update(Message::WindowReady(current, Ok(())), &workers);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active, 0);
+        assert_ne!(app.tabs[0].id, 0);
+        assert!(app.tabs[0].history.is_home());
+        assert!(app.can_restore());
+        assert_eq!(app.closed.borrow().recent.len(), 1);
     }
 
     #[test]
@@ -4800,8 +4833,7 @@ mod tests {
         for vertical in [false, true] {
             let (mut app, mut screen) = list_screen(3);
             app.vertical = vertical;
-            assert!(app.detachable(0).is_none());
-            app.tabs.push(Tab::new(7));
+            assert_eq!(app.detachable(0), Some(0));
             screen.draw(&mut app, vec![]);
             let (x, y) = if vertical { (285., 142.) } else { (280., 20.) };
             let mut drop_tab = |app: &mut Explorer, tx: f32| {

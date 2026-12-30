@@ -346,7 +346,7 @@ pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Opt
     menu.option(
         tr("新しいウィンドウへ移動"),
         MoveWindow,
-        count > 1 && !locked && !tab.loading && !app.busy,
+        app.detachable(tab.id).is_some(),
         false,
     )?;
     let peers = crate::window_transfer::peer::targets();
@@ -360,7 +360,7 @@ pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Opt
                 sub.option(
                     &crate::language::fill("ウィンドウ #{0} に移動", peer.number),
                     Existing(peer, true),
-                    count > 1 && !locked,
+                    app.detachable(tab.id).is_some(),
                     false,
                 )?;
             }
