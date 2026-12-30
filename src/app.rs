@@ -183,6 +183,8 @@ pub enum Message {
     RecentFiles(u64, Arc<Vec<PathBuf>>),
     RecentFolders(u64, Arc<Vec<PathBuf>>),
     Tagged(Arc<()>, Option<Arc<Vec<tag_view::Item>>>),
+    TagRow(Arc<()>, usize, tag_view::Action),
+    TagRowReady(Arc<()>, bool),
     History(Direction),
     Up,
     Refresh,
@@ -2133,6 +2135,7 @@ impl Explorer {
                 | Message::RecentFiles(..)
                 | Message::RecentFolders(..)
                 | Message::Tagged(..)
+                | Message::TagRowReady(..)
                 | Message::Loaded(..)
                 | Message::Sorted(..)
                 | Message::OperationDone(..)
@@ -2283,6 +2286,10 @@ impl Explorer {
                     view.receive(&ticket, items);
                 }
             }
+            Message::TagRow(ticket, row, action) => {
+                self.request_tag_action(ticket, row, action, context)
+            }
+            Message::TagRowReady(token, valid) => self.finish_tag_action(&token, valid, context),
             Message::RecentFiles(ticket, paths) => self.recent_files.receive(ticket, paths),
             Message::RecentFolders(ticket, paths) => self.recent_folders.receive(ticket, paths),
             Message::Navigate(path) => self.navigate(path, context),
@@ -3784,7 +3791,11 @@ impl Explorer {
                 return;
             }
             Key::Properties => {
-                if self.busy || self.modal_open() || self.edit.is_some() {
+                if self.selected_tag_action(tag_view::Action::Properties, context)
+                    || self.busy
+                    || self.modal_open()
+                    || self.edit.is_some()
+                {
                     return;
                 }
                 let tab = self.current();

@@ -1,5 +1,6 @@
 //! タグタブには異なる親フォルダーの項目が並ぶ。通常の一覧とは別に絶対パスを保持する。
 use super::{Explorer, Generation, Message, Tags, Task, Workers};
+use crate::journal::{ParentCache, TransferSource, Version};
 use fast_explorer::navigation::tag_key;
 use std::{
     path::{Path, PathBuf},
@@ -9,6 +10,79 @@ use std::{
 pub struct Item {
     pub path: Arc<Path>,
     pub directory: bool,
+    identity: Option<Identity>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Identity {
+    Item(TransferSource),
+    Root(Version),
+}
+
+impl Identity {
+    fn capture(path: &Path, parents: &mut ParentCache) -> Option<Self> {
+        if path.parent().is_some() {
+            TransferSource::capture(path, parents).map(Self::Item)
+        } else {
+            Version::read(path).ok().map(Self::Root)
+        }
+    }
+}
+
+impl Item {
+    fn unassign(&self, id: u64) -> crate::tags::Edit {
+        crate::tags::Edit::Assign(
+            id,
+            crate::tags::Targets::Single(self.path.to_path_buf()),
+            false,
+        )
+    }
+
+    fn read(path: Arc<Path>, parents: &mut ParentCache) -> Option<Self> {
+        if !path.is_absolute() || fast_explorer::navigation::virtual_place(&path).is_some() {
+            return None;
+        }
+        let directory = path.metadata().ok()?.is_dir();
+        let identity = Identity::capture(&path, parents);
+        Some(Self {
+            path,
+            directory,
+            identity,
+        })
+    }
+
+    fn current(&self) -> bool {
+        self.identity.is_some()
+            && self
+                .path
+                .metadata()
+                .is_ok_and(|m| m.is_dir() == self.directory)
+            && Identity::capture(&self.path, &mut ParentCache::default()) == self.identity
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Open,
+    NewTab,
+    Parent,
+    CopyPath,
+    Edit,
+    Unassign,
+    Properties,
+}
+
+struct Pending {
+    token: Arc<()>,
+    task: Task,
+    row: usize,
+    action: Action,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.task.cancel();
+    }
 }
 
 pub struct Results {
@@ -17,18 +91,28 @@ pub struct Results {
     source: Weak<Tags>,
     ticket: Arc<()>,
     task: Option<Task>,
+    pending: Option<Pending>,
     pub id: Option<u64>,
     pub items: Option<Arc<Vec<Item>>>,
     pub selected: Option<usize>,
 }
 
 impl Results {
+    pub fn select(&mut self, row: usize) {
+        self.pending = None;
+        self.selected = Some(row);
+    }
+
+    pub fn action(&self, row: usize, action: Action) -> Message {
+        Message::TagRow(self.ticket.clone(), row, action)
+    }
+
     pub fn loading(&self) -> bool {
         self.task.is_some()
     }
 
     pub(super) fn receive(&mut self, ticket: &Arc<()>, items: Option<Arc<Vec<Item>>>) {
-        if Arc::ptr_eq(&self.ticket, ticket) {
+        if self.task.is_some() && Arc::ptr_eq(&self.ticket, ticket) {
             self.task = None;
             self.items = items;
         }
@@ -44,6 +128,123 @@ impl Drop for Results {
 }
 
 impl Explorer {
+    pub(super) fn selected_tag_action(&mut self, action: Action, context: &Workers) -> bool {
+        if self.tabs[self.active]
+            .history
+            .location()
+            .and_then(tag_key)
+            .is_none()
+        {
+            return false;
+        }
+        if let Some(view) = &self.tag_view
+            && let Some(row) = view.selected
+            && !eframe::egui::Popup::is_any_open(&context.ctx())
+        {
+            self.request_tag_action(view.ticket.clone(), row, action, context);
+        }
+        true
+    }
+
+    // タグの結果行は通常一覧の行番号として扱わない。検証を待つ間にタグ・タブ・
+    // 選択のどれかが変わったら、別の項目へ操作を引き継がない。
+    fn tag_row(&self, row: usize) -> Option<(&Results, &Item, u64)> {
+        let tab = &self.tabs[self.active];
+        let view = self.tag_view.as_ref()?;
+        let key = tag_key(tab.history.location()?)?;
+        let id = view.id?;
+        let item = view.items.as_ref()?.get(row)?;
+        (view.tab == tab.id
+            && view.request == tab.request
+            && !tab.loading
+            && view.selected == Some(row)
+            && view.source.ptr_eq(&Arc::downgrade(&self.tags))
+            && self.tags.id_for_key(key) == Some(id)
+            && self.tags.has(&item.path, id))
+        .then_some((view, item, id))
+    }
+
+    pub(super) fn request_tag_action(
+        &mut self,
+        ticket: Arc<()>,
+        row: usize,
+        action: Action,
+        ctx: &Workers,
+    ) {
+        if self.busy || self.edit.is_some() || self.modal_open() {
+            return;
+        }
+        let Some((view, _, _)) = self.tag_row(row) else {
+            return;
+        };
+        if !Arc::ptr_eq(&ticket, &view.ticket) {
+            return;
+        }
+        let Some(items) = view.items.clone() else {
+            return;
+        };
+        let token = Arc::new(());
+        let reply = token.clone();
+        let task = ctx.submit_home(
+            move |t| Message::TagRowReady(reply, !t.is_cancelled() && items[row].current()),
+            Message::TagRowReady(token.clone(), false),
+        );
+        if let Some(view) = self.tag_view.as_mut() {
+            view.pending = Some(Pending {
+                token,
+                task,
+                row,
+                action,
+            });
+        }
+    }
+
+    pub(super) fn finish_tag_action(&mut self, token: &Arc<()>, valid: bool, ctx: &Workers) {
+        use crate::{properties, view::tags::Dialog};
+        let Some(pending) = self
+            .tag_view
+            .as_mut()
+            .and_then(|view| view.pending.take_if(|p| Arc::ptr_eq(&p.token, token)))
+        else {
+            return;
+        };
+        if self.busy || self.edit.is_some() || self.modal_open() {
+            return;
+        }
+        let Some((_, item, id)) = self.tag_row(pending.row) else {
+            return;
+        };
+        if !valid {
+            self.note = crate::language::tr("選択内容を確認してください").into();
+            self.tag_view = None;
+            return;
+        }
+        let directory = item.directory;
+        let path = item.path.as_ref();
+        match pending.action {
+            Action::Open if directory => self.navigate(path.into(), ctx),
+            Action::Open => self.update(Message::OpenRecent(path.into()), ctx),
+            Action::NewTab if directory => self.add_tab(Some(path.into()), ctx),
+            Action::NewTab => {}
+            Action::Parent if !directory => self.navigate_to(path.into(), true, ctx),
+            Action::Parent => {
+                if let Some(parent) = path.parent() {
+                    self.navigate(parent.into(), ctx);
+                }
+            }
+            Action::CopyPath => self.run(
+                fast_explorer::shell::Operation::CopyPath(path.into()),
+                false,
+                ctx,
+            ),
+            Action::Edit => self.tag_dialog = Some(Dialog::assign(path.into(), self.tags.clone())),
+            Action::Unassign => self.save_tags(item.unassign(id)),
+            Action::Properties => {
+                self.properties = Some(properties::Dialog::load(path.into(), ctx))
+            }
+        }
+    }
+
     // WPF の SelectedItem と同様に、複数選択中でも編集するのは現在の 1 件だけ。
     // 選択範囲を残したまま、表示中の一覧に含まれている項目から対象を決める。
     fn selected_tag_target(&self) -> Option<PathBuf> {
@@ -52,14 +253,8 @@ impl Explorer {
             return None;
         }
         if tab.history.location().and_then(tag_key).is_some() {
-            let view = self.tag_view.as_ref()?;
-            if view.tab != tab.id
-                || view.request != tab.request
-                || !view.source.ptr_eq(&Arc::downgrade(&self.tags))
-            {
-                return None;
-            }
-            return Some(view.items.as_ref()?.get(view.selected?)?.path.to_path_buf());
+            let (_, item, _) = self.tag_row(self.tag_view.as_ref()?.selected?)?;
+            return Some(item.path.to_path_buf());
         }
         let rows = &tab.order.visible;
         match tab.selection.count(rows.len()) {
@@ -76,7 +271,8 @@ impl Explorer {
     }
 
     pub(super) fn edit_selected_tags(&mut self, context: &Workers) {
-        if !self.busy
+        if !self.selected_tag_action(Action::Edit, context)
+            && !self.busy
             && self.edit.is_none()
             && !self.modal_open()
             && !eframe::egui::Popup::is_any_open(&context.ctx())
@@ -108,17 +304,12 @@ impl Explorer {
             let token = ticket.clone();
             workers.submit(
                 move |task| {
+                    let mut parents = ParentCache::default();
                     let items = tags
                         .search(Some(id), "")
                         .into_iter()
                         .take_while(|_| !task.is_cancelled())
-                        .filter_map(|path| {
-                            let metadata = path.metadata().ok()?;
-                            Some(Item {
-                                path,
-                                directory: metadata.is_dir(),
-                            })
-                        })
+                        .filter_map(|path| Item::read(path, &mut parents))
                         .collect();
                     Message::Tagged(token, Some(Arc::new(items)))
                 },
@@ -131,12 +322,16 @@ impl Explorer {
             source,
             ticket,
             task,
+            pending: None,
             id,
             items: id.is_none().then(Arc::default),
             selected: None,
         });
     }
 }
+
+#[cfg(test)]
+mod menu_tests;
 
 #[cfg(test)]
 mod tests {

@@ -27,8 +27,10 @@ pub(super) fn tab(
     tags: &Tags,
     out: &mut Vec<Message>,
 ) {
+    use crate::app::tag_view::Action;
     let tag = view.id.and_then(|id| tags.definitions.get(&id));
-    let items = view.items.as_deref();
+    let data = view.items.clone();
+    let items = data.as_deref();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.;
         let (icon, _) = ui.allocate_exact_size(vec2(20., 26.), Sense::hover());
@@ -70,8 +72,16 @@ pub(super) fn tab(
             for i in rows {
                 let item = &items[i];
                 let path = item.path.as_ref();
-                let (r, response) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::click());
+                let (_, r) = ui.allocate_space(vec2(ui.available_width(), 30.));
+                // 仮想スクロールで画面内の行番号が変わってもメニューの対象は固定する。
+                let response = ui.interact(
+                    r,
+                    ui.scope_id().with(("tag-row", key, path)),
+                    Sense::click(),
+                );
+                if response.clicked() || response.secondary_clicked() || response.middle_clicked() {
+                    view.select(i);
+                }
                 if view.selected == Some(i) || response.hovered() {
                     ui.painter().rect_filled(
                         r,
@@ -105,17 +115,37 @@ pub(super) fn tab(
                     p.muted,
                     13.,
                 );
-                if response.clicked() {
-                    view.selected = Some(i);
-                }
                 if response.double_clicked() {
-                    out.push(if item.directory {
-                        Message::Navigate(path.into())
-                    } else {
-                        Message::OpenRecent(path.into())
-                    });
+                    out.push(view.action(i, Action::Open));
                 } else if response.middle_clicked() && item.directory {
-                    out.push(Message::OpenInTab(path.into()));
+                    out.push(view.action(i, Action::NewTab));
+                }
+                if let Some(tag) = tag {
+                    response.context_menu(|ui| {
+                        let mut button = |ui: &mut Ui, text: &str, action| {
+                            if ui.button(text).clicked() {
+                                out.push(view.action(i, action));
+                                ui.close();
+                            }
+                        };
+                        button(ui, tr("開く"), Action::Open);
+                        if item.directory {
+                            button(ui, tr("新しいタブで開く"), Action::NewTab);
+                        }
+                        if path.parent().is_some() {
+                            button(ui, tr("上位フォルダー"), Action::Parent);
+                        }
+                        button(ui, tr("パスをコピー"), Action::CopyPath);
+                        ui.separator();
+                        button(ui, tr("タグの割り当てを編集"), Action::Edit);
+                        button(
+                            ui,
+                            &format!("{} ({})", tr("選択項目から外す"), tag.name),
+                            Action::Unassign,
+                        );
+                        ui.separator();
+                        button(ui, tr("プロパティ"), Action::Properties);
+                    });
                 }
                 response.on_hover_text(path.to_string_lossy());
             }
