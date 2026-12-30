@@ -89,22 +89,35 @@ fn connect(path: &Path) -> io::Result<Connection> {
     Ok(c)
 }
 
-fn load(c: &Connection) -> io::Result<Tags> {
+#[derive(PartialEq, Eq)]
+pub(super) struct DefinitionVersion {
+    created: String,
+    color: String,
+    order: i64,
+}
+
+fn load_definitions(c: &Connection) -> io::Result<Tags> {
     let mut tags = Tags::default();
     let mut stmt = c
         .prepare(
-            "SELECT tag_key_id,display_name,color,sort_order,key,is_system
+            "SELECT tag_key_id,display_name,color,sort_order,key,is_system,created_utc
          FROM tag_keys ORDER BY sort_order,display_name",
         )
         .map_err(db)?;
     let mut rows = stmt.query([]).map_err(db)?;
     while let Some(row) = rows.next().map_err(db)? {
         let id = u64::try_from(row.get::<_, i64>(0).map_err(db)?).map_err(|_| invalid())?;
+        let version = DefinitionVersion {
+            created: row.get(6).map_err(db)?,
+            color: row.get(2).map_err(db)?,
+            order: row.get(3).map_err(db)?,
+        };
         let tag = Tag {
             name: row.get(1).map_err(db)?,
-            color: color(&row.get::<_, String>(2).map_err(db)?).unwrap_or([59, 130, 246]),
-            order: row.get::<_, i64>(3).map_err(db)?.clamp(0, u32::MAX as i64) as u32,
+            color: color(&version.color).unwrap_or([59, 130, 246]),
+            order: version.order.clamp(0, u32::MAX as i64) as u32,
         };
+        tags.versions.insert(id, version);
         tags.last = tags.last.max(id);
         tags.keys.insert(id, row.get(4).map_err(db)?);
         if row.get::<_, bool>(5).map_err(db)? {
@@ -113,6 +126,11 @@ fn load(c: &Connection) -> io::Result<Tags> {
         tags.definitions.insert(id, tag);
         tags.ordered.push(id);
     }
+    Ok(tags)
+}
+
+fn load(c: &Connection) -> io::Result<Tags> {
+    let mut tags = load_definitions(c)?;
     let mut stmt = c.prepare(
         "SELECT a.path,t.tag_key_id FROM tag_assignments a JOIN tags t USING(tag_id) WHERE t.owner IS NULL",
     ).map_err(db)?;
@@ -241,7 +259,39 @@ fn apply(c: &Connection, mut tags: Tags, edit: Edit) -> io::Result<Tags> {
             }
         }
     }
+    if old_defs != tags.definitions {
+        // 新規作成・色の表記変更も含む、実際に保存された版を次の編集の基準にする。
+        let mut saved = load_definitions(c)?;
+        saved.paths = tags.paths;
+        return Ok(saved);
+    }
     Ok(tags)
+}
+
+// 他の窓で最大IDのタグを消すと、次のINSERTで同じ数値IDが再利用される。
+// 編集開始時の固定キーと定義を、書込みロックを取ってから対象ごとに照合する。
+fn check_targets(before: &Tags, current: &Tags, edit: &Edit) -> io::Result<()> {
+    let check = |id: &u64| {
+        if before.versions.contains_key(id)
+            && before.versions.get(id) == current.versions.get(id)
+            && before.key_for_id(*id) == current.key_for_id(*id)
+            && before.definitions.get(id) == current.definitions.get(id)
+            && before.system.contains(id) == current.system.contains(id)
+        {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "タグが変更または削除されました。最新の一覧を確認してください",
+            ))
+        }
+    };
+    match edit {
+        Edit::Update(id, _) | Edit::Remove(id) | Edit::Assign(id, ..) => check(id),
+        Edit::Set(_, changes) => changes.keys().try_for_each(check),
+        // これらの処理はUIの数値IDを使用せず、取引内の最新の関連付けを使う。
+        Edit::Add(..) | Edit::Rename(..) | Edit::Moved(..) | Edit::Transferred(..) => Ok(()),
+    }
 }
 
 // 設定スレッドだけが保持する。作業中のトランザクションを描画や通知待ちに持ち越さない。
@@ -322,7 +372,7 @@ impl Database {
         Ok(result)
     }
 
-    pub fn save(&mut self, root: &Path, edit: Edit) -> io::Result<Tags> {
+    pub fn save(&mut self, root: &Path, before: &Tags, edit: Edit) -> io::Result<Tags> {
         let c = self.connection(&root.join("data.db"))?;
         let tx = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -330,7 +380,9 @@ impl Database {
         if !version(&tx)? {
             return Err(invalid());
         }
-        let mut tags = apply(&tx, load(&tx)?, edit)?;
+        let current = load(&tx)?;
+        check_targets(before, &current, &edit)?;
+        let mut tags = apply(&tx, current, edit)?;
         load_usage(&tx, &mut tags)?;
         tx.commit().map_err(db)?;
         Ok(tags)
@@ -344,7 +396,9 @@ pub fn read(root: &Path, legacy: &Path) -> io::Result<Tags> {
 
 #[cfg(test)]
 pub fn save(root: &Path, edit: Edit) -> io::Result<Tags> {
-    Database::default().save(root, edit)
+    let mut database = Database::default();
+    let before = load_definitions(database.connection(&root.join("data.db"))?)?;
+    database.save(root, &before, edit)
 }
 
 #[cfg(test)]
@@ -357,6 +411,61 @@ mod tests {
             name: name.into(),
             ..Tag::default()
         }
+    }
+
+    #[test]
+    fn stale_edits_never_touch_a_reused_tag_id() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let mut first = Database::default();
+        let mut second = Database::default();
+        let draft = first.save(root, &Tags::default(), Edit::Add(tag("品質"), None))?;
+        let id = draft.id_for_key("品質").unwrap();
+        let work = draft.id_for_key("work").unwrap();
+        let deleted = second.save(root, &draft, Edit::Remove(id))?;
+        let replacement = second.save(root, &deleted, Edit::Add(tag("検収"), None))?;
+        assert_eq!(replacement.id_for_key("検収"), Some(id));
+        let path = root.join("資料");
+        for edit in [
+            Edit::Update(id, tag("上書き")),
+            Edit::Remove(id),
+            Edit::Assign(id, Targets::Single(path.clone()), true),
+            Edit::Set(path.clone(), [(work, true), (id, true)].into()),
+        ] {
+            let Err(error) = first.save(root, &draft, edit) else {
+                panic!("古いIDを使った操作が成功しました");
+            };
+            assert!(error.to_string().contains("変更または削除"));
+            let after = read(root, &root.join("unused"))?;
+            assert_eq!(after.key_for_id(id), Some("検収"));
+            assert_eq!(after.definitions, replacement.definitions);
+            assert!(!after.has(&path, id) && !after.has(&path, work));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_definition_rejects_only_changes_to_the_same_tag() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let before = save(root, Edit::Add(tag("品質"), None))?;
+        let id = before.id_for_key("品質").unwrap();
+        let mut db = Database::default();
+        let mut newer = tag("検収");
+        newer.color = [0, 128, 255];
+        let saved = db.save(root, &before, Edit::Update(id, newer.clone()))?;
+        assert!(
+            db.save(root, &before, Edit::Update(id, tag("競合")))
+                .is_err()
+        );
+        assert!(db.save(root, &before, Edit::Remove(id)).is_err());
+        let other = save(root, Edit::Add(tag("開発"), None))?;
+        let mut ordered = newer;
+        ordered.order = 77;
+        let latest = db.save(root, &saved, Edit::Update(id, ordered.clone()))?;
+        assert_eq!(latest.definitions[&id], ordered);
+        assert_eq!(latest.id_for_key("開発"), other.id_for_key("開発"));
+        Ok(())
     }
 
     #[test]

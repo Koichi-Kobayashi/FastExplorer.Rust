@@ -61,6 +61,8 @@ pub struct Tags {
     pub definitions: BTreeMap<u64, Tag>,
     ordered: Vec<u64>,
     keys: TagKeys,
+    // 表示用のRGB・表示順へ変換すると元の値を区別できないので、DBの原文も保持する。
+    versions: BTreeMap<u64, sqlite::DefinitionVersion>,
     // WPF のシステムタグもファイルには付けられる。保護するのは定義の編集と削除だけ。
     system: BTreeSet<u64>,
     // 個人用の割り当ても削除を妨げる。画面にはパスを渡さず使用中の ID だけを渡す。

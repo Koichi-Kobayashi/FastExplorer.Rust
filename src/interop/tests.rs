@@ -443,11 +443,12 @@ fn peer() {
                 p.swipe = !p.swipe;
                 store.save_preferences(&p, &design).unwrap();
                 let saved = start.elapsed();
-                let _ = database.read(&root, &root.join("tags-v1.txt")).unwrap();
+                let before = database.read(&root, &root.join("tags-v1.txt")).unwrap();
                 let read = start.elapsed();
                 database
                     .save(
                         &root,
+                        &before,
                         crate::tags::Edit::Assign(1, Targets::Single(folder.clone()), i % 2 == 0),
                     )
                     .unwrap();

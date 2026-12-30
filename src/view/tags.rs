@@ -308,6 +308,9 @@ pub fn badges(ui: &Ui, tags: &Tags, path: &Path, mut area: Rect) -> Rect {
 #[derive(Default)]
 pub struct Dialog {
     snapshot: Weak<Tags>,
+    // フォーカス復帰で一覧が更新されても、編集中のIDの意味を途中で変えない。
+    // Arcで共有するので、割り当て済みのパス一覧は複製しない。
+    before: Option<Arc<Tags>>,
     results: Vec<Arc<Path>>,
     selected: Option<PathBuf>,
     changes: std::collections::BTreeMap<u64, bool>,
@@ -363,6 +366,8 @@ impl Dialog {
         }
         let size = ui.ctx().content_rect().size();
         let mut close = false;
+        let source = self.before.clone();
+        let tags = source.as_ref().unwrap_or(tags);
         if let Some(path) = &self.selected {
             ui.heading(tr("タグの割り当て"));
             ui.label(path.to_string_lossy());
@@ -389,10 +394,10 @@ impl Dialog {
                     .add_enabled(!self.changes.is_empty(), egui::Button::new(tr("保存")))
                     .clicked()
                 {
-                    out.push(Message::TagEdit(TagEdit::Set(
-                        path.clone(),
-                        std::mem::take(&mut self.changes),
-                    )));
+                    out.push(Message::TagEdit(
+                        tags.clone(),
+                        TagEdit::Set(path.clone(), std::mem::take(&mut self.changes)),
+                    ));
                     done = true;
                 }
                 done |= ui.button(tr("キャンセル")).clicked();
@@ -400,6 +405,7 @@ impl Dialog {
             if done {
                 self.changes.clear();
                 self.selected = None;
+                self.before = None;
             }
             return false;
         }
@@ -459,13 +465,14 @@ impl Dialog {
                         Some(key) => TagEdit::Update(key, tag.clone()),
                         None => TagEdit::Add(tag.clone(), self.targets.clone()),
                     };
-                    out.push(Message::TagEdit(edit));
+                    out.push(Message::TagEdit(tags.clone(), edit));
                     cancel = true;
                 }
                 cancel |= ui.button(tr("キャンセル")).clicked();
             });
             if cancel {
                 self.draft = None;
+                self.before = None;
                 close = self.targets.is_some();
             }
             return close;
@@ -487,7 +494,7 @@ impl Dialog {
                         .add_enabled(allowed, egui::Button::new(tr("タグを削除")))
                         .clicked()
                     {
-                        out.push(Message::TagEdit(TagEdit::Remove(id)));
+                        out.push(Message::TagEdit(tags.clone(), TagEdit::Remove(id)));
                         self.filter = None;
                         self.confirm = None;
                     }
@@ -497,6 +504,9 @@ impl Dialog {
                 });
             } else {
                 self.confirm = None;
+            }
+            if self.confirm.is_none() {
+                self.before = None;
             }
             return false;
         }
@@ -549,6 +559,7 @@ impl Dialog {
                         .clicked()
                     {
                         self.draft = Some((Some(id), tag.clone()));
+                        self.before = Some(tags.clone());
                         self.focus = true;
                     }
                     if definition_action(ui, cells[4], tr("削除"), tags.can_remove(id))
@@ -556,6 +567,7 @@ impl Dialog {
                         .clicked()
                     {
                         self.confirm = Some(id);
+                        self.before = Some(tags.clone());
                     }
                 }
             });
@@ -598,6 +610,7 @@ impl Dialog {
                     .clicked()
                     {
                         self.selected = Some(path.into());
+                        self.before = Some(tags.clone());
                     }
                 }
             });

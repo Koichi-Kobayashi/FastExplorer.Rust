@@ -57,7 +57,7 @@ pub enum Save {
             Vec<fast_explorer::shell::Place>,
         )>,
     ),
-    Tags(crate::tags::Edit),
+    Tags(std::sync::Arc<crate::tags::Tags>, crate::tags::Edit),
     RefreshTags,
     Session(crate::session::Session),
 }
@@ -257,10 +257,17 @@ impl Store {
                                 ctx.request_repaint();
                             }
                         }
-                        Save::Tags(edit) => {
+                        Save::Tags(before, edit) => {
                             // 別窓で保存直後にさらに更新された可能性があるため、次の復帰時に読み直す。
                             tag_stamp = None;
-                            let _ = tx.send(ResultMessage::Tags(tag_db.save(&shared.root, edit)));
+                            let result = tag_db.save(&shared.root, &before, edit);
+                            if result.is_err() {
+                                // 競合した操作を再実行せず、最新の一覧と失敗理由を順に返す。
+                                if let Ok(current) = tag_db.read(&shared.root, &tags) {
+                                    let _ = tx.send(ResultMessage::Tags(Ok(current)));
+                                }
+                            }
+                            let _ = tx.send(ResultMessage::Tags(result));
                             ctx.request_repaint();
                         }
                         Save::Width(folder, change, stamp) => {

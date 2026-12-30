@@ -170,7 +170,7 @@ pub enum Message {
     Favorites(Option<PathBuf>),
     FavoriteEdit(library::Edit),
     ShowTags(Option<u64>),
-    TagEdit(tags::Edit),
+    TagEdit(Arc<tags::Tags>, tags::Edit),
     CommandRows(Option<Arc<commands::Rows>>),
     Home,
     OpenRecent(PathBuf),
@@ -1550,10 +1550,14 @@ impl Explorer {
     }
 
     fn save_tags(&mut self, edit: tags::Edit) {
+        self.save_tag_edit(self.tags.clone(), edit);
+    }
+
+    fn save_tag_edit(&mut self, before: Arc<tags::Tags>, edit: tags::Edit) {
         if !self
             .store
             .as_ref()
-            .is_some_and(|s| s.save(Save::Tags(edit)))
+            .is_some_and(|s| s.save(Save::Tags(before, edit)))
         {
             self.note = crate::language::tr("タグを保存できません").into();
         }
@@ -2095,7 +2099,7 @@ impl Explorer {
                 self.cancel_edit();
                 self.tag_dialog = Some(view::tags::Dialog::filtered(filter));
             }
-            Message::TagEdit(edit) => self.save_tags(edit),
+            Message::TagEdit(before, edit) => self.save_tag_edit(before, edit),
             Message::CommandRows(rows) => self.command_rows(rows, context),
             Message::Favorites(path) => {
                 self.cancel_edit();
