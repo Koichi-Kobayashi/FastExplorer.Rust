@@ -194,6 +194,7 @@ ZIP（速度優先）|ZIP · Fastest|ZIP · 最快|ZIP · Más rápido|ZIP · Am
 同期対象外|Excluded from sync|已排除同步|Excluido de la sincronización|Von der Synchronisierung ausgeschlossen|Exclu de la synchronisation|동기화에서 제외됨|सिंक से बाहर
 同期待ち|Sync pending|等待同步|Sincronización pendiente|Synchronisierung ausstehend|Synchronisation en attente|동기화 대기 중|सिंक लंबित
 同期状態は不明です|Unknown status|状态未知|Estado desconocido|Unbekannter Status|État inconnu|알 수 없는 상태|स्थिति अज्ञात
+同期状態とローカルの情報が一致しません|The sync status does not match the local file information.|同步状态与本地文件信息不一致。|El estado de sincronización no coincide con la información local del archivo.|Der Synchronisierungsstatus stimmt nicht mit den lokalen Dateiinformationen überein.|L’état de synchronisation ne correspond pas aux informations locales du fichier.|동기화 상태가 로컬 파일 정보와 일치하지 않습니다.|सिंक की स्थिति स्थानीय फ़ाइल की जानकारी से मेल नहीं खाती।
 名前|Name|名称|Nombre|Name|Nom|이름|नाम
 名前の変更|Rename|重命名|Renombrar|Umbenennen|Renommer|이름 바꾸기|नाम बदलें
 名前またはパスで検索|Search favorites|搜索收藏夹|Buscar en favoritos|Favoriten durchsuchen|Rechercher dans les favoris|즐겨찾기 검색|पसंदीदा खोजें

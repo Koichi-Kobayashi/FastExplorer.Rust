@@ -1632,12 +1632,10 @@ impl Explorer {
             .history
             .current()
             .is_some_and(|path| {
-                self.places.0.iter().any(|place| {
-                    place.cloud
-                        && path
-                            .ancestors()
-                            .any(|p| file_drop::same_folder(p, &place.path))
-                })
+                self.places
+                    .0
+                    .iter()
+                    .any(|place| place.contains_cloud_path(path))
             });
         self.columns.layout.for_cloud(cloud)
     }
@@ -4063,7 +4061,11 @@ mod tests {
             cloud: true,
         };
         left.replace_places(Arc::new((
-            vec![root(r"C:\OneDrive"), root(r"D:\OneDrive - 会社")],
+            vec![
+                root(r"C:\OneDrive"),
+                root(r"D:\OneDrive - 会社"),
+                root(r"E:\OneDrive - Équipe"),
+            ],
             vec![],
         )));
         let mut right = Explorer::create(None);
@@ -4072,6 +4074,7 @@ mod tests {
         for path in [
             r"C:\",
             r"C:\OneDriveBackup",
+            r"C:\OneDrive\..\資料",
             r"X:\OneDrive",
             "",
             fast_explorer::navigation::BIN,
@@ -4081,7 +4084,11 @@ mod tests {
             assert!(!right.current_layout().visible(Column::Cloud), "{path}");
             assert!(left.current_layout().visible(Column::Cloud));
         }
-        for path in [r"c:\onedrive\資料", r"D:\OneDrive - 会社\共有\仕事"] {
+        for path in [
+            r"c:\onedrive\資料",
+            r"D:\OneDrive - 会社\共有\仕事",
+            r"e:\onedrive - équipe\製品",
+        ] {
             right.current().history.visit(path.into());
             assert!(right.current_layout().visible(Column::Cloud), "{path}");
         }

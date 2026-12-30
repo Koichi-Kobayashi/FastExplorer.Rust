@@ -101,7 +101,7 @@ impl Status {
             8 => ('\u{e7ba}', tr("警告")),
             9 => ('\u{e711}', tr("同期対象外")),
             10 => ('\u{e823}', tr("同期待ち")),
-            126 => ('\u{e7ba}', "同期状態とローカルの情報が一致しません"),
+            126 => ('\u{e7ba}', tr("同期状態とローカルの情報が一致しません")),
             _ => ('\u{e9ce}', tr("同期状態は不明です")),
         })
     }
@@ -130,6 +130,25 @@ mod tests {
         assert!(Status(130).checked(Some((true, false))).shared());
         assert!(Status(0).checked(Some((true, true))).detail().is_none());
         assert_eq!(Status(7).checked(None).0, 7);
+    }
+
+    #[test]
+    fn conflicting_status_keeps_sharing_and_uses_the_current_language() {
+        use crate::language::Language;
+
+        let status = Status(3 | 128).checked(Some((false, true)));
+        assert!(status.shared());
+        for language in Language::all() {
+            let previous = language.activate();
+            let (icon, message) = status.detail().unwrap();
+            previous.activate();
+            assert_eq!(icon, '\u{e7ba}');
+            assert!(!message.is_empty());
+            assert_eq!(
+                message == "同期状態とローカルの情報が一致しません",
+                language.code() == "ja-JP"
+            );
+        }
     }
 
     #[test]

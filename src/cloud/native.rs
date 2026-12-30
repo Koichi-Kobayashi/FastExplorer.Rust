@@ -129,12 +129,32 @@ fn custom(props: &IPropertyStore) -> Option<Vec<super::Badge>> {
         }
         let bytes = &data.Anonymous.Anonymous.Anonymous.caub;
         let nested = decode_store(bytes.pElems, bytes.cElems)?;
-        let get = |name, max| strings(&nested.GetValue(&key(name)?).ok()?, max);
-        let ids = get(w!("System.ItemCustomState.StateList"), 256)?;
-        let values = get(w!("System.ItemCustomState.Values"), 4096)?;
-        let icons = get(w!("System.ItemCustomState.IconReferences"), 32700)?;
-        combine(ids, values, icons)
+        let get = |name| nested.GetValue(&key(name)?).ok();
+        badge_vectors(
+            &get(w!("System.ItemCustomState.StateList"))?,
+            &get(w!("System.ItemCustomState.Values"))?,
+            &get(w!("System.ItemCustomState.IconReferences"))?,
+        )
     }
+}
+
+fn badge_vectors(
+    ids: &PROPVARIANT,
+    values: &PROPVARIANT,
+    icons: &PROPVARIANT,
+) -> Option<Vec<super::Badge>> {
+    // 3項目とも未設定なら追加画像なし。一部だけ欠けた場合は表示情報全体を採用しない。
+    if [ids, values, icons]
+        .iter()
+        .all(|value| matches!(value.vt(), VT_EMPTY | VT_NULL))
+    {
+        return Some(Vec::new());
+    }
+    combine(
+        strings(ids, 256)?,
+        strings(values, 4096)?,
+        strings(icons, 32700)?,
+    )
 }
 
 fn combine(ids: Vec<String>, values: Vec<String>, icons: Vec<String>) -> Option<Vec<super::Badge>> {
@@ -188,7 +208,8 @@ pub(super) fn presentation(item: &IShellItem2) -> Option<(u32, super::Badges)> {
         let state = validate(&order, number(&flag)?, number(&state)?)?;
         // 同期画像は同じ状態の全行で共有する。ここでは追加バッジと表示順だけを返す。
         let badges = super::Badges {
-            items: custom(&props).unwrap_or_default(),
+            // 壊れたUIStatus内の同期値は補完に使わず、独立したStorageProviderStateを優先する。
+            items: custom(&props)?,
             sync_last: order.starts_with("prop:System.StorageProviderCustomStates;"),
         };
         Some((state, badges))
@@ -234,6 +255,23 @@ pub(super) fn facts(path: &Path) -> Option<(bool, bool)> {
         buf.info.PinState == CF_PIN_STATE_PINNED,
         buf.info.InSyncState == CF_IN_SYNC_STATE_IN_SYNC,
     ))
+}
+
+#[test]
+fn absent_badges_are_valid_but_incomplete_provider_data_is_not() {
+    use windows::Win32::System::Com::StructuredStorage::InitPropVariantFromStringVector;
+    let none = PROPVARIANT::default();
+    let ids = unsafe { InitPropVariantFromStringVector(Some(&[w!("a")])).unwrap() };
+    let labels = unsafe { InitPropVariantFromStringVector(Some(&[w!("共有中")])).unwrap() };
+    let images = unsafe { InitPropVariantFromStringVector(Some(&[w!("a.ico")])).unwrap() };
+    assert!(badge_vectors(&none, &none, &none).unwrap().is_empty());
+    assert_eq!(
+        badge_vectors(&ids, &labels, &images).unwrap()[0].label,
+        "共有中"
+    );
+    assert!(badge_vectors(&ids, &none, &images).is_none());
+    assert!(badge_vectors(&ids, &labels, &none).is_none());
+    assert!(badge_vectors(&PROPVARIANT::from(1u32), &labels, &images).is_none());
 }
 
 #[test]
