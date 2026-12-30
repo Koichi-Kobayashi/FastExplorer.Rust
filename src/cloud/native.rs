@@ -191,9 +191,12 @@ pub fn sync_reference(state: u32) -> Option<String> {
 }
 
 pub(super) fn presentation(item: &IShellItem2) -> Option<(u32, super::Badges)> {
+    let value = unsafe { item.GetProperty(&PKEY_StorageProviderUIStatus).ok()? };
+    read_presentation(&store(&value)?)
+}
+
+fn read_presentation(props: &IPropertyStore) -> Option<(u32, super::Badges)> {
     unsafe {
-        let value = item.GetProperty(&PKEY_StorageProviderUIStatus).ok()?;
-        let props = store(&value)?;
         let order = props
             .GetValue(&key(w!("System.PropList.StatusIcons"))?)
             .ok()?;
@@ -209,12 +212,15 @@ pub(super) fn presentation(item: &IShellItem2) -> Option<(u32, super::Badges)> {
         // 同期画像は同じ状態の全行で共有する。ここでは追加バッジと表示順だけを返す。
         let badges = super::Badges {
             // 壊れたUIStatus内の同期値は補完に使わず、独立したStorageProviderStateを優先する。
-            items: custom(&props)?,
+            items: custom(props)?,
             sync_last: order.starts_with("prop:System.StorageProviderCustomStates;"),
         };
         Some((state, badges))
     }
 }
+
+#[cfg(test)]
+mod probe;
 
 // ローカルにファイルがあるだけで「同期済み」とは判定しない。
 // 同期済み表示と矛盾する情報があるか、内容を取得せず属性だけで確認する。
