@@ -199,17 +199,31 @@ pub(super) fn resolve_stored(
     let keys = Keys::get()?;
     match_stored(stored, same_file, |wanted| {
         for_each_item(&|| false, |item| {
-            if let Some(path) = item_path(item)
-                && let Some(slot) = wanted.get_mut(&path)
-            {
-                if slot.is_some() {
-                    return Err(E_INVALIDARG.into());
-                }
-                *slot = Some(describe(item, &keys)?.0);
+            if let Some(path) = item_path(item) {
+                note_stored(wanted, &path, || describe(item, &keys).map(|(row, _)| row));
             }
             Ok(())
         })
     })
+}
+
+fn note_stored(
+    wanted: &mut std::collections::HashMap<PathBuf, Option<Row>>,
+    path: &Path,
+    describe: impl FnOnce() -> Result<Row>,
+) {
+    let Some(slot) = wanted.get_mut(path) else {
+        return;
+    };
+    if slot.is_none()
+        && let Ok(row) = describe()
+    {
+        *slot = Some(row);
+    } else {
+        // 情報を取得できない行や重複した行だけを除外する。同じパスが再度現れても
+        // 採用しない。列挙自体に失敗した場合は、従来どおり全件の照合を中止する。
+        wanted.remove(path);
+    }
 }
 
 fn match_stored(
@@ -499,6 +513,38 @@ mod tests {
             assert_eq!(path, &pairs[i].0);
             assert_eq!(row.identity.as_ref(), &[i as u8]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_or_ambiguous_rows_do_not_discard_other_receipts() -> Result<()> {
+        let pairs: Vec<_> = ["a", "b", "c", "d"]
+            .map(|name| {
+                (
+                    PathBuf::from(r"C:\元").join(name),
+                    PathBuf::from(r"C:\保管").join(name),
+                )
+            })
+            .into();
+        let verified = match_stored(
+            pairs.clone(),
+            |_, _| true,
+            |wanted| {
+                let readable = || Ok(Row::default());
+                note_stored(wanted, &pairs[0].1, readable);
+                note_stored(wanted, &pairs[1].1, || Err(E_INVALIDARG.into()));
+                note_stored(wanted, &pairs[2].1, readable);
+                // 読み取り失敗後の再登場と、2件以上の重複はどちらも判別できない。
+                for i in [1, 2, 2] {
+                    note_stored(wanted, &pairs[i].1, || panic!("再採用しない"));
+                }
+                note_stored(wanted, &pairs[3].1, readable);
+                Ok(())
+            },
+        )?;
+        assert_eq!(verified.len(), 2);
+        assert_eq!(verified[0].0, pairs[0].0);
+        assert_eq!(verified[1].0, pairs[3].0);
         Ok(())
     }
 

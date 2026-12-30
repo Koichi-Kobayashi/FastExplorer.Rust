@@ -1,5 +1,5 @@
 //! 通常のテストでは起動しない、Windows の実際のごみ箱を使う試験。
-//! 一時ファイルを自分で作成し、移動通知の識別子を持つ1件だけを操作する。
+//! 一時ファイルを自分で作成し、移動通知の識別子を照合できた項目だけを操作する。
 use super::*;
 use std::{fs, io::Write, time::Duration};
 
@@ -151,6 +151,66 @@ fn windows_recycle_roundtrip() -> io::Result<()> {
     assert!(absent(&test.path));
     fs::remove_dir(test.path.parent().unwrap())?;
     eprintln!("PASS 完全削除、元の場所とごみ箱に残存なし、既存項目の一覧一致");
+    Ok(())
+}
+
+#[test]
+#[ignore = "専用ファイル2件のうち変更された1件を中止し、もう1件だけをごみ箱と往復する"]
+fn windows_partial_recycle_keeps_only_completed_history() -> io::Result<()> {
+    assert_eq!(
+        std::env::var("FAST_EXPLORER_TEST_RECYCLE").as_deref(),
+        Ok("live-partial")
+    );
+    let test = Probe::create()?;
+    let root = test.path.parent().unwrap();
+    let second = root.join("途中で変更する検証用ファイル");
+    let mut file = File::create_new(&second)?;
+    let plan = prepare_recycle(vec![test.path.clone(), second.clone()], || false)
+        .map_err(io::Error::other)?;
+    assert!(plan.current());
+
+    // 全件の事前確認直後に、2件目のサイズを変える。ShellのPreDeleteItemによる
+    // 本番の再照合で中止させるため、アクセス権の変更やファイルのロックは不要。
+    let marker = b"changed after confirmation";
+    file.write_all(marker)?;
+    drop(file);
+    let changed = Version::read(&second)?;
+    assert!(!plan.current());
+    let unchanged = || -> io::Result<()> {
+        assert_eq!(Version::read(&second)?, changed);
+        assert_eq!(fs::read(&second)?, marker);
+        Ok(())
+    };
+    let result = plan.submit();
+    unchanged()?;
+    assert_eq!((result.requested, result.unrecorded), (2, 0));
+    assert!(result.failure.is_some());
+    test.moved(&result.record)?;
+    eprintln!("PASS 2件目をShellの直前照合で中止し、移動した1件だけを記録");
+
+    let mut history = History::default();
+    history.record(result.record);
+    for redo in [false, true, false] {
+        let report = history.job(redo).unwrap()();
+        assert_eq!(report.done.len(), 1, "{}", report.note());
+        assert!(report.failed.is_empty());
+        history.finish(redo, &report);
+        assert!(history.next(redo).is_none());
+        unchanged()?;
+        if redo {
+            test.moved(&history.next(false).unwrap())?;
+        } else {
+            test.restored()?;
+        }
+    }
+    // 削除するのは復元を確認した検証ファイルと、変更後も手元に残った検証ファイルだけ。
+    for (path, expected) in [(&test.path, test.original), (&second, changed)] {
+        let handle = handle(path, true)?;
+        assert_eq!(Version::inspect(&handle)?, expected);
+        dispose(&handle)?;
+    }
+    fs::remove_dir(root)?;
+    eprintln!("PASS 完了した1件だけを取り消し・やり直し・再復元、既存項目の一覧一致");
     Ok(())
 }
 

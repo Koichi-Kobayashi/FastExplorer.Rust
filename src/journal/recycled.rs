@@ -209,6 +209,11 @@ impl RecyclePlan {
                 failure: Some(CHANGED.into()),
             };
         }
+        self.submit()
+    }
+
+    // 全件の事前確認から実際にShellが各項目を処理するまでの間にも、対象は変わり得る。
+    fn submit(&self) -> Recycled {
         let check = self.targets.clone();
         let mut receipt = shell::Receipt::default();
         let failure = shell::recycle_recorded(
