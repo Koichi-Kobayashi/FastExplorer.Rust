@@ -6,9 +6,14 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-// 既存のドライブ一覧が判定した A〜Z の割り当てをペイン間で共有する。
-// パス入力やタブ復元のたびにUIスレッドでネットワークへ問い合わせない。
-static MAPPED: AtomicU32 = AtomicU32::new(0);
+// 未取得・再割当直後のドライブも期限付きで処理する。通常の起動先となる
+// Windows のシステムドライブは初回のドライブ列挙を待たず通常ワーカーへ送る。
+static MAPPED: std::sync::LazyLock<AtomicU32> =
+    std::sync::LazyLock::new(|| AtomicU32::new(mapped_mask(&[])));
+
+pub(crate) fn invalidate_drives() {
+    MAPPED.store(mapped_mask(&[]), Ordering::Relaxed);
+}
 
 impl Tab {
     pub(crate) fn can_go_back(&self) -> bool {
@@ -104,10 +109,20 @@ fn drive_bit(prefix: Option<Prefix<'_>>) -> u32 {
 }
 
 fn mapped_mask(drives: &[Place]) -> u32 {
-    drives
-        .iter()
-        .filter(|d| d.network)
-        .fold(0, |mask, drive| mask | drive_bit(prefix(&drive.path)))
+    static SYSTEM: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        std::env::var_os("SystemDrive").map_or(0, |path| drive_bit(prefix(Path::new(&path))))
+    });
+    // 新しい割り当てが前回の一覧になくても、ローカルと決めつけない。
+    let mut mask = !*SYSTEM;
+    for drive in drives {
+        let bit = drive_bit(prefix(&drive.path));
+        if drive.network {
+            mask |= bit;
+        } else {
+            mask &= !bit;
+        }
+    }
+    mask
 }
 
 pub(super) fn refresh_drives(drives: &[Place]) {
@@ -335,7 +350,10 @@ mod tests {
         }
         for path in [r"z:\資料", r"\\?\Z:\file.txt"] {
             assert!(remote(Path::new(path), mask));
-            assert!(!remote(Path::new(path), mapped_mask(&[])));
+            assert!(!remote(
+                Path::new(path),
+                mapped_mask(&[drive(r"Z:\", false)])
+            ));
         }
         for path in [
             r"C:\資料",
@@ -345,6 +363,26 @@ mod tests {
         ] {
             assert!(!remote(Path::new(path), mask), "{path}");
         }
+    }
+
+    #[test]
+    fn unclassified_letters_are_timed_until_the_local_drive_is_confirmed() {
+        let unknown = mapped_mask(&[]);
+        let letter = (b'A'..=b'Z')
+            .find(|n| unknown & (1 << (n - b'A')) != 0)
+            .unwrap();
+        let path = PathBuf::from(format!("{}:\\", letter as char));
+        let mut drive = Place {
+            path: path.clone(),
+            label: String::new(),
+            capacity: None,
+            network: false,
+            cloud: false,
+        };
+        assert!(remote(&path, unknown));
+        assert!(!remote(&path, mapped_mask(std::slice::from_ref(&drive))));
+        drive.network = true;
+        assert!(remote(&path, mapped_mask(&[drive])));
     }
 
     #[test]

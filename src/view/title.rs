@@ -171,6 +171,9 @@ unsafe extern "system" fn callback(
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
         }
         if matches!(msg, WM_DEVICECHANGE | WM_SETTINGCHANGE) {
+            if msg == WM_DEVICECHANGE {
+                crate::app::network_load::invalidate_drives();
+            }
             PLACES_CHANGED.set(true);
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
         }

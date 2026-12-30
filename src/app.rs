@@ -7,7 +7,7 @@ pub mod commands;
 pub mod cut;
 pub mod groups;
 mod home_history;
-mod network_load;
+pub(crate) mod network_load;
 mod panes;
 mod paste_wait;
 mod permanent;
