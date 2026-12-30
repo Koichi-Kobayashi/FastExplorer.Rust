@@ -19,6 +19,7 @@ impl Dialog {
         self.refresh_due
             && !self.pending()
             && !self.blocked()
+            && !self.marquee.pressed()
             && self.drag.is_none()
             && self.drag_refresh.is_none()
     }

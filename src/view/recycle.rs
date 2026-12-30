@@ -10,6 +10,7 @@ use fast_explorer::shell::recycle::{self, Command, Snapshot};
 use std::{collections::BTreeSet, sync::Arc};
 
 mod drag;
+mod marquee;
 mod refresh;
 mod sort;
 pub use drag::{Drag, handle_drag};
@@ -22,6 +23,7 @@ pub struct Dialog {
     explorer_order: bool,
     sorting: Option<Task>,
     drag: Option<drag::Pending>,
+    marquee: super::marquee::Marquee,
     refresh_due: bool,
     drag_refresh: Option<(std::time::Instant, bool)>,
     // 選択・起点・スクロール先はすべて Snapshot の行番号。並べ替えで書き換えない。
@@ -115,7 +117,7 @@ impl Dialog {
         self.running
     }
     fn can_act(&self) -> bool {
-        !self.stale && !self.pending() && !self.selection.is_empty()
+        !self.stale && !self.pending() && !self.selection.is_empty() && !self.marquee.pressed()
     }
     pub(crate) fn ask_permanent(&mut self) {
         if self.can_act() && self.confirm.is_none() {
@@ -171,6 +173,7 @@ impl Dialog {
         }
         self.refresh_due = false;
         let sort = self.order.sort;
+        self.marquee = Default::default();
         self.drag = None;
         let command = self.confirm.take();
         let data = self.data.clone();
@@ -290,6 +293,10 @@ impl Dialog {
     }
 
     pub(crate) fn clear_selection(&mut self) {
+        if self.marquee.pressed() {
+            self.marquee = Default::default();
+            return;
+        }
         if !self.pending() && !self.blocked() {
             self.selection = Arc::default();
             self.anchor = self.cursor;
@@ -299,7 +306,7 @@ impl Dialog {
 
     pub(crate) fn move_cursor(&mut self, movement: crate::keyboard::Movement, extend: bool) {
         use crate::keyboard::Movement;
-        if self.pending() || self.blocked() || self.data.rows.is_empty() {
+        if self.pending() || self.blocked() || self.data.rows.is_empty() || self.marquee.pressed() {
             return;
         }
         let last = self.data.rows.len() - 1;
@@ -486,7 +493,16 @@ impl Dialog {
                         self.offset.clamp((top + 24. - height).max(0.), top),
                     );
                 }
+                let area = rect(
+                    ui.next_widget_position().x,
+                    ui.next_widget_position().y,
+                    width,
+                    height,
+                )
+                .intersect(ui.clip_rect());
                 let result = rows.show_rows(ui, 24., self.data.rows.len(), |ui, range| {
+                    let origin = ui.max_rect().min.to_vec2() - vec2(0., range.start as f32 * step);
+                    let preview = self.band(ui, area, origin, step, (width - 452.) * 0.46);
                     for position in range {
                         let i = self.order.row(position, self.explorer_order);
                         let (_, line) = ui.allocate_space(vec2(width, 24.));
@@ -510,17 +526,22 @@ impl Dialog {
                             self.begin_drag(position, pressed_at, out);
                         }
                         if idle
+                            && preview.is_none()
                             && (hit.clicked()
                                 || (hit.secondary_clicked() && !self.selection.contains(&i)))
                         {
                             let keys = ui.input(|i| i.modifiers);
                             self.select(position, keys.ctrl, keys.shift);
                         }
-                        if self.selection.contains(&i) || hit.hovered() {
+                        let selected = self.selection.contains(&i);
+                        let selected = preview
+                            .as_ref()
+                            .map_or(selected, |p| p.selected(position, selected));
+                        if selected || (preview.is_none() && hit.hovered()) {
                             ui.painter().rect_filled(
                                 line,
                                 3.,
-                                if self.selection.contains(&i) {
+                                if selected {
                                     palette.selection
                                 } else {
                                     palette.hover
@@ -582,6 +603,9 @@ impl Dialog {
                             row.display_name().to_string_lossy(),
                             row.origin.to_string_lossy()
                         ));
+                    }
+                    if let Some(preview) = preview {
+                        preview.paint(ui, area, palette);
                     }
                 });
                 self.offset = result.state.clamped_offset().y;
