@@ -327,64 +327,63 @@ impl Dialog {
         self.reveal = Some(self.order.row(target, self.explorer_order));
     }
 
-    pub fn confirm(&mut self, ui: &Ui, out: &mut Vec<Message>) {
-        if self.confirm.is_none() {
+    pub(super) fn confirm(&mut self, ui: &Ui, palette: Palette, out: &mut Vec<Message>) {
+        let Some(command) = self.confirm else {
             return;
-        }
-        let response = egui::Modal::new(Id::unique("recycle-bin")).show(ui.ctx(), |ui| {
-            let size = ui.ctx().content_rect().size();
-            ui.set_width((size.x - 66.).clamp(280., 960.));
-            ui.heading(tr("ごみ箱"));
-            ui.separator();
-            if let Some(command) = self.confirm {
-                ui.strong(tr(if command == Command::Restore {
-                    "選択した項目を元の場所に復元しますか？"
-                } else {
-                    "選択した項目を完全に削除しますか？ この操作は取り消せません。"
-                }));
-                ui.label(fill("対象 {0} 件", self.selection.len()));
-                let clock = dates::Clock::new(dates::Format::Universal);
-                ScrollArea::vertical()
-                    .id_salt("targets")
-                    .max_height((size.y * 0.5).min(400.))
-                    .show(ui, |ui| {
-                        for &index in self.selection.iter().take(100) {
-                            let Some(row) = self.data.rows.get(index) else {
-                                continue;
-                            };
-                            ui.label(format!(
+        };
+        let permanent = command == Command::PermanentDelete;
+        let id = ui.scope_id().with(("recycle-bin", permanent));
+        let response = egui::Modal::new(id).show(ui.ctx(), |ui| {
+            let height = ui.ctx().content_rect().height();
+            let (title, icon) = if permanent {
+                (tr("完全削除"), '\u{e74d}')
+            } else {
+                (tr("復元"), '\u{e7a7}')
+            };
+            delete::heading(ui, title, palette, icon, 540.);
+            ui.strong(tr(if command == Command::Restore {
+                "選択した項目を元の場所に復元しますか？"
+            } else {
+                "選択した項目を完全に削除しますか？ この操作は取り消せません。"
+            }));
+            ui.label(fill("対象 {0} 件", self.selection.len()));
+            let clock = dates::Clock::new(dates::Format::Universal);
+            ScrollArea::vertical()
+                .id_salt("targets")
+                .auto_shrink([false, true])
+                .max_height((height - 252.).clamp(48., 320.))
+                .show(ui, |ui| {
+                    ui.set_max_width((ui.available_width() - 14.).max(100.));
+                    ui.spacing_mut().item_spacing.y = 6.;
+                    for &index in self.selection.iter().take(100) {
+                        let Some(row) = self.data.rows.get(index) else {
+                            continue;
+                        };
+                        ui.add(
+                            egui::Label::new(format!(
                                 "{}  ({} · {} {})",
                                 row.display_name().to_string_lossy(),
                                 row.origin.to_string_lossy(),
                                 tr("削除日時"),
                                 clock.text(row.deleted)
-                            ));
-                        }
-                        if self.selection.len() > 100 {
-                            ui.label(fill("ほか {0} 件", self.selection.len() - 100));
-                        }
-                    });
-                ui.separator();
-                if command == Command::PermanentDelete {
-                    match delete::choice(ui, true) {
-                        Some(true) => out.push(Message::BinRead(true)),
-                        Some(false) => self.confirm = None,
-                        None => {}
+                            ))
+                            .wrap(),
+                        );
                     }
-                } else {
-                    ui.horizontal(|ui| {
-                        if ui.button(tr("キャンセル")).clicked() {
-                            self.confirm = None;
-                        }
-                        if ui.button(tr("復元する")).clicked() {
-                            out.push(Message::BinRead(true));
-                        }
-                    });
-                }
-            }
+                    if self.selection.len() > 100 {
+                        ui.label(fill("ほか {0} 件", self.selection.len() - 100));
+                    }
+                });
+            ui.separator();
+            delete::choice(ui, permanent, "復元する")
         });
-        if response.should_close() {
+        if response.should_close()
+            || response.inner == Some(false)
+            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
             self.confirm = None;
+        } else if response.inner == Some(true) {
+            out.push(Message::BinRead(true));
         }
     }
 

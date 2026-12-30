@@ -1,7 +1,25 @@
 //! ごみ箱への移動と完全削除の確認。見出しと配置を揃え、取り消せない操作は「いいえ」を既定にする。
 use super::*;
 
-pub(super) fn choice(ui: &mut Ui, permanent: bool) -> Option<bool> {
+pub(super) fn heading(ui: &mut Ui, title: &str, p: Palette, icon: char, max_width: f32) {
+    let width = (ui.ctx().content_rect().width() - 40.).clamp(280., max_width);
+    ui.set_width(width);
+    ui.spacing_mut().item_spacing = vec2(8., 12.);
+    egui::Frame::NONE
+        .fill(p.bar)
+        .inner_margin(14.)
+        .corner_radius(7)
+        .show(ui, |ui| {
+            ui.set_width(width - 28.);
+            ui.horizontal(|ui| {
+                let (_, area) = ui.allocate_space(vec2(25., 25.));
+                glyph(ui, area, icon, p.accent, 20.);
+                ui.heading(title);
+            });
+        });
+}
+
+pub(super) fn choice(ui: &mut Ui, permanent: bool, action: &str) -> Option<bool> {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let no = ui.add_sized(
             [116., 34.],
@@ -13,11 +31,7 @@ pub(super) fn choice(ui: &mut Ui, permanent: bool) -> Option<bool> {
         );
         let yes = ui.add_sized(
             [132., 34.],
-            egui::Button::new(tr(if permanent {
-                "はい"
-            } else {
-                "ごみ箱に移動"
-            })),
+            egui::Button::new(tr(if permanent { "はい" } else { action })),
         );
         if permanent && !yes.has_focus() && !no.has_focus() {
             no.request_focus();
@@ -43,21 +57,7 @@ pub(super) fn show(ui: &Ui, edit: &Edit, p: Palette) -> Option<Message> {
     let permanent = matches!(edit.kind, EditKind::Permanent(_));
     let dialog =
         egui::Modal::new(ui.scope_id().with(("delete-question", edit.id))).show(ui.ctx(), |ui| {
-            let width = (ui.ctx().content_rect().width() - 40.).clamp(280., 424.);
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing = vec2(8., 12.);
-            egui::Frame::NONE
-                .fill(p.bar)
-                .inner_margin(14.)
-                .corner_radius(7)
-                .show(ui, |ui| {
-                    ui.set_width(width - 28.);
-                    ui.horizontal(|ui| {
-                        let (_, icon) = ui.allocate_space(vec2(25., 25.));
-                        glyph(ui, icon, '\u{e74d}', p.accent, 20.);
-                        ui.heading(title);
-                    });
-                });
+            heading(ui, title, p, '\u{e74d}', 424.);
             ui.add(egui::Label::new(message).wrap());
             if permanent {
                 ui.strong(tr("この操作は元に戻すことができません。"));
@@ -76,7 +76,7 @@ pub(super) fn show(ui: &Ui, edit: &Edit, p: Palette) -> Option<Message> {
                 close.request_focus();
                 return close.clicked().then_some(Message::Cancel);
             }
-            choice(ui, permanent).map(|approved| match (approved, permanent) {
+            choice(ui, permanent, "ごみ箱に移動").map(|approved| match (approved, permanent) {
                 (false, _) => Message::Cancel,
                 (true, true) => Message::ConfirmPermanent(edit.id),
                 (true, false) => Message::ConfirmRecycle(edit.id),

@@ -534,7 +534,11 @@ impl Screen {
         if let Some(bin) = &mut app.tabs[app.active].bin
             && bin.blocked()
         {
-            bin.confirm(ui, &mut out);
+            bin.confirm(
+                ui,
+                Palette::themed(ui.visuals().dark_mode, app.preferences.scheme),
+                &mut out,
+            );
             return out;
         }
         if let Some(dialog) = &mut app.properties {
