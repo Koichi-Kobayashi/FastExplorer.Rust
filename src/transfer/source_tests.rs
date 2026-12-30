@@ -74,6 +74,40 @@ fn replaced_nonconflicting_source_blocks_paste_and_drop_before_any_transfer() ->
 }
 
 #[test]
+fn scanning_destinations_cannot_refresh_a_replaced_selection() -> io::Result<()> {
+    for merge in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let (a, b, target) = files(temp.path())?;
+        let source = a.parent().unwrap();
+        let mut paths = if merge {
+            let folder = target.join(source.file_name().unwrap());
+            fs::create_dir(&folder)?;
+            fs::write(folder.join("A.txt"), "existing")?;
+            let other = temp.path().join("C.txt");
+            fs::write(&other, "third")?;
+            vec![source.to_owned(), other]
+        } else {
+            vec![b.clone(), a.clone()]
+        };
+        let routing = Routing::new(&mut paths, &target, true, Source::Explicit);
+        let originals = Originals::selected(&paths);
+        // 転送先の照会が戻る前に、比較に出ないファイルまたは結合元ごと入れ替わる。
+        if merge {
+            fs::rename(source, temp.path().join("old"))?;
+            fs::create_dir(source)?;
+            fs::write(&a, "new")?;
+        } else {
+            fs::rename(&b, temp.path().join("old"))?;
+        }
+        fs::write(&b, "other")?;
+        let plan = Plan::discover(paths, target, routing, originals);
+        assert_rejected(&plan, Choice::Skip);
+        assert_eq!(fs::read(&b)?, b"other");
+    }
+    Ok(())
+}
+
+#[test]
 fn replaced_source_parent_blocks_transfer_even_when_file_identity_matches() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let (a, initial, target) = files(temp.path())?;

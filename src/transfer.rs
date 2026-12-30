@@ -55,9 +55,48 @@ impl Conflict {
     }
 }
 
+#[derive(Default)]
+struct Originals {
+    // 取得できなかったパスも記録し、後から同名の項目で補わない。
+    entries: HashMap<PathBuf, Option<TransferSource>>,
+    merged: Vec<PathBuf>,
+}
+
+impl Originals {
+    fn selected(paths: &[PathBuf]) -> Self {
+        let mut originals = Self::default();
+        if paths.len() > 1 {
+            originals.entries.reserve(paths.len());
+            let mut parents = ParentCache::default();
+            for source in paths {
+                originals.capture(source, &mut parents);
+            }
+        }
+        originals
+    }
+
+    fn capture(&mut self, path: &Path, parents: &mut ParentCache) {
+        self.entries
+            .entry(path.to_owned())
+            .or_insert_with(|| TransferSource::capture(path, parents));
+    }
+
+    fn check(&self, path: &Path, parents: &mut ParentCache) -> Result<(), String> {
+        if let Some(Some(expected)) = self.entries.get(path)
+            && TransferSource::capture(path, parents).as_ref() == Some(expected)
+        {
+            return Ok(());
+        }
+        Err(fill(
+            "転送元の項目または親フォルダーを再確認できません。{0}",
+            path.display(),
+        ))
+    }
+}
+
 pub struct Plan {
     paths: Vec<PathBuf>,
-    originals: Option<Arc<HashMap<PathBuf, TransferSource>>>,
+    originals: Option<Arc<Originals>>,
     routing: Routing,
     destination: PathBuf,
     track_moves: bool,
@@ -90,6 +129,17 @@ impl Plan {
     }
 
     fn prepare(paths: Vec<PathBuf>, destination: PathBuf, routing: Routing) -> Self {
+        // 低速な転送先の照会やフォルダーの結合探索を始める前に、選択項目を固定する。
+        let originals = Originals::selected(&paths);
+        Self::discover(paths, destination, routing, originals)
+    }
+
+    fn discover(
+        paths: Vec<PathBuf>,
+        destination: PathBuf,
+        routing: Routing,
+        mut originals: Originals,
+    ) -> Self {
         let mut plan = Self {
             routing,
             originals: None,
@@ -109,6 +159,9 @@ impl Plan {
                 && let Ok(existing) = target.symlink_metadata()
             {
                 if existing.is_file() && source.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    if originals.entries.is_empty() {
+                        originals.capture(&source, &mut ParentCache::default());
+                    }
                     plan.conflict(target);
                 } else if merge::plain_dir(&existing)
                     && source
@@ -116,7 +169,12 @@ impl Plan {
                         .is_ok_and(|m| merge::plain_dir(&m))
                     && let Some(files) = plan.layout.expand(&source, &target)
                 {
+                    // 結合後も最上位の同一性は捨てない。展開で増えた子だけ追加する。
+                    let mut parents = ParentCache::default();
+                    originals.capture(&source, &mut parents);
+                    originals.merged.push(source);
                     for file in files {
+                        originals.capture(&file.source, &mut parents);
                         if let Some(dest) = file.conflict {
                             plan.conflict(dest);
                         }
@@ -127,16 +185,7 @@ impl Plan {
             }
             plan.paths.push(source);
         }
-        // 競合の比較情報は画面表示後に届く。通常行も含め、それより前に
-        // 元のファイルと親を記録する。取得できない行はスキップ以外を許さない。
-        if !plan.conflicts.is_empty() || plan.paths.len() > 1 {
-            let mut parents = ParentCache::default();
-            let mut originals = HashMap::with_capacity(plan.paths.len());
-            for path in &plan.paths {
-                if let Some(source) = TransferSource::capture(path, &mut parents) {
-                    originals.insert(path.clone(), source);
-                }
-            }
+        if !originals.entries.is_empty() {
             plan.originals = Some(Arc::new(originals));
         }
         plan
@@ -177,20 +226,18 @@ impl Plan {
         let mut both = Vec::new();
         let mut conflicts = self.conflicts.iter().zip(choices).peekable();
         let mut parents = ParentCache::default();
+        if let Some(originals) = &self.originals {
+            for folder in &originals.merged {
+                originals.check(folder, &mut parents)?;
+            }
+        }
         for (i, path) in self.paths.iter().enumerate() {
             let conflict = conflicts.next_if(|(c, _)| c.index == i);
             if matches!(conflict, Some((_, Choice::Skip))) {
                 continue;
             }
-            if let Some(originals) = &self.originals
-                && !originals.get(path).is_some_and(|source| {
-                    TransferSource::capture(path, &mut parents).as_ref() == Some(source)
-                })
-            {
-                return Err(fill(
-                    "転送元の項目または親フォルダーを再確認できません。{0}",
-                    path.display(),
-                ));
+            if let Some(originals) = &self.originals {
+                originals.check(path, &mut parents)?;
             }
             if let Some((c, &choice)) = conflict {
                 // ファイル名だけでなく、確認画面が使用したID、更新日時、長さ、属性を再照合。
@@ -216,10 +263,7 @@ impl Plan {
             check_source: self.originals.as_ref().map(|originals| {
                 let originals = originals.clone();
                 Arc::new(move |path: &Path| {
-                    originals.get(path).is_some_and(|source| {
-                        TransferSource::capture(path, &mut ParentCache::default()).as_ref()
-                            == Some(source)
-                    })
+                    originals.check(path, &mut ParentCache::default()).is_ok()
                 }) as fast_explorer::shell::SourceCheck
             }),
             track_moves: self.track_moves || self.routing.needs_receipts(),
