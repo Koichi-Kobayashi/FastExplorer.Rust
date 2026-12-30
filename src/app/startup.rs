@@ -53,6 +53,9 @@ impl Explorer {
 }
 
 #[cfg(test)]
+mod profile_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn session() -> Session {

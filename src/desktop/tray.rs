@@ -251,15 +251,14 @@ fn show(hwnd: HWND) {
     }
 }
 
-// Windowsから呼ばれる間、引数の整数値以外にアプリへの参照を保持しない。
-unsafe extern "system" fn callback(
-    hwnd: HWND,
-    msg: u32,
-    w: WPARAM,
-    l: LPARAM,
-    _: usize,
-    restart: usize,
-) -> LRESULT {
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    Tray,
+    Window,
+    Ignore,
+}
+
+fn route(msg: u32, w: WPARAM, restart: usize) -> Route {
     if msg == WM_CLOSE {
         // eframe は非表示でも終了要求を処理する。復帰の割り込みだけを止める。
         EXITING.set(true);
@@ -269,13 +268,38 @@ unsafe extern "system" fn callback(
     if crate::view::title::ending_session()
         && (matches!(msg, RESTORE | CALLBACK) || (msg == WM_TIMER && w.0 == CHECK_RETIRE))
     {
-        return LRESULT(0);
+        return Route::Ignore;
     }
     if EXITING.get() {
         if msg == RESTORE || msg == CALLBACK || msg == restart as u32 {
-            return LRESULT(0);
+            return Route::Ignore;
         }
-        return unsafe { DefSubclassProc(hwnd, msg, w, l) };
+        return Route::Window;
+    }
+    Route::Tray
+}
+
+fn command(action: i32, open: impl FnOnce(), close: impl FnOnce()) {
+    match action {
+        OPEN if !EXITING.get() && !crate::view::title::ending_session() => open(),
+        EXIT => close(),
+        _ => {}
+    }
+}
+
+// Windowsから呼ばれる間、引数の整数値以外にアプリへの参照を保持しない。
+unsafe extern "system" fn callback(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    restart: usize,
+) -> LRESULT {
+    match route(msg, w, restart) {
+        Route::Ignore => return LRESULT(0),
+        Route::Window => return unsafe { DefSubclassProc(hwnd, msg, w, l) },
+        Route::Tray => {}
     }
     if unsafe { preview::render(msg, l) } {
         return LRESULT(1);
@@ -324,13 +348,13 @@ unsafe extern "system" fn callback(
             WM_CONTEXTMENU => menu(hwnd, w),
             _ => 0,
         };
-        match action {
-            OPEN if !EXITING.get() && !crate::view::title::ending_session() => show(hwnd),
-            EXIT => unsafe {
+        command(
+            action,
+            || show(hwnd),
+            || unsafe {
                 let _ = SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
             },
-            _ => {}
-        }
+        );
         return LRESULT(0);
     }
     unsafe { DefSubclassProc(hwnd, msg, w, l) }
@@ -339,6 +363,54 @@ unsafe extern "system" fn callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_exit_forwards_close_once_and_blocks_restore_and_reregistration() {
+        const RESTART: usize = 0xc001;
+        fn unexpected() {
+            panic!("取り消した操作が実行されました")
+        }
+        command(0, unexpected, unexpected);
+        let mut closed = 0;
+        command(EXIT, unexpected, || {
+            closed += 1;
+            assert_eq!(route(WM_CLOSE, WPARAM(0), RESTART), Route::Window);
+        });
+        assert_eq!(closed, 1);
+        for msg in [RESTORE, CALLBACK, RESTART as u32] {
+            assert_eq!(route(msg, WPARAM(0), RESTART), Route::Ignore);
+        }
+        assert_eq!(
+            route(WM_TIMER, WPARAM(CHECK_RETIRE), RESTART),
+            Route::Window
+        );
+        command(OPEN, unexpected, unexpected);
+        EXITING.set(false);
+    }
+
+    #[test]
+    fn session_query_blocks_tray_and_retirement_until_cancel_without_permanent_exit() {
+        use crate::view::title::session_message;
+        let check = |expected| {
+            for (msg, w) in [(CALLBACK, 0), (RESTORE, 0), (WM_TIMER, CHECK_RETIRE)] {
+                assert_eq!(route(msg, WPARAM(w), 0xc001), expected);
+            }
+            assert_eq!(route(WM_ENDSESSION, WPARAM(0), 0xc001), Route::Tray);
+            let mut opened = false;
+            command(OPEN, || opened = true, || panic!("終了要求ではありません"));
+            assert_eq!(opened, expected == Route::Tray);
+        };
+        check(Route::Tray);
+        session_message(WM_QUERYENDSESSION, false);
+        check(Route::Ignore);
+        session_message(WM_ENDSESSION, false);
+        check(Route::Tray);
+        session_message(WM_QUERYENDSESSION, false);
+        session_message(WM_ENDSESSION, true);
+        check(Route::Ignore);
+        session_message(WM_ENDSESSION, false);
+    }
+
     #[test]
     fn hint_preserves_surrogate_pairs_and_terminator() {
         let name = "例".repeat(126);

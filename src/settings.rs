@@ -89,7 +89,6 @@ pub struct Store {
 
 impl Store {
     pub fn start(inbox: crate::worker::Workers, restore: bool) -> io::Result<Self> {
-        let ctx = inbox.wake.clone();
         let dir = std::env::var_os("FAST_EXPLORER_SETTINGS_DIR")
             .map(PathBuf::from)
             .or_else(|| {
@@ -97,7 +96,16 @@ impl Store {
             })
             .filter(|p| p.is_absolute())
             .ok_or_else(|| io::Error::other("設定フォルダーが見つかりません"))?;
-        let shared_dir = crate::interop::directory()?;
+        Self::start_in(inbox, restore, dir, crate::interop::directory()?)
+    }
+
+    pub(crate) fn start_in(
+        inbox: crate::worker::Workers,
+        restore: bool,
+        dir: PathBuf,
+        shared_dir: PathBuf,
+    ) -> io::Result<Self> {
+        let ctx = inbox.wake.clone();
         let path = dir.join("columns-v1.txt");
         let preferences = dir.join("preferences-v1.txt");
         let library = dir.join("library-v1.txt");

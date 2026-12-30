@@ -102,7 +102,7 @@ pub(crate) fn ending_session() -> bool {
     SESSION_END.get() != SessionEnd::Running
 }
 
-fn session_message(message: u32, confirmed: bool) {
+pub(crate) fn session_message(message: u32, confirmed: bool) {
     SESSION_END.set(match message {
         WM_QUERYENDSESSION => SessionEnd::SaveRequested,
         WM_ENDSESSION if confirmed => SessionEnd::SaveRequested,
@@ -111,12 +111,14 @@ fn session_message(message: u32, confirmed: bool) {
     });
 }
 
-pub(crate) fn take_session_save() -> bool {
-    if SESSION_END.get() != SessionEnd::SaveRequested {
+pub(crate) fn take_session_save(closing: bool, hidden: bool) -> bool {
+    let state = SESSION_END.get();
+    if state == SessionEnd::Running {
         return false;
     }
+    // 待機中は格納前の保存を維持。復帰しても古い保存要求を持ち越さない。
     SESSION_END.set(SessionEnd::SavedOrHidden);
-    true
+    !hidden && (state == SessionEnd::SaveRequested || closing)
 }
 
 #[derive(Default)]
@@ -449,15 +451,40 @@ impl Screen {
 fn windows_session_end_stops_tray_restore_until_cancellation() {
     session_message(WM_QUERYENDSESSION, false);
     assert!(ending_session());
-    assert!(take_session_save());
-    assert!(!take_session_save());
+    assert!(take_session_save(false, false));
+    assert!(!take_session_save(false, false));
     session_message(WM_ENDSESSION, false);
     assert!(!ending_session());
-    assert!(!take_session_save());
+    assert!(!take_session_save(true, false));
     session_message(WM_QUERYENDSESSION, false);
     session_message(WM_ENDSESSION, true);
-    assert!(take_session_save());
+    assert!(take_session_save(false, false));
     assert!(ending_session());
+    session_message(WM_ENDSESSION, false);
+}
+
+#[test]
+fn session_end_coalesces_before_paint_and_never_resaves_a_hidden_window() {
+    // 照会と取消が同じ描画の前に届いた場合は保存しない。
+    session_message(WM_QUERYENDSESSION, false);
+    session_message(WM_ENDSESSION, false);
+    assert!(!take_session_save(false, false));
+    for closing in [false, true] {
+        session_message(WM_QUERYENDSESSION, false);
+        assert!(!take_session_save(closing, true));
+        assert!(!take_session_save(false, false));
+        session_message(WM_ENDSESSION, true);
+        assert!(!take_session_save(closing, true));
+        assert!(ending_session());
+        session_message(WM_ENDSESSION, false);
+    }
+    session_message(WM_QUERYENDSESSION, false);
+    assert!(take_session_save(false, false));
+    // 照会後に状態が変化した場合、確定と WM_CLOSE では最新の状態を再取得する。
+    session_message(WM_ENDSESSION, true);
+    assert!(take_session_save(false, false));
+    assert!(!take_session_save(false, false));
+    assert!(take_session_save(true, false));
     session_message(WM_ENDSESSION, false);
 }
 

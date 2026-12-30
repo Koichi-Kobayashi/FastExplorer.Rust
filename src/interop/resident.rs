@@ -20,7 +20,11 @@ use windows::{
 };
 
 pub(crate) fn scope() -> io::Result<String> {
-    let folder = identity(&directory()?.join("window_settings.json"))?;
+    scope_in(&directory()?)
+}
+
+fn scope_in(directory: &std::path::Path) -> io::Result<String> {
+    let folder = identity(&directory.join("window_settings.json"))?;
     unsafe {
         let mut h = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut h).map_err(io::Error::other)?;
@@ -53,8 +57,11 @@ pub struct Lease {
 }
 impl Lease {
     pub fn claim() -> io::Result<Self> {
-        let name = scope()?;
-        let guard = Mutex::acquire(&name, 0)?;
+        Self::claim_in(&scope()?)
+    }
+
+    fn claim_in(name: &str) -> io::Result<Self> {
+        let guard = Mutex::acquire(name, 0)?;
         let h = unsafe {
             CreateEventW(
                 None,
@@ -77,7 +84,11 @@ impl Lease {
 
 pub fn ready() -> io::Result<()> {
     // 新しい実装で実際に描画できた後だけ、旧実装自身へ終了判断を依頼する。
-    let name = format!("{}.Retire.WPF", scope()?);
+    ready_in(&scope()?)
+}
+
+fn ready_in(scope: &str) -> io::Result<()> {
+    let name = format!("{scope}.Retire.WPF");
     let Ok(h) = (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(name)) }) else {
         return Ok(());
     };
@@ -110,3 +121,6 @@ pub fn parse(args: Vec<std::ffi::OsString>) -> io::Result<Request> {
     }
     Ok(Request { new_window, path })
 }
+
+#[cfg(test)]
+mod tests;

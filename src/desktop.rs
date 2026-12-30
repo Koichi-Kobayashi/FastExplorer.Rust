@@ -629,7 +629,7 @@ impl eframe::App for Desktop {
         let closing = ui.ctx().input(|i| i.viewport().close_requested());
         if view::title::ending_session() {
             // Windows の終了時はトレイに格納しない。非表示なら格納時の保存を維持する。
-            if (view::title::take_session_save() || closing) && self.tray.is_none() {
+            if view::title::take_session_save(closing, self.tray.is_some()) {
                 self.checkpoint(frame, true);
                 if self.left.explorer.saves_session() {
                     self.left.explorer.save_session(self.session(frame));
