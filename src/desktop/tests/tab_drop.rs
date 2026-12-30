@@ -13,13 +13,16 @@ fn tab_drop_uses_the_visible_pane_orientation_and_group() {
     for vertical in [false, true] {
         for after in [false, true] {
             let mut desktop = split_desktop();
+            // 左をアクティブにして、右にも同じ向きが反映された後の境界を調べる。
+            desktop.left.explorer.vertical = vertical;
             let right = desktop.right.as_mut().unwrap();
-            right.explorer.vertical = vertical;
+            right.explorer.vertical = !vertical;
             right.explorer.groups.insert(7, Default::default());
             right.explorer.tabs[0].group = Some(7);
             desktop.right_active = false;
             draw(&mut desktop, vec![]);
             draw(&mut desktop, vec![]);
+            assert_eq!(desktop.right.as_ref().unwrap().explorer.vertical, vertical);
             let r = desktop.right.as_ref().unwrap().view.tab_rect(0);
             let offset = if vertical {
                 egui::vec2(0., 4.)

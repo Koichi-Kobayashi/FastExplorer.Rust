@@ -233,8 +233,11 @@ impl Desktop {
     }
 
     fn session(&self, frame: &eframe::Frame) -> session::Session {
-        let mut state =
-            session::Session::capture(&self.left.explorer, session::Window::capture(frame));
+        self.capture_session(session::Window::capture(frame))
+    }
+
+    fn capture_session(&self, window: Option<session::Window>) -> session::Session {
+        let mut state = session::Session::capture(&self.left.explorer, window);
         state.split = self.right.as_ref().map(|pane| session::Split {
             visible: self.split,
             right_active: self.right_active,
@@ -242,6 +245,19 @@ impl Desktop {
             right: Box::new(session::Session::capture(&pane.explorer, None)),
         });
         state
+    }
+
+    fn restore_split(&mut self) {
+        if let Some(state) = self.left.explorer.restored_split.take() {
+            // 単一表示で保存された右タブは、再分割して Pane::render が走るまで列挙しない。
+            self.enable_right();
+            if let Some(right) = &mut self.right {
+                right.explorer.restore_session(*state.right);
+            }
+            self.split = state.visible;
+            self.right_active = state.visible && state.right_active;
+            self.ratio = state.ratio as f32 / 1000.0;
+        }
     }
 
     fn checkpoint(&mut self, frame: &eframe::Frame, force: bool) {
@@ -454,6 +470,23 @@ impl Desktop {
                 .explorer
                 .sync_settings(&self.left.explorer, &right.workers);
         }
+        // Tab は描画中、Shift+Tab は次フレームに egui が移動先を確定する。
+        // フォーカスを新しく得た部品にだけ追従し、直前のクリック先を古い ID で戻さない。
+        if ui.is_enabled()
+            && self.left.explorer.edit.is_none()
+            && right.explorer.edit.is_none()
+            && let Some(id) = ui.memory(|m| m.focused())
+            && let Some(response) = ui.ctx().read_response(id)
+            && response.gained_focus()
+            && response.layer_id == ui.layer_id()
+            && response.interact_rect.is_positive()
+            && panes[usize::from(!self.right_active)].contains_rect(response.interact_rect)
+            && !egui::Popup::is_any_open(ui.ctx())
+            && !ui.input(|i| i.pointer.any_down())
+        {
+            self.right_active = !self.right_active;
+            ui.ctx().request_repaint();
+        }
     }
 }
 
@@ -665,15 +698,7 @@ impl eframe::App for Desktop {
         if let Some(window) = self.left.explorer.poll_settings(&self.left.workers) {
             window.restore(frame);
         }
-        if let Some(state) = self.left.explorer.restored_split.take() {
-            self.enable_right();
-            if let Some(right) = &mut self.right {
-                right.explorer.restore_session(*state.right);
-            }
-            self.split = state.visible;
-            self.right_active = state.visible && state.right_active;
-            self.ratio = state.ratio as f32 / 1000.0;
-        }
+        self.restore_split();
         if !closing
             && self.tab_receipt.is_none()
             && let Some(hwnd) = session::hwnd(frame)
@@ -894,6 +919,7 @@ mod tests {
     mod navigation;
     mod permanent;
     mod rename;
+    mod split;
     mod tab_drop;
     use super::*;
     use eframe::App;
