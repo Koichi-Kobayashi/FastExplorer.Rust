@@ -11,6 +11,7 @@ pub enum Movement {
 #[derive(Clone, Copy)]
 pub enum Key {
     NewTab,
+    EditTags,
     NewFolder,
     NewTextFile,
     ReopenTab,
@@ -97,6 +98,7 @@ pub fn command(event: &Event, page: isize, stride: isize) -> Option<Key> {
         (true, false, false, K::Minus) => Key::Zoom(-1),
         (true, false, false, K::Num0) => Key::Zoom(0),
         (true, false, false, K::T) => Key::NewTab,
+        (true, false, false, K::K) => Key::EditTags,
         (true, false, true, K::T) => Key::ReopenTab,
         (true, false, false, K::N) => Key::NewFolder,
         (true, false, true, K::N) => Key::NewTextFile,

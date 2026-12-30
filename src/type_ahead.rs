@@ -45,7 +45,9 @@ impl TypeAhead {
             return false;
         }
         match key {
-            Key::Enter | Key::Rename | Key::Copy | Key::Cut => self.after_match = Some(key),
+            Key::Enter | Key::Rename | Key::Copy | Key::Cut | Key::EditTags => {
+                self.after_match = Some(key)
+            }
             // まだ選択を確認できない項目の削除は予約しない。
             Key::Recycle | Key::PermanentDelete => self.after_match = None,
             _ => return false,

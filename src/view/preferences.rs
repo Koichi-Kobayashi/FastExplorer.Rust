@@ -892,6 +892,11 @@ fn guide(ui: &mut Ui) {
     keys(ui, "Ctrl+F", "絞り込み");
     keys(ui, "Esc", "絞り込みを解除");
     keys(ui, "F2", "名前の変更");
+    keys(ui, "Ctrl+K", "タグの割り当てを編集");
+    ui.label(tr(
+        "WPF版のタグ編集はCtrl+Tです。Rust版ではCtrl+Tで新しいタブを開きます。",
+    ));
+    ui.label(tr("サイドメニューのタグは左クリックで現在のタブに表示、中クリックで新しいタブに表示、右クリックで管理します。"));
     keys(ui, "Ctrl+N", "新しいフォルダー");
     keys(ui, "Delete", "ごみ箱に移動");
     keys(ui, "Shift+Delete", "完全削除");

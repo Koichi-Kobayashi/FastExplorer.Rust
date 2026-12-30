@@ -313,6 +313,8 @@ pub struct Dialog {
     before: Option<Arc<Tags>>,
     results: Vec<Arc<Path>>,
     selected: Option<PathBuf>,
+    // 一覧の Ctrl+K から直接開いた場合は、保存・キャンセルで一覧に戻る。
+    direct: bool,
     changes: std::collections::BTreeMap<u64, bool>,
     draft: Option<(Option<u64>, Tag)>,
     targets: Option<Targets>,
@@ -323,6 +325,15 @@ pub struct Dialog {
 }
 
 impl Dialog {
+    pub fn assign(path: PathBuf, tags: Arc<Tags>) -> Self {
+        Self {
+            selected: Some(path),
+            before: Some(tags),
+            direct: true,
+            ..Self::default()
+        }
+    }
+
     // サイドバーで選んだタグに絞って、既存のタグ検索画面を開く。
     pub fn filtered(filter: Option<u64>) -> Self {
         Self {
@@ -372,6 +383,9 @@ impl Dialog {
             ui.heading(tr("タグの割り当て"));
             ui.label(path.to_string_lossy());
             ui.separator();
+            if tags.definitions.is_empty() {
+                ui.weak(tr("まだタグがありません。「新しいタグ」から作成できます。"));
+            }
             ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                 for (&id, tag) in tags.ordered() {
                     let original = tags.has(path, id);
@@ -389,7 +403,16 @@ impl Dialog {
                 }
             });
             let mut done = false;
+            let mut create = false;
             ui.horizontal(|ui| {
+                if self.direct {
+                    create = ui
+                        .add_enabled(
+                            self.changes.is_empty(),
+                            egui::Button::new(tr("＋ 新しいタグ")),
+                        )
+                        .clicked();
+                }
                 if ui
                     .add_enabled(!self.changes.is_empty(), egui::Button::new(tr("保存")))
                     .clicked()
@@ -402,12 +425,16 @@ impl Dialog {
                 }
                 done |= ui.button(tr("キャンセル")).clicked();
             });
+            if create {
+                *self = Self::create(Targets::Single(path.clone()));
+                return false;
+            }
             if done {
                 self.changes.clear();
                 self.selected = None;
                 self.before = None;
             }
-            return false;
+            return done && self.direct;
         }
         if let Some((id, tag)) = &mut self.draft {
             ui.heading(if id.is_some() {
@@ -632,6 +659,75 @@ mod tests {
     use super::*;
     use crate::language::Language;
     use egui::{Event, PointerButton, RawInput, Shape};
+
+    #[test]
+    fn direct_assignment_closes_on_save_or_cancel_and_keeps_the_opening_snapshot()
+    -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let initial = Arc::new(crate::tags::sqlite::save(
+            tmp.path(),
+            TagEdit::Add(
+                Tag {
+                    name: "確認".into(),
+                    ..Tag::default()
+                },
+                None,
+            ),
+        )?);
+        let id = initial.id_for_key("確認").unwrap();
+        let target = tmp.path().join("資料.txt");
+        let newer = Arc::new(Tags::default());
+        for save in [true, false] {
+            let ctx = egui::Context::default();
+            crate::view::install_fonts(&ctx);
+            let mut dialog = Dialog::assign(target.clone(), initial.clone());
+            dialog.changes.insert(id, true);
+            let mut draw = |events| {
+                let mut messages = vec![];
+                let mut closed = false;
+                let mut frame = ctx.run_ui(
+                    RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.set_width(520.);
+                        closed = dialog.content(ui, &newer, &mut messages, false);
+                    },
+                );
+                frame.textures_delta.clear();
+                (closed, messages, frame.shapes)
+            };
+            let label = tr(if save { "保存" } else { "キャンセル" });
+            let (_, _, shapes) = draw(vec![]);
+            let pos = shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let event = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Default::default(),
+            };
+            draw(vec![Event::PointerMoved(pos), event(true)]);
+            let (closed, messages, _) = draw(vec![event(false)]);
+            assert!(closed);
+            if save {
+                assert!(matches!(messages.as_slice(),
+                    [Message::TagEdit(before, TagEdit::Set(path, changes))]
+                    if Arc::ptr_eq(before, &initial) && path == &target && changes.get(&id) == Some(&true)));
+            } else {
+                assert!(messages.is_empty());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn definition_columns_fit_narrow_and_wide_panels_in_every_language() {

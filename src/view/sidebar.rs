@@ -432,13 +432,22 @@ fn children(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Vec
             for (&id, tag) in app.tags.ordered() {
                 let line = next_line(ui);
                 if ui.is_rect_visible(line) {
+                    // 表示名は変更できるため、履歴と同じ固定キーを常に使う。
+                    let path = app
+                        .tags
+                        .key_for_id(id)
+                        .map(|key| PathBuf::from(format!("tag:{key}")))
+                        .filter(|path| tag_key(path).is_some());
+                    let selected = current
+                        .zip(path.as_deref())
+                        .is_some_and(|(active, target)| same_location(active, target));
                     let response = button(
                         ui,
                         p,
                         line,
                         ui.scope_id().with((group, id)),
                         &tag.name,
-                        false,
+                        selected,
                     );
                     tag_icon(
                         ui,
@@ -454,15 +463,10 @@ fn children(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Vec
                         14.,
                     );
                     let response = response.on_hover_text(&tag.name);
-                    if response.clicked() {
+                    if response.secondary_clicked() {
                         out.push(Message::ShowTags(Some(id)));
-                    } else if response.middle_clicked()
-                        && let Some(key) = app.tags.key_for_id(id)
-                    {
-                        let path = PathBuf::from(format!("tag:{key}"));
-                        if tag_key(&path).is_some() {
-                            out.push(Message::OpenInTab(path));
-                        }
+                    } else if let Some(path) = path {
+                        navigate(response, &path, out);
                     }
                 }
             }
@@ -605,6 +609,74 @@ fn tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_buttons_navigate_manage_or_open_a_new_tab_using_the_original_key() -> std::io::Result<()>
+    {
+        use crate::tags::{Edit, Tag, sqlite};
+        use egui::{Event, PointerButton, RawInput};
+        let root = tempfile::tempdir()?;
+        let named = |name: &str| Tag {
+            name: name.into(),
+            order: 0,
+            ..Default::default()
+        };
+        let tags = sqlite::save(root.path(), Edit::Add(named("品質 QA"), None))?;
+        let id = tags.id_for_key("品質_qa").unwrap();
+        let mut app = Explorer::create(None);
+        app.tags = std::sync::Arc::new(sqlite::save(root.path(), Edit::Update(id, named("確認")))?);
+        let ctx = egui::Context::default();
+        crate::view::install_fonts(&ctx);
+        let draw = |app: &Explorer, events| {
+            let mut out = Vec::new();
+            ctx.run_ui(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut panel = child(ui, rect(10., 10., 240., 300.), "test-tags");
+                    children(&mut panel, app, Palette::new(false), Group::Tags, &mut out);
+                },
+            )
+            .textures_delta
+            .clear();
+            out
+        };
+        let click = |app: &Explorer, button| {
+            let pos = pos2(110., 30.);
+            let event = |pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Default::default(),
+            };
+            draw(app, vec![Event::PointerMoved(pos), event(true)]);
+            draw(app, vec![event(false)])
+        };
+        for expanded in [true, false] {
+            app.pane = expanded;
+            draw(&app, vec![]);
+            assert!(matches!(click(&app, PointerButton::Secondary).as_slice(),
+                [Message::ShowTags(Some(key))] if *key == id));
+            assert!(matches!(click(&app, PointerButton::Middle).as_slice(),
+                [Message::OpenInTab(path)] if path == Path::new("tag:品質_qa")));
+            let mut events = click(&app, PointerButton::Primary);
+            assert!(matches!(events.as_slice(),
+                [Message::Navigate(path)] if path == Path::new("tag:品質_qa")));
+            app.update(
+                events.pop().unwrap(),
+                &crate::worker::Workers::new(ctx.clone()),
+            );
+            assert_eq!(app.tabs.len(), 1);
+            assert_eq!(
+                app.tabs[app.active].history.location(),
+                Some(Path::new("tag:品質_qa"))
+            );
+            assert!(app.tag_dialog.is_none());
+        }
+        Ok(())
+    }
 
     fn place(label: &str, path: &str) -> Place {
         Place {

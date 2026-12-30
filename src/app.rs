@@ -3713,6 +3713,7 @@ impl Explorer {
                 return;
             }
             Key::NewTab => Message::AddTab,
+            Key::EditTags => return self.edit_selected_tags(context),
             Key::NewFolder => Message::Action(Action::Create(NewItem::Folder)),
             Key::NewTextFile => Message::Action(Action::Create(NewItem::TextFile)),
             Key::ReopenTab => {
