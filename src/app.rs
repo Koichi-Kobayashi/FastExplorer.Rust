@@ -182,7 +182,8 @@ pub enum Message {
     NetworkOpened(u64, Instant, Result<(), String>),
     RecentFiles(u64, Arc<Vec<PathBuf>>),
     RecentFolders(u64, Arc<Vec<PathBuf>>),
-    Tagged(Arc<()>, Option<Arc<Vec<tag_view::Item>>>),
+    Tagged(Arc<()>, Option<Arc<tag_view::Rows>>),
+    TagSort(Arc<()>, Column),
     TagRow(Arc<()>, usize, tag_view::Action),
     TagRowReady(Arc<()>, bool),
     History(Direction),
@@ -2286,6 +2287,7 @@ impl Explorer {
                     view.receive(&ticket, items);
                 }
             }
+            Message::TagSort(ticket, column) => self.sort_tag_view(&ticket, column, context),
             Message::TagRow(ticket, row, action) => {
                 self.request_tag_action(ticket, row, action, context)
             }
@@ -2661,7 +2663,11 @@ impl Explorer {
                 if self.columns_loading || self.edit.is_some() {
                     return;
                 }
-                let key = self.tabs[self.active].folder_key;
+                let key = self
+                    .active_tag_view()
+                    .map_or(self.tabs[self.active].folder_key, |view| {
+                        view.table.folder_key
+                    });
                 match context_menu::columns(point, self.current_layout(), key) {
                     Ok(Some(change)) => self.update(Message::Columns(change), context),
                     Ok(None) => {}
@@ -3710,6 +3716,9 @@ impl Explorer {
 
     fn keyboard(&mut self, key: Key, context: &Workers) {
         if self.follow_rename_key(key) {
+            return;
+        }
+        if self.tag_key_command(key, context) {
             return;
         }
         if !matches!(key, Key::Group(_)) {

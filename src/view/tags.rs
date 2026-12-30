@@ -19,15 +19,30 @@ pub(super) fn location_title<'a>(path: &'a Path, tags: &'a Tags) -> std::borrow:
     location_label(path)
 }
 
+pub(super) struct Details<'a> {
+    pub tags: &'a Tags,
+    pub settings: &'a columns::Settings,
+    pub drag: &'a mut Option<ColumnDrag>,
+    pub preferences: crate::preferences::Preferences,
+    pub can_resize: bool,
+}
+
 pub(super) fn tab(
     ui: &mut Ui,
     p: Palette,
     key: &str,
     view: &mut crate::app::tag_view::Results,
-    tags: &Tags,
+    details: Details<'_>,
     out: &mut Vec<Message>,
-) {
+) -> isize {
     use crate::app::tag_view::Action;
+    let Details {
+        tags,
+        settings,
+        drag,
+        preferences,
+        can_resize,
+    } = details;
     let tag = view.id.and_then(|id| tags.definitions.get(&id));
     let data = view.items.clone();
     let items = data.as_deref();
@@ -46,6 +61,10 @@ pub(super) fn tab(
             .on_hover_text(format!("tag:{key}"));
         if let Some(items) = items {
             ui.weak(crate::language::item_count(items.len()));
+            let count = view.table.selection.count(items.len());
+            if count != 0 {
+                ui.weak(crate::language::selected_count(count));
+            }
         }
         if let Some(id) = view.id
             && ui.button(tr("タグの管理")).clicked()
@@ -60,62 +79,141 @@ pub(super) fn tab(
         } else {
             tr("読み込みに失敗しました")
         });
-        return;
+        return 1;
     };
     if items.is_empty() {
         ui.weak(tr("項目はありません"));
-        return;
+        return 1;
     }
-    ScrollArea::vertical()
+    let size = view.table.font_size;
+    let clock = crate::dates::Clock::new(preferences.dates);
+    let row = 30. + size;
+    let (_, header) = ui.allocate_space(vec2(ui.available_width(), HEADER));
+    let list = ui.available_rect_before_wrap();
+    let mut cols = Columns::new(
+        list,
+        size,
+        settings.layout.for_cloud(false),
+        settings.widths(view.table.folder_key),
+        preferences.full_row,
+    );
+    if can_resize && ui.is_enabled() && !egui::Popup::is_any_open(ui.ctx()) {
+        cols.drag(ui, &view.table, header, drag, out);
+    } else {
+        *drag = None;
+    }
+    let body = cols.body(ui, list, items.len() as f32 * row);
+    let width = cols.total.max(body.width());
+    let mut sub = child(ui, list, "tag-rows");
+    if let Some(pos) = view.table.reveal_position.take() {
+        view.table.offset = reveal_offset(view.table.offset, body.height(), pos, row);
+    }
+    let scroll = ScrollArea::both()
         .id_salt(("tag-items", key))
-        .show_rows(ui, 30., items.len(), |ui, rows| {
-            for i in rows {
+        .auto_shrink([false, false])
+        .list_body(list, body)
+        .scroll_offset(vec2(view.table.horizontal_offset, view.table.offset))
+        .animated(false)
+        .show_rows(&mut sub, row, items.len(), |ui, rows| {
+            ui.set_clip_rect(ui.clip_rect().intersect(body));
+            ui.set_min_width(width);
+            for position in rows.clone() {
+                let i = view.table.order.visible[position];
                 let item = &items[i];
                 let path = item.path.as_ref();
-                let (_, r) = ui.allocate_space(vec2(ui.available_width(), 30.));
+                let (_, r) = ui.allocate_space(vec2(width, row));
                 // 仮想スクロールで画面内の行番号が変わってもメニューの対象は固定する。
                 let response = ui.interact(
                     r,
                     ui.scope_id().with(("tag-row", key, path)),
                     Sense::click(),
                 );
-                if response.clicked() || response.secondary_clicked() || response.middle_clicked() {
+                let modifiers = accessibility::selection_modifiers(&response);
+                if response.secondary_clicked() || response.middle_clicked() {
+                    // メニューは右クリックした絶対パスの1件だけを対象とする。
                     view.select(i);
+                } else if response.clicked() {
+                    view.click(i, modifiers.ctrl, modifiers.shift);
                 }
-                if view.selected == Some(i) || response.hovered() {
-                    ui.painter().rect_filled(
-                        r,
-                        4,
-                        if view.selected == Some(i) {
-                            p.active_tab
-                        } else {
-                            p.hover
-                        },
-                    );
+                let selected = view.table.selection.contains(i);
+                if selected || response.hovered() {
+                    ui.painter()
+                        .rect_filled(r, 4, if selected { p.active_tab } else { p.hover });
                 }
+                if view.table.row_focus && view.table.cursor == Some(i) {
+                    ui.painter()
+                        .rect_stroke(r, 4, (1., p.accent), egui::StrokeKind::Inside);
+                }
+                let entry = &view.table.entries[i];
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::Role::Button,
+                        true,
+                        selected,
+                        path.to_string_lossy(),
+                    )
+                });
                 let icon = if item.directory {
                     '\u{e8b7}'
                 } else {
                     '\u{e8a5}'
                 };
-                glyph(ui, r.with_max_x(r.left() + 30.), icon, p.muted, 15.);
-                let text = r.with_min_x(r.left() + 34.);
-                let split = text.left() + text.width() * 0.4;
+                let name = cols.cell(r, Column::Name);
+                glyph(ui, name.with_max_x(name.left() + 22.), icon, p.muted, 15.);
+                let text = name.with_min_x(name.left() + 26.);
+                let split = text.bottom() - 19.;
                 label(
                     ui,
-                    text.with_max_x(split - 6.),
-                    &fast_explorer::navigation::location_name(path),
+                    text.with_max_y(split),
+                    &entry.name.to_string_lossy(),
                     p.text,
-                    14.,
+                    size,
                 );
                 label(
                     ui,
-                    text.with_min_x(split),
+                    text.with_min_y(split - 3.),
                     &path.to_string_lossy(),
                     p.muted,
-                    13.,
+                    12.,
                 );
-                if response.double_clicked() {
+                for c in cols.layout.order {
+                    let cell = cols.cell(r, c);
+                    if !cell.is_positive() || !ui.is_rect_visible(cell) {
+                        continue;
+                    }
+                    match c {
+                        Column::Size => {
+                            ui.painter_at(cell).text(
+                                cell.right_center(),
+                                Align2::RIGHT_CENTER,
+                                display_size(entry),
+                                FontId::proportional(size),
+                                p.text,
+                            );
+                        }
+                        Column::Kind => {
+                            if let Some(kind) = kind_text(entry) {
+                                label(ui, cell, &kind, p.muted, size);
+                            }
+                        }
+                        Column::Modified | Column::Created => {
+                            let time = if c == Column::Modified {
+                                entry.modified
+                            } else {
+                                entry.created
+                            };
+                            if time != 0 {
+                                label(ui, cell, &clock.text(time), p.text, size);
+                                if let Some(delay) = clock.refresh_after(time) {
+                                    ui.ctx().request_repaint_after(delay);
+                                }
+                            }
+                        }
+                        Column::Tags => column(ui, tags, path, cell, p.text, size),
+                        _ => {}
+                    }
+                }
+                if response.double_clicked() && !modifiers.ctrl && !modifiers.shift {
                     out.push(view.action(i, Action::Open));
                 } else if response.middle_clicked() && item.directory {
                     out.push(view.action(i, Action::NewTab));
@@ -149,7 +247,43 @@ pub(super) fn tab(
                 }
                 response.on_hover_text(path.to_string_lossy());
             }
+            rows
         });
+    let offset = scroll.state.clamped_offset();
+    view.table.offset = offset.y;
+    view.table.horizontal_offset = offset.x;
+    let y = body.top() + items.len() as f32 * row - offset.y;
+    if y < body.bottom()
+        && ui
+            .interact(
+                body.with_min_y(y),
+                ui.scope_id().with("tag-blank"),
+                Sense::click(),
+            )
+            .clicked()
+    {
+        view.clear();
+    }
+    // ヘッダーの通常一覧用 Sort は外へ渡さず、対象を特定するチケットを付ける。
+    let mut changes = Vec::new();
+    if let Some(c) = cols.header(ui, &view.table, p, header, *drag, &mut changes)
+        && can_resize
+    {
+        let width = fit_width(ui, &view.table, c, scroll.inner, &clock, tags, Some(items));
+        changes.push(Message::Columns(Change::Width(
+            view.table.folder_key,
+            c,
+            width,
+        )));
+    }
+    for change in changes {
+        match change {
+            Message::Sort(column) => out.push(view.sort_request(column)),
+            Message::Columns(_) | Message::ColumnMenu(_) => out.push(change),
+            _ => {}
+        }
+    }
+    ((body.height() / row).floor() as isize - 1).max(1)
 }
 
 fn selection(ui: &Ui, response: &egui::Response, selected: bool, text: &str) {

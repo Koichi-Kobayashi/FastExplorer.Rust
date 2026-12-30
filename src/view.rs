@@ -783,7 +783,10 @@ impl Screen {
         let status = restore_warning(ui, app, p, status);
         if app.tabs[app.active].history.special().is_some() {
             self.visible_rows = 0..0;
-            self.column_drag = None;
+            let tag = app.active_tag_view().is_some();
+            if !tag {
+                self.column_drag = None;
+            }
             self.marquee = Default::default();
             self.file_drag = Default::default();
             let tab = &mut app.tabs[app.active];
@@ -796,13 +799,29 @@ impl Screen {
                 if let Some(network) = &mut tab.network {
                     home::network(ui, network, &mut out);
                 }
-                if let Some(key) = tab
-                    .history
-                    .location()
-                    .and_then(fast_explorer::navigation::tag_key)
+                if tag
+                    && let Some(key) = tab
+                        .history
+                        .location()
+                        .and_then(fast_explorer::navigation::tag_key)
                     && let Some(view) = &mut app.tag_view
                 {
-                    tags::tab(ui, p, key, view, &app.tags, &mut out);
+                    self.stride = 0;
+                    view.table.font_size = tab.font_size;
+                    self.page = tags::tab(
+                        ui,
+                        p,
+                        key,
+                        view,
+                        tags::Details {
+                            tags: &app.tags,
+                            settings: &app.columns,
+                            drag: &mut self.column_drag,
+                            preferences: app.preferences,
+                            can_resize: !app.columns_loading && app.edit.is_none(),
+                        },
+                        &mut out,
+                    );
                 }
             });
             let info = tab.error.as_deref().unwrap_or(if tab.loading {
@@ -910,7 +929,7 @@ impl Screen {
             let end = ((tab.offset + list.height()) / row).ceil() as usize;
             let visible =
                 range.start.max(tab.order.before(first))..range.end.min(tab.order.before(end));
-            let width = fit_width(ui, tab, column, visible, &clock, &app.tags);
+            let width = fit_width(ui, tab, column, visible, &clock, &app.tags, None);
             out.push(Message::Columns(Change::Width(
                 tab.folder_key,
                 column,
@@ -2091,6 +2110,7 @@ fn fit_width(
     visible: std::ops::Range<usize>,
     clock: &crate::dates::Clock,
     tags: &crate::tags::Tags,
+    tagged: Option<&[crate::app::tag_view::Item]>,
 ) -> u16 {
     let measure = |text: String, size| {
         ui.painter()
@@ -2101,7 +2121,8 @@ fn fit_width(
     // ソートしていない列にも、後から矢印を表示できる余白を確保する。
     let mut width = measure(columns::title(column).to_owned(), 13.0) + 16.0;
     for pos in visible {
-        let entry = &tab.entries[tab.order.visible[pos]];
+        let index = tab.order.visible[pos];
+        let entry = &tab.entries[index];
         let size = tab.font_size;
         let content = match column {
             Column::Name => {
@@ -2109,11 +2130,20 @@ fn fit_width(
             }
             Column::Size => measure(display_size(entry), size),
             Column::Kind => kind_text(entry).map_or(0.0, |s| measure(s, size)),
-            Column::Tags => tab.history.current().map_or(0.0, |parent| {
-                tags.badges(&parent.join(&entry.name))
-                    .map(|tag| measure(tag.name.clone(), size) + 29.0)
-                    .sum()
-            }),
+            Column::Tags => {
+                let badges = |path: &Path| {
+                    tags.badges(path)
+                        .map(|tag| measure(tag.name.clone(), size) + 29.0)
+                        .sum::<f32>()
+                };
+                if let Some(items) = tagged {
+                    badges(&items[index].path)
+                } else {
+                    tab.history
+                        .current()
+                        .map_or(0.0, |parent| badges(&parent.join(&entry.name)))
+                }
+            }
             Column::Modified if entry.modified != 0 => measure(clock.text(entry.modified), size),
             Column::Created if entry.created != 0 => measure(clock.text(entry.created), size),
             _ => 0.0,

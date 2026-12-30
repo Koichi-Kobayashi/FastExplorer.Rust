@@ -141,6 +141,13 @@ fn right_click_uses_the_clicked_tag_result_even_when_names_are_identical() -> io
     };
     draw(vec![]);
     let (frame, _) = draw(vec![]);
+    let (_, header) = draw(click(locate(&frame, tr("サイズ")), PointerButton::Primary));
+    assert!(
+        header
+            .iter()
+            .any(|m| matches!(m, Message::TagSort(_, fast_explorer::entries::Column::Size)))
+    );
+    assert!(!header.iter().any(|m| matches!(m, Message::Sort(_))));
     let row = locate(&frame, f.second.to_str().unwrap());
     draw(click(row, PointerButton::Secondary));
     draw(vec![]);
@@ -158,7 +165,7 @@ fn right_click_uses_the_clicked_tag_result_even_when_names_are_identical() -> io
     f.app.update(request, &f.workers);
     f.wait();
     assert_eq!(f.app.properties.as_ref().unwrap().path, f.second);
-    assert_eq!(f.app.tag_view.as_ref().unwrap().selected, Some(1));
+    assert_eq!(f.app.tag_view.as_ref().unwrap().selected(), Some(1));
     assert!(f.app.tabs[0].single_path().is_none());
     Ok(())
 }
@@ -204,5 +211,101 @@ fn tag_row_removal_and_open_parent_use_only_the_selected_absolute_path() -> io::
     f.wait();
     assert_eq!(f.app.tabs[0].history.current(), f.first.parent());
     assert_eq!(f.app.tabs[0].single_path(), Some(f.first));
+    Ok(())
+}
+
+#[test]
+fn sort_tag_results_by_metadata_keeps_absolute_selection_and_rejects_old_actions() -> io::Result<()>
+{
+    use fast_explorer::entries::Column;
+    let mut f = Fixture::new()?;
+    fs::write(&f.first, b"longer file")?;
+    f.app.tag_view = None;
+    f.app.sync_tag_view(&f.workers);
+    f.wait();
+    f.request(0, Action::Properties);
+    let view = f.app.active_tag_view().unwrap();
+    let stale = view.action(0, Action::Edit);
+    let token = view.pending.as_ref().unwrap().token.clone();
+    let old = view.ticket.clone();
+    let initial = view.items.clone();
+    let request = view.sort_request(Column::Size);
+    f.app.update(request, &f.workers);
+    f.app.update(stale, &f.workers);
+    f.app.update(Message::TagRowReady(token, true), &f.workers);
+    f.app.update(Message::Tagged(old, initial), &f.workers);
+    assert!(f.app.active_tag_view().unwrap().loading());
+    f.wait();
+    assert!(f.app.properties.is_none() && f.app.tag_dialog.is_none());
+    let view = f.app.active_tag_view().unwrap();
+    assert_eq!(&*view.table.order.visible, &[1, 0]);
+    assert_eq!(view.table.entries[0].size, 11);
+    assert_ne!(view.table.entries[0].modified, 0);
+    assert_ne!(view.table.entries[0].created, 0);
+    assert_eq!(view.selected(), Some(0));
+    assert_eq!(f.app.selected_tag_target().as_ref(), Some(&f.first));
+    let request = view.sort_request(Column::Size);
+    f.app.update(request, &f.workers);
+    f.wait();
+    let view = f.app.active_tag_view().unwrap();
+    assert_eq!(&*view.table.order.visible, &[0, 1]);
+    assert_eq!(view.table.sort.column, Column::Size);
+    assert!(view.table.sort.descending);
+    assert!(f.app.tabs[0].entries.is_empty());
+    assert_eq!(f.app.tabs[0].sort.column, Column::Name);
+    Ok(())
+}
+
+#[test]
+fn tag_result_keyboard_and_range_use_visible_order_without_selecting_real_tab_rows()
+-> io::Result<()> {
+    use crate::keyboard::{Key, Movement};
+    use fast_explorer::entries::Column;
+    let mut f = Fixture::new()?;
+    let extra = f.root.path().join("資料2.txt");
+    fs::write(&extra, b"x")?;
+    let id = f.app.tags.id_for_key("確認").unwrap();
+    f.app.tags = Arc::new(sqlite::save(
+        f.root.path(),
+        Edit::Assign(id, Targets::Single(extra.clone()), true),
+    )?);
+    f.app.sync_tag_view(&f.workers);
+    f.wait();
+    let request = f.app.active_tag_view().unwrap().sort_request(Column::Size);
+    f.app.update(request, &f.workers);
+    f.wait();
+    let view = f.app.tag_view.as_mut().unwrap();
+    let order = view.table.order.visible.clone();
+    assert_eq!(view.items.as_ref().unwrap()[order[0]].path.as_ref(), extra);
+    view.select(order[0]);
+    view.click(order[1], false, true);
+    assert_eq!(view.table.selection.count(3), 2);
+    assert!(!view.table.selection.contains(order[2]));
+    view.click(order[0], true, false);
+    assert_eq!(view.selected(), Some(order[1]));
+    let mut press = |key| f.app.update(Message::Keyboard(key), &f.workers);
+    press(Key::SelectAll);
+    press(Key::Enter);
+    press(Key::FocusRow(Movement::Last));
+    press(Key::ToggleRow);
+    let view = f.app.active_tag_view().unwrap();
+    assert!(view.pending.is_none());
+    assert_eq!(view.table.selection.count(3), 2);
+    assert!(!view.table.selection.contains(order[2]));
+    for key in [
+        Key::Move(Movement::First, false),
+        Key::Move(Movement::Last, true),
+    ] {
+        f.app.update(Message::Keyboard(key), &f.workers);
+    }
+    let view = f.app.active_tag_view().unwrap();
+    assert_eq!(view.selected(), Some(order[2]));
+    assert_eq!(view.table.selection.count(3), 3);
+    assert_eq!(view.table.reveal_position, Some(2));
+    f.app
+        .update(Message::Keyboard(Key::ClearSelection), &f.workers);
+    assert_eq!(f.app.active_tag_view().unwrap().selected(), None);
+    assert!(f.app.tabs[0].cursor.is_none());
+    assert!(f.app.tabs[0].single_path().is_none());
     Ok(())
 }

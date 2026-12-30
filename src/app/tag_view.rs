@@ -1,11 +1,15 @@
 //! タグタブには異なる親フォルダーの項目が並ぶ。通常の一覧とは別に絶対パスを保持する。
-use super::{Explorer, Generation, Message, Tags, Task, Workers};
+use super::{Explorer, Generation, Message, Tab, Tags, Task, Workers};
 use crate::journal::{ParentCache, TransferSource, Version};
-use fast_explorer::navigation::tag_key;
+use fast_explorer::{entries::Entry, navigation::tag_key};
 use std::{
+    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Weak},
 };
+
+mod table;
+pub use table::Rows;
 
 pub struct Item {
     pub path: Arc<Path>,
@@ -38,17 +42,27 @@ impl Item {
         )
     }
 
-    fn read(path: Arc<Path>, parents: &mut ParentCache) -> Option<Self> {
+    fn read(path: Arc<Path>, parents: &mut ParentCache) -> Option<(Self, Entry)> {
         if !path.is_absolute() || fast_explorer::navigation::virtual_place(&path).is_some() {
             return None;
         }
-        let directory = path.metadata().ok()?.is_dir();
+        let metadata = path.metadata().ok()?;
+        let mut entry = Entry::new(
+            path.file_name().unwrap_or(path.as_os_str()).to_owned(),
+            metadata.file_attributes(),
+            metadata.file_size(),
+            metadata.last_write_time(),
+        );
+        entry.created = metadata.creation_time();
         let identity = Identity::capture(&path, parents);
-        Some(Self {
-            path,
-            directory,
-            identity,
-        })
+        Some((
+            Self {
+                path,
+                directory: entry.directory,
+                identity,
+            },
+            entry,
+        ))
     }
 
     fn current(&self) -> bool {
@@ -93,14 +107,14 @@ pub struct Results {
     task: Option<Task>,
     pending: Option<Pending>,
     pub id: Option<u64>,
-    pub items: Option<Arc<Vec<Item>>>,
-    pub selected: Option<usize>,
+    pub items: Option<Arc<Rows>>,
+    // 選択・幅・表示順だけ通常一覧と共用する。実タブの一覧や履歴には項目を入れない。
+    pub table: Box<Tab>,
 }
 
 impl Results {
     pub fn select(&mut self, row: usize) {
-        self.pending = None;
-        self.selected = Some(row);
+        self.click(row, false, false);
     }
 
     pub fn action(&self, row: usize, action: Action) -> Message {
@@ -111,10 +125,15 @@ impl Results {
         self.task.is_some()
     }
 
-    pub(super) fn receive(&mut self, ticket: &Arc<()>, items: Option<Arc<Vec<Item>>>) {
+    pub(super) fn receive(&mut self, ticket: &Arc<()>, items: Option<Arc<Rows>>) {
         if self.task.is_some() && Arc::ptr_eq(&self.ticket, ticket) {
             self.task = None;
-            self.items = items;
+            if let Some(items) = items {
+                self.table.entries = items.entries.clone();
+                self.table.set_order(&items.order);
+                self.items = Some(items);
+            }
+            self.table.sort = self.table.order.sort;
         }
     }
 }
@@ -137,8 +156,8 @@ impl Explorer {
         {
             return false;
         }
-        if let Some(view) = &self.tag_view
-            && let Some(row) = view.selected
+        if let Some(view) = self.active_tag_view()
+            && let Some(row) = view.selected()
             && !eframe::egui::Popup::is_any_open(&context.ctx())
         {
             self.request_tag_action(view.ticket.clone(), row, action, context);
@@ -157,7 +176,7 @@ impl Explorer {
         (view.tab == tab.id
             && view.request == tab.request
             && !tab.loading
-            && view.selected == Some(row)
+            && view.selected() == Some(row)
             && view.source.ptr_eq(&Arc::downgrade(&self.tags))
             && self.tags.id_for_key(key) == Some(id)
             && self.tags.has(&item.path, id))
@@ -253,7 +272,7 @@ impl Explorer {
             return None;
         }
         if tab.history.location().and_then(tag_key).is_some() {
-            let (_, item, _) = self.tag_row(self.tag_view.as_ref()?.selected?)?;
+            let (_, item, _) = self.tag_row(self.tag_view.as_ref()?.selected()?)?;
             return Some(item.path.to_path_buf());
         }
         let rows = &tab.order.visible;
@@ -298,6 +317,14 @@ impl Explorer {
         }
         let id = self.tags.id_for_key(key);
         let ticket = Arc::new(());
+        let mut table = Box::new(Tab::new(tab.id));
+        table.folder_key = tab
+            .history
+            .location()
+            .map(crate::columns::folder_key)
+            .unwrap_or_default();
+        table.font_size = tab.font_size;
+        table.explorer_order = tab.explorer_order;
         // 未登録キーは空のまま保持する。search(None, ...) は全件検索なので渡さない。
         let task = id.map(|id| {
             let tags = self.tags.clone();
@@ -305,13 +332,13 @@ impl Explorer {
             workers.submit(
                 move |task| {
                     let mut parents = ParentCache::default();
-                    let items = tags
+                    let (items, entries) = tags
                         .search(Some(id), "")
                         .into_iter()
                         .take_while(|_| !task.is_cancelled())
                         .filter_map(|path| Item::read(path, &mut parents))
-                        .collect();
-                    Message::Tagged(token, Some(Arc::new(items)))
+                        .unzip();
+                    Message::Tagged(token, Rows::new(items, entries, &task))
                 },
                 Message::Tagged(ticket.clone(), None),
             )
@@ -325,7 +352,7 @@ impl Explorer {
             pending: None,
             id,
             items: id.is_none().then(Arc::default),
-            selected: None,
+            table,
         });
     }
 }
@@ -477,7 +504,7 @@ mod tests {
         let rows = app.tag_view.as_ref().unwrap().items.clone().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].path.as_ref(), item);
-        app.tag_view.as_mut().unwrap().selected = Some(0);
+        app.tag_view.as_mut().unwrap().select(0);
         assert_eq!(app.selected_tag_target().as_ref(), Some(&item));
         app.update(Message::Switch(Some(1)), &workers);
         assert!(app.selected_tag_target().is_none());
