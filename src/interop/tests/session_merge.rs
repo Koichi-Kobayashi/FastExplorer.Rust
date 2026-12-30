@@ -134,6 +134,32 @@ fn placement_and_tabs_survive_in_either_save_order() -> io::Result<()> {
 }
 
 #[test]
+fn initial_window_offsets_keep_first_placement_and_allow_second_window_to_retire() -> io::Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let path = root.join("window_settings.json");
+    let local = root.join("session-v1.txt");
+    fs::write(&path, r#"{"KeepRunningInBackground":true,"TabPaths":[""]}"#)?;
+    let (mut a, mut first) = open(root)?;
+    let (mut b, mut next) = open(root)?;
+    first.window = Some(crate::session::Window {
+        bounds: [15, 20, 1015, 720],
+        maximized: false,
+    });
+    next.window = Some(crate::session::Window {
+        bounds: [45, 50, 1045, 750],
+        maximized: false,
+    });
+    a.persist_session(&first, &local)?;
+    b.persist_session(&next, &local)?;
+    let (_, restored) = open(root)?;
+    assert_eq!(restored.window, first.window);
+    assert_eq!(restored.tabs, first.tabs);
+    Ok(())
+}
+
+#[test]
 fn stale_split_keeps_the_newer_arrays_and_still_saves_placement() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();

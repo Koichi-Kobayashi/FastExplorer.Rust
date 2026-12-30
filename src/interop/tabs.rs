@@ -36,9 +36,10 @@ const TABS: &[&str] = &[
     "LeftSideTabVerticalOffset",
     "RightSideTabVerticalOffset",
 ];
+const PLACEMENT: &[&str] = &["Width", "Height", "Left", "Top", "State"];
 const PARTS: [&[&str]; 4] = [
     TABS,
-    &["Width", "Height", "Left", "Top", "State"],
+    PLACEMENT,
     &["TabDisplayMode"],
     &["IsNavigationPaneOpen"],
 ];
@@ -126,7 +127,11 @@ impl Baseline {
         let mut conflict = false;
         for (keys, modified) in PARTS.into_iter().zip(changed) {
             if !same(&self.original, disk, keys) && !same(&next, disk, keys) {
-                conflict |= modified || (unchanged && keys == TABS);
+                // 配置が未記録の初回は Windows が各窓を別の座標に置く。
+                // 先に保存した配置を採用し、自動配置の差だけでトレイ格納を止めない。
+                let initial_placement =
+                    keys == PLACEMENT && keys.iter().all(|k| self.original.get(*k).is_none());
+                conflict |= (modified && !initial_placement) || (unchanged && keys == TABS);
                 continue;
             }
             // 配置だけ変えた窓が、タブの省略値を新しい書き込みに見せないようにする。
