@@ -25,6 +25,7 @@ pub struct TypeAhead {
     prefix: String,
     last: Option<Instant>,
     scope: Option<(u64, u64)>,
+    bin: Option<crate::view::recycle::SearchScope>,
     generation: Generation,
     task: Option<Task>,
     after_match: Option<Key>,
@@ -64,6 +65,7 @@ impl TypeAhead {
         self.prefix.clear();
         self.last = None;
         self.scope = None;
+        self.bin = None;
         self.position = None;
         self.skip = 0;
     }
@@ -75,9 +77,16 @@ impl TypeAhead {
 
     // 別タブや並べ替え前の検索語に Backspace を渡さない。
     pub fn active_for(&self, tab: &Tab, now: Instant) -> bool {
-        !self.prefix.is_empty()
-            && self.scope == Some((tab.id, tab.order_revision))
-            && !self.expired(now)
+        !self.prefix.is_empty() && self.same_list(tab) && !self.expired(now)
+    }
+
+    fn same_list(&self, tab: &Tab) -> bool {
+        self.scope == Some((tab.id, tab.order_revision))
+            && match (&self.bin, &tab.bin) {
+                (None, None) => true,
+                (Some(scope), Some(bin)) => scope.accepts(bin),
+                _ => false,
+            }
     }
 
     fn edit(&mut self, input: Input, now: Instant) {
@@ -113,7 +122,7 @@ impl TypeAhead {
 
     pub fn input(&mut self, input: Input, now: Instant, tab: &Tab, workers: &Workers) {
         let scope = (tab.id, tab.order_revision);
-        if self.scope != Some(scope) {
+        if !self.same_list(tab) {
             self.reset();
         }
         self.edit(input, now);
@@ -127,6 +136,18 @@ impl TypeAhead {
         let prefix: Vec<_> = self.prefix.encode_utf16().collect();
         let start = self.position.map_or(0, |pos| pos + 1);
         let skip = self.skip;
+        if let Some(bin) = &tab.bin {
+            let Some((scope, search)) = bin.search(prefix, start, skip) else {
+                self.reset();
+                return;
+            };
+            self.bin = Some(scope);
+            self.task = Some(workers.submit(
+                move |token| Message::PrefixResult(ticket, search(token)),
+                Message::PrefixResult(ticket, None),
+            ));
+            return;
+        }
         let entries = Arc::clone(&tab.entries);
         let order = Arc::clone(&tab.order.visible);
         self.task = Some(workers.submit(
@@ -150,7 +171,7 @@ impl TypeAhead {
         if !self.generation.accepts(ticket) || self.task.take().is_none() {
             return None;
         }
-        if self.scope != Some((tab.id, tab.order_revision)) || tab.loading || tab.filtering() {
+        if !self.same_list(tab) || tab.loading || tab.filtering() {
             self.reset();
             return None;
         }
@@ -166,17 +187,30 @@ fn find_match(
     order: &[usize],
     prefix: &[u16],
     start: usize,
-    mut skip: usize,
+    skip: usize,
     cancelled: impl Fn() -> bool,
 ) -> Option<usize> {
+    find_position(order.len(), start, skip, cancelled, |pos| {
+        entries[order[pos]].starts_with_name(prefix)
+    })
+}
+
+pub(crate) fn find_position(
+    count: usize,
+    start: usize,
+    mut skip: usize,
+    cancelled: impl Fn() -> bool,
+    mut matches_at: impl FnMut(usize) -> bool,
+) -> Option<usize> {
     // 通常は最初の一致で終了。連打が先行した場合だけ、指定回数分の候補を進める。
-    let positions = (start..order.len()).chain(0..start);
+    let start = start.min(count);
+    let positions = (start..count).chain(0..start);
     let mut matches = 0;
     for pos in positions.clone() {
         if cancelled() {
             return None;
         }
-        if entries[order[pos]].starts_with_name(prefix) {
+        if matches_at(pos) {
             if skip == 0 {
                 return Some(pos);
             }
@@ -190,7 +224,7 @@ fn find_match(
     // 連打が候補数を超えても、再走査は1周以内に収める。
     positions
         .take_while(|_| !cancelled())
-        .filter(|&pos| entries[order[pos]].starts_with_name(prefix))
+        .filter(|&pos| matches_at(pos))
         .nth(skip % matches)
 }
 

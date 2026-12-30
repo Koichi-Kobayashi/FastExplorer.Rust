@@ -12,8 +12,10 @@ use std::{collections::BTreeSet, sync::Arc};
 mod drag;
 mod marquee;
 mod refresh;
+mod search;
 mod sort;
 pub use drag::{Drag, handle_drag};
+pub(crate) use search::SearchScope;
 pub use sort::{Field, Order};
 
 #[derive(Default)]

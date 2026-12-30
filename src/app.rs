@@ -1935,7 +1935,10 @@ impl Explorer {
                     self.backspace(context);
                     return;
                 }
-                if tab.loading || tab.filtering() || tab.order.visible.is_empty() {
+                if tab.loading
+                    || tab.filtering()
+                    || (tab.bin.is_none() && tab.order.visible.is_empty())
+                {
                     self.typing.reset();
                     return;
                 }
@@ -1943,9 +1946,15 @@ impl Explorer {
             }
             Message::PrefixResult(ticket, pos) => {
                 let tab = &mut self.tabs[self.active];
-                if let Some((pos, key)) = self.typing.finish(ticket, pos, tab)
-                    && let Some(&index) = tab.order.visible.get(pos)
-                {
+                if let Some((pos, key)) = self.typing.finish(ticket, pos, tab) {
+                    if let Some(bin) = &mut tab.bin {
+                        // ごみ箱では検索で選択するだけ。Enterなどを元パスへ転送しない。
+                        bin.select_match(pos);
+                        return;
+                    }
+                    let Some(&index) = tab.order.visible.get(pos) else {
+                        return;
+                    };
                     tab.select(index, false, false);
                     tab.last_click = None;
                     tab.last_blank_click = None;
