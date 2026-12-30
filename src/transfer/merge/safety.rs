@@ -1,8 +1,11 @@
 //! 同名フォルダーの簡易比較が打ち切られても、リンクを含む木は Shell に渡さない。
 use super::*;
 use crate::language::fill;
-use std::{io, path::Component};
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use std::{io, os::windows::fs::OpenOptionsExt, path::Component};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+};
 
 pub(super) fn link_error(path: &Path) -> String {
     fill(
@@ -46,20 +49,102 @@ pub(super) fn ancestors(path: &Path) -> Result<(), String> {
     chain(path, attributes)
 }
 
-pub(super) fn root(source: &Path, target: &Path) -> Result<Folder, String> {
-    ancestors(source)?;
-    ancestors(target)?;
-    let from = Version::read(source).map_err(|e| failure(source, e))?;
-    let to = Version::read(target).map_err(|e| failure(target, e))?;
-    if from.same_directory(to) {
-        return Err(fill("{0} を確認できません。", target.display()));
+fn pin_directory(path: &Path, expected: Version) -> io::Result<fs::File> {
+    // 属性だけを要求するハンドルは共有制限の対象外になり得る。
+    // 通過権限も指定して親自身の改名を止める。子への書き込みは許可する。
+    let file = fs::File::options()
+        .access_mode(FILE_READ_ATTRIBUTES.0 | FILE_TRAVERSE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .open(path)?;
+    if !Version::inspect(&file)?.same_directory(expected) {
+        return Err(io::Error::other("結合するフォルダーが入れ替わりました"));
     }
-    Ok(Folder {
-        source: source.into(),
-        target: target.into(),
-        from,
-        to,
-    })
+    Ok(file)
+}
+
+impl Layout {
+    pub(super) fn capture_root(&mut self, source: &Path, target: &Path) -> Result<Folder, String> {
+        for path in [source, target] {
+            ancestors(path)?;
+            // 同じ親を使う項目も、最初に確認した時点の実体に限る。
+            for part in path
+                .ancestors()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                if !self.directories.contains_key(part) {
+                    let version = Version::read(part).map_err(|e| failure(part, e))?;
+                    self.directories.insert(part.into(), version);
+                }
+            }
+        }
+        let from = Version::read(source).map_err(|e| failure(source, e))?;
+        let to = Version::read(target).map_err(|e| failure(target, e))?;
+        if from.same_directory(to) {
+            return Err(fill("{0} を確認できません。", target.display()));
+        }
+        let root = Folder {
+            source: source.into(),
+            target: target.into(),
+            from,
+            to,
+        };
+        self.remember(&root);
+        Ok(root)
+    }
+
+    pub(super) fn remember(&mut self, folder: &Folder) {
+        self.directories
+            .entry(folder.source.clone())
+            .or_insert(folder.from);
+        self.directories
+            .entry(folder.target.clone())
+            .or_insert(folder.to);
+    }
+
+    pub(super) fn guard_batch(
+        &self,
+        folder: &Path,
+        paths: &[PathBuf],
+    ) -> Result<Vec<fs::File>, String> {
+        let mut handles = Vec::new();
+        if self.directories.is_empty() {
+            return Ok(handles);
+        }
+        let mut held = HashSet::new();
+        let mut pin = |path: &Path| -> Result<(), String> {
+            if held.contains(path) {
+                return Ok(());
+            }
+            for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+                let (saved, version) = self
+                    .directories
+                    .get_key_value(part)
+                    .ok_or_else(|| fill("{0} を確認できません。", part.display()))?;
+                if held.insert(saved.as_path()) {
+                    // 同じフォルダーなら、先行グループの子の増減で変わる更新日時は問わない。
+                    handles.push(pin_directory(part, *version).map_err(|e| failure(part, e))?);
+                }
+            }
+            Ok(())
+        };
+        pin(folder)?;
+        for path in paths {
+            if let Some(delegated) = self.delegated.get(path) {
+                pin(&delegated.target)?;
+            }
+            // 移動対象自体はロックしない。Shell に渡す子の親だけを固定する。
+            if (self.targets.contains_key(path) || self.delegated.contains_key(path))
+                && let Some(parent) = path.parent()
+            {
+                pin(parent)?;
+            }
+        }
+        Ok(handles)
+    }
 }
 
 fn target_exists(path: &Path, directory: bool) -> Result<bool, String> {

@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+#[cfg(test)]
+mod guard_tests;
 mod safety;
 
 // WPF版 TransferConflicts.Discover と同じ探索上限。途中までの結果は採用しない。
@@ -20,6 +22,7 @@ const TIME_LIMIT: Duration = Duration::from_millis(150);
 #[derive(Default)]
 pub(super) struct Layout {
     targets: BTreeMap<PathBuf, PathBuf>,
+    directories: BTreeMap<PathBuf, Version>,
     folders: Vec<Folder>,
     delegated: BTreeMap<PathBuf, Folder>,
     unchecked: Vec<(PathBuf, PathBuf)>,
@@ -86,7 +89,7 @@ impl Layout {
     }
 
     pub(super) fn expand(&mut self, source: &Path, target: &Path) -> Option<Vec<Item>> {
-        let root = match safety::root(source, target) {
+        let root = match self.capture_root(source, target) {
             Ok(folder) => folder,
             Err(error) => {
                 self.blocked = Some(error);
@@ -168,6 +171,9 @@ impl Layout {
         // 競合がない場合もフォルダー単位で渡す方がShell本来の動作を保てる。
         if !has_conflict || start.elapsed() >= TIME_LIMIT {
             return None;
+        }
+        for folder in &folders {
+            self.remember(folder);
         }
         self.folders.extend(folders);
         self.targets.extend(targets);
@@ -362,6 +368,9 @@ impl Completed {
         if paths.is_empty() {
             return Ok(());
         }
+        // 先のグループの転送・確認中に別の結合先が差し替わることがある。
+        // 子を調べる前から送出完了まで保持し、空になった元の整理前には解放する。
+        let _directories = layout.guard_batch(folder, paths)?;
         // 比較画面での置換は処理済み。既存フォルダーとの結合はShellへ渡す。新しく作るコピー
         // だけ、確定前に内容を記録する。「両方保持」と同じ場所への貼り付けを含む。
         let mut names = HashSet::new();
