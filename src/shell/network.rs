@@ -206,6 +206,22 @@ fn enumerate(
     expired: impl Fn() -> bool,
     mut visit: impl FnMut(NetworkItem, IShellItem) -> Result<()>,
 ) -> Result<()> {
+    let network = virtual_place(folder) == Some(Virtual::Network);
+    children(folder, &expired, |child| {
+        if let Some(entry) = describe(&child, folder, network)
+            && !expired()
+        {
+            visit(entry, child)?;
+        }
+        Ok(())
+    })
+}
+
+fn children(
+    folder: &Path,
+    expired: impl Fn() -> bool,
+    mut visit: impl FnMut(IShellItem) -> Result<()>,
+) -> Result<()> {
     if expired() {
         return Ok(());
     }
@@ -233,7 +249,6 @@ fn enumerate(
         // 空の一覧ではS_FALSEとnullが返る場合もある。
         let Some(items) = items else { return Ok(()) };
         let parent_id = Pidl(SHGetIDListFromObject(&root)?);
-        let network = virtual_place(folder) == Some(Virtual::Network);
         while !expired() {
             let mut ids = [std::ptr::null_mut()];
             let mut count = 0;
@@ -247,11 +262,7 @@ fn enumerate(
                 return Err(E_INVALIDARG.into());
             }
             let child: IShellItem = SHCreateItemWithParent(Some(parent_id.0), &parent, id.0)?;
-            if let Some(entry) = describe(&child, folder, network)
-                && !expired()
-            {
-                visit(entry, child)?;
-            }
+            visit(child)?;
         }
     }
     Ok(())
@@ -338,6 +349,35 @@ mod tests {
             name: "同じ名前".into(),
             category,
         }
+    }
+
+    #[test]
+    #[ignore = "Windowsのネットワーク直下の分類件数だけを照合する"]
+    fn native_network_category_counts() -> Result<()> {
+        // 名前や識別子を記録しない。個々の機器の起動や共有先の列挙は行わない。
+        let _com = ComApartment::initialize()?;
+        let root = Path::new(NETWORK);
+        let mut raw = 0;
+        let mut counts = std::collections::BTreeMap::new();
+        let mut excluded = 0;
+        children(
+            root,
+            || false,
+            |child| {
+                raw += 1;
+                if let Some(entry) = describe(&child, root, true) {
+                    assert!(entry.is_valid_for(root));
+                    assert_ne!(entry.category, Share);
+                    *counts.entry(entry.category).or_insert(0) += 1;
+                } else {
+                    excluded += 1;
+                }
+                Ok(())
+            },
+        )?;
+        eprintln!("Windows Shell {raw} 件、除外 {excluded} 件、分類 {counts:?}");
+        assert_eq!(raw, excluded + counts.values().sum::<i32>());
+        Ok(())
     }
 
     #[test]

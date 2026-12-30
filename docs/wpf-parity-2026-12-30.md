@@ -91,6 +91,7 @@ WPF側のパスはプロジェクト `FastExplorer` を起点に記載してい�
 - 実機用の `cloud::native::probe::windows_cached_status_and_badges` は、環境変数 `FAST_EXPLORER_CLOUD_PROBE` に検証用クラウド項目1件のローカル絶対パス、`FAST_EXPLORER_CLOUD_EXPECTED` に「状態番号,追加バッジ数」を指定し、`cargo test --locked --bin FastExplorer -- --ignored --exact cloud::native::probe::windows_cached_status_and_badges --nocapture` で実行します。ファイル本文や画像を開かず、キャッシュで確認できない場合も不一致として報告します。
 
 - ネットワークの一覧では、専用プロセスが返すPC・機器・共有を1件ずつ検証します。正常終了、切断、応答の途中での打ち切り、時間切れ後の応答、別タブでのF5を模擬しました。右クリックで「開く」「パスをコピー」と余白の「最新の情報に更新」が別々に動くことを描画テストで確認しました。認証の必要な共有への接続は行っていません。
+- Release版で「ネットワーク」を起動し、余白の右クリックから更新、F5、別タブへの切り替えを確認しました。Windowsが列挙した件数は0件で、Rust側で除外した件数も0件でした。`cargo test --locked --lib -- --ignored --exact shell::network::tests::native_network_category_counts --nocapture` で機器名を出力せずに列挙件数と分類を照合できます。実際の機器は起動していません。
 - WPF版 `NetworkBrowserService.cs` と `NetworkDeviceCategory.cs` に合わせて Windows Shell のフォルダーと機器を列挙します。`System.Devices.CategoryIds` と PNP-X の単一・複数の分類IDを参照し、同名の機能を別々に扱います。機器はネットワーク名前空間、UUID、URN、SWD 形式に限定しています。識別子をコマンドとして実行せず、再列挙で名前・分類・識別子が一意に一致する場合にのみ、その場で取得した PIDL を `ShellExecuteExW` に渡します。未知の形式、重複、期限切れや移動後の起動を防ぎます。
 - 共有内の読み込みを専用ワーカー2本に分け、接続が遅い間もローカルの一覧を取得できるようにしました。タイムアウト時はWindows側の同期処理を強制終了せず、45秒で応答待ちをやめ、以降の結果を採用しません。UNCと、取得済みのドライブ情報でネットワークと判定できるドライブが対象です。起動直後のドライブ情報が届く前は、ドライブ文字だけからは判別できません。拒否時の通知はステータスバーに表示します。
 - OneDriveの状態列は同期先とその子孫でだけ表示します。文字の大小、類似名、親への移動を含むパス、左右ペインの表示設定を検証しました。追加バッジ情報が一部だけ壊れている場合に、その情報から同期成功を推測しないことをテストしました。
