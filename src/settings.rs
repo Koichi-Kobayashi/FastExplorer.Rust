@@ -62,6 +62,7 @@ pub enum Save {
     Session(crate::session::Session),
     FinishSession(crate::session::Session, mpsc::Sender<io::Result<()>>),
     RepairSession(mpsc::Sender<io::Result<PathBuf>>),
+    ExportSession(crate::session::Session, mpsc::Sender<io::Result<PathBuf>>),
 }
 pub enum ResultMessage {
     RestoreWarning(String),
@@ -248,6 +249,10 @@ impl Store {
                         }
                         Save::RepairSession(done) => {
                             let _ = done.send(shared.repair_session());
+                            ctx.request_repaint();
+                        }
+                        Save::ExportSession(state, done) => {
+                            let _ = done.send(shared.export_session(&state));
                             ctx.request_repaint();
                         }
                         Save::Library(edit) => {

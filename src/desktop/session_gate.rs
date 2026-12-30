@@ -16,6 +16,8 @@ pub(super) enum Gate {
     Approved,
     RepairPrompt,
     Repairing(Receiver<io::Result<PathBuf>>),
+    Exporting(Receiver<io::Result<PathBuf>>),
+    Exported(PathBuf),
     RepairFailed(String),
 }
 
@@ -46,8 +48,22 @@ impl Gate {
         *self = Self::Writing(rx);
     }
 
+    pub fn export(&mut self, app: &Explorer, session: crate::session::Session) {
+        let (tx, rx) = mpsc::channel();
+        app.queue_setting(Save::ExportSession(session, tx));
+        *self = Self::Exporting(rx);
+    }
+
     fn poll(&mut self, app: &mut Explorer) {
         match self {
+            Self::Exporting(rx) => {
+                if let Some(done) = result(rx) {
+                    *self = match done {
+                        Ok(dir) => Self::Exported(dir),
+                        Err(e) => Self::RepairFailed(e.to_string()),
+                    };
+                }
+            }
             Self::Writing(rx) => {
                 if let Some(done) = result(rx) {
                     *self = match done {
@@ -78,7 +94,14 @@ impl Gate {
             egui::Modal::new(egui::Id::unique("session-save")).show(ctx, |ui| {
                 ui.set_max_width(440.);
                 match self {
-                    Self::Writing(_) | Self::Repairing(_) => {
+                    Self::Exported(path) => {
+                        ui.heading(tr("タブの保存先"));
+                        ui.add(egui::Label::new(path.display().to_string()).wrap().selectable(true));
+                        if ui.button(tr("閉じる")).clicked() || cancel {
+                            *self = Self::Idle;
+                        }
+                    }
+                    Self::Writing(_) | Self::Repairing(_) | Self::Exporting(_) => {
                         ui.label(tr("保存中…"));
                         ctx.request_repaint_after(std::time::Duration::from_millis(100));
                     }
@@ -89,7 +112,7 @@ impl Gate {
                             if ui.button(tr("キャンセル")).clicked() || cancel {
                                 *self = Self::Idle;
                             } else if ui.button(tr("タブの所属を修復")).clicked() {
-                                let (tx,rx) = mpsc::channel();
+                                let (tx, rx) = mpsc::channel();
                                 app.queue_setting(Save::RepairSession(tx));
                                 *self = Self::Repairing(rx);
                                 ctx.request_repaint();

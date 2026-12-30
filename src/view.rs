@@ -2651,6 +2651,17 @@ fn restore_warning(ui: &Ui, app: &mut Explorer, p: Palette, mut area: Rect) -> R
                     app.repair_requested = true;
                     ui.close();
                 }
+                if app.session_protected
+                    && ui
+                        .add_enabled(
+                            !app.busy,
+                            egui::Button::new(tr("現在のタブを別フォルダーに保存")),
+                        )
+                        .clicked()
+                {
+                    app.export_requested = true;
+                    ui.close();
+                }
             });
         area.min.x += 24.;
     }

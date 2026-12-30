@@ -48,6 +48,32 @@ fn explicit_repair_backs_up_original_bytes_and_clears_only_unknown_memberships()
 }
 
 #[test]
+fn unsupported_paths_allow_an_explicit_separate_copy_only() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let path = root.join("window_settings.json");
+    let local = root.join("session-v1.txt");
+    let original =
+        json!({"TabPaths":[r"C:\資料","future:新機能"],"Unknown":7,"SelectedTabIndex":0});
+    fs::write(&path, original.to_string())?;
+    let mut shared = Shared::open(root.to_owned());
+    let state = shared.restore(&local)?.unwrap();
+    assert!(shared.session_warning.is_some());
+    assert!(!shared.can_repair_session());
+    let copy = shared.export_session(&state)?;
+    assert_ne!(copy, shared.export_session(&state)?);
+    assert_eq!(copy.parent(), Some(root));
+    let mut other = Shared::open(copy.clone());
+    assert!(other.restore(&copy.join("session-v1.txt"))?.is_some());
+    assert_eq!(other.data["TabPaths"][0], r"C:\資料");
+    assert!(other.session_warning.is_none());
+    assert!(shared.persist_session(&state, &local).is_err());
+    assert!(!local.exists());
+    assert_eq!(fs::read_to_string(&path)?, original.to_string());
+    Ok(())
+}
+
+#[test]
 fn repair_never_applies_to_a_newer_session_or_hides_another_error() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();

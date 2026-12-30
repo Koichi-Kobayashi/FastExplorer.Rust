@@ -587,6 +587,8 @@ pub struct Explorer {
     save_session_on_close: bool,
     pub can_repair_session: bool,
     pub repair_requested: bool,
+    pub session_protected: bool,
+    pub export_requested: bool,
     pub library: Arc<Library>,
     pub tags: Arc<Tags>,
     pub tag_view: Option<tag_view::Results>,
@@ -1790,6 +1792,8 @@ impl Explorer {
             save_session_on_close: false,
             can_repair_session: false,
             repair_requested: false,
+            session_protected: false,
+            export_requested: false,
             typing: TypeAhead::default(),
             tabs: vec![Tab::new(0)],
             active: 0,
@@ -1940,6 +1944,7 @@ impl Explorer {
                 }
                 ResultMessage::Session(result, prefetch, writable, repairable) => {
                     self.can_repair_session = repairable && self.waiting_session;
+                    self.session_protected = !writable && self.waiting_session;
                     self.save_session_on_close = writable && self.waiting_session;
                     match result {
                         Ok(Some(session)) if self.waiting_session => {
@@ -2086,6 +2091,7 @@ impl Explorer {
 
     pub(crate) fn session_repaired(&mut self, backup: &Path) {
         self.can_repair_session = false;
+        self.session_protected = false;
         self.save_session_on_close = true;
         self.note = crate::language::fill(
             "タブの所属を修復しました。バックアップ先 {0}",

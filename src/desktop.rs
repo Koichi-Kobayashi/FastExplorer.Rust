@@ -764,6 +764,18 @@ impl eframe::App for Desktop {
         }
         self.caption.attach(frame);
         self.draw_content(ui);
+        if std::mem::take(&mut self.left.explorer.export_requested)
+            && self.left.explorer.session_protected
+        {
+            self.session_gate
+                .export(&self.left.explorer, self.session(frame));
+            ui.ctx().request_repaint();
+            if closing {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            return;
+        }
         if std::mem::take(&mut self.left.explorer.repair_requested)
             && self.left.explorer.can_repair_session
         {

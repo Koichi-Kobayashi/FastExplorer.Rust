@@ -204,6 +204,30 @@ impl Shared {
         backup.ok_or_else(invalid)
     }
 
+    // 他の版にしか分からない仮想パスは通常設定に残す。利用者が明示した場合だけ、
+    // 現在のタブを独立した復旧用フォルダーに書き、別プロファイルとして読めるか確かめる。
+    pub fn export_session(&self, state: &Session) -> io::Result<PathBuf> {
+        let dir = tempfile::Builder::new()
+            .prefix("recovered-tabs-")
+            .tempdir_in(&self.root)?;
+        let mut data = json!({});
+        tabs::save(state, &mut data)?;
+        let mut json = fs::File::create_new(dir.path().join("window_settings.json"))?;
+        serde_json::to_writer_pretty(&mut json, &data)?;
+        json.sync_all()?;
+        drop(json);
+        let path = dir.path().join("session-v1.txt");
+        let mut local = fs::File::create_new(&path)?;
+        state.write_to(&mut local)?;
+        local.sync_all()?;
+        drop(local);
+        let mut check = Self::open(dir.path().to_owned());
+        if check.restore(&path)?.is_none() || check.session_warning.is_some() {
+            return Err(invalid());
+        }
+        Ok(dir.keep())
+    }
+
     pub fn save_session(&mut self, state: &Session) -> io::Result<()> {
         if let Some(reason) = &self.session_warning {
             return Err(io::Error::new(io::ErrorKind::InvalidData, reason.clone()));
