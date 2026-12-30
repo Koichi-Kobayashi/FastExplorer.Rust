@@ -488,9 +488,24 @@ pub fn recent_files(
 /// Windowsの「ネットワーク」または指定されたPCの直下だけを列挙する。
 /// 共有へのログインやドライブの割り当てはアプリから行わない。
 pub fn network_items(folder: &Path, expired: impl Fn() -> bool) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    visit_network_items(folder, expired, |path| {
+        found.push(path);
+        Ok(())
+    })?;
+    found.sort_unstable();
+    found.dedup();
+    Ok(found)
+}
+
+/// 途中で接続が止まっても、それまでに取得したPCと共有を呼び出し側に残す。
+pub fn visit_network_items(
+    folder: &Path,
+    expired: impl Fn() -> bool,
+    mut visit: impl FnMut(PathBuf) -> Result<()>,
+) -> Result<()> {
     use crate::navigation::{Virtual, virtual_place};
     let _com = ComApartment::initialize()?;
-    let mut found = Vec::new();
     unsafe {
         let server = matches!(virtual_place(folder), Some(Virtual::Server));
         let root: IShellItem = if server {
@@ -516,13 +531,11 @@ pub fn network_items(folder: &Path, expired: impl Fn() -> bool) -> Result<Vec<Pa
             if (!server && virtual_place(&path) == Some(Virtual::Server))
                 || (server && is_share(folder, &path))
             {
-                found.push(path);
+                visit(path)?;
             }
         }
     }
-    found.sort_unstable();
-    found.dedup();
-    Ok(found)
+    Ok(())
 }
 
 pub fn is_share(server: &Path, path: &Path) -> bool {

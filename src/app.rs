@@ -974,7 +974,11 @@ impl Tab {
                     bin.start(context, false);
                 }
                 Some(Virtual::Network | Virtual::Server) => {
-                    self.network = Some(crate::network::Browser::open(&path, refresh));
+                    self.network = Some(crate::network::Browser::open(
+                        &path,
+                        refresh,
+                        self.network.take(),
+                    ));
                 }
                 // タグの定義はセッションの後に届く。ペインの描画前に最新の定義と照合する。
                 Some(Virtual::Tag) | None => {}

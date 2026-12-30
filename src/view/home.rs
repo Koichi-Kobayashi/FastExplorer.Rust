@@ -149,42 +149,131 @@ fn section(
     ui.add_space(10.0);
 }
 
-pub(super) fn network(ui: &mut Ui, browser: &crate::network::Browser, out: &mut Vec<Message>) {
+pub(super) fn network(ui: &mut Ui, browser: &mut crate::network::Browser, out: &mut Vec<Message>) {
     ui.spacing_mut().item_spacing = vec2(6., 6.);
-    match browser.poll() {
-        None => {
-            ui.spinner();
-            ui.label(tr("Windowsのネットワークの場所を取得しています…"));
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(120));
+    let Some((paths, error)) = browser.poll() else {
+        ui.spinner();
+        ui.label(tr("Windowsのネットワークの場所を取得しています…"));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(120));
+        return;
+    };
+    if let Some(message) = error {
+        ui.label(message);
+        if ui.button(tr("再試行")).clicked() {
+            out.push(Message::Refresh);
         }
-        Some(Err(e)) => {
-            ui.label(e);
-            if ui.button(tr("再試行")).clicked() {
-                out.push(Message::Refresh);
-            }
-        }
-        Some(Ok([])) => {
-            ui.label(tr(
-                "利用できるコンピューターまたは共有フォルダーがありません。",
-            ));
-        }
-        Some(Ok(paths)) => {
-            ScrollArea::vertical().show_rows(ui, 32., paths.len(), |ui, range| {
-                for i in range {
-                    let path = &paths[i];
-                    let b = ui.add_sized(
-                        [ui.available_width(), 32.],
-                        egui::Button::new(path.to_string_lossy().as_ref()).truncate(),
-                    );
-                    if b.clicked() {
-                        out.push(Message::Navigate(path.clone()));
-                    }
-                    if b.middle_clicked() {
-                        out.push(Message::OpenInTab(path.clone()));
-                    }
+    } else if paths.is_empty() {
+        ui.label(tr(
+            "利用できるコンピューターまたは共有フォルダーがありません。",
+        ));
+    }
+    network_rows(ui, paths, out);
+}
+
+fn network_rows(ui: &mut Ui, paths: &[std::path::PathBuf], out: &mut Vec<Message>) {
+    // 先に背景を登録し、行の上では行のメニューだけを開く。
+    let space = ui.interact(
+        ui.available_rect_before_wrap(),
+        ui.scope_id().with("network-space"),
+        Sense::click(),
+    );
+    ScrollArea::vertical().show_rows(ui, 32., paths.len(), |ui, range| {
+        for path in &paths[range] {
+            ui.push_id(path, |ui| {
+                let b = ui.add_sized(
+                    [ui.available_width(), 32.],
+                    egui::Button::new(path.to_string_lossy().as_ref()).truncate(),
+                );
+                if b.clicked() {
+                    out.push(Message::Navigate(path.clone()));
                 }
+                if b.middle_clicked() {
+                    out.push(Message::OpenInTab(path.clone()));
+                }
+                b.context_menu(|ui| {
+                    if ui.button(tr("開く")).clicked() {
+                        out.push(Message::Navigate(path.clone()));
+                        ui.close();
+                    }
+                    if ui.button(tr("パスをコピー")).clicked() {
+                        ui.ctx().copy_text(path.to_string_lossy().into_owned());
+                        ui.close();
+                    }
+                });
             });
+        }
+    });
+    space.context_menu(|ui| {
+        if ui.button(tr("最新の情報に更新")).clicked() {
+            out.push(Message::Refresh);
+            ui.close();
+        }
+    });
+}
+
+#[test]
+fn network_context_menus_act_only_on_the_clicked_row_or_empty_space() {
+    use egui::{Event, PointerButton};
+    let paths = [r"\\pc\other".into(), r"\\pc\資料".into()];
+    for command in ["開く", "パスをコピー", "最新の情報に更新"] {
+        let ctx = egui::Context::default();
+        let draw = |events| {
+            let mut out = vec![];
+            let input = egui::RawInput {
+                screen_rect: Some(rect(0., 0., 540., 380.)),
+                events,
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(input, |ui| network_rows(ui, &paths, &mut out));
+            frame.textures_delta.clear();
+            (frame, out)
+        };
+        let locate = |frame: &egui::FullOutput, label: &str| {
+            frame.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.galley.rows[0].rect().center() + text.pos.to_vec2())
+                }
+                _ => None,
+            })
+        };
+        let click = |pos, button| {
+            let press = |pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Default::default(),
+            };
+            draw(vec![Event::PointerMoved(pos), press(true), press(false)])
+        };
+        draw(vec![]);
+        let (frame, _) = draw(vec![]);
+        let blank = command == "最新の情報に更新";
+        let pos = if blank {
+            pos2(220., 175.)
+        } else {
+            locate(&frame, r"\\pc\資料").unwrap()
+        };
+        assert!(click(pos, PointerButton::Secondary).1.is_empty());
+        draw(vec![]);
+        let (menu, _) = draw(vec![]);
+        assert_eq!(locate(&menu, "最新の情報に更新").is_some(), blank);
+        let item = locate(&menu, command).unwrap();
+        let (frame, out) = click(item, PointerButton::Primary);
+        match command {
+            "開く" => assert!(matches!(out.as_slice(), [Message::Navigate(p)] if *p==paths[1])),
+            "パスをコピー" => {
+                assert!(out.is_empty());
+                assert!(
+                    frame
+                        .platform_output
+                        .commands
+                        .iter()
+                        .any(|cmd| matches!(cmd,
+                    egui::OutputCommand::CopyText(s) if s == r"\\pc\資料"))
+                );
+            }
+            _ => assert!(matches!(out.as_slice(), [Message::Refresh])),
         }
     }
 }

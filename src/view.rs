@@ -778,7 +778,7 @@ impl Screen {
                     self.stride = 0;
                     self.page = bin.list(ui, p, &mut out);
                 }
-                if let Some(network) = &tab.network {
+                if let Some(network) = &mut tab.network {
                     home::network(ui, network, &mut out);
                 }
                 if let Some(key) = tab
