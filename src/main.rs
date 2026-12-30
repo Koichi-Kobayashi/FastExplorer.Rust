@@ -22,6 +22,7 @@ mod preview;
 mod properties;
 mod session;
 mod settings;
+mod store_restart;
 mod tab_history;
 mod tags;
 mod transfer;
@@ -56,25 +57,33 @@ fn main() {
         return;
     }
     let arg = std::env::args_os().nth(1);
+    // WPF の予約引数や無効な再開券をパスに変換して常駐窓に渡さない。
+    let Ok((store_restart, resumed)) = store_restart::Restart::begin(arg.as_deref()) else {
+        return;
+    };
     let mut drop_position = None;
-    let received = if arg.as_deref() == Some(std::ffi::OsStr::new(window_transfer::ARG)) {
+    let received = if let Some(session) = resumed {
+        // 更新中に別窓が保存した通常設定を、以前の再開券で上書きしない。
+        Some((session, None, false))
+    } else if arg.as_deref() == Some(std::ffi::OsStr::new(window_transfer::ARG)) {
         drop_position = window_transfer::position(std::env::args_os().skip(2));
         let Ok(session) = window_transfer::decode(std::io::stdin().lock()) else {
             return;
         };
         let source = window_transfer::Incoming::Tab(session.tabs[0].path.clone());
-        Some((session, source, false))
+        Some((session, Some(source), false))
     } else if arg.as_deref() == Some(std::ffi::OsStr::new(window_transfer::RESTART)) {
         let Ok((session, primary)) = window_transfer::decode_restart(std::io::stdin().lock())
         else {
             return;
         };
-        Some((session, window_transfer::Incoming::Restart, primary))
+        Some((session, Some(window_transfer::Incoming::Restart), primary))
     } else {
         None
     };
-    let (initial, new_window) = if arg.as_deref() == Some(std::ffi::OsStr::new("--fast-launch-v1"))
-    {
+    let (initial, new_window) = if received.is_some() {
+        (None, true)
+    } else if arg.as_deref() == Some(std::ffi::OsStr::new("--fast-launch-v1")) {
         let Ok(req) = interop::resident::parse(std::env::args_os().skip(2).collect()) else {
             std::process::exit(2)
         };
@@ -124,7 +133,7 @@ fn main() {
     let (mut explorer, incoming) = if let Some((session, source, primary)) = received {
         (
             Explorer::receive_session(session, primary, &workers),
-            Some(source),
+            source,
         )
     } else {
         let mut explorer = Explorer::create(initial);
@@ -162,9 +171,9 @@ fn main() {
                     start.elapsed().as_secs_f64() * 1000.0
                 ));
             }
-            Ok(Box::new(desktop::Desktop::new(
-                explorer, workers, incoming, launch,
-            )))
+            let mut desktop = desktop::Desktop::new(explorer, workers, incoming, launch);
+            desktop.store_restart = store_restart;
+            Ok(Box::new(desktop))
         }),
     );
     if let Err(error) = result {
