@@ -1,11 +1,13 @@
 //! ZIP・7zの入出力。作業用の一時フォルダーで全件を処理し、成功した結果だけを公開する。
 mod extraction;
+mod input;
 mod options;
 mod overwrite;
 mod seven;
 mod volumes;
 use crate::app::SelectedPaths;
 use fast_explorer::shell::{publish_unique, validate_name};
+use input::{Folders, Input};
 pub use options::Options;
 use std::{
     ffi::{OsStr, OsString},
@@ -97,13 +99,6 @@ pub struct Job {
     pub finishing: AtomicBool,
     pub confirm: AtomicBool,
     pub approved: AtomicBool,
-}
-
-struct Input {
-    path: PathBuf,
-    name: String,
-    size: Option<u64>,
-    modified: u64,
 }
 
 impl Job {
@@ -290,42 +285,6 @@ impl Job {
         self.publish_extracted(outputs, destination, paths)
     }
 
-    fn inputs(&self, paths: &[PathBuf], parent: &Path) -> io::Result<Vec<Input>> {
-        let mut queue = paths.to_vec();
-        let mut files = Vec::new();
-        while let Some(path) = queue.pop() {
-            self.check()?;
-            let info = fs::symlink_metadata(&path)?;
-            if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-                return Err(io::Error::other("リンクや再解析ポイントは圧縮できません"));
-            }
-            let size = if info.is_dir() {
-                for entry in fs::read_dir(&path)? {
-                    self.check()?;
-                    queue.push(entry?.path());
-                }
-                None
-            } else {
-                Some(info.len())
-            };
-            self.account(size.unwrap_or_default())?;
-            let name = path
-                .strip_prefix(parent)
-                .ok()
-                .and_then(Path::to_str)
-                .ok_or_else(|| io::Error::other("書庫に変換できない名前です"))?
-                .replace('\\', "/");
-            files.push(Input {
-                path,
-                name,
-                size,
-                modified: info.last_write_time(),
-            });
-        }
-        self.ready.store(true, Relaxed);
-        Ok(files)
-    }
-
     fn compress(&self, files: Vec<Input>, output: &Path, level: i64) -> io::Result<()> {
         let mut archive = ZipWriter::new(BufWriter::new(File::create_new(output)?));
         let options = if level == 0 {
@@ -336,24 +295,21 @@ impl Job {
                 .compression_level(Some(level))
         };
         let mut buf = vec![0; 128 * 1024];
-        for Input {
-            path,
-            name,
-            size,
-            modified,
-        } in files
-        {
-            let options = options.last_modified_time(zip_time(modified).unwrap_or_default());
+        let mut folders = Folders::default();
+        for input in files {
             self.check()?;
-            if let Some(len) = size {
+            let options =
+                options.last_modified_time(zip_time(input.version.modified).unwrap_or_default());
+            if let Some(file) = folders.open(&input)? {
+                let len = input.version.size;
                 let mut options = options.large_file(len >= u64::from(u32::MAX));
                 if !self.password.is_empty() {
                     options = options.with_aes_encryption(zip::AesMode::Aes256, &self.password);
                 }
-                archive.start_file(name, options)?;
-                self.copy(File::open(path)?, &mut archive, len, &mut buf)?;
+                archive.start_file(input.name, options)?;
+                self.copy(file, &mut archive, len, &mut buf)?;
             } else {
-                archive.add_directory(name, options)?;
+                archive.add_directory(input.name, options)?;
             }
             self.done.fetch_add(1, Relaxed);
         }

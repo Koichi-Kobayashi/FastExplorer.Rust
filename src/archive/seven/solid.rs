@@ -1,18 +1,16 @@
 //! 7z の複数項目を同じ圧縮ブロックにまとめる。入力は一度に 1 ファイルだけ開く。
 use super::*;
-use std::os::windows::fs::OpenOptionsExt;
-use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+use std::cell::RefCell;
 
 // 大量の項目を一度にライブラリに渡さず、個別の展開で読み直す範囲も制限する。
 // 入力データをこのサイズ分メモリに確保するわけではない。
 const MAX_ENTRIES: usize = 256;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-fn block_length(inputs: &[Input]) -> usize {
+fn block_length(sizes: impl Iterator<Item = u64>) -> usize {
     let mut size = 0;
     let mut count = 0;
-    for input in inputs.iter().take(MAX_ENTRIES) {
-        let bytes = input.size.unwrap_or_default();
+    for bytes in sizes.take(MAX_ENTRIES) {
         if bytes > MAX_BYTES - size {
             break;
         }
@@ -25,7 +23,8 @@ fn block_length(inputs: &[Input]) -> usize {
 
 struct Source<'a> {
     job: &'a Job,
-    path: Option<PathBuf>,
+    folders: &'a RefCell<Folders>,
+    pending: Option<&'a Input>,
     file: Option<BufReader<File>>,
     remaining: u64,
 }
@@ -36,20 +35,14 @@ impl Read for Source<'_> {
         if buf.is_empty() {
             return Ok(0);
         }
-        if let Some(path) = self.path.take() {
-            // 列挙から読み込みまでの間にリンクや別種の項目に変わっていないか確認する。
-            let file = File::options()
-                .read(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-                .open(path)?;
-            let metadata = file.metadata()?;
-            if !metadata.is_file()
-                || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
-                || metadata.len() != self.remaining
-            {
-                return Err(io::Error::other("圧縮する項目が変更されました"));
-            }
-            self.file = Some(BufReader::with_capacity(128 * 1024, file));
+        if let Some(input) = self.pending.take() {
+            // ソリッド圧縮の SeqReader はフォルダーと空ファイルも格納順に読む。
+            // 同時には 1 項目だけ開き、親のハンドルはブロックをまたいで共有する。
+            self.file = self
+                .folders
+                .borrow_mut()
+                .open(input)?
+                .map(|file| BufReader::with_capacity(128 * 1024, file));
         }
         let Some(file) = &mut self.file else {
             return Ok(0);
@@ -72,19 +65,24 @@ impl Read for Source<'_> {
     }
 }
 
-fn entry(job: &Job, input: Input) -> (ArchiveEntry, Source<'_>) {
-    let mut entry = if input.size.is_some() {
+fn entry<'a>(
+    job: &'a Job,
+    folders: &'a RefCell<Folders>,
+    input: &'a Input,
+) -> (ArchiveEntry, Source<'a>) {
+    let mut entry = if input.size().is_some() {
         ArchiveEntry::new_file(&input.name)
     } else {
         ArchiveEntry::new_directory(&input.name)
     };
     entry.has_last_modified_date = true;
-    entry.last_modified_date = input.modified.into();
+    entry.last_modified_date = input.version.modified.into();
     let source = Source {
         job,
-        path: input.size.map(|_| input.path),
+        folders,
+        pending: Some(input),
         file: None,
-        remaining: input.size.unwrap_or_default(),
+        remaining: input.size().unwrap_or_default(),
     };
     (entry, source)
 }
@@ -97,24 +95,31 @@ pub(super) fn write(
     // WPF ArchiveCreation.WriteSevenZip と同じく、スレッドを明示した場合
     // （1 を含む）または暗号化した場合にソリッド圧縮を使う。
     let solid = job.seven.threads != 0 || !job.password.is_empty();
+    let folders = RefCell::new(Folders::default());
     let mut inputs = files.into_iter();
     while !inputs.as_slice().is_empty() {
         job.check()?;
         let count = if solid {
-            block_length(inputs.as_slice())
+            block_length(
+                inputs
+                    .as_slice()
+                    .iter()
+                    .map(|f| f.size().unwrap_or_default()),
+            )
         } else {
             1
         };
         let multiple = inputs.as_slice()[..count]
             .iter()
-            .filter(|input| input.size.is_some_and(|size| size > 0))
+            .filter(|input| input.size().is_some_and(|size| size > 0))
             .nth(1)
             .is_some();
-        let block = inputs.by_ref().take(count);
+        let block = &inputs.as_slice()[..count];
         if multiple {
             let (entries, readers) = block
+                .iter()
                 .map(|input| {
-                    let (mut entry, source) = entry(job, input);
+                    let (mut entry, source) = entry(job, &folders, input);
                     entry.has_stream = source.remaining > 0;
                     (entry, sevenz_rust2::SourceReader::new(source))
                 })
@@ -127,12 +132,20 @@ pub(super) fn write(
         } else {
             for input in block {
                 job.check()?;
-                let (entry, source) = entry(job, input);
-                let source = entry.has_stream.then_some(source);
+                let (entry, source) = entry(job, &folders, input);
+                let source = if entry.has_stream {
+                    Some(source)
+                } else {
+                    // 単独ブロックのフォルダーはライブラリが read を呼ばない。
+                    folders.borrow_mut().open(input)?;
+                    None
+                };
                 writer.push_archive_entry(entry, source).map_err(failure)?;
                 job.done.fetch_add(1, Relaxed);
             }
         }
+        // 次のブロックへ進む前に、このブロックのパスと名前を解放する。
+        inputs.by_ref().take(count).for_each(drop);
     }
     Ok(())
 }
@@ -141,24 +154,11 @@ pub(super) fn write(
 mod tests {
     use super::*;
 
-    fn input(size: u64) -> Input {
-        Input {
-            path: PathBuf::from("sample.txt"),
-            name: "sample.txt".into(),
-            size: Some(size),
-            modified: 0,
-        }
-    }
-
     #[test]
     fn blocks_are_bounded_by_count_and_total_input_size() {
-        let files: Vec<_> = (0..=MAX_ENTRIES).map(|_| input(1)).collect();
-        assert_eq!(block_length(&files), MAX_ENTRIES);
-        assert_eq!(
-            block_length(&[input(10), input(MAX_BYTES - 10), input(1)]),
-            2
-        );
-        assert_eq!(block_length(&[input(u64::MAX), input(1)]), 1);
+        assert_eq!(block_length(std::iter::repeat(1)), MAX_ENTRIES);
+        assert_eq!(block_length([10, MAX_BYTES - 10, 1].into_iter()), 2);
+        assert_eq!(block_length([u64::MAX, 1].into_iter()), 1);
     }
 
     #[test]
@@ -166,19 +166,13 @@ mod tests {
         let root = tempfile::tempdir()?;
         let path = root.path().join("sample.txt");
         let job = Job::new(Mode::Seven(1));
-        let source = || {
-            entry(
-                &job,
-                Input {
-                    path: path.clone(),
-                    ..input(3)
-                },
-            )
-            .1
-        };
+        fs::write(&path, b"abc")?;
+        let inputs = job.inputs(std::slice::from_ref(&path), root.path())?;
+        let folders = RefCell::new(Folders::default());
+        let source = || entry(&job, &folders, &inputs[0]).1;
         let mut reader = source();
         assert!(reader.file.is_none());
-        fs::write(&path, b"abc")?;
+        drop(File::options().write(true).open(&path)?);
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"abc");
