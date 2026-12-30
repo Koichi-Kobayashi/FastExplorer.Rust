@@ -1,11 +1,12 @@
-//! 書庫に上書き対象があるときだけ、全件の反映が終わるまで元ファイルを保管する。
+//! 書庫展開と同名ファイルの置換で、反映が終わるまで元ファイルを保管する。
 //! 通常の「元に戻す」の履歴には追加しない。削除や名前変更には照合済みのハンドルを使う。
 use super::*;
 use copies::streams;
+pub(crate) mod transfer;
 
 // 同じファイルを同じ長さで編集し、更新日時を元に戻した場合も検出する。
 // 確認画面を出す前に読み、利用者の回答を待つ間はハンドルを持たない。
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TargetVersion {
     pub(crate) entry: Version,
     content: [u8; 32],
@@ -20,9 +21,7 @@ impl TargetVersion {
         locks: &mut Vec<File>,
         check: &impl Fn() -> io::Result<()>,
     ) -> io::Result<Self> {
-        if entry.attrs & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_READONLY.0) != 0
-            || Version::inspect(file)? != entry
-        {
+        if entry.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 || Version::inspect(file)? != entry {
             return Err(changed());
         }
         let content = copies::digest_checked(file, entry, check)?;
@@ -68,7 +67,16 @@ impl TargetVersion {
         path: &Path,
         check: impl Fn() -> io::Result<()>,
     ) -> io::Result<VerifiedTarget> {
-        let mut original = copies::open(path, true)?;
+        self.hold(path, true, check)
+    }
+
+    fn hold(
+        self,
+        path: &Path,
+        rename: bool,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<VerifiedTarget> {
+        let mut original = copies::open(path, rename)?;
         let mut locks = Vec::new();
         if Self::read(path, &mut original, self.entry, &mut locks, &check)? != self {
             return Err(changed());
@@ -106,7 +114,7 @@ impl Backup {
         })
     }
 
-    fn discard(self) -> io::Result<()> {
+    pub(crate) fn discard(self) -> io::Result<()> {
         let original = &self.verified.original;
         self.verified
             .version
@@ -126,6 +134,9 @@ pub(crate) fn replace_confirmed(
     verified: VerifiedTarget,
     publish: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Backup> {
+    if verified.version.entry.attrs & FILE_ATTRIBUTE_READONLY.0 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     verified.version.check_entry(&verified.original)?;
     let path = target.with_file_name(format!(
         ".fastexplorer-replaced-{}.tmp",

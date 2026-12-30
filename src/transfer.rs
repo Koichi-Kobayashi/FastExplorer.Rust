@@ -4,10 +4,13 @@ use crate::language::{fill, tr};
 mod merge;
 mod paste;
 #[cfg(test)]
+mod replacement_tests;
+#[cfg(test)]
 mod source_tests;
 use crate::{
     app::Message,
     file_drop::Outcome,
+    journal::publication::transfer::{Comparison, Replacement},
     journal::{ParentCache, TransferSource, Version},
 };
 use eframe::egui::{self, Ui};
@@ -32,8 +35,15 @@ enum Choice {
     Both,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Details(Version, Version);
+#[derive(Debug)]
+struct Details(Version, Version, Result<Comparison, String>);
+
+#[derive(Default)]
+struct Batches {
+    normal: Vec<PathBuf>,
+    both: Vec<PathBuf>,
+    replacements: Vec<Replacement>,
+}
 
 struct Conflict {
     index: usize,
@@ -41,16 +51,36 @@ struct Conflict {
     details: OnceLock<Result<Details, String>>,
 }
 impl Conflict {
-    fn read(&self, source: &Path) -> Result<Details, String> {
+    fn versions(&self, source: &Path) -> Result<(Version, Version), String> {
         let read = |p: &Path| Version::read(p).map_err(|e| format!("{}（{e}）", p.display()));
-        Ok(Details(read(source)?, read(&self.target)?))
+        Ok((read(source)?, read(&self.target)?))
+    }
+
+    #[cfg(test)]
+    fn read(&self, source: &Path) -> Result<Details, String> {
+        self.compare(source, &AtomicBool::new(false))
+    }
+
+    fn compare(&self, source: &Path, stop: &AtomicBool) -> Result<Details, String> {
+        let (a, b) = self.versions(source)?;
+        // 元と先の本文を読めない場合でも、日時と長さで「両方保持」は選べる。
+        let proof = Comparison::capture(source, a, &self.target, b, || {
+            if stop.load(Ordering::Acquire) {
+                Err(std::io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(())
+            }
+        })
+        .map_err(|e| e.to_string());
+        Ok(Details(a, b, proof))
     }
 
     fn ready(&self, choice: Choice) -> bool {
         match choice {
             Choice::Pending => false,
             Choice::Skip => true,
-            Choice::Replace | Choice::Both => matches!(self.details.get(), Some(Ok(_))),
+            Choice::Replace => matches!(self.details.get(), Some(Ok(Details(_, _, Ok(_))))),
+            Choice::Both => matches!(self.details.get(), Some(Ok(_))),
         }
     }
 }
@@ -217,13 +247,12 @@ impl Plan {
                 .all(|(c, &choice)| c.ready(choice))
     }
 
-    fn batches(&self, choices: &[Choice]) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    fn batches(&self, choices: &[Choice]) -> Result<Batches, String> {
         if !self.ready(choices) {
             return Err("比較情報または選択が不足しています".into());
         }
         self.layout.validate(self.routing.mode)?;
-        let mut normal = Vec::new();
-        let mut both = Vec::new();
+        let mut batches = Batches::default();
         let mut conflicts = self.conflicts.iter().zip(choices).peekable();
         let mut parents = ParentCache::default();
         if let Some(originals) = &self.originals {
@@ -241,21 +270,33 @@ impl Plan {
             }
             if let Some((c, &choice)) = conflict {
                 // ファイル名だけでなく、確認画面が使用したID、更新日時、長さ、属性を再照合。
-                let now = c.read(path)?;
-                if c.details.get() != Some(&Ok(now)) {
+                let Some(Ok(Details(a, b, proof))) = c.details.get() else {
+                    return Err("比較情報または選択が不足しています".into());
+                };
+                if c.versions(path)? != (*a, *b) {
                     return Err(format!(
                         "確認中に項目が変更されたため転送を中止しました。{}",
                         path.display()
                     ));
                 }
                 if choice == Choice::Both {
-                    both.push(path.clone());
-                    continue;
+                    batches.both.push(path.clone());
+                } else {
+                    let moving = self.routing.mode.moves(path, &c.target);
+                    let protection = proof.as_ref().map_err(Clone::clone)?;
+                    let replacement = protection.lock(path, &c.target, moving).map_err(|e| {
+                        format!(
+                            "転送元または置換先を再確認できません。{}（{e}）",
+                            c.target.display()
+                        )
+                    })?;
+                    batches.replacements.push(replacement);
                 }
+                continue;
             }
-            normal.push(path.clone());
+            batches.normal.push(path.clone());
         }
-        Ok((normal, both))
+        Ok(batches)
     }
 
     fn execute(&self, choices: &[Choice]) -> Message {
@@ -271,9 +312,17 @@ impl Plan {
         };
         let skipped = self.routing.skipped + choices.iter().filter(|&&c| c == Choice::Skip).count();
         let result = (|| {
-            let (normal, both) = self.batches(choices)?;
+            let Batches {
+                normal,
+                both,
+                replacements,
+            } = self.batches(choices)?;
             let mode = self.routing.mode;
             let mut moved = false;
+            for item in replacements {
+                moved |= item.moving;
+                completed.replace(item, &self.destination)?;
+            }
             for (keep_both, batch) in [(false, normal), (true, both)] {
                 for (moving, items) in mode.split(batch, &self.destination) {
                     if !items.is_empty() {
@@ -336,7 +385,7 @@ impl Review {
                     }
                     let _ = conflict
                         .details
-                        .set(conflict.read(&lookup.paths[conflict.index]));
+                        .set(conflict.compare(&lookup.paths[conflict.index], &stop));
                     if last.elapsed() >= Duration::from_millis(80) {
                         ctx.request_repaint();
                         last = Instant::now();
@@ -427,7 +476,7 @@ impl Review {
                         }
                     });
                 ui.separator();
-                ui.weak(tr("置換時にはWindowsから再度確認されることがあります。"));
+                ui.weak(tr("置換は元に戻せません。"));
                 ui.horizontal(|ui| {
                     let ready = self.pending == 0 && self.plan.ready(&self.choices);
                     if self.pending != 0 {
@@ -489,7 +538,7 @@ impl Conflict {
                 self.target.display()
             ));
         match self.details.get() {
-            Some(Ok(Details(a, b))) => {
+            Some(Ok(Details(a, b, _))) => {
                 let line = |label: &str, item: &Version, other: &Version| {
                     let mut text = format!(
                         "{label}　{} {}　{}",
@@ -521,7 +570,14 @@ impl Conflict {
         }
         ui.horizontal(|ui| {
             for (action, text) in OPTIONS {
-                ui.selectable_value(choice, action, tr(text));
+                if action == Choice::Replace
+                    && let Some(Ok(Details(_, _, Err(error)))) = self.details.get()
+                {
+                    ui.add_enabled(false, egui::Button::selectable(false, tr(text)))
+                        .on_disabled_hover_text(error);
+                } else {
+                    ui.selectable_value(choice, action, tr(text));
+                }
             }
         });
     }
@@ -544,9 +600,9 @@ mod tests {
         let plan = Plan::new(vec![source.clone()], folder, false, None);
         let conflict = &plan.conflicts[0];
         // ワーカーを起動せず、ファイルシステムの時刻精度によらない比較結果を渡す。
-        let Details(mut a, b) = conflict.read(&source).unwrap();
+        let Details(mut a, b, proof) = conflict.read(&source).unwrap();
         a.modified = b.modified + 1;
-        conflict.details.set(Ok(Details(a, b))).unwrap();
+        conflict.details.set(Ok(Details(a, b, proof))).unwrap();
         let mut review = Review {
             plan: Arc::new(plan),
             choices: vec![Choice::Pending],
@@ -848,14 +904,21 @@ mod tests {
         assert!(!plan.ready(&[Pending]));
         assert!(!plan.ready(&[Replace]));
         assert!(plan.ready(&[Skip]));
-        assert_eq!(plan.batches(&[Skip]).unwrap(), (vec![], vec![]));
+        let skipped = plan.batches(&[Skip]).unwrap();
+        assert!(
+            skipped.normal.is_empty() && skipped.both.is_empty() && skipped.replacements.is_empty()
+        );
         let conflict = &plan.conflicts[0];
         conflict.details.set(conflict.read(&source)).unwrap();
-        assert_eq!(
-            plan.batches(&[Both]).unwrap(),
-            (vec![], vec![source.clone()])
-        );
-        assert_eq!(plan.batches(&[Replace]).unwrap(), (vec![source], vec![]));
+        let both = plan.batches(&[Both]).unwrap();
+        assert!(both.normal.is_empty() && both.replacements.is_empty());
+        assert_eq!(both.both, vec![source.clone()]);
+        {
+            let replace = plan.batches(&[Replace]).unwrap();
+            assert!(replace.normal.is_empty() && replace.both.is_empty());
+            assert_eq!(replace.replacements.len(), 1);
+            assert_eq!(replace.replacements[0].from, source);
+        }
         std::fs::write(&target, b"another version")?;
         assert!(plan.batches(&[Replace]).is_err());
         assert_eq!(std::fs::read(&target)?, b"another version");

@@ -2,7 +2,7 @@
 //! ルートから直接の親までの識別子を保存し、実行直前に同じ順で確認する。
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Identity {
     volume: u32,
     file: u64,
@@ -51,7 +51,7 @@ fn directory(
     ))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Parent {
     entry: Identity,
     target: Option<Identity>,
@@ -79,7 +79,7 @@ fn chain(folder: &Path) -> impl Iterator<Item = &Path> {
     folder.ancestors().collect::<Vec<_>>().into_iter().rev()
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Location(Arc<[Parent]>);
 
 // 取り消し履歴を作れないハードリンクや再解析ポイントも、転送時は項目自体を照合する。

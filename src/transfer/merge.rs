@@ -211,6 +211,23 @@ impl Layout {
 }
 
 impl Completed {
+    pub(super) fn replace(&mut self, item: super::Replacement, root: &Path) -> Result<(), String> {
+        let target = item.to.clone();
+        let folder = target.parent().ok_or("置換先を確認できません")?;
+        let name = target.file_name().ok_or("置換先を確認できません")?;
+        let moved = (item.moving && self.track_moves).then(|| item.from.clone());
+        let backup = item
+            .publish()
+            .map_err(|e| format!("{}（{e}）", target.display()))?;
+        // 退避の片付けだけが失敗しても、完了済みの移動や選択先は失わない。
+        if let Some(source) = moved {
+            self.tag_paths.push((source, target.clone()));
+        }
+        let recorded = self.add_names(folder, root, HashSet::from([name.to_owned()]));
+        backup.discard().map_err(|e| e.to_string())?;
+        recorded
+    }
+
     pub(super) fn finish_history(&mut self) {
         // 移動した子 → 整理した親の順で記録する。Undoは逆順なので、
         // 親を復元してから、その実体を確認して子を戻せる。
@@ -243,7 +260,7 @@ impl Completed {
         if paths.is_empty() {
             return Ok(());
         }
-        // 既存フォルダーとの結合・置換は従来どおりShellへ渡す。新しく作るコピー
+        // 比較画面での置換は処理済み。既存フォルダーとの結合はShellへ渡す。新しく作るコピー
         // だけ、確定前に内容を記録する。「両方保持」と同じ場所への貼り付けを含む。
         let mut names = HashSet::new();
         let mut regular = Vec::new();

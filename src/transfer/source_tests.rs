@@ -53,10 +53,9 @@ fn replaced_nonconflicting_source_blocks_paste_and_drop_before_any_transfer() ->
                     moving.then_some(7),
                 )
             };
-            assert_eq!(
-                plan.batches(&[Choice::Skip]).unwrap(),
-                (vec![c.clone(), b.clone()], vec![])
-            );
+            let batches = plan.batches(&[Choice::Skip]).unwrap();
+            assert_eq!(batches.normal, vec![c.clone(), b.clone()]);
+            assert!(batches.both.is_empty() && batches.replacements.is_empty());
             let original = b.with_extension("original");
             fs::rename(&b, &original)?;
             fs::write(&b, b"switch")?;
@@ -157,10 +156,9 @@ fn changed_skipped_source_does_not_block_an_unrelated_copy() -> io::Result<()> {
     let original = a.with_extension("original");
     fs::rename(&a, &original)?;
     fs::write(&a, b"other")?;
-    assert_eq!(
-        plan.batches(&[Choice::Skip]).unwrap(),
-        (vec![b.clone()], vec![])
-    );
+    let batches = plan.batches(&[Choice::Skip]).unwrap();
+    assert_eq!(batches.normal, vec![b.clone()]);
+    assert!(batches.both.is_empty() && batches.replacements.is_empty());
     let Message::DropDone(done) = plan.execute(&[Choice::Skip]) else {
         panic!("転送結果がありません");
     };

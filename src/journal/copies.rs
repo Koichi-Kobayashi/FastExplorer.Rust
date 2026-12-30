@@ -186,10 +186,10 @@ impl Snapshot {
 }
 
 // 作業用フォルダーに予期しないデータが残った時は再帰削除しない。
-struct Stage(PathBuf, Option<Version>);
+pub(super) struct Stage(pub(super) PathBuf, pub(super) Option<Version>);
 
 impl Stage {
-    fn create(parent: &Path) -> io::Result<Self> {
+    pub(super) fn create(parent: &Path) -> io::Result<Self> {
         let path = tempfile::Builder::new()
             .prefix(".fe-copy-")
             .tempdir_in(parent)?
