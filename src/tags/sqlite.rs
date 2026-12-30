@@ -1,8 +1,13 @@
 //! 共有タグの正本は WPF の data.db。個人用 (owner IS NOT NULL) は更新しない。
-use super::{Edit, Tag, Tags};
+use super::{Edit, Relocations, Tag, Tags, key};
 use crate::interop::{file::invalid, tabs::color};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::{collections::BTreeMap, io, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 fn db(e: rusqlite::Error) -> io::Error {
     io::Error::other(e)
@@ -190,6 +195,73 @@ fn add(c: &Connection, id: u64, tag: &Tag) -> io::Result<String> {
     Ok(key)
 }
 
+// WPF の UpdatePathAsync と同じく、元の行を確定してから一括で差し替える。
+// 表示用に統合したパスでは、割当ごとの元の表記・日時・tag_id を復元できない。
+fn relocate(c: &Connection, moves: Relocations<'_>) -> io::Result<()> {
+    if moves.0.is_empty() {
+        return Ok(());
+    }
+    let mut sources = Vec::new();
+    // 移動先にもともとある割当 (None) が最優先。移動元同士の重複は最古の日時を残す。
+    let mut destinations: BTreeMap<(PathBuf, i64), Option<(String, String)>> = BTreeMap::new();
+    {
+        let mut stmt = c
+            .prepare(
+                "SELECT a.path,a.tag_id,a.assigned_utc FROM tag_assignments a
+             JOIN tags t USING(tag_id) WHERE t.owner IS NULL",
+            )
+            .map_err(db)?;
+        let mut rows = stmt.query([]).map_err(db)?;
+        while let Some(row) = rows.next().map_err(db)? {
+            let original: String = row.get(0).map_err(db)?;
+            let path = Path::new(&original);
+            if !path.is_absolute() {
+                continue;
+            }
+            let id: i64 = row.get(1).map_err(db)?;
+            let old = key(path);
+            let Some(to) = moves.destination(&old, path) else {
+                destinations.insert((old, id), None);
+                continue;
+            };
+            if !to.is_absolute() {
+                return Err(invalid());
+            }
+            let assigned: String = row.get(2).map_err(db)?;
+            let target = (key(&to), id);
+            if destinations
+                .get(&target)
+                .is_none_or(|entry| entry.as_ref().is_some_and(|(time, _)| assigned < *time))
+            {
+                destinations.insert(
+                    target,
+                    Some((assigned, to.to_str().ok_or_else(invalid)?.to_owned())),
+                );
+            }
+            sources.push((original, id));
+        }
+    }
+    let mut delete = c
+        .prepare("DELETE FROM tag_assignments WHERE path=? AND tag_id=?")
+        .map_err(db)?;
+    for (path, id) in sources {
+        if delete.execute(params![path, id]).map_err(db)? != 1 {
+            return Err(invalid());
+        }
+    }
+    let mut insert = c
+        .prepare("INSERT INTO tag_assignments(path,tag_id,assigned_utc) VALUES(?,?,?)")
+        .map_err(db)?;
+    for ((_, id), destination) in destinations {
+        if let Some((assigned, path)) = destination
+            && insert.execute(params![path, id, assigned]).map_err(db)? != 1
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 fn apply(c: &Connection, mut tags: Tags, edit: Edit) -> io::Result<Tags> {
     // 配置を変えなかった関連付けの日時や owner 付きタグを残すため、差分だけを書き込む。
     let old_paths = tags.paths.clone();
@@ -230,17 +302,26 @@ fn apply(c: &Connection, mut tags: Tags, edit: Edit) -> io::Result<Tags> {
             _ => {}
         }
     }
-    let mut remove=c.prepare("DELETE FROM tag_assignments WHERE path=? AND tag_id IN (SELECT tag_id FROM tags WHERE tag_key_id=? AND owner IS NULL)").map_err(db)?;
+    // タグごとにパスの大小表記が違う場合や、同じタグに旧版の重複行がある場合も
+    // WPF と同じ照合で対象の共有割当をすべて外す。未割当は差分自体が発生しない。
+    let mut remove = c
+        .prepare(
+            "DELETE FROM tag_assignments WHERE path=? COLLATE WINDOWS_PATH
+         AND tag_id IN (SELECT tag_id FROM tags WHERE tag_key_id=? AND owner IS NULL)",
+        )
+        .map_err(db)?;
     for (k, (path, ids)) in &old_paths {
         for id in ids {
             if !tags
                 .paths
                 .get(k)
                 .is_some_and(|(p, v)| p == path && v.contains(id))
-            {
-                remove
+                && remove
                     .execute(params![path.to_str().ok_or_else(invalid)?, *id as i64])
-                    .map_err(db)?;
+                    .map_err(db)?
+                    == 0
+            {
+                return Err(invalid());
             }
         }
     }
@@ -380,9 +461,14 @@ impl Database {
         if !version(&tx)? {
             return Err(invalid());
         }
-        let current = load(&tx)?;
-        check_targets(before, &current, &edit)?;
-        let mut tags = apply(&tx, current, edit)?;
+        let mut tags = if let Some(moves) = edit.relocations() {
+            relocate(&tx, moves)?;
+            load(&tx)?
+        } else {
+            let current = load(&tx)?;
+            check_targets(before, &current, &edit)?;
+            apply(&tx, current, edit)?
+        };
         load_usage(&tx, &mut tags)?;
         tx.commit().map_err(db)?;
         Ok(tags)
@@ -411,6 +497,158 @@ mod tests {
             name: name.into(),
             ..Tag::default()
         }
+    }
+
+    // WPF から受け取った表記違いと、旧版で重複した行を表示用に統合せず作る。
+    fn seed(c: &Connection, key: &str, path: &str, time: &str) -> io::Result<()> {
+        let n = c
+            .execute(
+                "INSERT INTO tag_assignments SELECT ?1,t.tag_id,?2 FROM tags t
+             JOIN tag_keys k USING(tag_key_id) WHERE k.key=?3 AND t.owner IS NULL",
+                params![path, time, key],
+            )
+            .map_err(db)?;
+        assert_eq!(n, 1);
+        Ok(())
+    }
+
+    fn check_rows(c: &Connection, expected: &[(&str, &str, &str)]) -> io::Result<()> {
+        let mut query = c
+            .prepare(
+                "SELECT coalesce(t.owner,k.key),a.path,a.assigned_utc
+             FROM tag_assignments a JOIN tags t USING(tag_id) JOIN tag_keys k USING(tag_key_id)
+             ORDER BY 1,2,3",
+            )
+            .map_err(db)?;
+        let mut rows = query.query([]).map_err(db)?;
+        for &(name, path, time) in expected {
+            let row = rows.next().map_err(db)?.unwrap();
+            assert_eq!(row.get::<_, String>(0).map_err(db)?, name);
+            assert_eq!(row.get::<_, String>(1).map_err(db)?, path);
+            assert_eq!(row.get::<_, String>(2).map_err(db)?, time);
+        }
+        assert!(rows.next().map_err(db)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn unassign_removes_mixed_case_and_legacy_duplicates_but_not_private_tags() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let c = connect(&root.join("data.db"))?;
+        let original = r"C:\Ärea\Report.txt";
+        let variant = r"c:\äREA\REPORT.TXT";
+        seed(&c, "home", original, "2001")?;
+        seed(&c, "work", variant, "2002")?;
+        let before = load(&c)?;
+        let home = before.id_for_key("home").unwrap();
+        let work = before.id_for_key("work").unwrap();
+        let paths = before.search(None, "");
+        assert_eq!(paths.len(), 1);
+        // SQLite の列挙順に関係なく、一覧の代表表記とは違う方の割当を最初に外す。
+        let (remove, keep) = if paths[0].as_ref() == Path::new(original) {
+            (work, home)
+        } else {
+            (home, work)
+        };
+        let mut database = Database::default();
+        database.save(
+            root,
+            &before,
+            Edit::Assign(remove, Targets::Single(original.into()), false),
+        )?;
+        let reloaded = read(root, &root.join("unused"))?;
+        assert!(!reloaded.has(Path::new(variant), remove));
+        assert!(reloaded.has(Path::new(original), keep));
+
+        let keep_key = reloaded.key_for_id(keep).unwrap();
+        seed(&c, keep_key, r"C:\ÄREA\report.txt", "2003")?;
+        seed(&c, "hobby", variant, "2004")?;
+        c.execute(
+            "INSERT INTO tags(tag_key_id,owner) VALUES(?,'private')",
+            [keep as i64],
+        )
+        .map_err(db)?;
+        c.execute(
+            "INSERT INTO tag_assignments VALUES(?,?,'2005')",
+            params![original, c.last_insert_rowid()],
+        )
+        .map_err(db)?;
+        let changes = [(keep, false)].into();
+        database.save(root, &reloaded, Edit::Set(variant.into(), changes))?;
+        check_rows(
+            &c,
+            &[("hobby", variant, "2004"), ("private", original, "2005")],
+        )?;
+        let after = read(root, &root.join("unused"))?;
+        assert!(!after.has(Path::new(variant), keep));
+        assert_eq!(after.badges(Path::new(original)).count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn ignored_unassignment_rolls_back_the_entire_set() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let c = connect(&root.join("data.db"))?;
+        let path = r"C:\資料\file";
+        seed(&c, "home", path, "2001")?;
+        seed(&c, "work", path, "2002")?;
+        let before = load(&c)?;
+        let home = before.id_for_key("home").unwrap();
+        let work = before.id_for_key("work").unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER refuse BEFORE DELETE ON tag_assignments
+             WHEN OLD.assigned_utc='2002' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .map_err(db)?;
+        let edit = || Edit::Set(path.into(), [(home, false), (work, false)].into());
+        let mut database = Database::default();
+        assert!(database.save(root, &before, edit()).is_err());
+        check_rows(&c, &[("home", path, "2001"), ("work", path, "2002")])?;
+        c.execute_batch("DROP TRIGGER refuse").map_err(db)?;
+        assert!(database.save(root, &before, edit())?.empty());
+        check_rows(&c, &[])
+    }
+
+    #[test]
+    fn moving_shared_tags_keeps_assignment_times_and_existing_destinations() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let c = connect(&root.join("data.db"))?;
+        let neighbor = r"C:\DocsExtra\資料.txt";
+        seed(&c, "home", r"C:\Docs\資料.txt", "2003")?;
+        seed(&c, "home", r"c:\DOCS\資料.txt", "2001")?;
+        seed(&c, "work", r"C:\Docs\資料.txt", "2002")?;
+        seed(&c, "work", r"D:\ARCHIVE\資料.TXT", "2004")?;
+        seed(&c, "hobby", neighbor, "2005")?;
+        let moved = save(root, Edit::Rename(r"c:\docs".into(), r"D:\Archive".into()))?;
+        assert_eq!(moved.badges(Path::new(r"D:\archive\資料.txt")).count(), 2);
+        check_rows(
+            &c,
+            &[
+                ("hobby", neighbor, "2005"),
+                ("home", r"D:\Archive\資料.txt", "2001"),
+                ("work", r"D:\ARCHIVE\資料.TXT", "2004"),
+            ],
+        )?;
+        let numbered = r"D:\archive\資料 (2).txt";
+        let transfer = Edit::Transferred(
+            std::sync::Arc::default(),
+            std::sync::Arc::new(vec![
+                (r"D:\Archive".into(), r"D:\archive".into()),
+                (r"D:\Archive\資料.txt".into(), numbered.into()),
+            ]),
+        );
+        save(root, transfer)?;
+        check_rows(
+            &c,
+            &[
+                ("hobby", neighbor, "2005"),
+                ("home", numbered, "2001"),
+                ("work", numbered, "2004"),
+            ],
+        )
     }
 
     #[test]

@@ -4,7 +4,7 @@ pub(crate) mod sqlite;
 use crate::{app::SelectedPaths, library::decode};
 use std::sync::Arc;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -53,6 +53,46 @@ pub enum Edit {
     Rename(PathBuf, PathBuf),
     Moved(Arc<Vec<crate::journal::Step>>, bool),
     Transferred(Arc<Vec<crate::journal::Step>>, Arc<Vec<(PathBuf, PathBuf)>>),
+}
+
+struct Relocations<'a>(HashMap<PathBuf, &'a Path>);
+
+impl Edit {
+    fn relocations(&self) -> Option<Relocations<'_>> {
+        let paths = match self {
+            Self::Rename(from, to) => [(key(from), to.as_path())].into(),
+            Self::Moved(steps, forward) => steps
+                .iter()
+                .filter(|s| s.moves_tags())
+                .map(|s| {
+                    let (from, to) = s.paths(*forward);
+                    (key(from), to)
+                })
+                .collect(),
+            Self::Transferred(steps, pairs) => {
+                // Shell の通知にファイル ID で再確認できた移動先を優先して重ねる。
+                let paths = pairs.iter().map(|(from, to)| (key(from), to.as_path()));
+                let verified = steps
+                    .iter()
+                    .filter(|s| s.moves_tags())
+                    .map(|s| (key(&s.from), s.to.as_path()));
+                paths.chain(verified).collect()
+            }
+            _ => return None,
+        };
+        Some(Relocations(paths))
+    }
+}
+
+impl Relocations<'_> {
+    // 親の移動と「両方保持」による子の採番が重なるときは、最も深い指定を使う。
+    fn destination(&self, old: &Path, path: &Path) -> Option<PathBuf> {
+        old.ancestors().find_map(|ancestor| {
+            let mut to = self.0.get(ancestor)?.to_path_buf();
+            to.extend(path.components().skip(ancestor.components().count()));
+            Some(to)
+        })
+    }
 }
 
 #[derive(Default)]
@@ -266,60 +306,16 @@ impl Tags {
                     self.assign(id, path.clone(), add)?;
                 }
             }
-            Edit::Moved(steps, forward) => {
-                // 一括移動の全件を設定用スレッドで処理し、タグファイルの保存は1回だけ。
-                let mapping: std::collections::HashMap<_, _> = steps
-                    .iter()
-                    .filter(|s| s.moves_tags())
-                    .map(|s| {
-                        let (from, to) = s.paths(forward);
-                        (key(from), to)
-                    })
-                    .collect();
-                self.relocate(mapping);
-            }
-            Edit::Transferred(steps, pairs) => {
-                // 別ドライブの移動や親の結合でもShellが通知した転送先が分かる。
-                // IDで再確認できた履歴を優先し、全件をまとめて1回だけ保存する。
-                let paths = pairs.iter().map(|(from, to)| (key(from), to.as_path()));
-                let verified = steps
-                    .iter()
-                    .filter(|step| step.moves_tags())
-                    .map(|step| (key(&step.from), step.to.as_path()));
-                self.relocate(paths.chain(verified).collect());
-            }
-            Edit::Rename(old, new) => {
-                let prefix = key(&old);
-                let moved: Vec<_> = self
-                    .paths
-                    .keys()
-                    .filter(|k| k.starts_with(&prefix))
-                    .cloned()
-                    .collect();
-                for k in moved {
-                    if let Some((path, ids)) = self.paths.remove(&k) {
-                        // 親フォルダーの名前を変えた場合は子の相対位置も引き継ぐ。
-                        let mut to = new.clone();
-                        to.extend(path.components().skip(old.components().count()));
-                        self.paths
-                            .entry(key(&to))
-                            .or_insert_with(|| (to.into(), BTreeSet::new()))
-                            .1
-                            .extend(ids);
-                    }
-                }
+            Edit::Rename(..) | Edit::Moved(..) | Edit::Transferred(..) => {
+                self.relocate(edit.relocations().ok_or_else(invalid)?);
             }
         }
         Ok(())
     }
 
-    fn relocate(&mut self, mapping: std::collections::HashMap<PathBuf, &Path>) {
+    fn relocate(&mut self, mapping: Relocations<'_>) {
         for (old, (path, ids)) in std::mem::take(&mut self.paths) {
-            let target = old.ancestors().find_map(|ancestor| {
-                let mut to = mapping.get(ancestor)?.to_path_buf();
-                to.extend(path.components().skip(ancestor.components().count()));
-                Some(to)
-            });
+            let target = mapping.destination(&old, &path);
             let (k, p) = if let Some(to) = target {
                 (key(&to), to.into())
             } else {
