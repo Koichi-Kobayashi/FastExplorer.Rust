@@ -421,7 +421,13 @@ impl Dialog {
         }
     }
 
-    pub(super) fn list(&mut self, ui: &mut Ui, palette: Palette, out: &mut Vec<Message>) -> isize {
+    pub(super) fn list(
+        &mut self,
+        ui: &mut Ui,
+        palette: Palette,
+        out: &mut Vec<Message>,
+        focus: &mut delete::Focus,
+    ) -> isize {
         self.poll_drag(ui, out);
         let size = ui.available_size();
         let idle = !self.pending() && !self.blocked();
@@ -535,6 +541,7 @@ impl Dialog {
                     height,
                 )
                 .intersect(ui.clip_rect());
+                focus.body = Some(area);
                 let result = rows.show_rows(ui, 24., self.data.rows.len(), |ui, range| {
                     let origin = ui.max_rect().min.to_vec2() - vec2(0., range.start as f32 * step);
                     let preview = self.band(ui, area, origin, step, (width - 452.) * 0.46);

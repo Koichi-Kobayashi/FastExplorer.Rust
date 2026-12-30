@@ -314,6 +314,7 @@ pub struct Screen {
     sidebar_divider: divider::Divider,
     tab_divider: divider::Divider,
     tabs: tabs::Strip,
+    delete_focus: delete::Focus,
     trail: Trail,
     column_drag: Option<ColumnDrag>,
     marquee: marquee::Marquee,
@@ -358,6 +359,9 @@ impl Screen {
         use egui::{Event, ImeEvent, Key};
         let mut modifiers = ctx.input(|i| i.modifiers);
         let mut nav = sidebar::focus(ctx);
+        let delete_here = self
+            .delete_focus
+            .input(input, ctx, self.focused_edit.is_some());
         let when = Instant::now();
         let ime =
             !self.preedit.is_empty() || input.events.iter().any(|e| matches!(e, Event::Ime(_)));
@@ -398,6 +402,9 @@ impl Screen {
                 }
             }
             if self.tabs.handle(event, &mut self.shortcuts) {
+                if !self.tabs.focused {
+                    self.delete_focus.return_to_list();
+                }
                 return false;
             }
             if let Event::ModifiersChanged(m) | Event::Key { modifiers: m, .. } = event {
@@ -463,11 +470,11 @@ impl Screen {
                             }
                             return true;
                         }
-                        if self.tabs.focused
-                            && matches!(
-                                key,
-                                keyboard::Key::PermanentDelete | keyboard::Key::Recycle
-                            )
+                        if matches!(key, keyboard::Key::PermanentDelete | keyboard::Key::Recycle)
+                            && (!delete_here
+                                || nav.is_some()
+                                || self.tabs.focused
+                                || !self.shortcuts.is_empty())
                         {
                             return false;
                         }
@@ -480,6 +487,7 @@ impl Screen {
                                 | keyboard::Key::Refresh
                         ) {
                             self.tabs.focused = false;
+                            self.delete_focus.return_to_list();
                         }
                         self.shortcuts.push(Message::Keyboard(key));
                         return false;
@@ -679,9 +687,15 @@ impl Screen {
         self.stride = grid.map_or(0, |g| g.stride as isize);
         let row = grid.map_or_else(|| app.tabs[app.active].row_height(), |g| g.height);
         self.page = ((list.height() / row).floor() as isize - 1).max(1) * self.stride.max(1);
-        if !self.shortcuts.is_empty() && !can_edit_address(&app.tabs[app.active]) {
-            self.shortcuts
-                .retain(|msg| !matches!(msg, Message::Keyboard(keyboard::Key::Address)));
+        let same_list = self.delete_focus.begin_frame(tab);
+        if !self.shortcuts.is_empty() {
+            self.shortcuts.retain(|msg| match msg {
+                Message::Keyboard(keyboard::Key::Address) => can_edit_address(tab),
+                Message::Keyboard(keyboard::Key::PermanentDelete | keyboard::Key::Recycle) => {
+                    same_list && !self.inactive && !editing && out.is_empty()
+                }
+                _ => true,
+            });
         }
         out.append(&mut self.shortcuts);
         if !app.completion.choices.is_empty() && !self.composing && ui.is_enabled() {
@@ -776,7 +790,7 @@ impl Screen {
             pane.push_id(tab.id, |ui| {
                 if let Some(bin) = &mut tab.bin {
                     self.stride = 0;
-                    self.page = bin.list(ui, p, &mut out);
+                    self.page = bin.list(ui, p, &mut out, &mut self.delete_focus);
                 }
                 if let Some(network) = &mut tab.network {
                     home::network(ui, network, &mut out);
@@ -835,6 +849,7 @@ impl Screen {
         } else {
             list
         };
+        self.delete_focus.body = Some(body.intersect(ui.clip_rect()));
         // タブ移動やキー操作と同時に古い一覧の選択を確定しない。
         let preview = if details
             && ui.is_enabled()
