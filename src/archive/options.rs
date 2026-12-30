@@ -75,6 +75,7 @@ pub struct Options {
     collision: Collision,
     password: Zeroizing<String>,
     repeat: Zeroizing<String>,
+    allow_unicode_zip: bool,
 }
 
 impl Options {
@@ -92,6 +93,7 @@ impl Options {
             collision: Collision::Number,
             password: Default::default(),
             repeat: Default::default(),
+            allow_unicode_zip: false,
         }
     }
 
@@ -123,7 +125,15 @@ impl Options {
     }
 
     fn valid(&self) -> bool {
-        !self.mode.packing() || (self.password == self.repeat && self.check_name().is_ok())
+        !self.mode.packing()
+            || (self.password == self.repeat
+                && self.check_name().is_ok()
+                && !self.password.chars().any(char::is_control)
+                && (!self.unicode_zip() || self.allow_unicode_zip))
+    }
+
+    fn unicode_zip(&self) -> bool {
+        matches!(self.mode, Mode::Zip(_)) && !self.password.is_ascii()
     }
 
     pub fn into_job(self) -> Option<Job> {
@@ -280,6 +290,13 @@ impl Options {
                 );
                 if self.password != self.repeat {
                     ui.colored_label(ui.visuals().error_fg_color, tr("パスワードが一致しません"));
+                } else if self.password.chars().any(char::is_control) {
+                    ui.colored_label(ui.visuals().error_fg_color, tr("パスワードに制御文字は使用できません"));
+                } else if self.unicode_zip() {
+                    // パスワードを変換すると展開できなくなるので、必ず入力どおりに渡す。
+                    ui.checkbox(&mut self.allow_unicode_zip, tr("半角英数字・記号以外を含むZIPパスワードを使う（一部のアプリでは展開できません）"));
+                } else {
+                    self.allow_unicode_zip = false;
                 }
             }
             ui.separator();
@@ -464,6 +481,29 @@ mod tests {
             assert!(job.extraction.choose_destination);
             assert_eq!(job.extraction.collision, Some(collision));
             assert_eq!(job.password.as_str(), "共通");
+        }
+    }
+
+    #[test]
+    fn zip_password_defaults_to_wpf_and_unicode_remains_available_by_choice() {
+        for (mode, password, opt_in, allowed) in [
+            (Mode::Zip(6), "", false, true),
+            (Mode::Zip(6), "a b~!", false, true),
+            (Mode::Zip(6), "確認📁", false, false),
+            (Mode::Zip(6), "確認📁", true, true),
+            (Mode::Zip(6), "a\nb", true, false),
+            (Mode::Seven(5), "確認📁", false, true),
+            (Mode::Extract, "確認📁", false, true),
+        ] {
+            let mut options = Options::new(mode, true);
+            options.allow_unicode_zip = opt_in;
+            options.password.push_str(password);
+            options.repeat.push_str(password);
+            let job = options.into_job();
+            assert_eq!(job.is_some(), allowed);
+            if let Some(job) = job {
+                assert_eq!(job.password.as_str(), password);
+            }
         }
     }
 
