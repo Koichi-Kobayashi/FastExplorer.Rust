@@ -10,15 +10,17 @@ pub enum Mode {
     Large,
     Medium,
     Small,
+    Content,
 }
 impl Mode {
-    pub const CHOICES: [(Self, &'static str); 6] = [
+    pub const CHOICES: [(Self, &'static str); 7] = [
         (Self::Details, "詳細"),
         (Self::List, "一覧"),
         (Self::Tiles, "タイル"),
         (Self::Large, "大アイコン"),
         (Self::Medium, "中アイコン"),
         (Self::Small, "小アイコン"),
+        (Self::Content, "コンテンツ表示"),
     ];
     pub fn large_shell_icon(self) -> bool {
         !matches!(self, Self::Details | Self::List)
@@ -31,8 +33,18 @@ impl Mode {
             Self::Large => (160.0, 128.0),
             Self::Medium => (120.0, 64.0),
             Self::Small => (96.0, 32.0),
+            Self::Content => (0.0, 128.0),
         }
     }
+}
+
+// WPF の ContentViewModelTemplate は外側余白 4、枠 1、内側余白 12。
+const CONTENT_INSET: f32 = 17.0;
+const CONTENT_GAP: f32 = 16.0;
+
+fn content_text_height(row: f32, name_rows: usize) -> f32 {
+    // 長い名前は2行まで。サイズ・更新日時・拡張子との間に4、2、2の余白。
+    row * (name_rows + 3) as f32 + 8.0
 }
 
 #[derive(Clone, Copy)]
@@ -52,6 +64,9 @@ impl Grid {
         let height = match tab.mode {
             Mode::List => tab.row_height(),
             Mode::Tiles => 64.0f32.max(tab.row_height() * 2.0 + 8.0),
+            Mode::Content => {
+                icon.max(content_text_height(tab.row_height(), 2)) + CONTENT_INSET * 2.0
+            }
             _ => icon + tab.row_height() * 2.0 + 12.0,
         };
         // 先にスクロールバー用の余白を取って、最終行に到達したときの列数の変化を防ぐ。
@@ -152,11 +167,24 @@ impl ListView<'_> {
         let entry = &tab.entries[index];
         let p = self.colors;
         let vertical = matches!(tab.mode, Mode::Small | Mode::Medium | Mode::Large);
-        let side = tab.mode.size(tab).1.min((line.width() - 10.0).max(1.0));
+        let content = tab.mode == Mode::Content;
+        let inset = if content { CONTENT_INSET } else { 6.0 };
+        let available = if content {
+            // 分割してもテキスト側に幅を残す。行高は変えず、描画とヒット判定を一致させる。
+            (line.width() - 2.0 * inset - CONTENT_GAP) / 3.0
+        } else {
+            line.width() - 10.0
+        };
+        let side = tab.mode.size(tab).1.min(available.max(1.0));
         let icon = if vertical {
             rect(line.center().x - side * 0.5, line.top() + 6.0, side, side)
         } else {
-            rect(line.left() + 6.0, line.center().y - side * 0.5, side, side)
+            rect(
+                line.left() + inset,
+                line.center().y - side * 0.5,
+                side,
+                side,
+            )
         };
         let (image_alpha, name_alpha) = icons.cut.opacity(tab.history.current(), entry);
         let name_color = p.text.gamma_multiply(name_alpha);
@@ -184,9 +212,11 @@ impl ListView<'_> {
                 side * 0.8,
             );
         }
-        let name = entry.name.to_string_lossy();
-        let title = if vertical {
+        let field = if vertical {
             line.shrink(5.0).with_min_y(icon.bottom() + 2.0)
+        } else if content {
+            line.with_min_x(icon.right() + CONTENT_GAP)
+                .with_max_x(line.right() - inset)
         } else {
             let mut field = line
                 .with_min_x(icon.right() + 7.0)
@@ -212,12 +242,14 @@ impl ListView<'_> {
             }
             field
         };
-        if !title.is_positive() {
+        if !field.is_positive() {
             return;
         }
-        if let Some(edit) = self.edit.filter(
+        let name = entry.name.to_string_lossy();
+        let edit = self.edit.filter(
             |e| matches!(&e.kind,EditKind::Rename(path) if path.file_name()==Some(&entry.name)),
-        ) {
+        );
+        if let Some(edit) = edit {
             // アイコンの下は中央揃え。通常表示した名前の先頭に入力位置を合わせる。
             let field = if vertical {
                 let layout = ui.painter().layout_no_wrap(
@@ -225,12 +257,14 @@ impl ListView<'_> {
                     FontId::proportional(tab.font_size),
                     p.text,
                 );
-                let x = title.left() + (title.width() - layout.size().x).max(0.0) * 0.5;
-                title
+                let x = field.left() + (field.width() - layout.size().x).max(0.0) * 0.5;
+                field
                     .with_min_x(x)
-                    .with_max_y(title.top() + layout.size().y)
+                    .with_max_y(field.top() + layout.size().y)
+            } else if content {
+                self.content_text(ui, tab, entry, field, 1)
             } else {
-                title
+                field
             };
             self.rename_field.set(Some(editor(
                 ui,
@@ -241,21 +275,164 @@ impl ListView<'_> {
                 tab.font_size,
                 out,
             )));
-        } else if vertical {
+        } else if vertical || content {
             let mut job = egui::text::LayoutJob::simple(
                 name.into_owned(),
                 FontId::proportional(tab.font_size),
                 name_color,
-                title.width(),
+                field.width(),
             );
-            job.halign = egui::Align::Center;
+            if vertical {
+                job.halign = egui::Align::Center;
+            }
             job.wrap.max_rows = 2;
             job.wrap.break_anywhere = true;
             let galley = ui.painter().layout_job(job);
-            ui.painter_at(title)
-                .galley(title.center_top(), galley, name_color);
+            let (title, origin) = if vertical {
+                (field, field.center_top())
+            } else {
+                let title = self.content_text(ui, tab, entry, field, galley.rows.len());
+                let origin = Align2::LEFT_CENTER
+                    .align_size_within_rect(galley.size(), title)
+                    .min;
+                (title, origin)
+            };
+            ui.painter_at(title).galley(origin, galley, name_color);
         } else {
-            label(ui, title, &name, name_color, tab.font_size)
+            label(ui, field, &name, name_color, tab.font_size)
         }
+    }
+
+    // 詳細表示と同じサイズ・日時・拡張子を、画面内の行だけで整形する。
+    // 名前の領域を返し、通常表示と F2 の編集欄で共有する。
+    fn content_text(
+        &self,
+        ui: &Ui,
+        tab: &Tab,
+        entry: &Entry,
+        field: Rect,
+        name_rows: usize,
+    ) -> Rect {
+        let row = tab.row_height();
+        let top = field.center().y - content_text_height(row, name_rows) * 0.5;
+        let title = strip(field, top, row * name_rows as f32);
+        let size = strip(field, title.bottom() + 4.0, row);
+        let date = strip(field, size.bottom() + 2.0, row);
+        let extension = strip(field, date.bottom() + 2.0, row);
+        let paint = |area: Rect, text: String| {
+            if !area.is_positive() || !ui.is_rect_visible(area) {
+                return;
+            }
+            let color = self.colors.muted;
+            let mut job = egui::text::LayoutJob::simple(
+                text,
+                FontId::proportional(tab.font_size),
+                color,
+                area.width(),
+            );
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('…');
+            let galley = ui.painter().layout_job(job);
+            let pos = area.left_center() - vec2(0.0, galley.size().y * 0.5);
+            ui.painter_at(area).galley(pos, galley, color);
+        };
+        paint(size, display_size(entry));
+        if entry.modified != 0 && ui.is_rect_visible(date) {
+            paint(date, self.clock.text(entry.modified));
+            if let Some(delay) = self.clock.refresh_after(entry.modified) {
+                ui.ctx().request_repaint_after(delay);
+            }
+        }
+        if let Some(kind) = kind_text(entry) {
+            paint(extension, kind);
+        }
+        title
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{dates, session::Session, worker::Workers};
+    use std::sync::Arc;
+
+    #[test]
+    fn content_command_uses_one_column_and_roundtrips_the_tab_mode() {
+        let mut app = Explorer::create(None);
+        let workers = Workers::new(Default::default());
+        app.tabs[0].history.visit(r"C:\資料".into());
+        app.execute_here("/view content", &workers);
+        let tab = &mut app.tabs[0];
+        assert_eq!(tab.mode, Mode::Content);
+        assert!(Mode::CHOICES.contains(&(Mode::Content, "コンテンツ表示")));
+        assert!(tab.mode.large_shell_icon());
+        assert_eq!(tab.mode.size(tab).1, 128.);
+        Arc::get_mut(&mut tab.order).unwrap().visible = Arc::new(vec![2, 1, 0]);
+        for (width, font) in [(240., 24.), (1200., 13.), (2400., 8.)] {
+            tab.font_size = font;
+            let area = rect(12., 20., width, 480.);
+            let grid = Grid::new(tab, area).unwrap();
+            assert_eq!((grid.stride, grid.rows), (1, 3));
+            assert!(grid.height >= 128. + CONTENT_INSET * 2.);
+            assert!(grid.height >= content_text_height(tab.row_height(), 2));
+            let offset = grid.height;
+            let (index, row) = grid.at(area, offset, area.min + vec2(8., 10.)).unwrap();
+            assert_eq!(index, 1);
+            assert_eq!(row, grid.cell(area.min, 0));
+        }
+        let mut bytes = Vec::new();
+        Session::capture(&app, None).write_to(&mut bytes).unwrap();
+        let state = Session::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(state.tabs[0].mode, Mode::Content);
+        app.execute_here("/view details", &workers);
+        assert_eq!(app.tabs[0].mode, Mode::Details);
+    }
+
+    #[test]
+    fn content_paints_wrapped_names_size_date_and_original_extension_in_order() {
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut app = Explorer::create(None);
+        app.preferences.dates = dates::Format::Universal;
+        let tab = &mut app.tabs[0];
+        tab.history.visit(r"C:\資料".into());
+        tab.mode = Mode::Content;
+        let name = format!("{}.TxT", "資料".repeat(78));
+        let modified = 133_800_000_000_000_000;
+        tab.entries = Arc::new(vec![
+            Entry::new(name.clone().into(), 0, 1025, modified),
+            Entry::new("folder.tmp".into(), FILE_ATTRIBUTE_DIRECTORY.0, 0, 0),
+        ]);
+        Arc::get_mut(&mut tab.order).unwrap().visible = Arc::new(vec![0, 1]);
+        let mut screen = Screen::default();
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect(0., 0., 1050., 650.)),
+                ..Default::default()
+            },
+            |ui| {
+                screen.draw(ui, &mut app);
+            },
+        );
+        frame.textures_delta.clear();
+        let find = |value: &str| {
+            frame.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == value => Some(t),
+                _ => None,
+            })
+        };
+        let date = dates::Clock::new(app.preferences.dates).text(modified);
+        let title = find(&name).unwrap();
+        assert_eq!(title.galley.rows.len(), 2);
+        let mut bottom = title.pos.y + title.galley.size().y;
+        for value in ["2 KB", date.as_str(), ".TxT", "folder.tmp", "<DIR>"] {
+            let text = find(value).unwrap_or_else(|| panic!("{value}"));
+            assert_eq!(text.pos.x, title.pos.x);
+            assert!(text.pos.y > bottom);
+            bottom = text.pos.y + text.galley.size().y;
+        }
+        assert!(find(".tmp").is_none());
     }
 }

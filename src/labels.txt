@@ -212,6 +212,7 @@ WPF版のタグ編集はCtrl+Tです。Rust版ではCtrl+Tで新しいタブを�
 完全に削除…|Permanently delete…|永久删除…|Eliminar permanentemente…|Endgültig löschen…|Supprimer définitivement…|영구 삭제…|स्थायी रूप से हटाएँ…
 完全に削除する|Permanently delete|永久删除|Eliminar permanentemente|Endgültig löschen|Supprimer définitivement|영구 삭제|स्थायी रूप से हटाएँ
 小アイコン|Small Icons|小图标|Iconos pequeños|Kleine Symbole|Petites icônes|작은 아이콘|छोटे आइकन
+コンテンツ表示|Content|内容|Contenido|Inhalt|Contenu|내용|सामग्री
 展開|Extract|解压缩|Extraer|Entpacken|Extraire|압축 해제|निकाल
 履歴の管理|Manage history|管理历史记录|Gestionar historial|Verlauf verwalten|Gérer l’historique|기록 관리|इतिहास प्रबंधित करें
 左|Left|左侧|Izquierda|Links|Gauche|왼쪽|बाएं

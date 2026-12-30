@@ -545,6 +545,7 @@ impl Explorer {
                     "icons" | "large" => Mode::Large,
                     "medium" => Mode::Medium,
                     "small" => Mode::Small,
+                    "content" => Mode::Content,
                     "details" | "" => Mode::Details,
                     _ => {
                         self.note = "表示形式を確認してください（/help）".into();
@@ -603,7 +604,7 @@ pub fn guide(ui: &mut egui::Ui) {
         tr("ペインを指定")
     ));
     ui.label("/sort    name / date / type / size");
-    ui.label("/view    details / list / tiles / large / medium / small");
+    ui.label("/view    details / list / tiles / large / medium / small / content");
     ui.label("/select    *.txt    /select    file?.txt");
     ui.label(tr("空白入りの名前は二重引用符で囲みます。"));
     ui.label(r#"/ren "old name.txt" "new name.txt""#);
