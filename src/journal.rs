@@ -65,7 +65,7 @@ impl Version {
         Self::inspect_entry(file, false)
     }
 
-    // 完全削除だけはリンク自体も対象にする。取り消し履歴には従来どおり含めない。
+    // 削除・ごみ箱移動ではリンク自体も照合する。取り消し履歴には含めない。
     fn inspect_entry(file: &File, allow_links: bool) -> io::Result<Self> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         unsafe {

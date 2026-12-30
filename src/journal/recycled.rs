@@ -51,13 +51,19 @@ fn identify(path: &Path) -> io::Result<(Version, bool)> {
 }
 
 // 確認ダイアログを出す前にワーカーで記録する。確認中にハンドルは保持しない。
-pub fn prepare_recycle(paths: Vec<PathBuf>) -> Result<RecyclePlan, String> {
+pub fn prepare_recycle(
+    paths: Vec<PathBuf>,
+    cancelled: impl Fn() -> bool,
+) -> Result<RecyclePlan, String> {
     let mut parents = ParentCache::default();
     let mut targets = HashMap::with_capacity(paths.len());
     if paths.is_empty() {
         return Err("選択内容を確認してください".into());
     }
     for path in &paths {
+        if cancelled() {
+            return Err("選択内容を確認してください".into());
+        }
         if !path.is_absolute()
             || path
                 .file_name()
@@ -187,11 +193,20 @@ impl Step {
             ));
         }
         restore()?;
-        // 確認画面でキャンセルした場合や、別のファイルが現れた場合も成功に含めない。
-        if !self.confirmed() {
-            return Err(io::Error::other("復元された項目を確認できません"));
+        self.wait_for_restore(|| std::thread::sleep(std::time::Duration::from_millis(50)))
+    }
+
+    fn wait_for_restore(&self, mut wait: impl FnMut()) -> io::Result<()> {
+        // WPF と同じく Shell の反映だけを最大10回確認する。復元操作は繰り返さない。
+        // 別のファイルが先に現れたら、それ以上待たずにやり直し履歴への登録を止める。
+        for attempt in 0..10 {
+            match Version::read(&self.from) {
+                Ok(current) if current == self.version => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound && attempt < 9 => wait(),
+                _ => break,
+            }
         }
-        Ok(())
+        Err(io::Error::other("復元された項目を確認できません"))
     }
 
     fn recycle_again<T>(&self, action: impl FnOnce(Self) -> io::Result<T>) -> io::Result<T> {
@@ -233,6 +248,39 @@ impl Step {
 mod tests {
     use super::*;
     use std::fs;
+
+    fn prepare_recycle(paths: Vec<PathBuf>) -> Result<RecyclePlan, String> {
+        super::prepare_recycle(paths, || false)
+    }
+
+    #[test]
+    fn late_restore_accepts_only_the_original_and_never_repeats_the_operation() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let original = temp.path().join("待機.txt");
+        let parked = temp.path().join("保管中");
+        fs::write(&original, b"source")?;
+        assert!(super::prepare_recycle(vec![original.clone()], || true).is_err());
+        let plan = prepare_recycle(vec![original.clone()]).unwrap();
+        let step = &plan.targets[&original].step;
+        fs::rename(&original, &parked)?;
+        let mut waits = 0;
+        step.wait_for_restore(|| {
+            waits += 1;
+            if waits == 2 {
+                fs::rename(&parked, &original).unwrap();
+            }
+        })?;
+        assert_eq!(waits, 2);
+        fs::rename(&original, &parked)?;
+        fs::write(&original, b"other")?;
+        assert!(
+            step.wait_for_restore(|| panic!("別のファイルがある"))
+                .is_err()
+        );
+        assert_eq!(fs::read(parked)?, b"source");
+        assert_eq!(fs::read(original)?, b"other");
+        Ok(())
+    }
 
     #[test]
     fn confirmation_requires_the_original_selection_and_known_targets() -> Result<(), String> {

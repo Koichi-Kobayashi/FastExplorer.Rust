@@ -62,7 +62,7 @@ impl Explorer {
                         }
                         names.push(paths.parent.join(&entry.name));
                     }
-                    let plan = prepare_recycle(names)?;
+                    let plan = prepare_recycle(names, || task.is_cancelled())?;
                     if !plan.matches_rows(paths.rows()) {
                         return Err("削除対象を確認できないか、項目が変更されました".into());
                     }
