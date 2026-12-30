@@ -463,7 +463,12 @@ impl Screen {
                             }
                             return true;
                         }
-                        if self.tabs.focused && matches!(key, keyboard::Key::PermanentDelete) {
+                        if self.tabs.focused
+                            && matches!(
+                                key,
+                                keyboard::Key::PermanentDelete | keyboard::Key::Recycle
+                            )
+                        {
                             return false;
                         }
                         if matches!(
@@ -520,9 +525,7 @@ impl Screen {
             )
         {
             let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
-            return delete::show(ui, edit, &app.tabs[app.active], p)
-                .into_iter()
-                .collect();
+            return delete::show(ui, edit, p).into_iter().collect();
         }
         if let Some(review) = &mut app.review {
             review.show(ui, &mut out);
@@ -768,7 +771,8 @@ impl Screen {
             let mut pane = child(ui, header.union(list).shrink(10.), "special");
             pane.push_id(tab.id, |ui| {
                 if let Some(bin) = &mut tab.bin {
-                    bin.list(ui, p, &mut out);
+                    self.stride = 0;
+                    self.page = bin.list(ui, p, &mut out);
                 }
                 if let Some(network) = &tab.network {
                     home::network(ui, network, &mut out);

@@ -33,20 +33,9 @@ pub(super) fn choice(ui: &mut Ui, permanent: bool) -> Option<bool> {
     .inner
 }
 
-pub(super) fn show(ui: &Ui, edit: &Edit, tab: &Tab, p: Palette) -> Option<Message> {
+pub(super) fn show(ui: &Ui, edit: &Edit, p: Palette) -> Option<Message> {
     let (title, message) = match &edit.kind {
-        EditKind::Recycle(_) => {
-            let name = tab
-                .single_path()
-                .and_then(|path| path.file_name().map(|s| s.to_string_lossy().into_owned()))
-                .unwrap_or_else(|| {
-                    crate::language::selected_count(tab.selection.count(tab.order.visible.len()))
-                });
-            (
-                tr("ごみ箱に移動"),
-                crate::language::fill("「{0}」をごみ箱に移動しますか？", name),
-            )
-        }
+        EditKind::Recycle(prompt) => (tr("ごみ箱に移動"), prompt.question()),
         EditKind::Permanent(plan) => plan.question(),
         EditKind::DeleteFailure => (tr("操作を完了できませんでした。"), edit.text.clone()),
         _ => return None,
@@ -74,6 +63,14 @@ pub(super) fn show(ui: &Ui, edit: &Edit, tab: &Tab, p: Palette) -> Option<Messag
                 ui.strong(tr("この操作は元に戻すことができません。"));
             }
             ui.separator();
+            if let EditKind::Recycle(prompt) = &edit.kind
+                && !prompt.ready()
+            {
+                return ui
+                    .add_sized([116., 34.], egui::Button::new(tr("キャンセル")))
+                    .clicked()
+                    .then_some(Message::Cancel);
+            }
             if matches!(edit.kind, EditKind::DeleteFailure) {
                 let close = ui.add_sized([116., 34.], egui::Button::new(tr("閉じる")));
                 close.request_focus();
@@ -82,7 +79,7 @@ pub(super) fn show(ui: &Ui, edit: &Edit, tab: &Tab, p: Palette) -> Option<Messag
             choice(ui, permanent).map(|approved| match (approved, permanent) {
                 (false, _) => Message::Cancel,
                 (true, true) => Message::ConfirmPermanent(edit.id),
-                (true, false) => Message::Submit,
+                (true, false) => Message::ConfirmRecycle(edit.id),
             })
         });
     if dialog.should_close() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {

@@ -2,6 +2,7 @@
 pub(crate) mod identity;
 mod interaction;
 mod launch;
+mod recycle;
 pub(crate) use launch::Launch;
 mod swipe;
 pub(crate) mod tray;
@@ -20,15 +21,20 @@ struct Pane {
 }
 
 impl Pane {
-    fn process(&mut self) {
+    fn process(&mut self) -> bool {
+        let mut bin_changed = false;
         while let Some(message) = self.workers.next() {
+            // 完了を渡すと実行中フラグが消えるため、先に操作元を見分ける。
+            bin_changed |= self.track_bin_change(&message);
             self.explorer.update(message, &self.workers);
         }
+        bin_changed
     }
 
     fn render(&mut self, ui: &mut Ui) {
         let app = &mut self.explorer;
         app.activate_deferred(&self.workers);
+        recycle::refresh_visible(app, ui, &self.workers);
         if self.view.inactive || !ui.is_enabled() {
             app.rename_delay.cancel();
         } else if app.rename_delay.waiting() {
@@ -472,6 +478,7 @@ impl eframe::App for Desktop {
                     self.delete_held = *pressed;
                 }
                 egui::Event::WindowFocused(false) => self.delete_held = false,
+                egui::Event::WindowFocused(true) => self.invalidate_bins(),
                 _ => {}
             }
         }
@@ -628,7 +635,7 @@ impl eframe::App for Desktop {
                 .right
                 .as_mut()
                 .is_some_and(|r| std::mem::take(&mut r.explorer.places_dirty));
-        self.left.process();
+        let bin_changed = self.left.process();
         if self.left.explorer.places_dirty {
             self.left.explorer.refresh_places(&self.left.workers);
         }
@@ -641,7 +648,12 @@ impl eframe::App for Desktop {
                 .explorer
                 .sync_settings(&self.left.explorer, &right.workers);
             right.view.external = external;
-            right.process();
+            if bin_changed {
+                right.invalidate_bins();
+            }
+            if right.process() {
+                self.left.invalidate_bins();
+            }
         }
         let count = self.left.explorer.tabs.len()
             + self.right.as_ref().map_or(0, |p| p.explorer.tabs.len());

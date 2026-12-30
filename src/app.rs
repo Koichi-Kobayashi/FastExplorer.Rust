@@ -9,6 +9,7 @@ pub mod groups;
 mod home_history;
 mod panes;
 mod permanent;
+mod recycle;
 mod rename_delay;
 mod rename_follow;
 pub mod sections;
@@ -130,6 +131,8 @@ pub(crate) fn double_click_delay() -> Duration {
 /// 画面の操作や、バックグラウンド処理から返ってきた結果。
 #[derive(Clone)]
 pub enum Message {
+    RecycleReady(u64, Result<Arc<crate::journal::RecyclePlan>, String>),
+    ConfirmRecycle(u64),
     DeleteReady(
         u64,
         Generation,
@@ -517,7 +520,7 @@ pub enum EditKind {
     Filter,
     Address,
     Rename(PathBuf),
-    Recycle(SelectedPaths),
+    Recycle(recycle::Prompt),
     Permanent(Arc<crate::journal::permanent::Plan>),
     DeleteFailure,
 }
@@ -1453,7 +1456,7 @@ impl Tab {
     // 表示順で移動する。Shiftを押している間は範囲の終点だけを変える。
     fn move_cursor(&mut self, movement: crate::keyboard::Movement, extend: bool) {
         if let Some(bin) = &mut self.bin {
-            bin.move_to_boundary(movement, extend);
+            bin.move_cursor(movement, extend);
             return;
         }
         if !self.loading {
@@ -1859,6 +1862,7 @@ impl Explorer {
                 | Message::Sorted(..)
                 | Message::OperationDone(..)
                 | Message::DeleteReady(..)
+                | Message::RecycleReady(..)
                 | Message::Deleted(..)
                 | Message::RenameRejected(..)
                 | Message::Replayed(..)
@@ -2609,6 +2613,8 @@ impl Explorer {
             Message::DeleteReady(id, generation, selection, plan) => {
                 self.delete_ready(id, generation, &selection, plan)
             }
+            Message::RecycleReady(id, result) => self.recycle_ready(id, result),
+            Message::ConfirmRecycle(id) => self.confirm_recycle(id, context),
             Message::ConfirmPermanent(id) => self.confirm_permanent(id, context),
             Message::Deleted(id, generation, report) => {
                 self.deleted(id, generation, report.as_deref(), context)
@@ -2797,9 +2803,6 @@ impl Explorer {
                 };
                 self.journal.finish(redo, &report);
                 self.note = report.note();
-                if report.done.iter().any(|step| step.changes_bin()) {
-                    self.refresh_bin_tabs(context);
-                }
                 if !self.tags.empty() && report.done.iter().any(|step| step.moves_tags()) {
                     self.save_tags(tags::Edit::Moved(report.done.clone(), redo));
                 }
@@ -2854,20 +2857,7 @@ impl Explorer {
                     if !done.record.is_empty() || done.unrecorded != 0 {
                         self.journal.record(done.record.clone());
                     }
-                    self.note = done.failure.clone().unwrap_or_else(|| {
-                        crate::language::fill(
-                            "ごみ箱へ {0} 件移動しました",
-                            done.record.len() + done.unrecorded,
-                        )
-                    });
-                    if done.unrecorded > 0 {
-                        self.note.push_str("  ");
-                        self.note.push_str(&crate::language::fill(
-                            "履歴に記録できなかった項目が {0} 件あります",
-                            done.unrecorded,
-                        ));
-                    }
-                    self.refresh_bin_tabs(context);
+                    self.note = recycle::notice(done);
                 }
                 if let Ok(Some(ItemChange::Created { record, .. })) = result.as_ref() {
                     self.journal.record(record.clone());
@@ -3517,6 +3507,11 @@ impl Explorer {
                 self.prepare_permanent(context);
                 return;
             }
+            Key::Recycle if self.current().bin.is_some() => {
+                // ごみ箱内の Delete も元の場所には触れず、専用の完全削除確認へ進む。
+                self.prepare_permanent(context);
+                return;
+            }
             Key::Recycle => Message::Action(Action::Recycle),
             Key::ClearSelection => {
                 // マウス操作を Esc で中止するときは、操作前の選択を維持する。
@@ -3606,6 +3601,13 @@ impl Explorer {
     }
 
     fn submit(&mut self, context: &Workers) {
+        // ごみ箱への移動は確認中の項目に対する専用の通知だけを受け付ける。
+        if matches!(
+            self.edit.as_ref().map(|edit| &edit.kind),
+            Some(EditKind::Recycle(_))
+        ) {
+            return;
+        }
         // 無効な名前なら入力欄を残し、同じ場所で修正できるようにする。
         if let Some(Edit {
             kind: EditKind::Rename(_),
@@ -3641,7 +3643,7 @@ impl Explorer {
             EditKind::Address => self.address(&edit.text, context),
             EditKind::Command => self.execute(&edit.text, context),
             // 通常の入力確定では完全削除しない。確認画面の「はい」だけが実行できる。
-            EditKind::Permanent(_) | EditKind::DeleteFailure => {}
+            EditKind::Permanent(_) | EditKind::DeleteFailure | EditKind::Recycle(_) => {}
             EditKind::Rename(path) => {
                 self.note.clear();
                 let name = edit.text.trim();
@@ -3652,15 +3654,6 @@ impl Explorer {
                     self.keyboard(key, context);
                 }
             }
-            EditKind::Recycle(paths) => self.run_background(
-                move || {
-                    Ok(Some(ItemChange::Recycled(Arc::new(
-                        crate::journal::recycle_items(paths.collect()),
-                    ))))
-                },
-                true,
-                context,
-            ),
         }
     }
 
@@ -3908,7 +3901,7 @@ impl Explorer {
                 }
                 let paths = tab.selected_paths(parent);
                 if matches!(action, Action::Recycle) {
-                    self.begin_edit(EditKind::Recycle(paths), String::new());
+                    self.prepare_recycle(paths, context);
                 } else {
                     self.run_background(
                         move || {
@@ -3951,12 +3944,6 @@ impl Explorer {
             refresh,
             context,
         );
-    }
-
-    fn refresh_bin_tabs(&mut self, context: &Workers) {
-        for dialog in self.tabs.iter_mut().filter_map(|tab| tab.bin.as_mut()) {
-            dialog.start(context, false);
-        }
     }
 
     fn run_background(

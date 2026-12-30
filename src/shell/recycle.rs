@@ -11,12 +11,13 @@ use windows::{
     core::{Interface, PWSTR, s},
 };
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, PartialEq, Eq, Hash)]
 pub struct Row {
     identity: Box<[u8]>,
     pub name: OsString,
     pub origin: OsString,
     pub deleted: u64,
+    pub modified: Option<u64>,
     pub size: Option<u64>,
     pub directory: bool,
 }
@@ -26,6 +27,21 @@ impl Row {
     // 再照合には取得時の情報をそのまま使い、表示用の加工を持ち込まない。
     pub fn display_name(&self) -> &std::ffi::OsStr {
         Path::new(&self.name).file_name().unwrap_or(&self.name)
+    }
+
+    // WPFの拡張子列と同じく、ドットを含む末尾だけを使う。元のパスは開かない。
+    pub fn kind(&self) -> &std::ffi::OsStr {
+        let name = self.display_name();
+        if !self.directory
+            && let Some(dot) = name.as_encoded_bytes().iter().rposition(|&b| b == b'.')
+            && dot + 1 < name.len()
+        {
+            // 同じOsStrのASCII文字の直前は必ず文字境界。未対のサロゲートも変換せず保持する。
+            return unsafe {
+                std::ffi::OsStr::from_encoded_bytes_unchecked(&name.as_encoded_bytes()[dot..])
+            };
+        }
+        std::ffi::OsStr::new("")
     }
 }
 
@@ -47,6 +63,7 @@ struct Keys {
     origin: PROPERTYKEY,
     deleted: PROPERTYKEY,
     size: PROPERTYKEY,
+    modified: Option<PROPERTYKEY>,
 }
 impl Keys {
     fn get() -> Result<Self> {
@@ -54,6 +71,7 @@ impl Keys {
             origin: property(w!("System.Recycle.DeletedFrom"))?,
             deleted: property(w!("System.Recycle.DateDeleted"))?,
             size: property(w!("System.Size"))?,
+            modified: property(w!("System.DateModified")).ok(),
         })
     }
 }
@@ -97,6 +115,12 @@ fn describe(item: &IShellItem, keys: &Keys) -> Result<(Row, Id)> {
             return Err(E_INVALIDARG.into());
         }
         let size = detail.GetUInt64(&keys.size).ok();
+        let modified = keys
+            .modified
+            .as_ref()
+            .and_then(|key| detail.GetFileTime(key).ok())
+            .map(|t| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime))
+            .filter(|&time| time != 0);
         // 元の場所には別の項目が存在し得るため、必ずごみ箱の項目自身に問い合わせる。
         // Shell が属性を返せない場合のみ、WPF 版と同様に拡張子で補う。
         let directory = item
@@ -113,6 +137,7 @@ fn describe(item: &IShellItem, keys: &Keys) -> Result<(Row, Id)> {
                 name,
                 origin,
                 deleted,
+                modified,
                 size,
                 directory,
             },
@@ -354,12 +379,20 @@ mod tests {
             name: name.into(),
             origin: r"C:\写真".into(),
             deleted: 123,
+            modified: None,
             size: None,
             directory: false,
         };
         let path = row(r"C:\写真\春🌸.png");
         let leaf = row("春🌸.png");
         assert_eq!(path.display_name(), leaf.display_name());
+        assert_eq!(path.kind(), ".png");
+        assert_eq!(row("日本語.原稿.文書").kind(), ".文書");
+        assert_eq!(row(".gitignore").kind(), ".gitignore");
+        assert!(row("末尾.").kind().is_empty());
+        let mut directory = row("folder.ext");
+        directory.directory = true;
+        assert!(directory.kind().is_empty());
         assert_ne!(path, leaf);
     }
 
@@ -370,6 +403,7 @@ mod tests {
             name: "写真📷.png".into(),
             origin: "ピクチャ".into(),
             deleted: 123,
+            modified: None,
             size: Some(512),
             directory: false,
         };
@@ -389,6 +423,7 @@ mod tests {
             name: "同名.txt".into(),
             origin: r"C:\元".into(),
             deleted: 123,
+            modified: None,
             size: Some(10),
             directory: false,
         };
@@ -424,10 +459,12 @@ mod tests {
             name: "元.txt".into(),
             origin: "資料".into(),
             deleted: 123,
+            modified: None,
             size: Some(0),
             directory: false,
         };
         for command in [Command::Restore, Command::PermanentDelete] {
+            assert!(apply(command, &[&Row::default()]).is_err());
             assert!(apply(command, &[]).is_err());
             assert!(apply(command, &[&item, &item]).is_err());
         }

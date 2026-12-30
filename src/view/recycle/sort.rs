@@ -12,6 +12,8 @@ pub enum Field {
     Origin,
     Deleted,
     Size,
+    Kind,
+    Modified,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,6 +56,8 @@ impl Sort {
             Field::Origin => ordinal(&a.path[..a.origin_len], &b.path[..b.origin_len]),
             Field::Deleted => a.deleted.cmp(&b.deleted),
             Field::Size => a.size.cmp(&b.size),
+            Field::Kind => ordinal(&a.kind, &b.kind),
+            Field::Modified => a.modified.cmp(&b.modified),
         }
         .then_with(by_name)
         .then_with(|| ordinal(&a.path, &b.path))
@@ -66,8 +70,12 @@ impl Sort {
     }
 }
 
-// WPF の OriginalPath と FullPath は OrdinalIgnoreCase で比較する。
+// WPF の OriginalPath・FullPath・Extension は OrdinalIgnoreCase で比較する。
 fn ordinal(a: &[u16], b: &[u16]) -> Ordering {
+    // フォルダーと拡張子のないファイルの種類は空。長さ 0 は API に渡さない。
+    if a.is_empty() || b.is_empty() {
+        return a.len().cmp(&b.len());
+    }
     unsafe { CompareStringOrdinal(a, b, true) }.0.cmp(&2)
 }
 
@@ -77,6 +85,8 @@ struct Key {
     origin_len: usize,
     deleted: u64,
     size: u64,
+    kind: Box<[u16]>,
+    modified: u64,
     directory: bool,
 }
 
@@ -102,8 +112,19 @@ impl Key {
             origin_len,
             deleted,
             size: size.unwrap_or_default(),
+            kind: Box::default(),
+            modified: deleted,
             directory,
         }
+    }
+
+    fn with_details(mut self, kind: &OsStr, modified: Option<u64>) -> Self {
+        if !kind.is_empty() {
+            self.kind = kind.encode_wide().collect();
+        }
+        // 更新日時を取得できない項目は表示に合わせて削除日時で比較する。
+        self.modified = modified.unwrap_or(self.deleted);
+        self
     }
 }
 
@@ -117,10 +138,17 @@ pub struct Order {
 
 impl Order {
     pub(super) fn new(data: &Snapshot, sort: Option<Sort>) -> Self {
+        let sort = sort.unwrap_or_default();
         let keys: Vec<_> = data
             .rows
             .iter()
             .map(|row| {
+                // 初回の削除日時順など、種類列で比較しないときは拡張子を変換しない。
+                let kind = if sort.field == Field::Kind {
+                    row.kind()
+                } else {
+                    OsStr::new("")
+                };
                 Key::new(
                     row.display_name(),
                     &row.origin,
@@ -128,9 +156,10 @@ impl Order {
                     row.size,
                     row.directory,
                 )
+                .with_details(kind, row.modified)
             })
             .collect();
-        Self::sorted(&keys, sort.unwrap_or_default())
+        Self::sorted(&keys, sort)
     }
 
     fn sorted(keys: &[Key], sort: Sort) -> Self {
@@ -217,7 +246,14 @@ mod tests {
         let default = Order::sorted(&keys, Sort::default());
         assert_eq!(visible(&default, false), [1, 3, 4, 0, 2]);
         assert_eq!(visible(&default, true), [0, 2, 1, 3, 4]);
-        for field in [Field::Name, Field::Origin, Field::Deleted, Field::Size] {
+        for field in [
+            Field::Name,
+            Field::Origin,
+            Field::Deleted,
+            Field::Size,
+            Field::Kind,
+            Field::Modified,
+        ] {
             let ascending = Sort {
                 field,
                 descending: false,
@@ -229,6 +265,33 @@ mod tests {
             assert_eq!(visible(&order, false), [1, 3, 4, 0, 2]);
             assert_eq!(visible(&order, true), [0, 2, 1, 3, 4]);
         }
+    }
+
+    #[test]
+    fn kind_ignores_case_and_modified_falls_back_to_deleted_in_both_directions() {
+        let file = |name: &str, kind: &str, deleted, modified| {
+            Key::new(name.as_ref(), r"C:\資料".as_ref(), deleted, None, false)
+                .with_details(kind.as_ref(), modified)
+        };
+        let keys = [
+            file("資料10.TXT", ".TXT", 20, Some(10)),
+            file("資料2.txt", ".txt", 30, None),
+            file("拡張子なし", "", 90, Some(20)),
+            file("資料.zip", ".zip", 50, Some(40)),
+        ];
+        // .TXT と .txt は同じ種類なので、名前の自然順で「2」が「10」より先になる。
+        let kind = Sort::default().clicked(Field::Kind);
+        assert_eq!(Order::sorted(&keys, kind).rows, [2, 1, 0, 3]);
+        assert_eq!(
+            Order::sorted(&keys, kind.clicked(Field::Kind)).rows,
+            [3, 0, 1, 2]
+        );
+        let modified = kind.clicked(Field::Modified);
+        assert_eq!(Order::sorted(&keys, modified).rows, [0, 2, 1, 3]);
+        assert_eq!(
+            Order::sorted(&keys, modified.clicked(Field::Modified)).rows,
+            [3, 1, 2, 0]
+        );
     }
 
     #[test]

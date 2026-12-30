@@ -10,6 +10,7 @@ use fast_explorer::shell::recycle::{self, Command, Snapshot};
 use std::{collections::BTreeSet, sync::Arc};
 
 mod drag;
+mod refresh;
 mod sort;
 pub use drag::{Drag, handle_drag};
 pub use sort::{Field, Order};
@@ -21,10 +22,14 @@ pub struct Dialog {
     explorer_order: bool,
     sorting: Option<Task>,
     drag: Option<drag::Pending>,
+    refresh_due: bool,
     drag_refresh: Option<(std::time::Instant, bool)>,
     // 選択・起点・スクロール先はすべて Snapshot の行番号。並べ替えで書き換えない。
     selection: Arc<BTreeSet<usize>>,
     anchor: Option<usize>,
+    // Shiftで伸縮しても起点は固定し、移動した先の行だけを更新する。
+    cursor: Option<usize>,
+    offset: f32,
     pending: Option<Task>,
     request: Arc<()>,
     confirm: Option<Command>,
@@ -164,6 +169,7 @@ impl Dialog {
         if let Some(task) = self.sorting.take() {
             task.cancel();
         }
+        self.refresh_due = false;
         let sort = self.order.sort;
         self.drag = None;
         let command = self.confirm.take();
@@ -220,6 +226,7 @@ impl Dialog {
         self.pending = None;
         self.running = false;
         self.anchor = None;
+        self.cursor = None;
         self.stale = result.is_err();
         self.reveal = None;
         match result {
@@ -228,6 +235,7 @@ impl Dialog {
                 self.order = done.order.clone();
                 self.selection = done.selection.clone();
                 self.anchor = self.selection.first().copied();
+                self.cursor = self.anchor;
                 if done.command.is_some() {
                     self.reveal = self.anchor;
                 }
@@ -251,6 +259,8 @@ impl Dialog {
     }
 
     fn select(&mut self, position: usize, ctrl: bool, shift: bool) {
+        let index = self.order.row(position, self.explorer_order);
+        self.cursor = Some(index);
         let selection = Arc::make_mut(&mut self.selection);
         if !ctrl {
             selection.clear();
@@ -260,7 +270,6 @@ impl Dialog {
             let range = start.min(position)..=start.max(position);
             selection.extend(range.map(|pos| self.order.row(pos, self.explorer_order)));
         } else {
-            let index = self.order.row(position, self.explorer_order);
             if !selection.insert(index) {
                 selection.remove(&index);
             }
@@ -283,20 +292,26 @@ impl Dialog {
     pub(crate) fn clear_selection(&mut self) {
         if !self.pending() && !self.blocked() {
             self.selection = Arc::default();
-            self.anchor = None;
+            self.anchor = self.cursor;
             self.reveal = None;
         }
     }
 
-    pub(crate) fn move_to_boundary(&mut self, movement: crate::keyboard::Movement, extend: bool) {
+    pub(crate) fn move_cursor(&mut self, movement: crate::keyboard::Movement, extend: bool) {
         use crate::keyboard::Movement;
         if self.pending() || self.blocked() || self.data.rows.is_empty() {
             return;
         }
+        let last = self.data.rows.len() - 1;
         let target = match movement {
             Movement::First => 0,
-            Movement::Last => self.data.rows.len() - 1,
-            Movement::By(_) => return,
+            Movement::Last => last,
+            Movement::By(delta) => self.cursor.map_or(if delta < 0 { last } else { 0 }, |row| {
+                self.order
+                    .position(row, self.explorer_order)
+                    .saturating_add_signed(delta)
+                    .min(last)
+            }),
         };
         // 物理パスを持つ通常の一覧には触れず、ごみ箱内の行番号だけを使う。
         self.select(target, false, extend);
@@ -364,7 +379,7 @@ impl Dialog {
         }
     }
 
-    pub(super) fn list(&mut self, ui: &mut Ui, palette: Palette, out: &mut Vec<Message>) {
+    pub(super) fn list(&mut self, ui: &mut Ui, palette: Palette, out: &mut Vec<Message>) -> isize {
         self.poll_drag(ui, out);
         let size = ui.available_size();
         let idle = !self.pending() && !self.blocked();
@@ -402,19 +417,19 @@ impl Dialog {
                 selected_count(self.selection.len())
             ));
         });
-        ScrollArea::horizontal()
+        let page = ScrollArea::horizontal()
             .id_salt("bin-columns")
             .show(ui, |ui| {
-                ui.set_min_width(570.);
-                let width = (size.x - 18.).max(570.);
+                let width = (size.x - 18.).max(786.);
+                ui.set_min_width(width);
                 let bounds = |line: Rect| {
-                    let w = (width - 250.) * 0.48;
-                    [
-                        rect(line.left() + 5., line.top(), w - 10., line.height()),
-                        rect(line.left() + w, line.top(), width - w - 260., line.height()),
-                        rect(line.left() + width - 250., line.top(), 158., line.height()),
-                        rect(line.left() + width - 88., line.top(), 88., line.height()),
-                    ]
+                    let flexible = width - 452.;
+                    let mut x = line.left();
+                    [flexible * 0.46, flexible * 0.54, 144., 88., 76., 144.].map(|w| {
+                        let cell = rect(x + 5., line.top(), w - 10., line.height());
+                        x += w;
+                        cell
+                    })
                 };
                 let (_, header) = ui.allocate_space(vec2(width, 25.));
                 let sort = self.order.sort.unwrap_or_default();
@@ -423,6 +438,8 @@ impl Dialog {
                     (Field::Origin, tr("元の場所")),
                     (Field::Deleted, tr("削除日時")),
                     (Field::Size, tr("サイズ")),
+                    (Field::Kind, tr("種類")),
+                    (Field::Modified, tr("更新日時")),
                 ]) {
                     if idle && !self.stale {
                         let response = hit(ui, r, ui.scope_id().with(("bin-column", field)), name);
@@ -433,7 +450,12 @@ impl Dialog {
                             out.push(Message::BinSort(self.request.clone(), field));
                         }
                     }
-                    label(ui, r, name, palette.text, 13.);
+                    let title = if field == sort.field {
+                        r.with_max_x(r.right() - 16.)
+                    } else {
+                        r
+                    };
+                    label(ui, title, name, palette.text, 13.);
                     if field == sort.field {
                         glyph(
                             ui,
@@ -450,20 +472,25 @@ impl Dialog {
                 }
                 ui.separator();
                 let clock = dates::Clock::new(dates::Format::Universal);
+                let height = (ui.available_height() - 65.).max(64.);
+                let step = 24. + ui.spacing().item_spacing.y;
                 let mut rows = ScrollArea::vertical()
                     .id_salt("bin-list")
-                    .max_height((ui.available_height() - 65.).max(64.))
+                    .max_height(height)
                     .auto_shrink([false, false]);
                 if let Some(row) = self.reveal.take() {
                     let index = self.order.position(row, self.explorer_order);
-                    rows = rows
-                        .vertical_scroll_offset(index as f32 * (24. + ui.spacing().item_spacing.y));
+                    // 既に見えている行は動かさず、画面の端を越えたときだけ追従する。
+                    let top = index as f32 * step;
+                    rows = rows.vertical_scroll_offset(
+                        self.offset.clamp((top + 24. - height).max(0.), top),
+                    );
                 }
-                rows.show_rows(ui, 24., self.data.rows.len(), |ui, range| {
+                let result = rows.show_rows(ui, 24., self.data.rows.len(), |ui, range| {
                     for position in range {
                         let i = self.order.row(position, self.explorer_order);
                         let (_, line) = ui.allocate_space(vec2(width, 24.));
-                        let [name, path, deleted, bytes] = bounds(line);
+                        let [name, path, deleted, bytes, kind, modified] = bounds(line);
                         // 再取得後に同じ行番号が別の項目を指しても、押した行とは区別する。
                         let id = ui
                             .scope_id()
@@ -501,15 +528,34 @@ impl Dialog {
                             );
                         }
                         let row = &self.data.rows[i];
+                        glyph(
+                            ui,
+                            name.with_max_x(name.left() + 16.),
+                            if row.directory {
+                                '\u{e8b7}'
+                            } else {
+                                '\u{e7c3}'
+                            },
+                            palette.text,
+                            14.,
+                        );
                         label(
                             ui,
-                            name,
+                            name.with_min_x(name.left() + 22.),
                             &row.display_name().to_string_lossy(),
                             palette.text,
                             13.,
                         );
                         label(ui, path, &row.origin.to_string_lossy(), palette.text, 13.);
                         label(ui, deleted, &clock.text(row.deleted), palette.text, 13.);
+                        label(ui, kind, &row.kind().to_string_lossy(), palette.text, 13.);
+                        label(
+                            ui,
+                            modified,
+                            &clock.text(row.modified.unwrap_or(row.deleted)),
+                            palette.text,
+                            13.,
+                        );
                         if let Some(size) = row.size {
                             label(
                                 ui,
@@ -538,7 +584,10 @@ impl Dialog {
                         ));
                     }
                 });
-            });
+                self.offset = result.state.clamped_offset().y;
+                ((result.inner_rect.height() / step).floor() as isize - 1).max(1)
+            })
+            .inner;
         if self.data.skipped > 0 {
             ui.label(fill(
                 "詳細を取得できなかった{0}件を除外しました。",
@@ -550,12 +599,64 @@ impl Dialog {
         } else {
             &self.notice
         });
+        page
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_follows_visible_order_and_shift_moves_only_the_endpoint() {
+        use crate::keyboard::Movement::*;
+        let mut dialog = Dialog::default();
+        let mut data = Snapshot::default();
+        for n in [3, 1, 4, 2] {
+            let mut row = recycle::Row::default();
+            row.name = format!("資料{n}.txt").into();
+            row.deleted = n;
+            data.rows.push(row);
+        }
+        dialog.order = Arc::new(Order::new(&data, None));
+        dialog.data = Arc::new(data);
+        // 削除日時降順なので、表示位置に対応する元の行は 2, 0, 3, 1。
+        dialog.move_cursor(By(1), false);
+        assert_eq!(dialog.cursor, Some(2));
+        dialog.move_cursor(By(2), true);
+        assert_eq!(*dialog.selection, [0, 2, 3].into());
+        dialog.move_cursor(By(-1), true);
+        assert_eq!(*dialog.selection, [0, 2].into());
+        assert_eq!((dialog.anchor, dialog.cursor), (Some(2), Some(0)));
+        dialog.clear_selection();
+        dialog.move_cursor(Last, true);
+        assert_eq!(*dialog.selection, [0, 1, 3].into());
+        dialog.move_cursor(By(-99), false);
+        assert_eq!(*dialog.selection, [2].into());
+        dialog.move_cursor(By(99), false);
+        assert_eq!(dialog.reveal, Some(1));
+        dialog.ask_permanent();
+        dialog.move_cursor(First, false);
+        assert_eq!(*dialog.selection, [1].into());
+    }
+
+    #[test]
+    fn both_delete_keys_require_confirmation_and_never_open_the_original_path() {
+        use crate::keyboard::Key;
+        let mut app = Explorer::create(None);
+        let workers = Workers::new(egui::Context::default());
+        let mut dialog = Dialog::default();
+        dialog.select(0, false, false);
+        app.tabs[0].bin = Some(Box::new(dialog));
+        for key in [Key::Recycle, Key::PermanentDelete] {
+            app.update(Message::Keyboard(key), &workers);
+            let dialog = app.tabs[0].bin.as_mut().unwrap();
+            assert!(dialog.cancel_permanent());
+            assert!(dialog.selection.contains(&0));
+            assert!(!dialog.running() && !dialog.pending());
+        }
+    }
+
     #[test]
     fn permanent_delete_only_confirms_a_current_bin_selection() {
         let mut dialog = Dialog::default();

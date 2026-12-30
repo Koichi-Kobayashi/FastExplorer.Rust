@@ -12,7 +12,7 @@ mod recycled;
 pub(crate) use parents::Guards;
 use parents::Location;
 pub use parents::ParentCache;
-pub use recycled::{Recycled, recycle_items};
+pub use recycled::{RecyclePlan, Recycled, prepare_recycle};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
