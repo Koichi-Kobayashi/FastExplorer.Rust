@@ -2,6 +2,8 @@
 
 pub mod drop_data;
 pub mod menu;
+mod network;
+pub use network::{NetworkCategory, NetworkItem, open_network_device, visit_network_entries};
 mod onedrive;
 pub mod picker;
 pub mod recycle;
@@ -504,38 +506,13 @@ pub fn visit_network_items(
     expired: impl Fn() -> bool,
     mut visit: impl FnMut(PathBuf) -> Result<()>,
 ) -> Result<()> {
-    use crate::navigation::{Virtual, virtual_place};
-    let _com = ComApartment::initialize()?;
-    unsafe {
-        let server = matches!(virtual_place(folder), Some(Virtual::Server));
-        let root: IShellItem = if server {
-            // WPF で //server を保存した場合も、Shell には UNC 表記で渡す。
-            let path = folder.to_string_lossy().replace('/', "\\");
-            item(Path::new(path.trim_end_matches('\\')))?
-        } else {
-            SHGetKnownFolderItem(&FOLDERID_NetworkFolder, KF_FLAG_DEFAULT, None)?
-        };
-        let items: IEnumShellItems = root.BindToHandler(None, &BHID_EnumItems)?;
-        while !expired() {
-            let mut batch = [None];
-            let mut fetched = 0;
-            items.Next(&mut batch, Some(&mut fetched))?;
-            let [Some(child)] = batch else {
-                break;
-            };
-            let Ok(name) = child.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) else {
-                continue;
-            };
-            let path = PathBuf::from(OsString::from_wide(name.as_wide()));
-            CoTaskMemFree(Some(name.0.cast()));
-            if (!server && virtual_place(&path) == Some(Virtual::Server))
-                || (server && is_share(folder, &path))
-            {
-                visit(path)?;
-            }
+    // 従来のパス専用APIに機器の仮想識別子が混ざらないようにする。
+    visit_network_entries(folder, expired, |entry| {
+        if !entry.is_device() {
+            visit(entry.path)?;
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub fn is_share(server: &Path, path: &Path) -> bool {

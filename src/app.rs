@@ -173,6 +173,8 @@ pub enum Message {
     CommandRows(Option<Arc<commands::Rows>>),
     Home,
     OpenRecent(PathBuf),
+    OpenNetworkDevice(Box<fast_explorer::shell::NetworkItem>),
+    NetworkOpened(u64, Instant, Result<(), String>),
     RecentFiles(u64, Arc<Vec<PathBuf>>),
     RecentFolders(u64, Arc<Vec<PathBuf>>),
     Tagged(Arc<()>, Option<Arc<Vec<tag_view::Item>>>),
@@ -1876,6 +1878,7 @@ impl Explorer {
                 | Message::Loaded(..)
                 | Message::Sorted(..)
                 | Message::OperationDone(..)
+                | Message::NetworkOpened(..)
                 | Message::DeleteReady(..)
                 | Message::RecycleReady(..)
                 | Message::Deleted(..)
@@ -2069,6 +2072,19 @@ impl Explorer {
             }
             Message::Home => self.navigate(PathBuf::new(), context),
             Message::OpenRecent(path) => self.run(Operation::Open(path), false, context),
+            Message::OpenNetworkDevice(item) => {
+                let tab = self.current();
+                if let Some(network) = &mut tab.network {
+                    network.activate(*item, tab.id, context);
+                }
+            }
+            Message::NetworkOpened(id, start, result) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+                    && let Some(network) = &mut tab.network
+                {
+                    network.opened(start, result);
+                }
+            }
             Message::History(direction) => {
                 self.cancel_edit();
                 if self.current().locked {

@@ -1,7 +1,7 @@
 //! Windows Shellのネットワーク一覧。ユーザーが開いたときだけ子プロセスで取得する。
 use fast_explorer::{
     navigation::{Virtual, virtual_place},
-    shell,
+    shell::{self, NetworkCategory, NetworkItem},
 };
 use std::{
     collections::BTreeMap,
@@ -19,6 +19,78 @@ pub const ARG: &str = "--network-worker";
 const LIMIT: usize = 8 * 1024 * 1024;
 const INVALID: &str = "ネットワークの検索結果を確認できませんでした。";
 const TIMEOUT_NOTE: &str = "検索がタイムアウトしました。接続を確認してF5で更新してください。";
+
+// 同じ実行ファイルの子プロセスとやり取りする。表示名に改行や区切り文字が
+// 含まれても、機器の識別子とは別の項目として扱えるよう1件ずつJSONにする。
+const KINDS: &[NetworkCategory] = &[
+    NetworkCategory::Computer,
+    NetworkCategory::Scanner,
+    NetworkCategory::Printer,
+    NetworkCategory::Other,
+    NetworkCategory::Multifunction,
+    NetworkCategory::Share,
+];
+
+fn encode(item: &NetworkItem) -> io::Result<String> {
+    let kind = KINDS
+        .iter()
+        .position(|k| *k == item.category)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    Ok(serde_json::to_string(&(kind, &item.path, &item.name))?)
+}
+
+fn decode(folder: &Path, line: &str) -> Result<NetworkItem, Failure> {
+    let (kind, path, name): (usize, PathBuf, String) =
+        serde_json::from_str(line).map_err(|_| INVALID)?;
+    let item = NetworkItem {
+        path,
+        name,
+        category: *KINDS.get(kind).ok_or(INVALID)?,
+    };
+    if !item.is_valid_for(folder) {
+        return Err(INVALID.into());
+    }
+    Ok(item)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    Heading(NetworkCategory),
+    Entry(NetworkItem),
+}
+
+impl Row {
+    pub fn category(&self) -> NetworkCategory {
+        match self {
+            Self::Heading(category) => *category,
+            Self::Entry(item) => item.category,
+        }
+    }
+
+    fn item(&self) -> Option<&NetworkItem> {
+        match self {
+            Self::Entry(item) => Some(item),
+            Self::Heading(_) => None,
+        }
+    }
+}
+
+// 表示名が同じでもスキャナーとプリンターは別の機能。識別子で重複を除き、
+// 一覧を受け取った時点でだけ見出しを含めた仮想スクロール用の行を作る。
+fn grouped(items: BTreeMap<String, NetworkItem>) -> Arc<[Row]> {
+    let mut items: Vec<_> = items.into_values().collect();
+    items.sort_by_cached_key(|item| (item.category, item.name.to_lowercase()));
+    let mut rows = Vec::with_capacity(items.len());
+    let mut previous = None;
+    for item in items {
+        if previous != Some(item.category) && item.category != NetworkCategory::Share {
+            rows.push(Row::Heading(item.category));
+        }
+        previous = Some(item.category);
+        rows.push(Row::Entry(item));
+    }
+    rows.into()
+}
 
 fn valid_query(path: &Path) -> bool {
     matches!(
@@ -65,13 +137,11 @@ pub fn serve() -> io::Result<()> {
         output.write_all(&[0])?;
         output.flush()
     };
-    let result = shell::visit_network_items(
+    let result = shell::visit_network_entries(
         folder,
         || false,
-        |path| {
-            if let Some(name) = path.to_str() {
-                send(name)?;
-            }
+        |item| {
+            send(&encode(&item)?)?;
             Ok(())
         },
     );
@@ -108,13 +178,11 @@ impl Failure {
     }
 }
 
-// NUL区切りでPCまたは共有を受信する。空の行は正常終了、! はShellからのエラー。
-// 子の出力は信用せず、完全な行と列挙対象の直下にあるUNCだけを採用する。
+// 空の行は正常終了、! はShellからのエラー。完全な行と列挙対象の直下だけを採用する。
 fn receive(job: &Request, input: impl Read) -> Result<(), Failure> {
     let mut reader = BufReader::new(input.take((LIMIT + 1) as u64));
     let mut line = Vec::new();
     let mut count = 0;
-    let server = virtual_place(&job.folder) == Some(Virtual::Server);
     if !valid_query(&job.folder) {
         return Err(INVALID.into());
     }
@@ -138,20 +206,12 @@ fn receive(job: &Request, input: impl Read) -> Result<(), Failure> {
                 error.into(),
             ));
         }
-        let path = Path::new(name);
-        let valid = if server {
-            shell::is_share(&job.folder, path)
-        } else {
-            virtual_place(path) == Some(Virtual::Server)
-        };
-        if !valid {
-            return Err(INVALID.into());
-        }
+        let item = decode(&job.folder, name)?;
         let mut rows = job.rows.lock().unwrap_or_else(|e| e.into_inner());
         if job.start.elapsed() >= TIMEOUT {
             return Err(TIMEOUT_NOTE.into());
         }
-        rows.entry(key(path)).or_insert_with(|| path.to_owned());
+        rows.entry(key(&item.path)).or_insert(item);
     }
 }
 
@@ -198,7 +258,7 @@ fn query(job: &Request) -> Result<(), Failure> {
 
 struct Listing {
     at: Instant,
-    paths: Arc<[PathBuf]>,
+    rows: Arc<[Row]>,
     error: Option<Failure>,
 }
 
@@ -206,7 +266,7 @@ struct Request {
     folder: PathBuf,
     key: String,
     start: Instant,
-    rows: Mutex<BTreeMap<String, PathBuf>>,
+    rows: Mutex<BTreeMap<String, NetworkItem>>,
     result: OnceLock<Listing>,
 }
 
@@ -241,12 +301,12 @@ impl Request {
                 status.err()
             };
             let rows = std::mem::take(&mut *self.rows.lock().unwrap_or_else(|e| e.into_inner()));
-            let paths = if error.as_ref().is_none_or(|e| e.0 == TIMEOUT_NOTE) {
-                rows.into_values().collect()
+            let rows = if error.as_ref().is_none_or(|e| e.0 == TIMEOUT_NOTE) {
+                grouped(rows)
             } else {
                 Arc::default()
             };
-            Listing { at, paths, error }
+            Listing { at, rows, error }
         })
     }
 }
@@ -268,9 +328,27 @@ fn cached(
 
 pub struct Browser {
     job: Arc<Request>,
+    opening: Opening,
     // 過去の表示はこのタブだけに属する。部分結果を成功キャッシュへ混ぜない。
-    previous: Option<Arc<[PathBuf]>>,
+    previous: Option<Arc<[Row]>>,
     merged: bool,
+}
+
+#[derive(Default)]
+enum Opening {
+    #[default]
+    Ready,
+    Waiting(Instant, crate::worker::Task),
+    Failed(Failure),
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        // F5や別の場所への移動で古くなった機器を、遅れて起動しない。
+        if let Self::Waiting(_, task) = self {
+            task.cancel();
+        }
+    }
 }
 
 impl Browser {
@@ -282,11 +360,12 @@ impl Browser {
             .and_then(|browser| {
                 browser
                     .previous
-                    .or_else(|| browser.job.result.get().map(|r| r.paths.clone()))
+                    .or_else(|| browser.job.result.get().map(|r| r.rows.clone()))
             });
         if let Some(job) = cached(&mut cache, Instant::now(), &name, refresh) {
             return Self {
                 job,
+                opening: Opening::Ready,
                 previous,
                 merged: false,
             };
@@ -298,6 +377,7 @@ impl Browser {
             ));
             return Self {
                 job,
+                opening: Opening::Ready,
                 previous,
                 merged: false,
             };
@@ -319,33 +399,89 @@ impl Browser {
         }
         Self {
             job,
+            opening: Opening::Ready,
             previous,
             merged: false,
         }
     }
 
-    pub fn poll(&mut self) -> Option<(&[PathBuf], Option<String>)> {
+    pub fn activate(&mut self, target: NetworkItem, tab: u64, workers: &crate::worker::Workers) {
+        use crate::app::Message;
+        if matches!(self.opening, Opening::Waiting(..))
+            || !target.is_device()
+            || !self.poll().is_some_and(|(rows, _)| {
+                rows.iter()
+                    .filter_map(Row::item)
+                    .any(|item| item == &target)
+            })
+        {
+            return;
+        }
+        let start = Instant::now();
+        // 専用の低速処理キューを使う。応答待ちの間も通常のファイル操作を止めない。
+        workers.ctx().request_repaint_after(TIMEOUT);
+        self.opening = Opening::Waiting(
+            start,
+            workers.submit_home(
+                move |task| {
+                    let status = shell::open_network_device(&target, || {
+                        task.is_cancelled() || start.elapsed() >= TIMEOUT
+                    })
+                    .map_err(|e| e.to_string());
+                    Message::NetworkOpened(tab, start, status)
+                },
+                Message::NetworkOpened(tab, start, Err(String::new())),
+            ),
+        );
+    }
+
+    pub fn opened(&mut self, start: Instant, result: Result<(), String>) {
+        if matches!(self.opening, Opening::Waiting(expected, _) if expected == start) {
+            self.opening = match result {
+                Ok(()) => Opening::Ready,
+                Err(error) => {
+                    Opening::Failed(Failure("ネットワーク機器を開けませんでした。", error))
+                }
+            };
+        }
+    }
+
+    pub fn activation_status(&mut self) -> Option<String> {
+        match &self.opening {
+            Opening::Ready => None,
+            Opening::Failed(failure) => Some(failure.text()),
+            Opening::Waiting(when, _) if when.elapsed() >= TIMEOUT => {
+                self.opening = Opening::Failed(TIMEOUT_NOTE.into());
+                Some(crate::language::tr(TIMEOUT_NOTE).into())
+            }
+            Opening::Waiting(..) => {
+                Some(crate::language::tr("ネットワーク機器を開いています…").into())
+            }
+        }
+    }
+
+    pub fn poll(&mut self) -> Option<(&[Row], Option<String>)> {
         let job = &self.job;
         let done = job.result.get().or_else(|| {
             (job.start.elapsed() >= TIMEOUT).then(|| job.finish(Err(TIMEOUT_NOTE.into())))
         })?;
         let Some(error) = &done.error else {
             self.previous = None;
-            return Some((&done.paths, None));
+            return Some((&done.rows, None));
         };
         if !self.merged
             && let Some(old) = &self.previous
-            && !done.paths.is_empty()
+            && !done.rows.is_empty()
         {
             let mut all = BTreeMap::new();
-            for path in old.iter().chain(done.paths.iter()) {
-                all.insert(key(path), path.clone());
+            for item in old.iter().chain(done.rows.iter()).filter_map(Row::item) {
+                all.insert(key(&item.path), item.clone());
             }
-            self.previous = Some(all.into_values().collect());
+            self.previous = Some(grouped(all));
             self.merged = true;
         }
         Some((
-            self.previous.as_deref().unwrap_or(&done.paths),
+            self.previous.as_deref().unwrap_or(&done.rows),
             Some(error.text()),
         ))
     }
@@ -359,6 +495,7 @@ mod tests {
     fn begin(path: &str) -> Browser {
         Browser {
             job: Arc::new(Request::new(Path::new(path))),
+            opening: Opening::Ready,
             previous: None,
             merged: false,
         }
@@ -366,6 +503,28 @@ mod tests {
 
     fn complete(job: &Request, bytes: &[u8]) {
         job.finish(receive(job, bytes));
+    }
+
+    #[test]
+    fn waiting_device_expires_and_ignores_late_results_without_touching_other_tabs() {
+        let mut tab = begin(NETWORK);
+        let task = crate::worker::Task::default();
+        let start = Instant::now() - TIMEOUT;
+        tab.opening = Opening::Waiting(start, task.clone());
+        assert_eq!(tab.activation_status().as_deref(), Some(TIMEOUT_NOTE));
+        assert!(task.is_cancelled());
+        tab.opened(start, Ok(()));
+        assert_eq!(tab.activation_status().as_deref(), Some(TIMEOUT_NOTE));
+        let fresh = Instant::now();
+        tab.opening = Opening::Waiting(fresh, crate::worker::Task::default());
+        tab.opened(start, Err("late".into()));
+        assert!(matches!(tab.opening, Opening::Waiting(..)));
+        tab.opened(fresh, Ok(()));
+        assert!(tab.activation_status().is_none());
+        let other = crate::worker::Task::default();
+        tab.opening = Opening::Waiting(fresh, other.clone());
+        drop(tab);
+        assert!(other.is_cancelled());
     }
 
     #[test]
@@ -395,45 +554,136 @@ mod tests {
         assert!(Arc::ptr_eq(&get(false), &refresh.job));
     }
 
+    fn entry(path: &str, category: NetworkCategory) -> NetworkItem {
+        NetworkItem {
+            path: path.into(),
+            name: path.into(),
+            category,
+        }
+    }
+
+    fn stream(items: &[NetworkItem]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for item in items {
+            bytes.extend_from_slice(encode(item).unwrap().as_bytes());
+            bytes.push(0);
+        }
+        bytes.push(0);
+        bytes
+    }
+
+    fn paths(rows: &[Row]) -> Vec<&Path> {
+        rows.iter()
+            .filter_map(Row::item)
+            .map(|i| i.path.as_path())
+            .collect()
+    }
+
     #[test]
     fn network_worker_accepts_only_direct_shares_on_the_expected_pc() {
+        use NetworkCategory::{Computer, Share};
         let folder = r"\\Example";
         let mut root = begin(NETWORK);
-        complete(&root.job, b"\\\\Example\0\\\\example\0\0");
-        assert_eq!(root.poll().unwrap().0, [Path::new(folder)]);
-        let data = "\\\\example\\共有😀\0\0";
+        complete(
+            &root.job,
+            &stream(&[entry(folder, Computer), entry(r"\\example", Computer)]),
+        );
+        assert_eq!(paths(root.poll().unwrap().0), [Path::new(folder)]);
+        let data = stream(&[entry(r"\\example\共有😀", Share)]);
         let mut browser = begin(folder);
-        complete(&browser.job, data.as_bytes());
-        assert_eq!(browser.poll().unwrap().0, [Path::new(r"\\example\共有😀")]);
-        assert!(receive(&begin(NETWORK).job, data.as_bytes()).is_err());
+        complete(&browser.job, &data);
+        assert_eq!(
+            paths(browser.poll().unwrap().0),
+            [Path::new(r"\\example\共有😀")]
+        );
+        assert!(receive(&begin(NETWORK).job, data.as_slice()).is_err());
         for bad in [
-            "\\\\Example\\..\\file\0\0",
-            "\\\\Other\\test\0\0",
-            "C:\\local\0\0",
-            "\\\\Example\\partial",
-            "\\\\Example\\complete\0",
-            "!disconnected\0",
-            "\0extra",
+            r"\\Example\..\file",
+            r"\\Other\test",
+            r"C:\local",
+            "uuid:scanner",
         ] {
-            assert!(receive(&begin(folder).job, bad.as_bytes()).is_err());
+            assert!(receive(&begin(folder).job, stream(&[entry(bad, Share)]).as_slice()).is_err());
+        }
+        for bad in [
+            &data[..data.len() - 1],
+            &data[..data.len() - 2],
+            b"!\0",
+            b"\0extra",
+            b"[\xff]\0\0",
+            b"[99,\"x\",\"y\"]\0\0",
+        ] {
+            assert!(receive(&begin(folder).job, bad).is_err());
         }
         assert!(receive(&begin(r"C:\local").job, &b"\0"[..]).is_err());
     }
 
     #[test]
-    fn timeout_keeps_only_complete_rows_and_does_not_cache_or_replace_them() {
-        let mut tab = begin(NETWORK);
-        tab.previous = Some(Arc::from([PathBuf::from(r"\\old"), PathBuf::from(r"\\pc")]));
-        let job = Arc::get_mut(&mut tab.job).unwrap();
-        assert!(receive(job, &b"\\\\PC\0\\\\new\0\\\\cut"[..]).is_err());
-        job.start = Instant::now() - TIMEOUT;
-        let (paths, error) = tab.poll().unwrap();
+    fn same_display_name_keeps_each_shell_function_and_only_one_group_heading() {
+        use NetworkCategory::{Printer, Scanner};
+        let mut root = begin(NETWORK);
+        let mut items = [
+            entry("uuid:scanner", Scanner),
+            entry("uuid:printer", Printer),
+            entry("uuid:printer-2", Printer),
+        ];
+        for item in &mut items {
+            item.name = "複合機 | \"テスト\"".into();
+        }
+        let data = stream(&items);
+        complete(&root.job, &data);
+        let (rows, error) = root.poll().unwrap();
+        assert!(error.is_none());
         assert_eq!(
-            paths,
+            rows,
+            [
+                Row::Heading(Scanner),
+                Row::Entry(items[0].clone()),
+                Row::Heading(Printer),
+                Row::Entry(items[1].clone()),
+                Row::Entry(items[2].clone())
+            ]
+        );
+        assert!(receive(&begin(r"\\pc").job, &data[..]).is_err());
+        for path in [
+            r"C:\file.exe",
+            "shell:RecycleBinFolder",
+            r"\\server\share\file",
+            "uuid:bad\0id",
+        ] {
+            assert!(
+                receive(
+                    &begin(NETWORK).job,
+                    stream(&[entry(path, Printer)]).as_slice()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn timeout_keeps_only_complete_rows_and_does_not_cache_or_replace_them() {
+        use NetworkCategory::Computer;
+        let mut tab = begin(NETWORK);
+        tab.previous = Some(Arc::from([
+            Row::Heading(Computer),
+            Row::Entry(entry(r"\\old", Computer)),
+            Row::Entry(entry(r"\\pc", Computer)),
+        ]));
+        let job = Arc::get_mut(&mut tab.job).unwrap();
+        let mut data = stream(&[entry(r"\\PC", Computer), entry(r"\\new", Computer)]);
+        data.pop();
+        data.extend_from_slice(b"partial");
+        assert!(receive(job, &data[..]).is_err());
+        job.start = Instant::now() - TIMEOUT;
+        let (rows, error) = tab.poll().unwrap();
+        assert_eq!(
+            paths(rows),
             [Path::new(r"\\new"), Path::new(r"\\old"), Path::new(r"\\PC")]
         );
+        assert_eq!(rows.len(), 4);
         assert!(error.is_some());
-        let first = paths.as_ptr();
+        let first = rows.as_ptr();
         tab.job.finish(Ok(()));
         assert_eq!(tab.poll().unwrap().0.as_ptr(), first);
         assert!(!tab.job.reusable(Instant::now()));
@@ -441,17 +691,24 @@ mod tests {
 
     #[test]
     fn failed_refresh_keeps_previous_rows_but_success_replaces_them() {
-        for fail in [false, true] {
-            let mut tab = begin(NETWORK);
-            tab.previous = Some(Arc::from([PathBuf::from(r"\\old")]));
-            complete(&tab.job, if fail { b"\\\\new\0!offline\0" } else { b"\0" });
-            let (paths, err) = tab.poll().unwrap();
-            assert_eq!(err.is_some(), fail);
-            assert_eq!(paths.len(), usize::from(fail));
-            if fail {
-                assert_eq!(paths[0], Path::new(r"\\old"));
-            }
-        }
+        let mut tab = begin(NETWORK);
+        let old = entry(r"\\old", NetworkCategory::Computer);
+        tab.previous = Some(Arc::from([
+            Row::Heading(old.category),
+            Row::Entry(old.clone()),
+        ]));
+        let mut data = stream(&[entry(r"\\new", NetworkCategory::Computer)]);
+        data.pop();
+        data.extend_from_slice(b"!offline\0");
+        complete(&tab.job, &data);
+        let (rows, err) = tab.poll().unwrap();
+        assert!(err.is_some());
+        assert_eq!(paths(rows), [old.path.as_path()]);
+        tab.job = Arc::new(Request::new(Path::new(NETWORK)));
+        complete(&tab.job, b"\0");
+        let (rows, err) = tab.poll().unwrap();
+        assert!(err.is_none());
+        assert!(rows.is_empty());
     }
 
     #[test]

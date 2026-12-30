@@ -1,6 +1,8 @@
 //! ホームは取得済みの情報だけを表示する。描画のたびに共有フォルダーなどへ接続しない。
 use super::*;
+use crate::network::Row as NetworkRow;
 use fast_explorer::navigation::{Virtual, virtual_place};
+use fast_explorer::shell::{NetworkCategory, NetworkItem};
 
 struct Tile<'a> {
     name: &'a str,
@@ -115,7 +117,7 @@ fn section(
                                     status_size(total.into())
                                 )
                             } else if virtual_place(item.path) == Some(Virtual::Network) {
-                                tr("コンピューターと共有フォルダー").into()
+                                tr("コンピューター、機器、共有フォルダー").into()
                             } else {
                                 item.path
                                     .parent()
@@ -151,7 +153,10 @@ fn section(
 
 pub(super) fn network(ui: &mut Ui, browser: &mut crate::network::Browser, out: &mut Vec<Message>) {
     ui.spacing_mut().item_spacing = vec2(6., 6.);
-    let Some((paths, error)) = browser.poll() else {
+    if let Some(note) = browser.activation_status() {
+        ui.label(note);
+    }
+    let Some((rows, error)) = browser.poll() else {
         ui.spinner();
         ui.label(tr("Windowsのネットワークの場所を取得しています…"));
         ui.ctx()
@@ -163,44 +168,131 @@ pub(super) fn network(ui: &mut Ui, browser: &mut crate::network::Browser, out: &
         if ui.button(tr("再試行")).clicked() {
             out.push(Message::Refresh);
         }
-    } else if paths.is_empty() {
-        ui.label(tr(
-            "利用できるコンピューターまたは共有フォルダーがありません。",
-        ));
+    } else if rows.is_empty() {
+        ui.label(tr("利用できるネットワーク項目がありません。"));
     }
-    network_rows(ui, paths, out);
+    network_rows(ui, rows, out);
 }
 
-fn network_rows(ui: &mut Ui, paths: &[std::path::PathBuf], out: &mut Vec<Message>) {
+fn network_open(item: &NetworkItem) -> Message {
+    if item.is_device() {
+        Message::OpenNetworkDevice(Box::new(item.clone()))
+    } else {
+        Message::Navigate(item.path.clone())
+    }
+}
+
+fn network_info(kind: NetworkCategory) -> (&'static str, char) {
+    match kind {
+        NetworkCategory::Computer => ("コンピューター", '\u{e7f4}'),
+        NetworkCategory::Scanner => ("スキャナー", '\u{e8fe}'),
+        NetworkCategory::Printer => ("プリンター", '\u{e749}'),
+        NetworkCategory::Other => ("その他のデバイス", '\u{e772}'),
+        NetworkCategory::Multifunction => ("多機能デバイス", '\u{e749}'),
+        NetworkCategory::Share => ("共有フォルダー", '\u{e8b7}'),
+    }
+}
+
+fn network_rows(ui: &mut Ui, rows: &[NetworkRow], out: &mut Vec<Message>) {
     // 先に背景を登録し、行の上では行のメニューだけを開く。
     let space = ui.interact(
         ui.available_rect_before_wrap(),
         ui.scope_id().with("network-space"),
         Sense::click(),
     );
-    ScrollArea::vertical().show_rows(ui, 32., paths.len(), |ui, range| {
-        for path in &paths[range] {
-            ui.push_id(path, |ui| {
-                let b = ui.add_sized(
-                    [ui.available_width(), 32.],
-                    egui::Button::new(path.to_string_lossy().as_ref()).truncate(),
-                );
-                if b.clicked() {
-                    out.push(Message::Navigate(path.clone()));
+    // 見出しの範囲だけを二分探索する。スクロール時に全機器を複製・走査しない。
+    let groups = ui.scope_id().with("network-groups");
+    let mut hidden = Vec::new();
+    let mut visible = rows.len();
+    let mut first = 0;
+    while let Some(NetworkRow::Heading(kind)) = rows.get(first) {
+        let end = rows.partition_point(|row| row.category() <= *kind);
+        if ui.data(|d| d.get_temp::<bool>(groups.with(kind)).unwrap_or_default()) {
+            let count = end - first - 1;
+            hidden.push((first, count));
+            visible -= count;
+        }
+        first = end;
+    }
+    ScrollArea::vertical().show_rows(ui, 32., visible, |ui, range| {
+        for mut index in range {
+            for &(heading, count) in &hidden {
+                if index > heading {
+                    index += count;
                 }
-                if b.middle_clicked() {
-                    out.push(Message::OpenInTab(path.clone()));
+            }
+            let (_, r) = ui.allocate_space(vec2(ui.available_width(), 32.));
+            let item = match &rows[index] {
+                NetworkRow::Heading(kind) => {
+                    let id = groups.with(kind);
+                    let folded = hidden.iter().any(|&(heading, _)| heading == index);
+                    let title = tr(network_info(*kind).0);
+                    let header = hit(ui, r, id, title);
+                    if header.clicked() {
+                        ui.data_mut(|d| d.insert_temp(id, !folded));
+                        ui.ctx().request_repaint();
+                    }
+                    if header.hovered() {
+                        ui.painter()
+                            .rect_filled(r, 5, ui.visuals().widgets.hovered.weak_bg_fill);
+                    }
+                    glyph(
+                        ui,
+                        r.with_max_x(r.left() + 24.),
+                        if folded { '\u{e76c}' } else { '\u{e70d}' },
+                        ui.visuals().text_color(),
+                        11.,
+                    );
+                    label(
+                        ui,
+                        r.with_min_x(r.left() + 26.),
+                        title,
+                        ui.visuals().hyperlink_color,
+                        15.,
+                    );
+                    continue;
                 }
-                b.context_menu(|ui| {
-                    if ui.button(tr("開く")).clicked() {
-                        out.push(Message::Navigate(path.clone()));
-                        ui.close();
-                    }
-                    if ui.button(tr("パスをコピー")).clicked() {
-                        ui.ctx().copy_text(path.to_string_lossy().into_owned());
-                        ui.close();
-                    }
-                });
+                NetworkRow::Entry(item) => item,
+            };
+            let path = &item.path;
+            let b = hit(
+                ui,
+                r,
+                ui.scope_id().with(("entry", path.as_os_str())),
+                &item.name,
+            )
+            .on_hover_text(path.to_string_lossy().as_ref());
+            let style = ui.style().interact(&b);
+            ui.painter().rect_filled(r, 5, style.weak_bg_fill);
+            glyph(
+                ui,
+                r.with_max_x(r.left() + 36.),
+                network_info(item.category).1,
+                ui.visuals().hyperlink_color,
+                17.,
+            );
+            label(
+                ui,
+                r.with_min_x(r.left() + 38.),
+                &item.name,
+                style.text_color(),
+                14.,
+            );
+            if b.clicked() {
+                out.push(network_open(item));
+            }
+            if b.middle_clicked() && !item.is_device() {
+                out.push(Message::OpenInTab(path.clone()));
+            }
+            b.context_menu(|ui| {
+                if ui.button(tr("開く")).clicked() {
+                    out.push(network_open(item));
+                    ui.close();
+                }
+                if ui.button(tr("パスをコピー")).clicked() {
+                    ui.ctx().copy_text(path.to_string_lossy().into_owned());
+                    ui.close();
+                }
             });
         }
     });
@@ -215,9 +307,38 @@ fn network_rows(ui: &mut Ui, paths: &[std::path::PathBuf], out: &mut Vec<Message
 #[test]
 fn network_context_menus_act_only_on_the_clicked_row_or_empty_space() {
     use egui::{Event, PointerButton};
-    let paths = [r"\\pc\other".into(), r"\\pc\資料".into()];
-    for command in ["開く", "パスをコピー", "最新の情報に更新"] {
+    let share = NetworkItem {
+        name: "資料".into(),
+        path: r"\\pc\資料".into(),
+        category: NetworkCategory::Share,
+    };
+    let device = NetworkItem {
+        name: "印刷機".into(),
+        path: "uuid:printer".into(),
+        category: NetworkCategory::Printer,
+    };
+    for command in [
+        "開く",
+        "パスをコピー",
+        "最新の情報に更新",
+        "機器を開く",
+        "機器をコピー",
+        "中クリック",
+        "機器の中クリック",
+        "機器のクリック",
+        "機器の折りたたみ",
+    ] {
         let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let is_device = command.starts_with("機器");
+        let rows = if is_device {
+            vec![
+                NetworkRow::Heading(device.category),
+                NetworkRow::Entry(device.clone()),
+            ]
+        } else {
+            vec![NetworkRow::Entry(share.clone())]
+        };
         let draw = |events| {
             let mut out = vec![];
             let input = egui::RawInput {
@@ -225,7 +346,7 @@ fn network_context_menus_act_only_on_the_clicked_row_or_empty_space() {
                 events,
                 ..Default::default()
             };
-            let mut frame = ctx.run_ui(input, |ui| network_rows(ui, &paths, &mut out));
+            let mut frame = ctx.run_ui(input, |ui| network_rows(ui, &rows, &mut out));
             frame.textures_delta.clear();
             (frame, out)
         };
@@ -251,18 +372,57 @@ fn network_context_menus_act_only_on_the_clicked_row_or_empty_space() {
         let blank = command == "最新の情報に更新";
         let pos = if blank {
             pos2(220., 175.)
+        } else if is_device {
+            assert!(locate(&frame, "プリンター").is_some());
+            locate(&frame, "印刷機").unwrap()
         } else {
-            locate(&frame, r"\\pc\資料").unwrap()
+            locate(&frame, "資料").unwrap()
         };
+        if command == "機器の折りたたみ" {
+            let toggle = locate(&frame, "プリンター").unwrap();
+            assert!(click(toggle, PointerButton::Primary).1.is_empty());
+            let (folded, _) = draw(vec![]);
+            assert!(locate(&folded, "印刷機").is_none());
+            assert!(click(toggle, PointerButton::Primary).1.is_empty());
+            let (expanded, _) = draw(vec![]);
+            assert!(locate(&expanded, "印刷機").is_some());
+            continue;
+        }
+        if command.ends_with("中クリック") {
+            let out = click(pos, PointerButton::Middle).1;
+            if is_device {
+                assert!(out.is_empty());
+            } else {
+                assert!(matches!(out.as_slice(), [Message::OpenInTab(p)] if *p == share.path));
+            }
+            continue;
+        }
+        if command == "機器のクリック" {
+            assert!(
+                matches!(click(pos, PointerButton::Primary).1.as_slice(), [Message::OpenNetworkDevice(i)] if **i == device)
+            );
+            continue;
+        }
         assert!(click(pos, PointerButton::Secondary).1.is_empty());
         draw(vec![]);
         let (menu, _) = draw(vec![]);
         assert_eq!(locate(&menu, "最新の情報に更新").is_some(), blank);
-        let item = locate(&menu, command).unwrap();
+        let item = locate(
+            &menu,
+            match command {
+                "機器を開く" => "開く",
+                "機器をコピー" => "パスをコピー",
+                _ => command,
+            },
+        )
+        .unwrap();
         let (frame, out) = click(item, PointerButton::Primary);
         match command {
-            "開く" => assert!(matches!(out.as_slice(), [Message::Navigate(p)] if *p==paths[1])),
-            "パスをコピー" => {
+            "開く" => assert!(matches!(out.as_slice(), [Message::Navigate(p)] if *p==share.path)),
+            "機器を開く" => {
+                assert!(matches!(out.as_slice(), [Message::OpenNetworkDevice(i)] if **i == device))
+            }
+            "パスをコピー" | "機器をコピー" => {
                 assert!(out.is_empty());
                 assert!(
                     frame
@@ -270,7 +430,7 @@ fn network_context_menus_act_only_on_the_clicked_row_or_empty_space() {
                         .commands
                         .iter()
                         .any(|cmd| matches!(cmd,
-                    egui::OutputCommand::CopyText(s) if s == r"\\pc\資料"))
+                    egui::OutputCommand::CopyText(s) if s == if is_device { "uuid:printer" } else { r"\\pc\資料" }))
                 );
             }
             _ => assert!(matches!(out.as_slice(), [Message::Refresh])),

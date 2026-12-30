@@ -599,3 +599,12 @@ Windowsで操作中…|Waiting for Windows…|正在等待 Windows…|Esperando 
 圧縮の設定|Compression settings|压缩设置|Configuración de compresión|Komprimierungseinstellungen|Paramètres de compression|압축 설정|संपीड़न सेटिंग
 ZIPに圧縮|Compress to ZIP|压缩为 ZIP|Comprimir en ZIP|Als ZIP komprimieren|Compresser au format ZIP|ZIP으로 압축|ZIP में संपीड़ित करें
 7zに圧縮|Compress to 7z|压缩为 7z|Comprimir en 7z|Als 7z komprimieren|Compresser au format 7z|7z로 압축|7z में संपीड़ित करें
+コンピューター|Computers|计算机|Equipos|Computer|Ordinateurs|컴퓨터|कंप्यूटर
+スキャナー|Scanners|扫描仪|Escáneres|Scanner|Scanners|스캐너|स्कैनर
+プリンター|Printers|打印机|Impresoras|Drucker|Imprimantes|프린터|प्रिंटर
+その他のデバイス|Other devices|其他设备|Otros dispositivos|Andere Geräte|Autres appareils|기타 장치|अन्य उपकरण
+多機能デバイス|Multifunction devices|多功能设备|Dispositivos multifunción|Multifunktionsgeräte|Appareils multifonctions|복합기|बहुकार्यात्मक उपकरण
+コンピューター、機器、共有フォルダー|Computers, devices and shared folders|计算机、设备和共享文件夹|Equipos, dispositivos y carpetas compartidas|Computer, Geräte und Freigaben|Ordinateurs, appareils et dossiers partagés|컴퓨터, 장치 및 공유 폴더|कंप्यूटर, डिवाइस और साझा फ़ोल्डर
+利用できるネットワーク項目がありません。|No network items are available.|没有可用的网络项目。|No hay elementos de red disponibles.|Keine Netzwerkelemente verfügbar.|Aucun élément réseau disponible.|사용할 수 있는 네트워크 항목이 없습니다.|कोई नेटवर्क आइटम उपलब्ध नहीं है।
+ネットワーク機器を開いています…|Opening network device…|正在打开网络设备…|Abriendo dispositivo de red…|Netzwerkgerät wird geöffnet…|Ouverture de l’appareil réseau…|네트워크 장치를 여는 중…|नेटवर्क डिवाइस खोला जा रहा है…
+ネットワーク機器を開けませんでした。|Could not open the network device.|无法打开网络设备。|No se pudo abrir el dispositivo de red.|Das Netzwerkgerät konnte nicht geöffnet werden.|Impossible d’ouvrir l’appareil réseau.|네트워크 장치를 열 수 없습니다.|नेटवर्क डिवाइस नहीं खोला जा सका।
