@@ -7,6 +7,7 @@ pub mod commands;
 pub mod cut;
 pub mod groups;
 mod home_history;
+mod network_load;
 mod panes;
 mod permanent;
 mod recycle;
@@ -561,6 +562,7 @@ pub struct Tab {
     pending_view: Option<crate::session::ViewState>,
     pub bin: Option<Box<view::recycle::Dialog>>,
     pub network: Option<crate::network::Browser>,
+    pending_server: Option<Box<(u64, crate::network::Browser)>>,
     pub mode: view::grid::Mode,
     grouping: sections::Settings,
     pub id: u64,
@@ -875,6 +877,7 @@ impl Tab {
             pending_view: None,
             bin: None,
             network: None,
+            pending_server: None,
             mode: Default::default(),
             grouping: Default::default(),
             group: None,
@@ -977,6 +980,21 @@ impl Tab {
         self.sort_request.advance();
         let ticket = self.request.advance();
         let special = fast_explorer::navigation::virtual_place(&path);
+        // PCを開くときは共有の一覧を取得してから履歴を進める。認証や接続に
+        // 失敗しても、移動元を失わず別のPCやフォルダーを選び直せる。
+        if special == Some(Virtual::Server)
+            && self
+                .history
+                .location()
+                .is_some_and(|old| !same_location(old, &path))
+        {
+            self.pending_server = Some(Box::new((
+                ticket,
+                crate::network::Browser::open(&path, false, None),
+            )));
+            context.wake.request_repaint();
+            return;
+        }
         if path.as_os_str().is_empty() || special.is_some() {
             // 仮想フォルダーでは履歴だけを先に切り替え、Shellの列挙結果は後で受け取る。
             let refresh = matches!(self.pending, Some(Destination::Refresh)) && !restoring;
@@ -1005,7 +1023,11 @@ impl Tab {
         let explorer_order = self.explorer_order;
         let restoring_view = restoring || self.pending_view.is_some();
         let tag_source = self.tag_source.clone();
-        self.load_task = Some(context.submit(
+        self.load_task = Some(network_load::submit(
+            context,
+            id,
+            ticket,
+            network_load::limit(&path),
             move |token| {
                 let start = Instant::now();
                 // パスを直接入力したときだけファイルかどうかを確認する。
@@ -1104,11 +1126,6 @@ impl Tab {
                 );
                 Message::Loaded(id, ticket, Arc::new(result))
             },
-            Message::Loaded(
-                id,
-                ticket,
-                Arc::new(Err(io::Error::other("読み込み結果を受信できませんでした"))),
-            ),
         ));
     }
 
@@ -1117,6 +1134,7 @@ impl Tab {
     }
 
     fn cancel_tasks(&mut self) {
+        self.pending_server = None;
         if let Some(task) = self.load_task.take() {
             task.cancel();
         }
@@ -1132,6 +1150,7 @@ impl Tab {
             return None;
         }
         let pending = self.pending.take()?;
+        let server = self.pending_server.take();
         let created = matches!(
             pending,
             Destination::Reveal(ItemChange::Created { rename: true, .. })
@@ -1175,6 +1194,9 @@ impl Tab {
                     self.dataset = self.dataset.wrapping_add(1);
                 }
                 self.watch.adopt(&data.watch);
+                if let Some(server) = server {
+                    self.network = Some(server.1);
+                }
                 self.folder_key = self
                     .history
                     .current()
@@ -1840,6 +1862,7 @@ impl Explorer {
     }
 
     fn replace_places(&mut self, places: Arc<(Vec<Place>, Vec<Place>)>) {
+        network_load::refresh_drives(&places.1);
         // 取り外されたドライブの展開状態や古い子フォルダーは再接続時に持ち越さない。
         self.tree
             .retain(|path, _| places.1.iter().any(|drive| path.starts_with(&drive.path)));

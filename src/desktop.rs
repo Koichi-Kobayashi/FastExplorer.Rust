@@ -23,6 +23,7 @@ struct Pane {
 impl Pane {
     fn process(&mut self) -> bool {
         let mut bin_changed = false;
+        self.explorer.poll_servers(&self.workers);
         while let Some(message) = self.workers.next() {
             // 完了を渡すと実行中フラグが消えるため、先に操作元を見分ける。
             bin_changed |= self.track_bin_change(&message);

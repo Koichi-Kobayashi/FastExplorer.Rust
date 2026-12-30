@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TIMEOUT: Duration = Duration::from_secs(45);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(45);
 const CACHE: Duration = Duration::from_secs(15);
 pub const ARG: &str = "--network-worker";
 const LIMIT: usize = 8 * 1024 * 1024;
@@ -352,6 +352,18 @@ impl Drop for Opening {
 }
 
 impl Browser {
+    #[cfg(test)]
+    pub(crate) fn simulated_server(folder: &Path, error: Option<&'static str>) -> Self {
+        let job = Arc::new(Request::new(folder));
+        job.finish(error.map_or(Ok(()), |e| Err(e.into())));
+        Self {
+            job,
+            opening: Opening::Ready,
+            previous: None,
+            merged: false,
+        }
+    }
+
     pub fn open(folder: &Path, refresh: bool, previous: Option<Self>) -> Self {
         let mut cache = REQUESTS.lock().unwrap_or_else(|err| err.into_inner());
         let name = key(folder);

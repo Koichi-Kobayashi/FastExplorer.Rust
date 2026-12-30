@@ -6,6 +6,10 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
+use std::{
+    cell::RefCell,
+    time::{Duration, Instant},
+};
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -32,12 +36,24 @@ impl Task {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
+
+    // 共有の読み込みでは、完了・期限切れ・キャンセルのうち最初の1件だけを採用する。
+    fn finish_once(&self) -> bool {
+        !self.0.swap(true, Ordering::Relaxed)
+    }
+}
+
+struct Waiting {
+    task: Task,
+    until: Instant,
+    timeout: Message,
 }
 
 pub struct Workers {
     queue: mpsc::SyncSender<Job>,
     sender: mpsc::Sender<Message>,
     results: mpsc::Receiver<Message>,
+    waiting: RefCell<Vec<Waiting>>,
     pub wake: Wake,
 }
 
@@ -49,6 +65,7 @@ impl Workers {
             queue: self.queue.clone(),
             sender,
             results,
+            waiting: RefCell::default(),
             wake: self.wake.clone(),
         }
     }
@@ -74,6 +91,7 @@ impl Workers {
             queue: Self::queue(4),
             sender,
             results,
+            waiting: RefCell::default(),
             wake: Wake::default(),
         }
     }
@@ -97,7 +115,33 @@ impl Workers {
     }
 
     pub fn next(&self) -> Option<Message> {
-        self.results.try_recv().ok()
+        self.results.try_recv().ok().or_else(|| {
+            if self.waiting.borrow().is_empty() {
+                None
+            } else {
+                self.next_timeout(Instant::now())
+            }
+        })
+    }
+
+    // 同期I/Oが返るまで待つと、切断された共有先で期限切れを通知できない。
+    // 最も近い期限にだけ画面を起こす。共有先ごとに待機スレッドは作らない。
+    fn next_timeout(&self, now: Instant) -> Option<Message> {
+        let mut waiting = self.waiting.borrow_mut();
+        waiting.retain(|job| !job.task.is_cancelled());
+        while let Some((index, job)) = waiting.iter().enumerate().min_by_key(|(_, job)| job.until) {
+            if job.until > now {
+                if let Some(ctx) = self.wake.0.get() {
+                    ctx.request_repaint_after(job.until - now);
+                }
+                break;
+            }
+            let job = waiting.swap_remove(index);
+            if job.task.finish_once() {
+                return Some(job.timeout);
+            }
+        }
+        None
     }
 
     pub fn submit(
@@ -105,18 +149,47 @@ impl Workers {
         work: impl FnOnce(Task) -> Message + Send + 'static,
         failed: Message,
     ) -> Task {
-        self.enqueue(&self.queue, work, failed)
+        self.enqueue(&self.queue, work, failed, None)
     }
 
     // 切断された共有先の存在確認や Shell の同期呼び出しは途中で止められない。
-    // ホームを使ったときだけ、WPF 版と同じ上限 2 本の専用キューを左右で共有する。
+    // ホームや機器を開いたときだけ、上限2本の専用キューを左右で共有する。
     pub fn submit_home(
         &self,
         work: impl FnOnce(Task) -> Message + Send + 'static,
         failed: Message,
     ) -> Task {
         static HOME: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
-        self.enqueue(HOME.get_or_init(|| Self::queue(2)), work, failed)
+        self.enqueue(HOME.get_or_init(|| Self::queue(2)), work, failed, None)
+    }
+
+    pub fn submit_share(
+        &self,
+        limit: Duration,
+        work: impl FnOnce(Task) -> Message + Send + 'static,
+        failed: Message,
+        timeout: Message,
+    ) -> Task {
+        // 応答しない共有が複数あっても、ローカル一覧やホームのワーカーは空けておく。
+        static SHARES: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
+        let until = Instant::now() + limit;
+        let task = self.enqueue(
+            SHARES.get_or_init(|| Self::queue(2)),
+            work,
+            failed,
+            Some(until),
+        );
+        if !task.is_cancelled() {
+            self.waiting.borrow_mut().push(Waiting {
+                task: task.clone(),
+                until,
+                timeout,
+            });
+            if let Some(ctx) = self.wake.0.get() {
+                ctx.request_repaint_after(until.saturating_duration_since(Instant::now()));
+            }
+        }
+        task
     }
 
     fn enqueue(
@@ -124,6 +197,7 @@ impl Workers {
         queue: &mpsc::SyncSender<Job>,
         work: impl FnOnce(Task) -> Message + Send + 'static,
         failed: Message,
+        until: Option<Instant>,
     ) -> Task {
         let task = Task::default();
         let token = task.clone();
@@ -134,15 +208,33 @@ impl Workers {
             if token.is_cancelled() {
                 return;
             }
+            if until.is_some_and(|end| Instant::now() >= end) {
+                ctx.request_repaint();
+                return;
+            }
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(token.clone())))
                     .unwrap_or(fallback);
-            if !token.is_cancelled() && sender.send(result).is_ok() {
+            if let Some(end) = until {
+                if Instant::now() >= end {
+                    ctx.request_repaint();
+                    return;
+                }
+                if !token.finish_once() {
+                    return;
+                }
+            } else if token.is_cancelled() {
+                return;
+            }
+            if sender.send(result).is_ok() {
                 ctx.request_repaint();
             }
         };
         // キューが満杯でもUIスレッドを待たせない。
         if queue.try_send(Box::new(job)).is_err() {
+            if until.is_some() {
+                task.cancel();
+            }
             let _ = self.sender.send(failed);
             self.wake.request_repaint();
         }
@@ -153,6 +245,68 @@ impl Workers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_share_expires_once_and_local_work_can_finish_first() {
+        let workers = Workers::new(egui::Context::default());
+        let (ready, started) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (done, returned) = mpsc::channel();
+        let wait = Duration::from_secs(5);
+        let limit = Duration::from_secs(45);
+        let _task = workers.submit_share(
+            limit,
+            move |task| {
+                ready.send(()).unwrap();
+                let _ = blocked.recv_timeout(wait);
+                let _ = done.send(task.is_cancelled());
+                Message::AddTab
+            },
+            Message::Cancel,
+            Message::Refresh,
+        );
+        started.recv_timeout(wait).unwrap();
+        let _local = workers.submit(|_| Message::Home, Message::Cancel);
+        assert!(matches!(
+            workers.results.recv_timeout(wait),
+            Ok(Message::Home)
+        ));
+        let later = Instant::now() + limit;
+        assert!(matches!(
+            workers.next_timeout(later),
+            Some(Message::Refresh)
+        ));
+        assert!(workers.next_timeout(later).is_none());
+        release.send(()).unwrap();
+        assert!(returned.recv_timeout(wait).unwrap());
+        assert!(
+            workers
+                .results
+                .recv_timeout(Duration::from_millis(50))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn completed_and_cancelled_shares_do_not_time_out_later() {
+        let workers = Workers::prepare();
+        let limit = Duration::from_secs(45);
+        let _ready =
+            workers.submit_share(limit, |_| Message::Home, Message::Cancel, Message::Refresh);
+        assert!(matches!(
+            workers.results.recv_timeout(Duration::from_secs(5)),
+            Ok(Message::Home)
+        ));
+        let cancelled = workers.submit_share(
+            Duration::ZERO,
+            |_| Message::AddTab,
+            Message::Cancel,
+            Message::Refresh,
+        );
+        cancelled.cancel();
+        assert!(workers.next_timeout(Instant::now() + limit).is_none());
+        assert!(workers.next().is_none());
+    }
 
     #[test]
     fn startup_results_survive_late_ui_attachment() {
