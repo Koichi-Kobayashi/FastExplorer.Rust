@@ -99,14 +99,16 @@ impl Probe {
 #[test]
 #[ignore = "Windowsの実際のごみ箱を使い、作成したテストファイルだけを完全削除する"]
 fn windows_recycle_roundtrip() -> io::Result<()> {
-    assert_eq!(
-        std::env::var("FAST_EXPLORER_TEST_RECYCLE").as_deref(),
-        Ok("live")
-    );
+    // 通常の live は Windows の削除確認を残す。確認済み経路の試験は別途明示する。
+    let confirmed = match std::env::var("FAST_EXPLORER_TEST_RECYCLE").as_deref() {
+        Ok("live") => false,
+        Ok("live-confirmed") => true,
+        _ => panic!("実際のごみ箱を使う試験は明示的に有効にしてください"),
+    };
     let test = Probe::create()?;
     let first = test.recycle()?;
     eprintln!("PASS ごみ箱への移動、移動通知と再列挙結果の一致");
-    recycle::apply(recycle::Command::Restore, &[test.moved(&first)?])?;
+    assert!(restore_from_bin(&[test.moved(&first)?]).map_err(io::Error::other)?);
     test.restored()?;
     eprintln!("PASS 元の場所に復元、ファイルID・属性・内容の一致");
 
@@ -136,7 +138,11 @@ fn windows_recycle_roundtrip() -> io::Result<()> {
     let latest = history.next(false).unwrap();
     let row = test.moved(&latest)?;
     eprintln!("完全削除の対象は今回の移動通知に一致した1件のみ");
-    recycle::apply(recycle::Command::PermanentDelete, &[row])?;
+    if confirmed {
+        recycle::delete_confirmed(&[row]).map_err(io::Error::other)?;
+    } else {
+        recycle::apply(recycle::Command::PermanentDelete, &[row])?;
+    }
     test.check(None)?;
     assert!(absent(&test.path));
     fs::remove_dir(test.path.parent().unwrap())?;

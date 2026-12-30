@@ -3445,6 +3445,18 @@ impl Explorer {
             }
             Key::Refresh => Message::Refresh,
             Key::Rename => Message::Action(Action::Rename),
+            Key::Enter if self.tabs[self.active].bin.is_some() => {
+                // ごみ箱の表示名を通常のパスとして開かず、選択中の項目の復元確認だけを開く。
+                if !self.busy
+                    && self.edit.is_none()
+                    && !self.modal_open()
+                    && !egui::Popup::is_any_open(&context.ctx())
+                    && let Some(bin) = &mut self.current().bin
+                {
+                    bin.ask_restore();
+                }
+                return;
+            }
             Key::Enter => {
                 self.enter_selected(context);
                 return;

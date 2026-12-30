@@ -50,6 +50,68 @@ fn identify(path: &Path) -> io::Result<(Version, bool)> {
     }
 }
 
+// ごみ箱の一覧からの復元には、Ctrl+Zと違って移動前の履歴がない。
+// Shellへの操作対象は常にPIDLで固定し、パスは結果の読み取り確認にだけ使う。
+struct RestoreCheck {
+    original: PathBuf,
+    version: Version,
+}
+
+impl RestoreCheck {
+    fn capture(row: &recycle::Row, stored: &Path) -> Option<Self> {
+        let folder = Path::new(&row.origin);
+        let name = row.display_name();
+        if !folder.is_absolute() || Path::new(name).file_name() != Some(name) {
+            return None;
+        }
+        let mut original = folder.join(name);
+        // Windowsが既知の拡張子を表示名から省略している場合に補う。
+        if !row.directory
+            && let Some(ext) = stored.extension()
+            && original
+                .extension()
+                .is_none_or(|s| !s.eq_ignore_ascii_case(ext))
+        {
+            original.add_extension(ext);
+        }
+        Some(Self {
+            original: fast_explorer::entries::extended(&original),
+            version: identify(stored).ok()?.0,
+        })
+    }
+}
+
+fn verify_restoration(mut checks: Vec<RestoreCheck>, mut wait: impl FnMut()) -> bool {
+    // Shellの反映に時間がかかっても復元を再実行しない。待機回数は選択全体で共有する。
+    for attempt in 0..10 {
+        let mut invalid = false;
+        checks.retain(|check| match identify(&check.original) {
+            Ok((version, _)) if version == check.version => false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            _ => {
+                invalid = true;
+                false
+            }
+        });
+        if invalid || checks.is_empty() {
+            return !invalid;
+        }
+        if attempt < 9 {
+            wait();
+        }
+    }
+    false
+}
+
+pub fn restore_from_bin(targets: &[&recycle::Row]) -> Result<bool, String> {
+    let checks =
+        recycle::restore_with_receipt(targets, RestoreCheck::capture).map_err(|e| e.to_string())?;
+    Ok(checks.len() == targets.len()
+        && verify_restoration(checks, || {
+            std::thread::sleep(std::time::Duration::from_millis(50))
+        }))
+}
+
 // 確認ダイアログを出す前にワーカーで記録する。確認中にハンドルは保持しない。
 pub fn prepare_recycle(
     paths: Vec<PathBuf>,
@@ -265,6 +327,50 @@ mod tests {
 
     fn prepare_recycle(paths: Vec<PathBuf>) -> Result<RecyclePlan, String> {
         super::prepare_recycle(paths, || false)
+    }
+
+    #[test]
+    fn restore_checks_hidden_extensions_and_rejects_an_unrelated_destination() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let stored = tmp.path().join("$R123.txt");
+        let original = tmp.path().join("報告書📄.txt");
+        fs::write(&stored, b"content")?;
+        let mut row = recycle::Row::default();
+        row.name = "報告書📄".into();
+        row.origin = tmp.path().into();
+        let check = RestoreCheck::capture(&row, &stored).unwrap();
+        assert!(verify_restoration(vec![check], || fs::rename(
+            &stored, &original
+        )
+        .unwrap()));
+        fs::rename(&original, &stored)?;
+        row.name = "報告書📄.txt".into();
+        let check = RestoreCheck::capture(&row, &stored).unwrap();
+        fs::write(&original, b"content")?;
+        assert!(!verify_restoration(vec![check], || panic!(
+            "別の実体がある"
+        )));
+        assert_eq!(fs::read(&stored)?, b"content");
+        Ok(())
+    }
+
+    #[test]
+    fn restore_checks_share_a_single_wait_budget_and_keep_folder_names() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let stored = tmp.path().join("$R123.ext");
+        fs::create_dir(&stored)?;
+        let mut row = recycle::Row::default();
+        row.name = "資料".into();
+        row.origin = tmp.path().into();
+        row.directory = true;
+        let first = RestoreCheck::capture(&row, &stored).unwrap();
+        assert!(first.original.ends_with("資料"));
+        row.name = "未復元".into();
+        let second = RestoreCheck::capture(&row, &stored).unwrap();
+        let mut waits = 0;
+        assert!(!verify_restoration(vec![first, second], || waits += 1));
+        assert_eq!(waits, 9);
+        Ok(())
     }
 
     #[test]

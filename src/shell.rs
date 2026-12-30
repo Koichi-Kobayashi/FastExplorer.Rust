@@ -824,8 +824,10 @@ fn with_file_operation(
                 CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
             operation.SetOperationFlags(flags)?;
             queue(&operation)?;
-            operation.PerformOperations()?;
-            operation.GetAnyOperationsAborted()
+            let performed = operation.PerformOperations();
+            let aborted = operation.GetAnyOperationsAborted();
+            performed?;
+            aborted
         })()
     };
     match outcome {

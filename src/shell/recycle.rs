@@ -392,12 +392,55 @@ impl PreparedDrag {
     }
 }
 
-pub fn apply(command: Command, targets: &[&Row]) -> Result<()> {
+fn checked_ids(targets: &[&Row]) -> Result<Vec<Id>> {
     // Windowsのごみ箱を再列挙し、選択時と識別子・削除日時・元の場所が全て一致する項目だけを使用。
     // 1件でも失われていたら何も実行しない。選択が空のときにフォルダー全体を渡さない。
+    match_items(targets, |visit| enumerate(&|| false, visit))
+}
+
+/// アプリの確認画面で「はい」が選択された場合のみ呼び出す。
+/// Windowsには元のパスも保管先の実ファイルも渡さず、ごみ箱の項目そのものを指定する。
+pub fn delete_confirmed(targets: &[&Row]) -> std::result::Result<(), String> {
+    with_file_operation(FOF_NOCONFIRMATION, |operation| {
+        let ids = checked_ids(targets)?;
+        for id in &ids {
+            // 全件をキューに積めた場合だけ、with_file_operation が処理を開始する。
+            unsafe {
+                let item: IShellItem = SHCreateItemFromIDList(id.0)?;
+                operation.DeleteItem(&item, None)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// 復元前の実体を記録できた項目だけを返す。操作自体はShellの復元動詞に任せる。
+pub fn restore_with_receipt<T>(
+    targets: &[&Row],
+    capture: impl Fn(&Row, &Path) -> Option<T>,
+) -> Result<Vec<T>> {
     let _com = ComApartment::initialize()?;
-    // ドラッグと同じく、同じ識別子が複数返された場合も最初の1件で決めない。
-    let found = match_items(targets, |visit| enumerate(&|| false, visit))?;
+    let ids = checked_ids(targets)?;
+    let receipts = targets
+        .iter()
+        .zip(&ids)
+        .filter_map(|(row, id)| {
+            // checked_ids が所有する有効な絶対PIDLを、所有者の生存中にだけ参照する。
+            let item: IShellItem = unsafe { SHCreateItemFromIDList(id.0) }.ok()?;
+            capture(row, &item_path(&item)?)
+        })
+        .collect();
+    invoke(Command::Restore, &ids)?;
+    Ok(receipts)
+}
+
+/// 取り消し・単独試験など、画面で完全削除を確認していない場合はWindowsの確認を維持する。
+pub fn apply(command: Command, targets: &[&Row]) -> Result<()> {
+    let _com = ComApartment::initialize()?;
+    invoke(command, &checked_ids(targets)?)
+}
+
+fn invoke(command: Command, found: &[Id]) -> Result<()> {
     let ids: Vec<_> = found.iter().map(|id| id.0.cast_const()).collect();
     unsafe {
         let items = SHCreateShellItemArrayFromIDLists(&ids)?;

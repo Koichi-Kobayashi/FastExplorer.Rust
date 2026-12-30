@@ -49,6 +49,7 @@ pub struct Update {
     selection: Arc<BTreeSet<usize>>,
     command: Option<Command>,
     selected: usize,
+    verified: bool,
     error: Option<String>,
 }
 
@@ -61,18 +62,33 @@ fn outcome_notice(
     selected: usize,
     remaining: usize,
     skipped: usize,
-    error: Option<String>,
+    verified: bool,
+    error: Option<&str>,
 ) -> String {
     let Some(command) = command else {
         return String::new();
     };
+    // 復元先の照合とごみ箱の再列挙がともに成功した場合だけ、完了件数を表示する。
+    if selected > 0 && verified && error.is_none() && remaining == 0 && skipped == 0 {
+        return fill(
+            match command {
+                Command::Restore => "{0} 件を元の場所に復元しました。",
+                Command::PermanentDelete => "{0} 件を完全に削除しました。",
+            },
+            selected,
+        );
+    }
     let label = match command {
         Command::Restore => tr("復元"),
         Command::PermanentDelete => tr("完全削除"),
     };
     // スキップや別のアプリによる操作もあるので、消えた件数を成功数と断定しない。
     let result = if remaining == 0 {
-        tr("再取得した一覧に対象はありません。").to_owned()
+        tr(match command {
+            Command::Restore => "元の場所への復元を確認できませんでした。",
+            Command::PermanentDelete => "完全削除の結果を確認できませんでした。",
+        })
+        .to_owned()
     } else {
         fill("ごみ箱に残っている {0} 件を選択しました。", remaining)
     };
@@ -84,7 +100,11 @@ fn outcome_notice(
         ));
     }
     if let Some(reason) = error {
-        return format!("{} {message} {reason}", tr("操作を完了できませんでした。"));
+        return format!(
+            "{} {message} {}",
+            tr("操作を完了できませんでした。"),
+            tr(reason)
+        );
     }
     message
 }
@@ -120,6 +140,12 @@ impl Dialog {
     }
     fn can_act(&self) -> bool {
         !self.stale && !self.pending() && !self.selection.is_empty() && !self.marquee.pressed()
+    }
+
+    pub(crate) fn ask_restore(&mut self) {
+        if self.can_act() && !self.blocked() && self.drag.is_none() {
+            self.confirm = Some(Command::Restore);
+        }
     }
     pub(crate) fn ask_permanent(&mut self) {
         if self.can_act() && self.confirm.is_none() {
@@ -193,13 +219,19 @@ impl Dialog {
             move |task| {
                 let work = || -> Result<Update, String> {
                     let targets = selected_rows(&data.rows, &selected);
-                    let error = if let Some(command) = command {
+                    let outcome = if let Some(command) = command {
                         if targets.len() != selected.len() || targets.is_empty() {
                             return Err("選択内容を確認してください".into());
                         }
-                        recycle::apply(command, &targets).err()
+                        match command {
+                            Command::Restore => crate::journal::restore_from_bin(&targets),
+                            // start(true) はモーダルで「はい」を選んだ時だけ呼ばれる。
+                            Command::PermanentDelete => {
+                                recycle::delete_confirmed(&targets).map(|()| true)
+                            }
+                        }
                     } else {
-                        None
+                        Ok(false)
                     };
                     // Shellの受付成功だけでは、競合ダイアログでスキップした項目を判別できない。
                     let next = recycle::list(|| task.is_cancelled()).map_err(|e| e.to_string())?;
@@ -210,7 +242,8 @@ impl Dialog {
                         selection: Arc::new(remaining),
                         command,
                         selected: selected.len(),
-                        error: error.map(|e| e.to_string()),
+                        verified: matches!(outcome, Ok(true)),
+                        error: outcome.err(),
                     })
                 };
                 Message::BinReady(request, Arc::new(work()))
@@ -250,7 +283,8 @@ impl Dialog {
                     done.selected,
                     self.selection.len(),
                     self.data.skipped,
-                    done.error.clone(),
+                    done.verified,
+                    done.error.as_deref(),
                 );
             }
             Err(reason) => {
@@ -399,7 +433,7 @@ impl Dialog {
                 .add_enabled(active, egui::Button::new(tr("復元…")))
                 .clicked()
             {
-                self.confirm = Some(Command::Restore);
+                self.ask_restore();
             }
             if ui
                 .add_enabled(active, egui::Button::new(tr("完全に削除…")))
@@ -666,6 +700,76 @@ mod tests {
     }
 
     #[test]
+    fn enter_asks_to_restore_only_the_current_bin_selection() {
+        use crate::keyboard::Key;
+        let mut app = Explorer::create(None);
+        let workers = Workers::new(egui::Context::default());
+        let mut bin = Dialog::default();
+        let mut data = Snapshot::default();
+        data.rows.resize_with(2, Default::default);
+        bin.data = Arc::new(data);
+        app.tabs[0].bin = Some(Box::new(bin));
+        let enter = |app: &mut Explorer| app.update(Message::Keyboard(Key::Enter), &workers);
+        enter(&mut app);
+        assert!(!app.modal_open());
+        app.tabs[0].bin.as_mut().unwrap().select(0, false, false);
+        app.busy = true;
+        enter(&mut app);
+        assert!(!app.modal_open());
+        app.busy = false;
+        enter(&mut app);
+        let bin = app.tabs[0].bin.as_mut().unwrap();
+        assert_eq!(bin.confirm, Some(Command::Restore));
+        assert!(!bin.running() && !bin.pending());
+        bin.confirm = None;
+        bin.select_all();
+        bin.stale = true;
+        enter(&mut app);
+        assert!(!app.modal_open());
+        let bin = app.tabs[0].bin.as_mut().unwrap();
+        bin.stale = false;
+        bin.pending = Some(Task::default());
+        enter(&mut app);
+        assert!(!app.modal_open());
+        app.tabs[0].bin.as_mut().unwrap().pending = None;
+        enter(&mut app);
+        enter(&mut app);
+        let bin = app.tabs[0].bin.as_mut().unwrap();
+        assert_eq!(bin.confirm, Some(Command::Restore));
+        assert_eq!(bin.selection.len(), 2);
+        assert!(!bin.running() && !bin.pending());
+        bin.confirm = None;
+        bin.ask_permanent();
+        enter(&mut app);
+        assert!(app.cancel_permanent());
+    }
+
+    #[test]
+    fn completed_messages_require_verified_results_and_a_complete_refresh() {
+        let restored = Some(Command::Restore);
+        let deleted = Some(Command::PermanentDelete);
+        assert_eq!(
+            outcome_notice(restored, 2, 0, 0, true, None),
+            "2 件を元の場所に復元しました。"
+        );
+        assert_eq!(
+            outcome_notice(deleted, 1, 0, 0, true, None),
+            "1 件を完全に削除しました。"
+        );
+        for command in [restored, deleted] {
+            for notice in [
+                outcome_notice(command, 2, 0, 0, false, None),
+                outcome_notice(command, 2, 0, 1, true, None),
+                outcome_notice(command, 2, 0, 0, true, Some("中止")),
+            ] {
+                assert!(notice.contains("確認できませんでした"));
+            }
+            let partial = outcome_notice(command, 2, 1, 0, true, None);
+            assert!(partial.contains("1 件を選択"));
+        }
+    }
+
+    #[test]
     fn both_delete_keys_require_confirmation_and_never_open_the_original_path() {
         use crate::keyboard::Key;
         let mut app = Explorer::create(None);
@@ -703,18 +807,18 @@ mod tests {
 
     #[test]
     fn partial_results_do_not_claim_that_unreadable_items_succeeded() {
-        let message = outcome_notice(Some(Command::Restore), 5, 2, 1, Some("中断".into()));
+        let message = outcome_notice(Some(Command::Restore), 5, 2, 1, false, Some("中断"));
         assert!(message.contains("対象 5 件") && message.contains("2 件を選択"));
         assert!(message.contains("中断") && message.contains("読み取れなかった"));
-        let empty = outcome_notice(Some(Command::PermanentDelete), 1, 0, 0, None);
-        assert!(empty.contains("完全削除") && !empty.contains("選択しました"));
-        assert!(outcome_notice(None, 3, 1, 0, None).is_empty());
+        let empty = outcome_notice(Some(Command::PermanentDelete), 1, 0, 0, true, None);
+        assert_eq!(empty, "1 件を完全に削除しました。");
+        assert!(outcome_notice(None, 3, 1, 0, false, None).is_empty());
     }
 
     #[test]
     fn localized_result_keeps_system_error_and_counts() {
         let previous = crate::language::Language::parse("en-US").activate();
-        let message = outcome_notice(Some(Command::Restore), 5, 2, 1, Some("OS エラー".into()));
+        let message = outcome_notice(Some(Command::Restore), 5, 2, 1, false, Some("OS エラー"));
         previous.activate();
         assert!(message.contains("Requested (5)") && message.contains("Recycle Bin (2)"));
         assert!(message.contains("OS エラー") && message.contains("incomplete"));
@@ -735,6 +839,7 @@ mod tests {
             selection: Arc::new(BTreeSet::from([1, 4])),
             command: Some(Command::Restore),
             selected: 2,
+            verified: false,
             error: None,
         };
         dialog.finish(dialog.request.clone(), &Ok(next));
