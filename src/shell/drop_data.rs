@@ -117,6 +117,25 @@ mod tests {
     use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 
     #[test]
+    fn hdrop_roundtrips_multiple_long_unicode_paths_without_opening_the_clipboard() -> Result<()> {
+        let paths = [
+            PathBuf::from(r"C:\作業\元 😀.txt"),
+            PathBuf::from(format!(r"D:\{}報告📄.txt", r"長い名前\".repeat(80))),
+            PathBuf::from(r"C:\作業\最後"),
+        ];
+        let bytes = file_drop_bytes(&paths);
+        // OLE の読み取り側と Windows の DragQueryFileW の双方で同じ一覧になる。
+        let files = Files::decode(&bytes).expect("Unicode DROPFILES");
+        assert_eq!(files.paths().collect::<Vec<_>>(), paths);
+        assert!(Files::decode(&bytes[..bytes.len() - 2]).is_none());
+        let block = Block::new(&bytes)?;
+        let handle = HDROP(block.0.unwrap().0);
+        // ブロックはこの関数の終了時まで保持し、外部には公開しない。
+        assert_eq!(unsafe { read_hdrop(handle) }, paths);
+        Ok(())
+    }
+
+    #[test]
     fn refuses_truncated_ansi_or_invalid_offset() {
         let mut bytes = [0u8; 32];
         bytes[0] = 20;

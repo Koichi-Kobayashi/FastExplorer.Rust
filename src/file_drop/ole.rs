@@ -398,6 +398,9 @@ pub fn test_drop(pos: Pos2, file: &PathBuf, folder: &Path, moving: bool) -> Hove
 }
 
 #[cfg(test)]
+mod sender_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -906,7 +906,7 @@ fn preferred_effect() -> Result<u32> {
     }
 }
 
-fn clipboard_write(paths: &[PathBuf], cut: bool) -> Result<()> {
+fn file_drop_bytes(paths: &[PathBuf]) -> Vec<u8> {
     // エクスプローラーと受け渡しできるDROPFILES形式。ヘッダーに続けてUTF-16のパスを並べ、
     // 各パスの末尾を0で区切り、一覧全体の末尾にはさらに0を置く。
     let mut bytes: Vec<_> = [20u32, 0, 0, 0, 1]
@@ -921,7 +921,11 @@ fn clipboard_write(paths: &[PathBuf], cut: bool) -> Result<()> {
         );
     }
     bytes.extend([0, 0]);
-    let drop_block = Block::new(&bytes)?;
+    bytes
+}
+
+fn clipboard_write(paths: &[PathBuf], cut: bool) -> Result<()> {
+    let drop_block = Block::new(&file_drop_bytes(paths))?;
     let effect = Block::new(&(if cut { 2u32 } else { 1 }).to_le_bytes())?;
     let effect_format = preferred_effect()?;
     publish_clipboard(|| {
@@ -1013,6 +1017,13 @@ fn read_file_drop(cut_only: bool) -> Result<(Vec<PathBuf>, bool, u32)> {
             return Ok((vec![], false, GetClipboardSequenceNumber()));
         }
         let files = HDROP(GetClipboardData(u32::from(CF_HDROP.0))?.0);
+        Ok((read_hdrop(files), cut, GetClipboardSequenceNumber()))
+    }
+}
+
+// 呼び出し中は、借りたDROPFILESのメモリを解放しない。
+unsafe fn read_hdrop(files: HDROP) -> Vec<PathBuf> {
+    unsafe {
         let mut paths = Vec::new();
         for index in 0..DragQueryFileW(files, u32::MAX, None) {
             let length = DragQueryFileW(files, index, None) as usize;
@@ -1025,6 +1036,6 @@ fn read_file_drop(cut_only: bool) -> Result<(Vec<PathBuf>, bool, u32)> {
                 paths.push(PathBuf::from(OsString::from_wide(&buffer[..actual])));
             }
         }
-        Ok((paths, cut, GetClipboardSequenceNumber()))
+        paths
     }
 }

@@ -1,4 +1,4 @@
-//! 選択対象の列から始めたドラッグと、Explorerから届いたファイルのドロップ先を判定する。
+//! 名前列から始めたドラッグと、Explorerから届いたファイルのドロップ先を判定する。
 use super::{Columns, Palette, grid, label, rect};
 use crate::{
     app::{Explorer, Message, Tab},
@@ -13,6 +13,8 @@ use std::{
 mod split;
 #[cfg(test)]
 mod split_tests;
+#[cfg(test)]
+mod target_tests;
 
 #[derive(Default)]
 pub(super) struct FileDrag {
@@ -70,6 +72,12 @@ struct Target {
     row: Option<usize>,
 }
 
+// 本文の余白は現在のフォルダー宛。見出しやスクロールバーは宛先にしない。
+enum Hit {
+    Background,
+    Item(usize, Rect),
+}
+
 impl Areas<'_> {
     fn body(&self, tab: &Tab) -> Rect {
         if let Some(grid) = grid::Grid::new(tab, self.list) {
@@ -80,29 +88,42 @@ impl Areas<'_> {
         self.body
     }
 
-    fn name_at(&self, tab: &Tab, pos: Pos2) -> Option<(usize, Rect)> {
+    fn hit(&self, tab: &Tab, pos: Pos2) -> Option<Hit> {
         let body = self.body(tab);
-        if let Some(grid) = grid::Grid::new(tab, self.list) {
-            let (position, area) = grid.at(self.list, tab.offset, pos)?;
-            return Some((*tab.order.visible.get(position)?, area.intersect(body)));
-        }
-        let x = pos.x - self.list.left() + tab.horizontal_offset;
-        if !body.contains(pos) || !self.columns.item_at(x) {
+        if !body.contains(pos) {
             return None;
+        }
+        if let Some(grid) = grid::Grid::new(tab, self.list) {
+            return Some(match grid.at(self.list, tab.offset, pos) {
+                Some((position, area)) if position < tab.order.visible.len() => {
+                    Hit::Item(tab.order.visible[position], area.intersect(body))
+                }
+                _ => Hit::Background,
+            });
         }
         let height = tab.row_height();
         let row = ((pos.y - self.list.top() + tab.offset) / height).floor() as usize;
         if tab.order.section(row).is_some() {
             return None;
         }
-        let index = *tab.order.visible.get(tab.order.before(row))?;
+        // 全行選択でも、ドラッグ開始とフォルダー宛の判定は名前列だけ。
+        let x = pos.x - self.list.left() + tab.horizontal_offset;
+        if !self.columns.name_at(x) {
+            return Some(Hit::Background);
+        }
+        let Some(&index) = tab.order.visible.get(tab.order.before(row)) else {
+            return Some(Hit::Background);
+        };
         let line = rect(
             self.list.left() - tab.horizontal_offset,
             self.list.top() + row as f32 * height - tab.offset,
             self.columns.total,
             height,
         );
-        Some((index, self.columns.selection_rect(line).intersect(body)))
+        Some(Hit::Item(
+            index,
+            self.columns.selection_rect(line).intersect(body),
+        ))
     }
 
     fn tab_target(app: &Explorer, tabs: &[(usize, Rect)], pos: Pos2) -> Option<Target> {
@@ -124,11 +145,11 @@ impl Areas<'_> {
             return Some(target);
         }
         let tab = &app.tabs[app.active];
-        if tab.loading || tab.filtering() || !self.body(tab).contains(pos) {
+        if tab.loading || tab.filtering() {
             return None;
         }
         let parent = tab.history.current()?;
-        if let Some((index, outline)) = self.name_at(tab, pos)
+        if let Hit::Item(index, outline) = self.hit(tab, pos)?
             && tab.entries[index].directory
         {
             return Some(Target {
@@ -177,13 +198,16 @@ impl FileDrag {
                         ..
                     } => {
                         release = None;
-                        self.press = areas.name_at(tab, pos).map(|(index, _)| Press {
-                            tab: tab.id,
-                            revision: tab.order_revision,
-                            index,
-                            origin: pos,
-                            moved: false,
-                        });
+                        self.press = match areas.hit(tab, pos) {
+                            Some(Hit::Item(index, _)) => Some(Press {
+                                tab: tab.id,
+                                revision: tab.order_revision,
+                                index,
+                                origin: pos,
+                                moved: false,
+                            }),
+                            _ => None,
+                        };
                     }
                     Event::PointerMoved(pos) => {
                         if let Some(press) = &mut self.press {
