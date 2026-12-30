@@ -46,6 +46,7 @@ ZIP（速度優先）|ZIP · Fastest|ZIP · 最快|ZIP · Más rápido|ZIP · Am
 すべて選択|Select all|全选|Seleccionar todo|Alles auswählen|Tout sélectionner|모두 선택|सभी चुनें
 その他|Other|其他|Otros|Sonstiges|Autres|기타|अन्य
 その他の操作|Other|其他|Otros|Sonstiges|Autres|기타|अन्य
+その他のプログラム|Other programs|其他程序|Otros programas|Weitere Programme|Autres programmes|기타 프로그램|अन्य प्रोग्राम
 なし|None|无|Ninguno|Keine|Aucun|없음|कोई नहीं
 ゆったり|Comfortable|宽松|Espaciosa|Großzügig|Aérée|넓게|आरामदायक
 よく使うフォルダー|Frequently Used Folders|常用文件夹|Carpetas usadas frecuentemente|Häufig verwendete Ordner|Dossiers fréquemment utilisés|자주 사용하는 폴더|अक्सर उपयोग किए जाने वाले फ़ोल्डर

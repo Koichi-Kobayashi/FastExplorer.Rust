@@ -1,14 +1,29 @@
-//! 「アプリを指定して開く」の候補。COMオブジェクトをスレッド間で共有せず、
-//! 選択された識別名をもう一度Windowsに問い合わせてから起動する。
+//! 「アプリを指定して開く」の候補。同名でも異なるハンドラーがあるため、
+//! 列挙した STA に選択番号だけを返し、同じオブジェクトで実行する。
 use super::*;
-use std::{cell::OnceCell, ffi::OsStr, sync::mpsc};
+use std::{cell::OnceCell, collections::HashSet, ffi::OsStr, sync::mpsc};
 use windows::{
     Win32::Graphics::Gdi::*,
-    core::{HSTRING, PWSTR},
+    core::{HSTRING, IUnknown, PWSTR},
 };
 
 pub(super) const FIRST_APP: u32 = 0x8000;
-const LIMIT: usize = 16;
+// メニューのコマンド番号は下位16ビット。上限までは候補名を省略しない。
+const LIMIT: usize = 0x10000 - FIRST_APP as usize;
+const ICON_LIMIT: usize = 64;
+pub type Source = (HMENU, OsString, &'static str);
+
+#[derive(Clone)]
+pub struct Selection {
+    index: usize,
+    invoke: mpsc::Sender<Invocation>,
+}
+
+struct Invocation {
+    index: usize,
+    path: PathBuf,
+    reply: mpsc::Sender<Result<()>>,
+}
 
 fn name(s: PWSTR) -> OsString {
     if s.is_null() {
@@ -21,15 +36,14 @@ fn name(s: PWSTR) -> OsString {
     }
 }
 
-fn handlers(
-    extension: &OsStr,
-    mut visit: impl FnMut(OsString, &IAssocHandler) -> bool,
-) -> Result<()> {
+fn handlers(extension: &OsStr) -> Result<Vec<(IAssocHandler, String, bool)>> {
     let mut suffix = OsString::from(".");
     suffix.push(extension);
+    let mut identities = HashSet::new();
+    let mut apps = Vec::new();
     unsafe {
-        let list = SHAssocEnumHandlers(PCWSTR(wide(&suffix).as_ptr()), ASSOC_FILTER_RECOMMENDED)?;
-        loop {
+        let list = SHAssocEnumHandlers(PCWSTR(wide(&suffix).as_ptr()), ASSOC_FILTER_NONE)?;
+        while apps.len() < LIMIT {
             let mut next = [None];
             let mut fetched = 0;
             list.Next(&mut next, Some(&mut fetched))?;
@@ -39,29 +53,38 @@ fn handlers(
             if fetched == 0 {
                 break;
             }
-            if let Ok(key) = app.GetName() {
-                let key = name(key);
-                if !key.is_empty() && !visit(key, &app) {
-                    break;
-                }
+            let mut title = app.GetUIName().map(name).unwrap_or_default();
+            if title.to_string_lossy().trim().is_empty() {
+                let path = app.GetName().map(name).unwrap_or_default();
+                title = Path::new(&path).file_name().unwrap_or_default().to_owned();
+            }
+            if !title.is_empty()
+                && let Ok(identity) = app.cast::<IUnknown>()
+                && identities.insert(identity.as_raw())
+            {
+                // S_FALSE も HRESULT として成功扱い。推奨されるのは S_OK のみ。
+                let recommended = app.IsRecommended() == HRESULT(0);
+                apps.push((app, title.to_string_lossy().replace('&', "&&"), recommended));
             }
         }
     }
-    Ok(())
+    apps.sort_by_key(|(_, _, recommended)| !recommended);
+    Ok(apps)
 }
 
-pub fn open(path: PathBuf, key: OsString) -> Result<()> {
-    let _com = ComApartment::initialize()?;
-    let extension = path.extension().ok_or(E_INVALIDARG)?;
-    let mut chosen = None;
-    handlers(extension, |candidate, app| {
-        if key != candidate {
-            return true;
-        }
-        chosen = Some(app.clone());
-        false
-    })?;
-    let app = chosen.ok_or(E_INVALIDARG)?;
+pub fn open(path: PathBuf, key: Selection) -> Result<()> {
+    let (reply, result) = mpsc::channel();
+    key.invoke
+        .send(Invocation {
+            index: key.index,
+            path,
+            reply,
+        })
+        .map_err(|_| E_INVALIDARG)?;
+    result.recv().map_err(|_| E_INVALIDARG)?
+}
+
+fn invoke_app(app: &IAssocHandler, path: PathBuf) -> Result<()> {
     let items = Prepared::new(&[path])?.items()?;
     unsafe {
         let data: IDataObject = items.BindToHandler(None, &BHID_DataObject)?;
@@ -144,44 +167,59 @@ fn icon(app: &IAssocHandler) -> Option<Bitmap> {
 }
 
 struct Program {
-    key: OsString,
+    recommended: bool,
     title: String,
     image: Option<Bitmap>,
 }
-fn candidates(extension: &OsStr) -> Result<Vec<Program>> {
+fn serve(
+    extension: &OsStr,
+    send: mpsc::Sender<Vec<Program>>,
+    requests: mpsc::Receiver<Invocation>,
+) -> Result<()> {
     let _com = ComApartment::initialize()?;
-    let mut apps = Vec::<Program>::new();
-    handlers(extension, |key, app| {
-        if let Ok(title) = unsafe { app.GetUIName() } {
-            let title = name(title).to_string_lossy().replace('&', "&&");
-            if !title.is_empty() && !apps.iter().any(|a| a.key == key) {
-                apps.push(Program {
-                    key,
-                    title,
-                    image: icon(app),
-                });
-            }
-        }
-        apps.len() < LIMIT
-    })?;
-    Ok(apps)
+    let apps = handlers(extension)?;
+    let candidates = apps
+        .iter()
+        .enumerate()
+        .map(|(i, (app, title, recommended))| Program {
+            recommended: *recommended,
+            title: title.clone(),
+            image: (i < ICON_LIMIT).then(|| icon(app)).flatten(),
+        })
+        .collect();
+    // メニューを閉じると送信側が破棄され、選択しなかった場合も同じ STA で解放される。
+    if send.send(candidates).is_ok()
+        && let Ok(request) = requests.recv()
+    {
+        let result = apps
+            .get(request.index)
+            .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))
+            .and_then(|(app, ..)| invoke_app(app, request.path));
+        let _ = request.reply.send(result);
+    }
+    Ok(())
 }
 
 pub(super) struct List {
     pub menu: HMENU,
+    others: &'static str,
+    invoke: mpsc::Sender<Invocation>,
     pending: mpsc::Receiver<Vec<Program>>,
     loaded: OnceCell<Vec<Program>>,
 }
 impl List {
-    pub fn prepare((menu, extension): (HMENU, OsString)) -> Self {
+    pub fn prepare((menu, extension, others): Source) -> Self {
         let (tx, pending) = mpsc::channel();
+        let (invoke, requests) = mpsc::channel();
         let _ = std::thread::Builder::new()
             .name("open-with".into())
             .spawn(move || {
-                let _ = tx.send(candidates(&extension).unwrap_or_default());
+                let _ = serve(&extension, tx, requests);
             });
         Self {
             menu,
+            others,
+            invoke,
             pending,
             loaded: OnceCell::new(),
         }
@@ -202,12 +240,26 @@ impl List {
             return;
         };
         let mut pos = 0;
+        let mut nested = 0;
+        let submenu = if programs.iter().any(|a| !a.recommended) {
+            unsafe { CreatePopupMenu().ok() }
+        } else {
+            None
+        };
         for (i, program) in programs.iter().enumerate() {
             let id = FIRST_APP + i as u32;
+            let (menu, position) = if program.recommended {
+                (self.menu, &mut pos)
+            } else {
+                let Some(other) = submenu else {
+                    continue;
+                };
+                (other, &mut nested)
+            };
             unsafe {
                 if InsertMenuW(
-                    self.menu,
-                    pos,
+                    menu,
+                    *position,
                     MF_BYPOSITION | MF_STRING,
                     id as usize,
                     &HSTRING::from(&program.title),
@@ -223,10 +275,28 @@ impl List {
                         hbmpItem: image.0,
                         ..Default::default()
                     };
-                    let _ = SetMenuItemInfoW(self.menu, pos, true, &info);
+                    let _ = SetMenuItemInfoW(menu, *position, true, &info);
                 }
             }
-            pos += 1;
+            *position += 1;
+        }
+        if let Some(other) = submenu {
+            if nested > 0
+                && unsafe {
+                    InsertMenuW(
+                        self.menu,
+                        pos,
+                        MF_BYPOSITION | MF_POPUP,
+                        other.0 as usize,
+                        &HSTRING::from(self.others),
+                    )
+                }
+                .is_ok()
+            {
+                pos += 1;
+            } else {
+                drop(Menu(other));
+            }
         }
         if pos > 0 {
             unsafe {
@@ -234,29 +304,62 @@ impl List {
             }
         }
     }
-    pub fn key(&self, id: u32) -> Option<OsString> {
-        Some(
-            self.loaded
-                .get()?
-                .get(id.checked_sub(FIRST_APP)? as usize)?
-                .key
-                .clone(),
-        )
+    pub fn key(&self, id: u32) -> Option<Selection> {
+        let index = id.checked_sub(FIRST_APP)? as usize;
+        self.loaded.get()?.get(index)?;
+        Some(Selection {
+            index,
+            invoke: self.invoke.clone(),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_named_handlers_keep_their_own_ids_inside_other_programs() -> Result<()> {
+        let menu = Menu(unsafe { CreatePopupMenu()? });
+        unsafe { AppendMenuW(menu.0, MF_STRING, 1, w!("別のアプリを選択…"))? };
+        let (tx, pending) = mpsc::channel();
+        let (invoke, _requests) = mpsc::channel();
+        let list = List {
+            menu: menu.0,
+            others: "その他のプログラム",
+            invoke,
+            pending,
+            loaded: OnceCell::new(),
+        };
+        let _ = tx.send(
+            (0..20)
+                .map(|i| Program {
+                    title: "同名のアプリ".into(),
+                    recommended: i == 0,
+                    image: None,
+                })
+                .collect(),
+        );
+        list.populate();
+        list.populate();
+        unsafe {
+            assert_eq!(GetMenuItemCount(Some(menu.0)), 4);
+            assert_eq!(GetMenuItemID(menu.0, 3), 1);
+            let others = GetSubMenu(menu.0, 1);
+            assert_eq!(GetMenuItemCount(Some(others)), 19);
+            assert_eq!(list.key(GetMenuItemID(menu.0, 0)).unwrap().index, 0);
+            assert_eq!(list.key(GetMenuItemID(others, 18)).unwrap().index, 19);
+        }
+        assert!(list.key(FIRST_APP - 1).is_none() && list.key(FIRST_APP + 20).is_none());
+        Ok(())
+    }
+
     #[test]
     fn enumerate_only_never_invokes_an_app() -> Result<()> {
-        let programs = candidates(OsStr::new("txt"))?;
-        assert!(programs.len() <= LIMIT);
-        assert!(
-            programs
-                .iter()
-                .all(|p| !p.title.is_empty() && !p.key.is_empty())
-        );
+        let _com = ComApartment::initialize()?;
+        let programs = handlers(OsStr::new("txt"))?;
+        assert!(programs.iter().all(|(_, title, _)| !title.is_empty()));
+        assert!(programs.is_sorted_by_key(|(_, _, recommended)| !recommended));
         Ok(())
     }
 }

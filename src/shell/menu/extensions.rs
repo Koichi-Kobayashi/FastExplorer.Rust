@@ -9,11 +9,11 @@ use windows::core::PSTR;
 
 // アプリの操作と拡張機能の操作で別の番号を使い、取り違えを防ぐ。
 pub const FIRST: u32 = 0x4000;
-const LAST: u32 = 0x7fff;
+const LAST: u32 = sharing::LAST;
 
 pub enum Choice {
     BuiltIn(usize),
-    Application(OsString),
+    Application(associations::Selection),
     Invoked,
     Cancelled,
 }
@@ -26,7 +26,7 @@ struct Session {
     parent: HWND,
     prepare: Cell<Option<Prepare>>,
     ready: Cell<Option<Receiver<Result<Prepared>>>>,
-    context: OnceCell<(IContextMenu, Handler)>,
+    context: OnceCell<Commands>,
     loading: Cell<bool>,
 }
 
@@ -78,22 +78,19 @@ impl Session {
             }
             _ => return Err(failed),
         };
-        let menu = prepared.context(self.parent).map_err(|_| failed)?;
-        let handler = Handler(menu.cast().ok(), menu.cast().ok());
-        self.context.set((menu, handler)).map_err(|_| failed)?;
-        let (context, _) = self.context.get().ok_or(failed)?;
         unsafe {
             DeleteMenu(self.child, 0, MF_BYPOSITION).map_err(|_| failed)?;
-            context
-                .QueryContextMenu(self.child, 0, FIRST, LAST, CMF_NORMAL)
-                .ok()
-                .map_err(|_| failed)?;
+            let commands =
+                Commands::load(&prepared, self.parent, self.child, FIRST).map_err(|_| failed)?;
+            self.context.set(commands).map_err(|_| failed)?;
+            let context = &self.context.get().ok_or(failed)?.context;
             // 位置の大きい順に取り除くと、残りの項目の位置は変わらない。
             for pos in (0..GetMenuItemCount(Some(self.child))).rev() {
                 let id = GetMenuItemID(self.child, pos);
                 let mut label = [0u16; 2];
                 if GetMenuStringW(self.child, pos as u32, Some(&mut label), MF_BYPOSITION) == 0
-                    || ((FIRST..=LAST).contains(&id) && standard_verb(context, id - FIRST))
+                    || ((FIRST..=LAST).contains(&id)
+                        && verb(context, id - FIRST).is_some_and(|v| built_in(&v)))
                 {
                     let _ = DeleteMenu(self.child, pos as u32, MF_BYPOSITION);
                 }
@@ -106,7 +103,7 @@ impl Session {
     }
 }
 
-fn standard_verb(menu: &IContextMenu, offset: u32) -> bool {
+pub(super) fn verb(menu: &IContextMenu, offset: u32) -> Option<String> {
     let mut buf = [0u16; 256];
     // GCS_VERBWの場合、出力はUTF-16。APIの引数の型はANSI版と共通。
     let ok = unsafe {
@@ -119,7 +116,7 @@ fn standard_verb(menu: &IContextMenu, offset: u32) -> bool {
         )
     };
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    ok.is_ok() && built_in(&String::from_utf16_lossy(&buf[..end]))
+    ok.ok().map(|_| String::from_utf16_lossy(&buf[..end]))
 }
 
 fn built_in(verb: &str) -> bool {
@@ -170,8 +167,8 @@ unsafe extern "system" fn notify(
         session.open();
         return LRESULT(0);
     }
-    if let Some((_, handler)) = session.context.get() {
-        return unsafe { forward(hwnd, msg, w, l, id, std::ptr::from_ref(handler) as usize) };
+    if let Some(commands) = session.context.get() {
+        return unsafe { forward(hwnd, msg, w, l, id, std::ptr::from_ref(commands) as usize) };
     }
     unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }
@@ -182,8 +179,9 @@ unsafe extern "system" fn notify(
 pub unsafe fn track<S>(
     root: HMENU,
     child: HMENU,
-    apps: Option<(HMENU, OsString)>,
+    apps: Option<associations::Source>,
     point: POINT,
+    preload: bool,
     prepare: impl FnOnce() -> Result<Prepared> + Send + 'static,
     decorate: impl FnOnce(HWND) -> S,
 ) -> Result<Choice> {
@@ -205,6 +203,10 @@ pub unsafe fn track<S>(
     // COM初期化に失敗した場合もアプリの操作は選べる。
     if com.is_err() {
         session.prepare.set(None);
+    } else if preload {
+        // 余白はフォルダー 1 件だけなので、メニューが開いている間に PIDL を用意する。
+        // 複数選択の全パスを毎回解決しないように、項目メニューは従来どおり選択時に始める。
+        session.start();
     }
     let owner = owner_window(point, parent)?;
     unsafe {
@@ -236,8 +238,8 @@ pub unsafe fn track<S>(
         n if let Some(key) = session.apps.as_ref().and_then(|a| a.key(n)) => {
             Ok(Choice::Application(key))
         }
-        FIRST..=LAST if let Some((context, _)) = session.context.get() => {
-            invoke(context, (selected - FIRST) as usize, parent)?;
+        FIRST..=LAST if let Some(commands) = session.context.get() => {
+            commands.execute(selected, parent, point)?;
             Ok(Choice::Invoked)
         }
         _ => Ok(Choice::Cancelled),
@@ -247,6 +249,37 @@ pub unsafe fn track<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_preparation_runs_once_without_waiting_for_shell() {
+        let (started, ready) = mpsc::channel();
+        let (continue_tx, continue_rx) = mpsc::channel();
+        let session = Session {
+            apps: None,
+            child: HMENU::default(),
+            parent: HWND::default(),
+            prepare: Cell::new(Some(Box::new(move || {
+                let _ = started.send(());
+                let _ = continue_rx.recv_timeout(Duration::from_secs(5));
+                Err(E_INVALIDARG.into())
+            }))),
+            ready: Cell::new(None),
+            context: OnceCell::new(),
+            loading: Cell::new(false),
+        };
+        session.start();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        session.start();
+        continue_tx.send(()).unwrap();
+        assert!(matches!(
+            session
+                .ready
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5)),
+            Ok(Err(_))
+        ));
+    }
     #[test]
     fn filters_standard_verbs_without_matching_extensions() {
         assert!(built_in("Open"));

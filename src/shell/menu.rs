@@ -3,6 +3,7 @@
 use super::*;
 pub mod associations;
 pub mod extensions;
+mod sharing;
 use windows::{
     Win32::{
         Foundation::{E_INVALIDARG, ERROR_CANCELLED, LPARAM, LRESULT, POINT, WPARAM},
@@ -76,7 +77,7 @@ impl Command {
 }
 
 // PIDLはShell内で場所を指す識別子。途中で失敗した場合も取得済みの分を解放する。
-pub struct Prepared(Vec<*const Common::ITEMIDLIST>, bool);
+pub struct Prepared(Vec<*const Common::ITEMIDLIST>, Option<PathBuf>);
 // COMオブジェクトは渡さない。タスクアロケーターが確保した識別子は不変で、
 // どのスレッドでも解放できる。ポインターは外部に公開せず、最後の所有者が解放する。
 unsafe impl Send for Prepared {}
@@ -98,7 +99,7 @@ impl Prepared {
             return Err(E_INVALIDARG.into());
         }
         let _com = ComApartment::initialize()?;
-        let mut ids = Self(Vec::with_capacity(paths.len()), false);
+        let mut ids = Self(Vec::with_capacity(paths.len()), None);
         for path in paths {
             if cancelled() {
                 return Err(HRESULT::from_win32(ERROR_CANCELLED.0).into());
@@ -113,15 +114,15 @@ impl Prepared {
 
     // 余白の右クリックはフォルダーの中で使える操作を取得する。
     pub fn background(path: PathBuf) -> Result<Self> {
-        let mut ids = Self::new(&[path])?;
-        ids.1 = true;
+        let mut ids = Self::new(std::slice::from_ref(&path))?;
+        ids.1 = Some(path);
         Ok(ids)
     }
 
     fn context(&self, parent: HWND) -> Result<IContextMenu> {
         let items = self.items()?;
         unsafe {
-            if self.1 {
+            if self.1.is_some() {
                 let folder: IShellFolder =
                     items.GetItemAt(0)?.BindToHandler(None, &BHID_SFObject)?;
                 folder.CreateViewObject(parent)
@@ -152,7 +153,7 @@ impl Prepared {
         // アプリのドロップ受付がこのUIスレッドでOLEを初期化している。
         unsafe {
             let owner = GetActiveWindow();
-            if self.1 || owner.is_invalid() || owner != GetForegroundWindow() {
+            if self.1.is_some() || owner.is_invalid() || owner != GetForegroundWindow() {
                 return Ok(false);
             }
             let data = self.drag_data()?;
@@ -178,12 +179,28 @@ impl Prepared {
         if owner.is_invalid() || owner != unsafe { GetForegroundWindow() } {
             return Ok(false);
         }
-        classic(self.context(owner)?, point, owner)
+        classic(self, point, owner)
     }
 }
 
 // 拡張機能がサブメニューを開く時や、独自のアイコンを描く時に必要な通知を転送する。
 struct Handler(Option<IContextMenu3>, Option<IContextMenu2>);
+
+impl Handler {
+    fn new(context: &IContextMenu) -> Self {
+        Self(context.cast().ok(), context.cast().ok())
+    }
+
+    fn handle(&self, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+        let mut result = LRESULT::default();
+        if let Some(menu) = &self.0 {
+            unsafe { menu.HandleMenuMsg2(msg, w, l, Some(&mut result)) }.ok()?;
+        } else {
+            unsafe { self.1.as_ref()?.HandleMenuMsg(msg, w, l) }.ok()?;
+        }
+        Some(result)
+    }
+}
 
 unsafe extern "system" fn forward(
     hwnd: HWND,
@@ -197,16 +214,14 @@ unsafe extern "system" fn forward(
         msg,
         WM_INITMENUPOPUP | WM_MEASUREITEM | WM_DRAWITEM | WM_MENUCHAR
     ) {
-        // このウィンドウを作ったスレッドだけが処理する。Handlerより先にウィンドウを破棄する。
-        let handler = unsafe { &*(data as *const Handler) };
-        let mut result = LRESULT::default();
-        if let Some(menu) = &handler.0 {
-            if unsafe { menu.HandleMenuMsg2(msg, w, l, Some(&mut result)) }.is_ok() {
-                return result;
-            }
-        } else if let Some(menu) = &handler.1
-            && unsafe { menu.HandleMenuMsg(msg, w, l) }.is_ok()
-        {
+        // このウィンドウを作ったスレッドだけが処理する。Commandsより先にウィンドウを破棄する。
+        let commands = unsafe { &*(data as *const Commands) };
+        let handler = commands
+            .sharing
+            .as_ref()
+            .filter(|s| unsafe { s.owns_message(msg, w, l) })
+            .map_or(&commands.handler, |s| &s.handler);
+        if let Some(result) = handler.handle(msg, w, l) {
             return result;
         }
     }
@@ -252,21 +267,115 @@ fn invoke(context: &IContextMenu, offset: usize, parent: HWND) -> Result<()> {
     unsafe { context.InvokeCommand(&info) }
 }
 
-fn classic(context: IContextMenu, point: POINT, parent: HWND) -> Result<bool> {
-    let handler = Handler(context.cast().ok(), context.cast().ok());
+// ANSI しか読まない拡張にも、同じ場所を正確に表せるときだけ互換用のパスを渡す。
+fn ansi_directory(directory: &[u16]) -> Option<Vec<u8>> {
+    use windows::Win32::Globalization::{CP_ACP, MultiByteToWideChar, WideCharToMultiByte};
+    unsafe {
+        let len = WideCharToMultiByte(CP_ACP, 0, directory, None, None, None);
+        if len <= 0 {
+            return None;
+        }
+        let mut bytes = vec![0u8; len as usize];
+        let mut check = vec![0u16; directory.len()];
+        if WideCharToMultiByte(CP_ACP, 0, directory, Some(&mut bytes), None, None) != len
+            || MultiByteToWideChar(CP_ACP, Default::default(), &bytes, Some(&mut check))
+                != check.len() as i32
+            || check != directory
+        {
+            return None;
+        }
+        Some(bytes)
+    }
+}
+
+struct Commands {
+    context: IContextMenu,
+    handler: Handler,
+    first: u32,
+    background: Option<PathBuf>,
+    sharing: Option<sharing::Sharing>,
+}
+
+impl Commands {
+    fn load(prepared: &Prepared, parent: HWND, menu: HMENU, first: u32) -> Result<Self> {
+        let context = prepared.context(parent)?;
+        let handler = Handler::new(&context);
+        let background = prepared.1.clone();
+        let (flags, last) = if background.is_some() {
+            (CMF_NORMAL | CMF_EXPLORE, sharing::FIRST - 1)
+        } else {
+            (CMF_NORMAL, sharing::LAST)
+        };
+        unsafe { context.QueryContextMenu(menu, 0, first, last, flags).ok()? };
+        let sharing = if background.is_some() {
+            sharing::Sharing::supplement(prepared, menu, &context, &handler, first)
+        } else {
+            None
+        };
+        Ok(Self {
+            context,
+            handler,
+            first,
+            background,
+            sharing,
+        })
+    }
+
+    fn execute(&self, selected: u32, parent: HWND, point: POINT) -> Result<()> {
+        if self.background.is_some() && selected >= sharing::FIRST {
+            return self
+                .sharing
+                .as_ref()
+                .ok_or(E_INVALIDARG)?
+                .execute(selected, parent);
+        }
+        let offset = selected.checked_sub(self.first).ok_or(E_INVALIDARG)? as usize;
+        let Some(folder) = &self.background else {
+            return invoke(&self.context, offset, parent);
+        };
+        // 「新規作成」などが表示名やプロセスの作業場所を保存先と取り違えないようにする。
+        let directory = wide(folder.as_os_str());
+        let ansi = ansi_directory(&directory);
+        let info = background_command(&directory, ansi.as_deref(), offset, parent, point);
+        // EX は先頭に基本構造体と同じフィールドを持つ。拡張部分は cbSize で判別される。
+        unsafe { self.context.InvokeCommand(std::ptr::from_ref(&info).cast()) }
+    }
+}
+
+fn background_command(
+    directory: &[u16],
+    ansi: Option<&[u8]>,
+    offset: usize,
+    parent: HWND,
+    point: POINT,
+) -> CMINVOKECOMMANDINFOEX {
+    CMINVOKECOMMANDINFOEX {
+        cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+        hwnd: parent,
+        lpVerb: PCSTR(offset as *const u8),
+        lpVerbW: PCWSTR(offset as *const u16),
+        lpDirectory: ansi.map_or(PCSTR::null(), |a| PCSTR(a.as_ptr())),
+        lpDirectoryW: PCWSTR(directory.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ptInvoke: point,
+        ..Default::default()
+    }
+}
+
+fn classic(prepared: &Prepared, point: POINT, parent: HWND) -> Result<bool> {
+    let commands;
     let owner = owner_window(point, parent)?;
     let menu = Menu(unsafe { CreatePopupMenu()? });
+    commands = Commands::load(prepared, parent, menu.0, 1)?;
     unsafe {
         SetWindowSubclass(
             owner.0,
             Some(forward),
             1,
-            std::ptr::from_ref(&handler) as usize,
+            std::ptr::from_ref(&commands) as usize,
         )
         .ok()?;
-        context
-            .QueryContextMenu(menu.0, 0, 1, 0x7fff, CMF_NORMAL)
-            .ok()?;
         let chosen = TrackPopupMenuEx(
             menu.0,
             (TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
@@ -276,7 +385,7 @@ fn classic(context: IContextMenu, point: POINT, parent: HWND) -> Result<bool> {
             None,
         );
         if chosen.0 > 0 {
-            invoke(&context, chosen.0 as usize - 1, parent)?;
+            commands.execute(chosen.0 as u32, parent, point)?;
             return Ok(true);
         }
     }
@@ -286,6 +395,39 @@ fn classic(context: IContextMenu, point: POINT, parent: HWND) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_command_passes_unicode_directory_offset_and_click_without_changing_process_cwd()
+    -> Result<()> {
+        let original = std::env::current_dir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("画像 📁");
+        fs::create_dir(&folder).unwrap();
+        let prepared = Prepared::background(folder.clone())?;
+        assert_eq!(prepared.1.as_ref(), Some(&folder));
+        let dir = wide(folder.as_os_str());
+        let ansi = ansi_directory(&dir);
+        let point = POINT { x: -20, y: 440 };
+        let flags = SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+        for offset in [0, 37] {
+            let info = background_command(&dir, ansi.as_deref(), offset, HWND::default(), point);
+            assert_eq!(info.fMask & flags, flags);
+            assert_eq!(info.ptInvoke, point);
+            assert_eq!(info.lpVerb.0 as usize, offset);
+            assert_eq!(info.lpVerbW.0 as usize, offset);
+            assert_eq!(
+                unsafe { info.lpDirectoryW.as_wide() },
+                &dir[..dir.len() - 1]
+            );
+        }
+        assert_eq!(
+            ansi_directory(&wide(Path::new("C:\\Data").as_os_str())).unwrap(),
+            b"C:\\Data\0"
+        );
+        assert_eq!(std::env::current_dir().unwrap(), original);
+        Ok(())
+    }
+
     #[test]
     fn selected_paths_keep_order_and_unicode() {
         assert_eq!(

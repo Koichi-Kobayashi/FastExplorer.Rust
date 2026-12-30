@@ -9,7 +9,7 @@ use crate::preferences::{Preferences, menu::Item};
 use fast_explorer::entries::{Column, Sort};
 use fast_explorer::shell::{
     NewItem,
-    menu::{Command, Prepared, extensions},
+    menu::{Command, Prepared, associations, extensions},
 };
 use std::path::Path;
 use windows::{
@@ -39,7 +39,7 @@ pub fn cursor_position() -> Option<POINT> {
 
 #[derive(Clone)]
 pub enum RowCommand {
-    Application(std::ffi::OsString),
+    Application(associations::Selection),
     Archive(crate::archive::Mode),
     ArchiveOptions(crate::archive::Mode),
     Tag(TagCommand),
@@ -232,7 +232,7 @@ pub fn choose(
             && let Some(extension) = path.and_then(Path::extension).filter(|s| !s.is_empty())
         {
             menu.submenu(item.title(), |child| {
-                apps = Some((child.handle, extension.to_owned()));
+                apps = Some((child.handle, extension.to_owned(), tr("その他のプログラム")));
                 child.add(tr("別のアプリを選択…"), cmd)
             })?;
             menu.icon(symbol::glyph(item));
@@ -798,8 +798,8 @@ impl<T> PopupMenu<T> {
         mut self,
         point: POINT,
         child: Option<HMENU>,
-        apps: Option<(HMENU, std::ffi::OsString)>,
-        application: Option<fn(std::ffi::OsString) -> T>,
+        apps: Option<associations::Source>,
+        application: Option<fn(associations::Selection) -> T>,
         prepare: impl FnOnce() -> Result<Prepared> + Send + 'static,
         refresh: T,
     ) -> Result<Option<T>> {
@@ -811,7 +811,17 @@ impl<T> PopupMenu<T> {
         let associations = apps.as_ref().map(|a| a.0);
         let decorate = |owner| theme::Skin::apply(owner, root, Some(child), associations);
         Ok(
-            match unsafe { extensions::track(root, child, apps, point, prepare, decorate)? } {
+            match unsafe {
+                extensions::track(
+                    root,
+                    child,
+                    apps,
+                    point,
+                    application.is_none(),
+                    prepare,
+                    decorate,
+                )?
+            } {
                 extensions::Choice::Application(key) => application.map(|wrap| wrap(key)),
                 extensions::Choice::Invoked => Some(refresh),
                 extensions::Choice::BuiltIn(i) if i < self.commands.len() => {
