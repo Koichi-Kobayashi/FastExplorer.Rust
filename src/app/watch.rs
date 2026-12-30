@@ -1,4 +1,9 @@
 //! 監視対象のフォルダー直下に変更があった時だけ、バックグラウンドで一覧を再構築する。
+mod drop_sources;
+mod handles;
+use handles::Tracked;
+pub(crate) use handles::during_rename;
+
 use super::*;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -57,11 +62,11 @@ impl Notification {
 // 読み込み結果は Arc で届く。採用された結果だけがハンドルを取り出せる。
 // キャンセルや失敗、古い世代の結果はそのまま破棄され、元の監視に影響しない。
 #[derive(Default)]
-pub(super) struct Pending(std::sync::Mutex<Option<Notification>>);
+pub(super) struct Pending(std::sync::Mutex<Option<Arc<Tracked>>>);
 
 impl Pending {
     pub(super) fn start(path: &Path) -> Self {
-        Self(std::sync::Mutex::new(Notification::open(path)))
+        Self(std::sync::Mutex::new(Tracked::open(path)))
     }
 }
 
@@ -71,7 +76,7 @@ struct Request {
     path: PathBuf,
     flag: std::sync::Weak<AtomicBool>,
     resume: bool,
-    pending: Option<Notification>,
+    pending: Option<Arc<Tracked>>,
 }
 struct Monitor(mpsc::Sender<Request>);
 
@@ -81,7 +86,7 @@ impl Monitor {
         std::thread::Builder::new()
             .name("folder-watch".into())
             .spawn(move || {
-                let mut open = Vec::<(Notification, std::sync::Weak<AtomicBool>)>::new();
+                let mut open = Vec::<(Arc<Tracked>, std::sync::Weak<AtomicBool>)>::new();
                 loop {
                     let next = if open.is_empty() {
                         receive.recv().ok()
@@ -90,9 +95,18 @@ impl Monitor {
                             Ok(item) => Some(item),
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             Err(mpsc::RecvTimeoutError::Timeout) => {
-                                open.retain(|(handle, weak)| {
+                                open.retain(|(slot, weak)| {
                                     let Some(flag) = weak.upgrade() else {
                                         return false;
+                                    };
+                                    let guard =
+                                        slot.handle.lock().unwrap_or_else(|e| e.into_inner());
+                                    if slot.resume.swap(false, Ordering::Acquire) {
+                                        flag.store(true, Ordering::Release);
+                                        ctx.request_repaint();
+                                    }
+                                    let Some(handle) = guard.as_ref() else {
+                                        return true;
                                     };
                                     match unsafe { WaitForSingleObject(handle.0, 0) } {
                                         WAIT_TIMEOUT => true,
@@ -125,7 +139,7 @@ impl Monitor {
                         continue;
                     }
                     // 開き直すと列挙中に届いた変更が消える。同じハンドルを引き継ぐ。
-                    if let Some(handle) = pending.or_else(|| Notification::open(&path)) {
+                    if let Some(handle) = pending.or_else(|| Tracked::open(&path)) {
                         if resume && let Some(flag) = weak.upgrade() {
                             flag.store(true, Ordering::Release);
                             ctx.request_repaint();
@@ -140,7 +154,7 @@ impl Monitor {
 
 #[derive(Default)]
 pub(super) struct Subscription {
-    pending: Option<Notification>,
+    pending: Option<Arc<Tracked>>,
     dirty: Option<Arc<AtomicBool>>,
     due: Option<Instant>,
     paused: bool,

@@ -11,8 +11,11 @@ mod network_load;
 mod panes;
 mod permanent;
 mod recycle;
+#[cfg(test)]
+mod refresh_tests;
 mod rename_delay;
 mod rename_follow;
+mod rename_paths;
 pub mod sections;
 mod startup;
 mod tabs;
@@ -101,7 +104,7 @@ pub enum ItemChange {
         rename: bool,
         record: crate::journal::Group,
     },
-    Renamed(PathBuf, OsString, Arc<Vec<crate::journal::Step>>),
+    Renamed(PathBuf, OsString, rename_paths::Completion),
 }
 
 type OperationResult = Result<Option<ItemChange>, String>;
@@ -374,6 +377,122 @@ impl TransferredRows {
     }
 }
 
+// F5 では、貼り付け直後と違って先頭の選択行へスクロールしない。
+// 主行と Shift の基点は、Ctrl で選択を外した行にも残るため別々に照合する。
+#[derive(Default)]
+struct RowState {
+    selection: Arc<Selection>,
+    cursor: Option<usize>,
+    anchor: Option<usize>,
+}
+
+struct RefreshedRows {
+    before: RowState,
+    after: RowState,
+}
+
+impl RefreshedRows {
+    fn capture(tab: &Tab) -> impl FnOnce(&[Entry], &ListOrder, &Task) -> Option<Self> + use<> {
+        let old = tab.entries.clone();
+        let visible = tab.order.visible.clone();
+        let before = RowState {
+            selection: tab.selection.clone(),
+            cursor: tab.cursor,
+            anchor: tab.anchor,
+        };
+        move |entries, order, task| {
+            let count = before.selection.count(visible.len());
+            let mut after = RowState::default();
+            if count == 0 && before.cursor.is_none() && before.anchor.is_none() {
+                return Some(Self { before, after });
+            }
+            // 同じフォルダー内なので名前で照合できる。全選択でもパスや文字列を複製しない。
+            let mut names = HashMap::with_capacity(count);
+            for &i in visible.iter() {
+                if task.is_cancelled() {
+                    return None;
+                }
+                if before.selection.contains(i)
+                    || before.cursor == Some(i)
+                    || before.anchor == Some(i)
+                {
+                    names.insert(old[i].name.as_os_str(), i);
+                }
+            }
+            // 全選択に近いときは、新しい一覧の集計から対象外の行だけを引く。
+            // Ctrl+A 後に増えた行は除外し、10 万件全ての行番号を持つ集合も作らない。
+            let mut selected = if count > order.visible.len() / 2 {
+                Selection {
+                    all: true,
+                    totals: order.totals,
+                    ..Default::default()
+                }
+            } else {
+                Selection::default()
+            };
+            let mut first = None;
+            // 同じ表記を優先し、見つからなかった名前だけ Windows の大文字小文字を無視して再照合。
+            let mut folded = HashMap::new();
+            for retry in [false, true] {
+                if retry {
+                    if names.is_empty() {
+                        break;
+                    }
+                    for (&name, &index) in &names {
+                        if task.is_cancelled() {
+                            return None;
+                        }
+                        if let Some(text) = name.to_str() {
+                            folded.insert(crate::interop::file::upper(text), index);
+                        }
+                    }
+                }
+                for &i in order.visible.iter() {
+                    if task.is_cancelled() {
+                        return None;
+                    }
+                    let entry = &entries[i];
+                    let previous = if retry {
+                        if folded.is_empty() {
+                            break;
+                        }
+                        if selected.contains(i)
+                            || after.cursor == Some(i)
+                            || after.anchor == Some(i)
+                        {
+                            continue;
+                        }
+                        entry
+                            .name
+                            .to_str()
+                            .and_then(|s| folded.remove(&crate::interop::file::upper(s)))
+                    } else {
+                        names.remove(entry.name.as_os_str())
+                    };
+                    let keep = previous.is_some_and(|row| before.selection.contains(row));
+                    if selected.contains(i) != keep {
+                        selected.toggle(i, entry);
+                    }
+                    let Some(previous) = previous else { continue };
+                    if keep {
+                        first.get_or_insert(i);
+                    }
+                    if before.cursor == Some(previous) {
+                        after.cursor = Some(i);
+                    }
+                    if before.anchor == Some(previous) {
+                        after.anchor = Some(i);
+                    }
+                }
+            }
+            after.selection = Arc::new(selected);
+            after.cursor = after.cursor.or(first);
+            after.anchor = after.anchor.or(after.cursor);
+            Some(Self { before, after })
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Loaded {
     watch: watch::Pending,
@@ -381,6 +500,7 @@ pub struct Loaded {
     order: Arc<ListOrder>,
     reselect: Option<usize>,
     transferred: Option<TransferredRows>,
+    refreshed: Option<RefreshedRows>,
     address_file: bool,
     enumerate: Duration,
     sort: Duration,
@@ -957,6 +1077,11 @@ impl Tab {
         // 完全削除中にユーザーが選び直した行や、削除できずに残った行を名前で引き継ぐ。
         let preserve =
             matches!(target, Destination::Reconcile).then(|| self.selected_paths(path.clone()));
+        let refresh = (matches!(target, Destination::Refresh)
+            && previous.is_some()
+            && !restoring
+            && self.pending_view.is_none())
+        .then(|| RefreshedRows::capture(self));
         let transferred = match &target {
             Destination::Reveal(ItemChange::Transferred(names)) => Some(names.clone()),
             _ => None,
@@ -1126,6 +1251,8 @@ impl Tab {
                         Loaded {
                             watch,
                             transferred,
+                            refreshed: refresh
+                                .and_then(|restore| restore(&entries, &order, &token)),
                             address_file,
                             entries: Arc::new(entries),
                             reselect,
@@ -1152,6 +1279,52 @@ impl Tab {
         if let Some((task, _)) = self.sort_task.take() {
             task.cancel();
         }
+    }
+
+    // F5 の待機中に Esc や Ctrl+A で選び直した場合、古い選択は使わない。
+    // 列挙・ソート済みの結果と監視ハンドルを引き継ぎ、選択の照合だけをやり直す。
+    fn refresh_selection_changed(
+        &mut self,
+        ticket: u64,
+        result: &mut Arc<io::Result<Loaded>>,
+        context: &Workers,
+    ) -> bool {
+        if !self.request.accepts(ticket) || !matches!(self.pending, Some(Destination::Refresh)) {
+            return false;
+        }
+        let Some(rows) = result
+            .as_ref()
+            .as_ref()
+            .ok()
+            .and_then(|data| data.refreshed.as_ref())
+        else {
+            return false;
+        };
+        if Arc::ptr_eq(&rows.before.selection, &self.selection)
+            && rows.before.cursor == self.cursor
+            && rows.before.anchor == self.anchor
+        {
+            return false;
+        }
+        let Some(Ok(data)) = Arc::get_mut(result) else {
+            self.load(Destination::Refresh, context);
+            return true;
+        };
+        let mut data = std::mem::take(data);
+        let restore = RefreshedRows::capture(self);
+        let id = self.id;
+        let ticket = self.request.advance();
+        self.load_task = Some(network_load::submit(
+            context,
+            id,
+            ticket,
+            None,
+            move |task| {
+                data.refreshed = restore(&data.entries, &data.order, &task);
+                Message::Loaded(id, ticket, Arc::new(Ok(data)))
+            },
+        ));
+        true
     }
 
     // 新規作成した項目が見つかった場合だけ、名前編集の対象パスを返す。
@@ -1228,7 +1401,11 @@ impl Tab {
                 self.cursor = None;
                 self.reveal_position = None;
                 self.last_click = None;
-                if let Some(rows) = &data.transferred {
+                if let Some(rows) = &data.refreshed {
+                    self.selection = rows.after.selection.clone();
+                    self.cursor = rows.after.cursor;
+                    self.anchor = rows.after.anchor;
+                } else if let Some(rows) = &data.transferred {
                     self.selection = rows.selected.clone();
                     self.anchor = Some(rows.index);
                     self.cursor = Some(rows.index);
@@ -1934,6 +2111,8 @@ impl Explorer {
     }
 
     pub fn update(&mut self, message: Message, context: &Workers) {
+        // 操作元のタブが閉じられた後でも、成功した改名は残りのタブに反映する。
+        self.follow_folder_changes(&message, context);
         // 一覧の別操作で検索を終了する。アイコンなどの到着で入力は途切れさせない。
         if !matches!(
             message,
@@ -2310,12 +2489,15 @@ impl Explorer {
                 self.switch(index)
             }
             Message::Switch(_) => {}
-            Message::Loaded(id, ticket, result) => {
+            Message::Loaded(id, ticket, mut result) => {
                 self.finish_address(id, ticket, result.is_err());
                 if self.finish_redirect(id, ticket, &result) {
                     return;
                 }
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    if tab.refresh_selection_changed(ticket, &mut result, context) {
+                        return;
+                    }
                     let visit = tab.request.accepts(ticket)
                         && result.is_ok()
                         && matches!(
@@ -2969,8 +3151,8 @@ impl Explorer {
                 if let Ok(Some(ItemChange::Created { record, .. })) = result.as_ref() {
                     self.journal.record(record.clone());
                 }
-                if let Ok(Some(ItemChange::Renamed(old, name, record))) = result.as_ref() {
-                    self.journal.record(record.clone());
+                if let Ok(Some(ItemChange::Renamed(old, name, change))) = result.as_ref() {
+                    self.journal.record(change.record.clone());
                     self.save_tags(tags::Edit::Rename(old.clone(), old.with_file_name(name)));
                 }
                 if let Ok(Some(ItemChange::Opened(path))) = result.as_ref()
@@ -3802,10 +3984,13 @@ impl Explorer {
             move |_| {
                 use crate::journal::{ParentCache, Step, Version};
                 let before = Version::read(&path).ok();
+                let directory = rename_paths::is_directory(&path, before);
                 let pending = before.and_then(|version| {
                     ParentCache::default().prepare(&path, &path.with_file_name(&text), version)
                 });
-                if let Err(error) = Operation::Rename(path.clone(), text.clone()).run() {
+                if let Err(error) = watch::during_rename(&path, directory, || {
+                    Operation::Rename(path.clone(), text.clone()).run()
+                }) {
                     // 対象の消失や差し替えが判明したら一覧から読み直す。
                     let unchanged = match before {
                         Some(version) => Version::read(&path).ok() == Some(version),
@@ -3820,7 +4005,10 @@ impl Explorer {
                 done(Ok(Some(ItemChange::Renamed(
                     path,
                     text.into(),
-                    Arc::new(step.into_iter().collect()),
+                    rename_paths::Completion {
+                        record: Arc::new(step.into_iter().collect()),
+                        directory,
+                    },
                 ))))
             },
             done(Err("名前変更の結果を受信できませんでした".into())),
@@ -6141,6 +6329,7 @@ mod tests {
             order: Arc::new(order),
             reselect: Some(index),
             transferred: None,
+            refreshed: None,
             enumerate: Duration::ZERO,
             sort: Duration::ZERO,
         });
@@ -6157,7 +6346,7 @@ mod tests {
         tab.pending = Some(Destination::Reveal(ItemChange::Renamed(
             "old".into(),
             name,
-            Arc::default(),
+            Default::default(),
         )));
         let ticket = tab.request.advance();
         assert_eq!(tab.receive(ticket, &data), None);
@@ -6251,6 +6440,7 @@ mod tests {
             }),
             reselect: None,
             transferred: None,
+            refreshed: None,
             enumerate: Duration::ZERO,
             sort: Duration::ZERO,
         });

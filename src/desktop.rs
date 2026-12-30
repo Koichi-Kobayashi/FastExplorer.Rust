@@ -22,10 +22,24 @@ struct Pane {
 }
 
 impl Pane {
+    #[cfg(test)]
     fn process(&mut self) -> bool {
+        self.process_with_peer(None)
+    }
+
+    fn process_with_peer(&mut self, mut peer: Option<&mut Pane>) -> bool {
         let mut bin_changed = false;
         self.explorer.poll_servers(&self.workers);
         while let Some(message) = self.workers.next() {
+            // 改名と移動元の一覧更新だけを伝え、履歴の記録は操作したペインで一度だけ行う。
+            if let Some(other) = peer.as_deref_mut() {
+                other
+                    .explorer
+                    .follow_folder_changes(&message, &other.workers);
+                if let Message::DropDone(outcome) = &message {
+                    other.explorer.refresh_drop_sources(outcome);
+                }
+            }
             // 完了を渡すと実行中フラグが消えるため、先に操作元を見分ける。
             bin_changed |= self.track_bin_change(&message);
             self.explorer.update(message, &self.workers);
@@ -386,6 +400,13 @@ impl Desktop {
         } else {
             (&mut self.left, &mut *right)
         };
+        if let Some(message) =
+            from.view
+                .transfer_files(ui, &from.explorer, &to.view, &mut to.explorer)
+        {
+            to.explorer.update(message, &to.workers);
+            ui.ctx().request_repaint();
+        }
         if from
             .view
             .transfer_tabs(ui, &mut from.explorer, &to.view, &mut to.explorer)
@@ -656,7 +677,7 @@ impl eframe::App for Desktop {
                 .right
                 .as_mut()
                 .is_some_and(|r| std::mem::take(&mut r.explorer.places_dirty));
-        let bin_changed = self.left.process();
+        let bin_changed = self.left.process_with_peer(self.right.as_mut());
         if self.left.explorer.places_dirty {
             self.left.explorer.refresh_places(&self.left.workers);
         }
@@ -672,7 +693,7 @@ impl eframe::App for Desktop {
             if bin_changed {
                 right.invalidate_bins();
             }
-            if right.process() {
+            if right.process_with_peer(Some(&mut self.left)) {
                 self.left.invalidate_bins();
             }
         }

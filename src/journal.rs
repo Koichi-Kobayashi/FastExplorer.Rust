@@ -171,6 +171,10 @@ pub struct Step {
 }
 
 impl Step {
+    pub(crate) fn moves_directory(&self) -> bool {
+        matches!(self.kind, Kind::Move) && self.version.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+    }
+
     pub fn changes_bin(&self) -> bool {
         matches!(self.kind, Kind::Recycled(_))
     }
@@ -237,11 +241,14 @@ impl Step {
             Kind::Move => {}
         }
         let (source, dest) = self.paths(redo);
-        let file = handle(source, true)?;
-        if Version::inspect(&file)? != self.version {
-            return Err(io::Error::other("操作後に項目が変更されました"));
-        }
-        rename_handle(&file, dest)?;
+        let rename = self.moves_directory() && source.parent() == dest.parent();
+        crate::app::watch::during_rename(source, rename, || {
+            let file = handle(source, true)?;
+            if Version::inspect(&file)? != self.version {
+                return Err(io::Error::other("操作後に項目が変更されました"));
+            }
+            rename_handle(&file, dest)
+        })?;
         Ok(self.clone())
     }
 }

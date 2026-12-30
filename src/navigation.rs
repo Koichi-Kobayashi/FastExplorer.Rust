@@ -116,6 +116,66 @@ pub fn same_location(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Windows の OrdinalIgnoreCase と同様に、表示用文字列に変換せず名前を比較する。
+fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return false;
+    }
+    let left: Vec<_> = a.encode_wide().collect();
+    let right: Vec<_> = b.encode_wide().collect();
+    // SAFETY: 終端文字ではなく、それぞれのスライス長を渡す。
+    unsafe { CompareStringOrdinal(&left, &right, true) == CSTR_EQUAL }
+}
+
+/// 改名されたフォルダーとその配下だけを移す。「資料」と「資料2」は区別する。
+/// 履歴に保存された通常形式と、長いパス用の拡張形式の混在にも対応する。
+pub fn renamed_folder(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
+    if !new.is_absolute() {
+        return None;
+    }
+    let tail = folder_suffix(path, old)?;
+    let mut updated = new.to_owned();
+    if !tail.as_os_str().is_empty() {
+        updated.push(tail);
+    }
+    (updated != path).then_some(updated)
+}
+
+/// 指定フォルダー自身は空の相対パス、対象外のパスは None を返す。
+pub fn folder_suffix<'a>(path: &'a Path, old: &Path) -> Option<&'a Path> {
+    use std::path::{Component, Prefix::*};
+    if !path.is_absolute() || !old.is_absolute() {
+        return None;
+    }
+    let mut parts = path.components();
+    for expected in old.components() {
+        let actual = parts.next()?;
+        if actual == expected {
+            continue;
+        }
+        let matches = match (actual, expected) {
+            (Component::Normal(a), Component::Normal(b)) => same_name(a, b),
+            (Component::Prefix(a), Component::Prefix(b)) => match (a.kind(), b.kind()) {
+                (Disk(a) | VerbatimDisk(a), Disk(b) | VerbatimDisk(b)) => a == b,
+                (UNC(a, x) | VerbatimUNC(a, x), UNC(b, y) | VerbatimUNC(b, y)) => {
+                    same_name(a, b) && same_name(x, y)
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !matches {
+            return None;
+        }
+    }
+    Some(parts.as_path())
+}
+
 #[derive(Default)]
 pub struct History {
     entries: Vec<PathBuf>,
@@ -123,6 +183,18 @@ pub struct History {
 }
 
 impl History {
+    /// 戻る・進むの順序と現在位置を変えず、現在地も変わったときだけ true を返す。
+    pub fn rename_folder(&mut self, old: &Path, new: &Path) -> bool {
+        let mut current_changed = false;
+        for (index, path) in self.entries.iter_mut().enumerate() {
+            if let Some(updated) = renamed_folder(path, old, new) {
+                *path = updated;
+                current_changed |= index == self.cursor;
+            }
+        }
+        current_changed
+    }
+
     // 履歴の空パスは仮想的なホームを表す。ファイル操作に渡す current() では
     // ホームを必ず None にし、誤ってプロセスの作業フォルダーを操作しないようにする。
     pub fn current(&self) -> Option<&Path> {
@@ -202,6 +274,38 @@ impl History {
             _ => {}
         }
     }
+}
+
+#[test]
+fn folder_rename_rewrites_both_sides_of_the_cursor_and_only_whole_components() {
+    let mut history = History::default();
+    for path in [
+        r"tag:C:\École",
+        r"C:\École\前",
+        r"c:\école2",
+        r"\\?\C:\école\後📁",
+    ] {
+        history.visit(path.into());
+    }
+    history.step(Direction::Back);
+    let old = Path::new(r"C:\école\");
+    let new = Path::new(r"C:\学園");
+    assert!(!history.rename_folder(old, new));
+    assert_eq!(history.current(), Some(Path::new(r"c:\école2")));
+    assert_eq!(history.back(), Some(Path::new(r"C:\学園\前")));
+    assert_eq!(history.forward(), Some(Path::new(r"C:\学園\後📁")));
+    history.step(Direction::Back);
+    assert_eq!(history.back(), Some(Path::new(r"tag:C:\École")));
+    assert!(history.rename_folder(new, old));
+    assert_eq!(history.current(), Some(Path::new(r"C:\école\前")));
+    assert_eq!(
+        renamed_folder(
+            Path::new(r"\\SERVER\Share\old\File"),
+            Path::new(r"\\?\UNC\server\share\OLD"),
+            Path::new(r"\\server\share\Old")
+        ),
+        Some(PathBuf::from(r"\\server\share\Old\File"))
+    );
 }
 
 #[test]

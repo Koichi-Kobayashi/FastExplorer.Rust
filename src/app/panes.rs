@@ -21,6 +21,8 @@ impl Explorer {
     }
 
     pub fn sync_settings(&mut self, other: &Self, ctx: &Workers) {
+        // タブの向きはウィンドウ共通。ペイン固有の幅とスクロール位置は共有しない。
+        self.vertical = other.vertical;
         self.pane = other.pane;
         self.display_language = other.display_language;
         if self.preferences != other.preferences {
@@ -264,6 +266,28 @@ mod tests {
         assert!(!app.groups[&1].expanded);
         app.group_action(groups::GroupAction::Place(1, 3, false), &ctx);
         assert_eq!(ids(&app), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn vertical_layout_changes_in_either_pane_keep_separate_widths() {
+        let ctx = Workers::new(egui::Context::default());
+        let mut left = Explorer::create(None);
+        let mut right = left.other_pane(&ctx);
+        left.tab_width = 222;
+        right.tab_width = 275;
+        for vertical in [true, false] {
+            right.update(Message::Vertical(vertical), &ctx);
+            left.sync_settings(&right, &ctx);
+            assert_eq!(left.vertical, vertical);
+            assert_eq!(
+                crate::session::Session::capture(&left, None).vertical,
+                vertical
+            );
+            left.update(Message::Vertical(!vertical), &ctx);
+            right.sync_settings(&left, &ctx);
+            assert_eq!(right.vertical, !vertical);
+            assert_eq!((left.tab_width, right.tab_width), (222, 275));
+        }
     }
 
     #[test]

@@ -10,17 +10,39 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod split;
+#[cfg(test)]
+mod split_tests;
+
 #[derive(Default)]
 pub(super) struct FileDrag {
+    feedback: Feedback,
+    outgoing: Option<split::Outgoing>,
+    landing: Option<split::Landing>,
+    press: Option<Press>,
+    // ボタンを離すかウィンドウ内に戻ったら破棄する。準備中の処理は弱参照だけを持つ。
+    exporting: Option<std::sync::Arc<crate::file_drop::DragTicket>>,
+}
+
+#[derive(Default)]
+struct Feedback {
+    across: bool,
     tab_probe: Option<(
         u64,
         fast_explorer::navigation::Generation,
         crate::file_drop::TabProbe,
     )>,
-    press: Option<Press>,
-    hover: Option<(usize, Instant)>,
-    // ボタンを離すかウィンドウ内に戻ったら破棄する。準備中の処理は弱参照だけを持つ。
-    exporting: Option<std::sync::Arc<crate::file_drop::DragTicket>>,
+    hover: Option<(u64, Instant)>,
+}
+
+struct Drag<'a> {
+    source: Option<(&'a Tab, usize)>,
+    external: Option<&'a Hover>,
+    pos: Pos2,
+    modifiers: egui::Modifiers,
+    released: bool,
+    colors: Palette,
+    across: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -83,18 +105,23 @@ impl Areas<'_> {
         Some((index, self.columns.selection_rect(line).intersect(body)))
     }
 
+    fn tab_target(app: &Explorer, tabs: &[(usize, Rect)], pos: Pos2) -> Option<Target> {
+        let &(idx, outline) = tabs.iter().find(|(_, r)| r.contains(pos))?;
+        let tab = app.tabs.get(idx)?;
+        if tab.loading {
+            return None;
+        }
+        Some(Target {
+            folder: tab.history.current()?.to_owned(),
+            outline,
+            tab: Some(idx),
+            row: None,
+        })
+    }
+
     fn target(&self, app: &Explorer, pos: Pos2) -> Option<Target> {
-        if let Some(&(idx, outline)) = self.tabs.iter().find(|(_, r)| r.contains(pos)) {
-            let tab = &app.tabs[idx];
-            if tab.loading {
-                return None;
-            }
-            return Some(Target {
-                folder: tab.history.current()?.to_owned(),
-                outline,
-                tab: Some(idx),
-                row: None,
-            });
+        if let Some(target) = Self::tab_target(app, self.tabs, pos) {
+            return Some(target);
         }
         let tab = &app.tabs[app.active];
         if tab.loading || tab.filtering() || !self.body(tab).contains(pos) {
@@ -196,8 +223,9 @@ impl FileDrag {
     }
 
     pub fn update(&mut self, ui: &Ui, app: &Explorer, areas: Areas<'_>, out: &mut Vec<Message>) {
-        let old_hover = self.hover.take();
-        let old_probe = self.tab_probe.take();
+        self.outgoing = None;
+        self.landing = None;
+        let mut old_feedback = std::mem::take(&mut self.feedback);
         let mut exporting = self.exporting.take();
         if exporting
             .as_ref()
@@ -208,6 +236,7 @@ impl FileDrag {
         }
         if ui.input(|i| i.pointer.primary_pressed()) {
             exporting = None;
+            old_feedback = Feedback::default();
         }
         let tab = &app.tabs[app.active];
         if app.busy
@@ -230,6 +259,7 @@ impl FileDrag {
             (None, hover.pos, egui::Modifiers::NONE, dropped)
         } else {
             let Some((press, pos, modifiers, released)) = self.pointer(ui, tab, &areas) else {
+                self.landing = split::Landing::capture(ui, app, &areas);
                 return;
             };
             out.retain(|m| !matches!(m, Message::Row(..) | Message::BlankListClick(..)));
@@ -256,6 +286,17 @@ impl FileDrag {
                 self.exporting = exporting;
                 return;
             }
+            if !ui.max_rect().contains(pos) && ui.ctx().content_rect().contains(pos) {
+                self.outgoing = Some(split::Outgoing {
+                    press,
+                    pos,
+                    modifiers,
+                    released,
+                });
+                self.feedback = old_feedback;
+                ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                return;
+            }
             (Some((source, press.index)), pos, modifiers, released)
         };
         // 現在のフォルダーへの転送が無効でも、端に近づけば別の行を探せる。
@@ -271,20 +312,67 @@ impl FileDrag {
             ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
             return;
         };
+        self.feedback = old_feedback;
+        self.feedback.offer(
+            ui,
+            app,
+            &target,
+            Drag {
+                source,
+                pos,
+                modifiers,
+                released,
+                colors: areas.colors,
+                external: areas.external,
+                across: false,
+            },
+            out,
+        );
+    }
+}
+
+impl Feedback {
+    fn offer(
+        &mut self,
+        ui: &Ui,
+        app: &Explorer,
+        target: &Target,
+        drag: Drag<'_>,
+        out: &mut Vec<Message>,
+    ) {
+        let Drag {
+            source,
+            external,
+            pos,
+            modifiers,
+            released,
+            colors,
+            across,
+        } = drag;
+        let previous = std::mem::take(self);
+        let old = if previous.across == across {
+            previous
+        } else {
+            Feedback::default()
+        };
+        self.across = across;
+        let tab = &app.tabs[app.active];
 
         // 短く通過しただけではタブを切り替えず、直接離したときはそのタブに転送する。
         if let Some(idx) = target.tab
             && idx != app.active
             && !released
         {
-            let since = old_hover
-                .filter(|(i, _)| *i == idx)
+            let id = app.tabs[idx].id;
+            let since = old
+                .hover
+                .filter(|(i, _)| *i == id)
                 .map_or_else(Instant::now, |(_, t)| t);
             let delay = Duration::from_millis(600);
             if since.elapsed() >= delay {
                 out.push(Message::Switch(Some(idx)));
             } else {
-                self.hover = Some((idx, since));
+                self.hover = Some((id, since));
                 ui.ctx()
                     .request_repaint_after(delay.saturating_sub(since.elapsed()));
             }
@@ -295,12 +383,14 @@ impl FileDrag {
             let Some(parent) = source.history.current() else {
                 return;
             };
-            let selected_target = source.id == tab.id
+            // 左右のペインではタブIDと行番号が重複する。
+            let same_tab = std::ptr::eq(source, tab);
+            let selected_target = same_tab
                 && source.selection.contains(index)
                 && target.row.is_some_and(|i| source.selection.contains(i));
             if same_folder(parent, &target.folder)
                 || selected_target
-                || (tab.id == source.id && target.row == Some(index))
+                || (same_tab && target.row == Some(index))
             {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
                 return;
@@ -308,26 +398,22 @@ impl FileDrag {
             DragPolicy::from_keys(modifiers.ctrl, modifiers.shift, modifiers.alt, on_tab)
                 .and_then(|policy| policy.effect(parent, &target.folder))
         } else {
-            areas
-                .external
-                .and_then(|h| h.confirm(&target.folder, on_tab))
+            external.and_then(|h| h.confirm(&target.folder, on_tab))
         };
         let Some(effect) = effect else {
             ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
             return;
         };
-        if released || on_tab {
+        if released || on_tab || across {
             let transfer = if let Some((tab, index)) = source {
                 Transfer::from_row(tab, index, target.folder.clone(), effect)
             } else {
-                areas
-                    .external
-                    .and_then(|h| h.transfer(target.folder.clone(), on_tab, effect))
+                external.and_then(|h| h.transfer(target.folder.clone(), on_tab, effect))
             };
             let Some(mut transfer) = transfer else { return };
-            if let Some(idx) = target.tab {
-                let dest = &app.tabs[idx];
-                let probe = match old_probe {
+            if on_tab || across {
+                let dest = &app.tabs[target.tab.unwrap_or(app.active)];
+                let probe = match old.tab_probe {
                     Some((id, generation, probe))
                         if id == dest.id
                             && generation == dest.request
@@ -338,7 +424,7 @@ impl FileDrag {
                     Some(_) if released => return,
                     _ => crate::file_drop::TabProbe::start(&transfer, ui.ctx()),
                 };
-                if let Some(hover) = areas.external {
+                if let Some(hover) = external {
                     hover.set_probe(probe.clone());
                 }
                 if released {
@@ -360,7 +446,7 @@ impl FileDrag {
             }
         }
         {
-            let p = areas.colors;
+            let p = colors;
             ui.painter()
                 .rect_stroke(target.outline, 3, (2.0, p.accent), egui::StrokeKind::Inside);
             let (verb, cursor) = match effect {

@@ -1,0 +1,155 @@
+//! F5 の回帰試験。表示位置は再読み込み中に利用者が動かすこともある。
+use super::*;
+use std::fs;
+
+fn wait(app: &mut Explorer, ctx: &Workers) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.current().loading || app.current().sort_task.is_some() {
+        assert!(Instant::now() < deadline);
+        if let Some(message) = ctx.next() {
+            app.update(message, ctx);
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    assert!(app.current().error.is_none(), "{:?}", app.current().error);
+}
+
+fn index(tab: &Tab, name: &str) -> usize {
+    tab.entries.iter().position(|e| e.name == name).unwrap()
+}
+
+#[test]
+fn f5_preserves_selection_primary_shift_anchor_and_scroll_without_revealing_first() -> io::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let path = |s: &str| dir.path().join(s);
+    for name in ["1.txt", "2.txt", "3.txt", "別.log"] {
+        fs::write(path(name), b"abc")?;
+    }
+    let ctx = Workers::new(egui::Context::default());
+    let mut app = Explorer::create(None);
+    app.navigate(dir.path().into(), &ctx);
+    wait(&mut app, &ctx);
+    app.current().filter = "*.txt".into();
+    app.current().request_order(&ctx);
+    wait(&mut app, &ctx);
+    let tab = app.current();
+    tab.select(index(tab, "2.txt"), false, false);
+    tab.move_cursor(crate::keyboard::Movement::By(1), true);
+    tab.reveal_position = None;
+    tab.offset = 412.5;
+    tab.horizontal_offset = 98.;
+    tab.locked = true;
+    fs::write(path("0.txt"), b"new")?;
+    fs::write(path("3.txt"), b"updated")?;
+    app.update(Message::Keyboard(Key::Refresh), &ctx);
+    wait(&mut app, &ctx);
+    let tab = app.current();
+    assert_eq!(tab.filter, "*.txt");
+    assert_eq!(tab.order.visible.len(), 4);
+    assert_eq!(tab.selection.count(4), 2);
+    assert_eq!(tab.selection.file_bytes(), Some(10));
+    assert_eq!(tab.cursor, Some(index(tab, "3.txt")));
+    assert_eq!(tab.anchor, Some(index(tab, "2.txt")));
+    assert!(tab.selection.contains(index(tab, "3.txt")));
+    assert!(tab.selection.contains(index(tab, "2.txt")));
+    assert_eq!((tab.offset, tab.horizontal_offset), (412.5, 98.));
+    assert!(tab.reveal_position.is_none());
+    tab.move_cursor(crate::keyboard::Movement::By(-1), true);
+    assert_eq!(tab.single_path(), Some(path("2.txt")));
+    Ok(())
+}
+
+#[test]
+fn f5_honors_newer_escape_select_all_and_scrolling_while_loading() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("A.txt"), b"a")?;
+    fs::write(dir.path().join("B.txt"), b"b")?;
+    let ctx = Workers::new(egui::Context::default());
+    let mut app = Explorer::create(None);
+    app.navigate(dir.path().to_owned(), &ctx);
+    wait(&mut app, &ctx);
+    let tab = app.current();
+    tab.select(index(tab, "B.txt"), false, false);
+    app.update(Message::Refresh, &ctx);
+    app.update(Message::Keyboard(Key::ClearSelection), &ctx);
+    app.current().offset = 42.;
+    app.current().horizontal_offset = 5.;
+    wait(&mut app, &ctx);
+    let tab = app.current();
+    assert_eq!(tab.selection.count(2), 0);
+    assert_eq!(tab.cursor, Some(index(tab, "B.txt")));
+    assert_eq!(tab.anchor, tab.cursor);
+    assert_eq!((tab.offset, tab.horizontal_offset), (42., 5.));
+
+    fs::write(dir.path().join("C.txt"), b"new")?;
+    app.update(Message::Keyboard(Key::Refresh), &ctx);
+    app.update(Message::Keyboard(Key::SelectAll), &ctx);
+    wait(&mut app, &ctx);
+    let tab = app.current();
+    assert_eq!(tab.order.visible.len(), 3);
+    assert_eq!(tab.selection.count(3), 2);
+    assert!(!tab.selection.contains(index(tab, "C.txt")));
+    assert_eq!(tab.selection.file_bytes(), Some(2));
+    Ok(())
+}
+
+#[test]
+fn f5_drops_missing_rows_and_matches_case_changes_without_expanding_filter() {
+    let mut tab = Tab::new(1);
+    let row = |s: &str| Entry::new(s.into(), 0, 10, 0);
+    let order = |entries: &[Entry]| {
+        ListOrder::new(
+            entries,
+            Arc::new((0..entries.len()).collect()),
+            Sort::default(),
+            "*.txt".into(),
+            || false,
+        )
+    };
+    tab.entries = Arc::new(vec![row("Résumé.txt"), row("削除.txt"), row("項目.log")]);
+    tab.order = Arc::new(order(&tab.entries));
+    tab.select(0, false, false);
+    tab.select(1, false, true);
+    let entries = vec![row("項目.log"), row("追加.txt"), row("RÉSUMÉ.txt")];
+    let new_order = order(&entries);
+    let result = RefreshedRows::capture(&tab)(&entries, &new_order, &Task::default()).unwrap();
+    assert_eq!(result.after.cursor, Some(2));
+    assert_eq!(result.after.anchor, Some(2));
+    assert_eq!(result.after.selection.count(2), 1);
+    assert!(result.after.selection.contains(2));
+    let cancelled = Task::default();
+    cancelled.cancel();
+    assert!(RefreshedRows::capture(&tab)(&entries, &new_order, &cancelled).is_none());
+}
+
+#[test]
+fn f5_keeps_large_selections_compact_and_limits_them_to_previously_visible_names() {
+    const COUNT: usize = 100_000;
+    let mut tab = Tab::new(1);
+    tab.entries = Arc::new(
+        (0..=COUNT)
+            .map(|i| Entry::new(format!("row{i}.txt").into(), 0, 2, 1))
+            .collect(),
+    );
+    let order = |visible: Vec<usize>| {
+        ListOrder::new(
+            &tab.entries,
+            Arc::new(visible),
+            Sort::default(),
+            String::new(),
+            || false,
+        )
+    };
+    tab.order = Arc::new(order((0..COUNT).collect()));
+    let refreshed = order((0..=COUNT).rev().collect());
+    tab.select_all();
+    let selection = RefreshedRows::capture(&tab)(&tab.entries, &refreshed, &Task::default())
+        .unwrap()
+        .after
+        .selection;
+    assert!(selection.all);
+    assert_eq!(selection.exceptions, HashSet::from([COUNT]));
+    assert_eq!(selection.file_bytes(), Some((2 * COUNT) as u128));
+}
