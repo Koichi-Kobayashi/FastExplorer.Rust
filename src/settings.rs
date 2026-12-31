@@ -130,17 +130,22 @@ impl Store {
                 if let Err(e) = &prefs {
                     shared.warnings.push(e.to_string());
                 }
+                let explorer_order = prefs.as_ref().is_ok_and(|(p, _)| p.explorer_order);
                 let _ = tx.send(ResultMessage::Preferences(prefs));
                 if restore {
                     let saved = shared.restore(&session);
                     let state = saved.as_ref().ok().and_then(Option::as_ref);
                     // 右側の選択タブも、実際に分割表示を復元する場合だけ並行して読む。
                     // 設定スレッドは完了を待たず、左右で独立した受信箱を画面へ渡す。
-                    let left = state.and_then(|s| crate::app::Prefetch::start(s, inbox.for_pane()));
+                    let left = state.and_then(|s| {
+                        crate::app::Prefetch::start(s, inbox.for_pane(), explorer_order)
+                    });
                     let right = state
                         .and_then(|s| s.split.as_ref())
                         .filter(|split| split.visible)
-                        .and_then(|split| crate::app::Prefetch::start(&split.right, inbox));
+                        .and_then(|split| {
+                            crate::app::Prefetch::start(&split.right, inbox, explorer_order)
+                        });
                     let writable = saved.is_ok() && shared.session_warning.is_none();
                     if let Some(reason) = &shared.session_warning {
                         shared

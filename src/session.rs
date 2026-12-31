@@ -11,7 +11,8 @@ use windows::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect},
     UI::WindowsAndMessaging::{
-        GetWindowPlacement, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SetWindowPlacement, WINDOWPLACEMENT,
+        GetWindowPlacement, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SetWindowPlacement,
+        WINDOWPLACEMENT,
     },
 };
 
@@ -113,7 +114,7 @@ impl Window {
         })
     }
 
-    pub fn restore(self, frame: &impl HasWindowHandle) {
+    pub fn restore(self, frame: &impl HasWindowHandle, before_first_frame: bool) {
         let Some(handle) = hwnd(frame) else { return };
         let [left, top, right, bottom] = self.bounds;
         if !(300..=32768).contains(&right.saturating_sub(left))
@@ -145,6 +146,10 @@ impl Window {
             length: size_of::<WINDOWPLACEMENT>() as u32,
             showCmd: if self.maximized {
                 SW_SHOWMAXIMIZED
+            } else if before_first_frame {
+                // まだ非表示の通常窓は位置とサイズだけを復元する。
+                // 初回描画後の表示は eframe が行う。最大化と遅れて届いた設定は従来どおり。
+                SW_HIDE
             } else {
                 SW_SHOWNORMAL
             }

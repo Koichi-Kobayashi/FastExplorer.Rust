@@ -45,6 +45,7 @@ fn startup_right_list_is_received_before_drawing_even_when_right_is_active() -> 
         let right = crate::app::Prefetch::start(
             &saved.split.as_ref().unwrap().right,
             d.left.workers.for_pane(),
+            false,
         );
         assert!(right.is_some());
         d.left.explorer.restore_with_prefetch(saved, None, right);

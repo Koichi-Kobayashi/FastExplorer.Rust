@@ -32,6 +32,64 @@ fn load(
 }
 
 #[test]
+fn startup_preserves_the_saved_filter_sort_and_view_in_the_first_listing() -> io::Result<()> {
+    let workers = Workers::new(egui::Context::default());
+    for explorer_order in [false, true] {
+        let profile = tempfile::tempdir()?;
+        let root = profile.path();
+        let folder = root.join("一覧");
+        fs::create_dir_all(folder.join("資料フォルダー"))?;
+        fs::write(folder.join("資料1.txt"), b"1")?;
+        fs::write(folder.join("資料2.txt"), b"22")?;
+        fs::write(folder.join("対象外.txt"), b"333")?;
+        fs::write(
+            root.join("window_settings.json"),
+            json!({
+                "TabPaths": [folder], "SelectedTabIndex": 0,
+                "FolderSortMode": u8::from(explorer_order)
+            })
+            .to_string(),
+        )?;
+        fs::write(
+            root.join("session-v1.txt"),
+            format!(
+                "0 false true\n-\nTiles/3\ttrue\t13\t{}\t資料*\n",
+                folder.display()
+            ),
+        )?;
+        let mut app = load(root, None, false, &workers)?;
+        // activate_deferred を呼ぶ前に、先読みのみで結果が揃うこと。
+        assert!(!app.current().deferred);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.current().loading {
+            assert!(Instant::now() < deadline);
+            app.poll_settings(&workers);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let tab = app.current();
+        assert_eq!(tab.mode, view::grid::Mode::Tiles);
+        assert_eq!(tab.order.filter, "資料*");
+        assert_eq!(tab.order.sort.column, Column::Size);
+        assert!(tab.order.sort.descending);
+        assert_eq!(tab.order.files_first, explorer_order);
+        assert!(tab.sort_task.is_none());
+        let names: Vec<_> = tab
+            .order
+            .visible
+            .iter()
+            .map(|&i| tab.entries[i].name.to_string_lossy())
+            .collect();
+        let expected = if explorer_order {
+            ["資料2.txt", "資料1.txt", "資料フォルダー"]
+        } else {
+            ["資料フォルダー", "資料2.txt", "資料1.txt"]
+        };
+        assert_eq!(names, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn startup_reads_only_the_selected_tab_of_a_visible_right_pane() -> io::Result<()> {
     let workers = Workers::new(egui::Context::default());
     for visible in [false, true] {

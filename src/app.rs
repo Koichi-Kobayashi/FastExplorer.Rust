@@ -1993,9 +1993,7 @@ impl Explorer {
                     self.waiting_session = false;
                 }
                 ResultMessage::Widths(rows) => {
-                    for (key, widths) in rows {
-                        self.columns.import_widths(key, widths);
-                    }
+                    self.columns.import_shared_widths(rows);
                     self.column_version += 1;
                 }
                 ResultMessage::Columns(result) => {

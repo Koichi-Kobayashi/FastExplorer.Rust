@@ -730,7 +730,7 @@ impl eframe::App for Desktop {
             self.left.explorer.refresh_tags();
         }
         if let Some(window) = self.left.explorer.poll_settings(&self.left.workers) {
-            window.restore(frame);
+            window.restore(frame, false);
         }
         self.restore_split();
         if !closing

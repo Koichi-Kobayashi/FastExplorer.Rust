@@ -157,7 +157,7 @@ fn main() {
             if let Some(point) = drop_position {
                 session::position_at_drop(cc, point);
             } else if let Some(window) = placement {
-                window.restore(cc);
+                window.restore(cc, true);
             }
             explorer.display_language.activate();
             let placed = start.elapsed();

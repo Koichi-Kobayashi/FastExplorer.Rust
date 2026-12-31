@@ -61,7 +61,35 @@ impl Settings {
             }
         }
     }
-    pub fn import_widths(&mut self, key: u64, widths: Widths) {
+
+    pub fn import_shared_widths(&mut self, rows: Vec<(u64, Widths)>) {
+        // 旧設定と SQLite の合計が上限を超える場合、1件ごとに最大1万件を
+        // 探し直さず、最初にあふれた時点の古い順を一度だけ用意する。
+        let mut oldest = None;
+        for (key, widths) in rows {
+            if self.widths.len() == LIMIT && !self.widths.contains_key(&key) {
+                let candidates = oldest.get_or_insert_with(|| {
+                    let mut stamps: Vec<_> = self
+                        .widths
+                        .iter()
+                        .map(|(&key, &(stamp, _))| (stamp, key))
+                        .collect();
+                    stamps.sort_unstable();
+                    stamps.into_iter()
+                });
+                for (stamp, candidate) in candidates {
+                    // 読み込み途中で更新した場所は既に新しいので残す。
+                    if self.widths.get(&candidate).is_some_and(|v| v.0 == stamp) {
+                        self.widths.remove(&candidate);
+                        break;
+                    }
+                }
+            }
+            self.import_widths(key, widths);
+        }
+    }
+
+    pub(super) fn import_widths(&mut self, key: u64, widths: Widths) {
         let mut target = self.local_widths(key);
         for (dest, w) in target.iter_mut().zip(widths) {
             if w != 0 {

@@ -8,13 +8,14 @@ pub(crate) struct Prefetch {
 }
 
 impl Prefetch {
-    pub(crate) fn start(session: &Session, inbox: Workers) -> Option<Box<Self>> {
+    pub(crate) fn start(
+        session: &Session,
+        inbox: Workers,
+        explorer_order: bool,
+    ) -> Option<Box<Self>> {
         let saved = session.tabs.get(session.active)?;
-        // 設定スレッドから非表示タブや共有先には接続しない。
-        // 通常の復元で並び順などの調整が必要な一覧も対象外にする。
-        if saved.mode != view::grid::Mode::Details
-            || saved.sort != Sort::default()
-            || !saved.filter.is_empty()
+        // タグ順は後から届くタグ情報が必要。仮想パスと UNC も従来の読み込みに任せる。
+        if saved.sort.column == Column::Tags
             || !saved.path.is_absolute()
             || !matches!(saved.path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
         {
@@ -22,6 +23,12 @@ impl Prefetch {
         }
         let mut tab = Tab::new(0);
         tab.history.visit(saved.path.clone());
+        // load はここで並び順・絞り込み・表示形式を取り込む。復元後に設定すると
+        // 初回の一覧だけ既定順になり、画面を開いてから再計算が必要になる。
+        tab.sort = saved.sort;
+        tab.explorer_order = explorer_order;
+        tab.filter.clone_from(&saved.filter);
+        tab.mode = saved.mode;
         tab.restore_view(saved.view);
         tab.deferred = true;
         // 初期化中の結果は専用の受信箱に届く。実行用スレッドは通常の移動と共用する。
@@ -77,7 +84,7 @@ mod tests {
             by: Some(sections::By::Kind),
         };
         saved.tabs[1].view = view;
-        let start = Prefetch::start(&saved, workers.for_pane()).unwrap();
+        let start = Prefetch::start(&saved, workers.for_pane(), false).unwrap();
         let request = start.tab.request;
         let mut app = Explorer::create(None);
         app.restore_with_prefetch(saved, Some(start), None);
@@ -94,7 +101,7 @@ mod tests {
         assert_eq!(app.current().view_state(), view);
         assert!(app.current().pending_view.is_none());
         let saved = session();
-        let start = Prefetch::start(&saved, workers.for_pane()).unwrap();
+        let start = Prefetch::start(&saved, workers.for_pane(), false).unwrap();
         let task = start.tab.load_task.clone().unwrap();
         app.restore_with_prefetch(saved, Some(start), None);
         app.update(Message::Home, &workers);
@@ -103,18 +110,18 @@ mod tests {
     }
 
     #[test]
-    fn no_prefetch_for_hidden_or_virtual_or_filtered_paths() {
+    fn no_prefetch_for_hidden_virtual_unc_or_tag_sorted_tabs() {
         let workers = Workers::new(egui::Context::default());
         let mut saved = session();
         saved.active = 0;
-        assert!(Prefetch::start(&saved, workers.for_pane()).is_none());
+        assert!(Prefetch::start(&saved, workers.for_pane(), false).is_none());
         saved.active = 1;
-        saved.tabs[1].filter = "作業".into();
-        assert!(Prefetch::start(&saved, workers.for_pane()).is_none());
-        saved.tabs[1].filter.clear();
+        saved.tabs[1].sort.column = Column::Tags;
+        assert!(Prefetch::start(&saved, workers.for_pane(), false).is_none());
+        saved.tabs[1].sort = Sort::default();
         for path in [r"\\test-server\shared", fast_explorer::navigation::BIN] {
             saved.tabs[1].path = path.into();
-            assert!(Prefetch::start(&saved, workers.for_pane()).is_none());
+            assert!(Prefetch::start(&saved, workers.for_pane(), false).is_none());
         }
     }
 }

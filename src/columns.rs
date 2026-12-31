@@ -323,6 +323,61 @@ mod tests {
     use Column::*;
 
     #[test]
+    fn startup_width_batch_preserves_updates_and_evicts_in_the_same_order() {
+        let mut settings = Settings::default();
+        for key in 0..LIMIT as u64 {
+            settings.remember(key, [120; COLUMNS.len()]);
+        }
+        let mut name_only = Widths::default();
+        name_only[Name as usize] = 420;
+        // 先頭の場所を追い出し、次に古い場所を更新。最後に先頭の場所を再登録する。
+        let rows = vec![(LIMIT as u64, name_only), (1, name_only), (0, name_only)];
+        let mut reference = settings.clone();
+        for &(key, widths) in &rows {
+            reference.import_widths(key, widths);
+        }
+        settings.import_shared_widths(rows);
+        assert_eq!(settings.widths.len(), LIMIT);
+        assert_eq!(settings.widths, reference.widths);
+        assert_eq!(settings.sequence, reference.sequence);
+        assert_eq!(settings.widths(0)[Size as usize], 0);
+        assert_eq!(settings.widths(1)[Size as usize], 120);
+        assert!(!settings.widths.contains_key(&2));
+    }
+
+    #[test]
+    #[ignore = "Releaseで旧設定とSQLiteの列幅が各1万件ある場合の統合時間を比較する"]
+    fn measure_width_import() {
+        let mut base = Settings::default();
+        for key in 0..LIMIT as u64 {
+            base.remember(key, [120; COLUMNS.len()]);
+        }
+        let rows: Vec<_> = (LIMIT as u64..2 * LIMIT as u64)
+            .map(|key| (key, [180; COLUMNS.len()]))
+            .collect();
+        for i in 0..=6 {
+            let mut previous = base.clone();
+            let mut batch = base.clone();
+            for old in [i % 2 == 0, i % 2 != 0] {
+                let data = rows.clone();
+                let start = std::time::Instant::now();
+                if old {
+                    for (key, widths) in data {
+                        previous.import_widths(key, widths);
+                    }
+                } else {
+                    batch.import_shared_widths(data);
+                }
+                println!(
+                    "width_import,{i},{old},{:.3}",
+                    start.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            assert_eq!(batch.widths, previous.widths);
+        }
+    }
+
+    #[test]
     fn cloud_position_is_per_layout_but_visibility_is_per_pane() {
         let s = Settings::default();
         let visible = |cloud| {
