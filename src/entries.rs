@@ -34,7 +34,7 @@ pub struct Entry {
     pub modified: u64,
     pub created: u64,
     wide_name: Vec<u16>,
-    extension: String,
+    kind_extension: String,
 }
 
 impl Entry {
@@ -54,7 +54,23 @@ impl Entry {
     }
 
     pub fn extension(&self) -> &str {
-        &self.extension
+        // ファイル操作・アイコンの判定では .zip のような名前を従来どおり拡張子なしと扱う。
+        let bytes = self.name.as_encoded_bytes();
+        if bytes.starts_with(b".") && !bytes[1..].contains(&b'.') {
+            ""
+        } else {
+            &self.kind_extension
+        }
+    }
+
+    /// WPFの Path.GetExtension と同様、先頭が唯一のドットでも種類がある。
+    /// 表示は大小を保ち、ソートとグループ化には列挙時に作った大文字のキーを使う。
+    pub fn kind_suffix(&self) -> Option<&OsStr> {
+        (!self.directory).then(|| kind_suffix(&self.name)).flatten()
+    }
+
+    pub fn kind_extension(&self) -> &str {
+        &self.kind_extension
     }
 
     /// 列挙済みのWindows属性、サイズ、更新日時から行を作る。ディスクへのアクセスは行わない。
@@ -67,10 +83,10 @@ impl Entry {
         let extension = if directory {
             String::new()
         } else {
-            Path::new(&name)
-                .extension()
+            kind_suffix(&name)
                 .unwrap_or_default()
                 .to_string_lossy()
+                .trim_start_matches('.')
                 .to_uppercase()
         };
         let wide_name = wide(&name);
@@ -82,17 +98,28 @@ impl Entry {
             modified,
             created,
             wide_name,
-            extension,
+            kind_extension: extension,
         }
     }
 
     pub fn kind(&self) -> &str {
         if self.directory {
             "フォルダー"
-        } else if self.extension.is_empty() {
+        } else if self.kind_extension.is_empty() {
             "ファイル"
         } else {
-            &self.extension
+            &self.kind_extension
+        }
+    }
+}
+
+fn kind_suffix(name: &OsStr) -> Option<&OsStr> {
+    match Path::new(name).extension() {
+        Some(ext) => (!ext.is_empty()).then_some(ext),
+        None => {
+            let bytes = name.as_encoded_bytes();
+            (bytes.starts_with(b".") && bytes.len() > 1 && bytes.last() != Some(&b'.'))
+                .then_some(name)
         }
     }
 }
@@ -211,7 +238,7 @@ pub fn sort_indices_with_tags(entries: &[Entry], sort: Sort, tags: &[Vec<u16>]) 
                 Column::Tags => tags.get(left).cmp(&tags.get(right)),
                 Column::Modified => a.modified.cmp(&b.modified),
                 Column::Created => a.created.cmp(&b.created),
-                Column::Kind => a.extension.cmp(&b.extension),
+                Column::Kind => a.kind_extension.cmp(&b.kind_extension),
                 Column::Size => a.size.cmp(&b.size),
             }
             .then_with(|| {
@@ -505,6 +532,30 @@ fn user_locale_value(kind: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dotfiles_sort_with_their_displayed_extension_without_changing_shell_operations() {
+        let entries = [
+            ".env.local",
+            "notes.TXT",
+            ".env",
+            "plain",
+            "x.bin",
+            "trailing.",
+        ]
+        .map(|name| Entry::new(name.into(), 0, 0, 0));
+        assert_eq!(entries[2].kind_extension(), "ENV");
+        assert_eq!(entries[2].extension(), "");
+        assert_eq!(entries[0].extension(), "LOCAL");
+        assert_eq!(entries[5].kind_extension(), "");
+        let sorted = sort_indices(
+            &entries,
+            Sort {
+                column: Column::Kind,
+                descending: false,
+            },
+        );
+        assert_eq!(&sorted[2..], &[4, 2, 0, 1]);
+    }
     use super::*;
 
     #[test]

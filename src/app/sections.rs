@@ -44,6 +44,22 @@ pub struct Focus {
     select_on_open: bool,
 }
 
+fn name_group(first: Option<char>) -> String {
+    use unicode_general_category::{GeneralCategory::*, get_general_category};
+    let Some(c) = first else { return "?".into() };
+    // WPF の Rune.IsLetter / Rune.IsDigit に合わせる。上付き数字やローマ数字は記号側。
+    match get_general_category(c) {
+        UppercaseLetter | LowercaseLetter | TitlecaseLetter | ModifierLetter | OtherLetter => {
+            let mut upper = c.to_uppercase();
+            let first = upper.next().unwrap_or(c);
+            // Rune 1文字の変換では ß のような複数文字への展開は行わない。
+            if upper.next().is_some() { c } else { first }.to_string()
+        }
+        DecimalNumber => "0-9".into(),
+        _ => "#".into(),
+    }
+}
+
 impl Tab {
     pub(super) fn clear_list_focus(&mut self) {
         self.section_focus = None;
@@ -284,17 +300,12 @@ impl ListOrder {
             let item = &entries[idx];
             let name = match settings.by {
                 By::None => return,
-                By::Name => match item.name.to_string_lossy().chars().next() {
-                    Some(c) if c.is_alphabetic() => c.to_uppercase().collect(),
-                    Some(c) if c.is_numeric() => "0-9".into(),
-                    Some(_) => "#".into(),
-                    None => "?".into(),
-                },
+                By::Name => name_group(item.name.to_string_lossy().chars().next()),
                 By::Kind => {
-                    if item.extension().is_empty() {
+                    if item.kind_extension().is_empty() {
                         item.kind().to_owned()
                     } else {
-                        format!(".{}", item.extension())
+                        format!(".{}", item.kind_extension())
                     }
                 }
                 By::Date => {
@@ -363,6 +374,19 @@ mod tests {
         assert_eq!(opening_sort(current, true, true), current);
         assert_eq!(opening_sort(current, false, false), current);
         assert_eq!(opening_sort(current, false, true), current);
+    }
+
+    #[test]
+    fn names_group_only_decimal_digits_including_non_bmp_scalars() {
+        for digit in ['1', '９', '٠', '𝟠'] {
+            assert_eq!(name_group(Some(digit)), "0-9");
+        }
+        for symbol in ['²', 'Ⅲ', '½', '😀'] {
+            assert_eq!(name_group(Some(symbol)), "#");
+        }
+        for (letter, group) in [('ß', "ß"), ('a', "A"), ('日', "日")] {
+            assert_eq!(name_group(Some(letter)), group);
+        }
     }
 
     #[test]

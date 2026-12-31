@@ -1102,6 +1102,7 @@ dependencies = [
  "sevenz-rust2",
  "sha2",
  "tempfile",
+ "unicode-general-category",
  "unicode-segmentation",
  "windows 0.61.3",
  "windows-core 0.61.2",

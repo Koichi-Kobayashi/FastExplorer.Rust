@@ -236,6 +236,21 @@ fn label(ui: &Ui, r: Rect, value: &str, color: Color, size: f32) {
     }
 }
 
+// 描画が返す実幅を再利用する。日本語・絵文字でもバイト数や文字数から幅を推測しない。
+fn file_name_label(ui: &Ui, field: Rect, name: &str, color: Color, size: f32) -> bool {
+    if !field.is_positive() {
+        return true;
+    }
+    let bounds = ui.painter_at(field).text(
+        field.left_center(),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(size),
+        color,
+    );
+    bounds.width() > field.width()
+}
+
 fn glyph(ui: &Ui, r: Rect, icon: char, color: Color, size: f32) {
     // 左右分割の記号はフォントによって矢印になるため、枠と中央線で描く。
     if icon == '\u{e89f}' {
@@ -2094,13 +2109,12 @@ impl Columns {
 }
 
 fn kind_text(entry: &Entry) -> Option<String> {
-    if entry.directory {
-        return None;
-    }
-    let ext = Path::new(&entry.name)
-        .extension()
-        .filter(|s| !s.is_empty())?;
-    Some(format!(".{}", ext.to_string_lossy()))
+    let suffix = entry.kind_suffix()?.to_string_lossy();
+    Some(if suffix.starts_with('.') {
+        suffix.into_owned()
+    } else {
+        format!(".{suffix}")
+    })
 }
 
 // 文字数では日本語や絵文字の横幅を求められないので、描画時と同じフォントで測る。
@@ -2398,6 +2412,7 @@ impl ListView<'_> {
             |e| matches!(&e.kind,EditKind::Rename(path) if path.file_name()==Some(&entry.name)),
         );
         let mut hovered_row = None;
+        let mut name_hint = None;
         if editing.is_none() {
             let response = ui.interact(
                 line.intersect(self.body),
@@ -2475,12 +2490,17 @@ impl ListView<'_> {
                     },
                 ));
             }
-            if self.preview.is_none() && name.len() > 24 {
-                response.on_hover_text(name.as_ref());
+            if self.preview.is_none() && response.hovered() {
+                name_hint = Some(response);
             }
         }
         if !details {
-            return self.card(ui, tab, icons, index, line, out);
+            if self.card(ui, tab, icons, index, line, out)
+                && let Some(hint) = name_hint
+            {
+                hint.on_hover_text(name.as_ref());
+            }
+            return;
         }
         if self.preferences.horizontal_lines {
             ui.painter()
@@ -2539,13 +2559,16 @@ impl ListView<'_> {
             {
                 first = tags::badges(ui, self.tags, &parent.join(&entry.name), first);
             }
-            label(
+            if file_name_label(
                 ui,
                 first,
                 &name,
                 p.text.gamma_multiply(name_alpha),
                 tab.font_size,
-            );
+            ) && let Some(hint) = name_hint
+            {
+                hint.on_hover_text(name.as_ref());
+            }
         }
         let tag_cell = self.columns.cell(line, Column::Tags);
         if tag_cell.is_positive()
@@ -2758,6 +2781,59 @@ fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kind_column_keeps_dotfile_suffix_and_original_case() {
+        for (name, expected) in [
+            (".Env", Some(".Env")),
+            (".env.Local", Some(".Local")),
+            ("資料.メモ", Some(".メモ")),
+            ("abc", None),
+            ("empty.", None),
+        ] {
+            let file = Entry::new(name.into(), 0, 0, 0);
+            assert_eq!(kind_text(&file).as_deref(), expected);
+        }
+        let folder = Entry::new(
+            ".config".into(),
+            windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY.0,
+            0,
+            0,
+        );
+        assert_eq!(kind_text(&folder), None);
+    }
+
+    #[test]
+    fn filename_hint_follows_measured_width_not_utf8_length() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        for scale in [1., 1.25, 1.5, 2.] {
+            ctx.set_pixels_per_point(scale);
+            ctx.run_ui(Default::default(), |ui| {
+                for name in [
+                    "日本語の報告書😀.txt",
+                    "WIDE.txt",
+                    "iiiiiiiiiiiiiiiiiiiiiiiiiiiii.txt",
+                ] {
+                    let measured = ui
+                        .painter()
+                        .layout_no_wrap(name.into(), FontId::proportional(13.), Color::WHITE)
+                        .size()
+                        .x;
+                    for (margin, clipped) in [(2., false), (-2., true)] {
+                        let field = rect(0., 0., measured + margin, 32.);
+                        assert_eq!(
+                            file_name_label(ui, field, name, Color::WHITE, 13.),
+                            clipped,
+                            "{name} {scale}"
+                        );
+                    }
+                }
+            })
+            .textures_delta
+            .clear();
+        }
+    }
 
     #[test]
     fn breadcrumbs_keep_the_leaf_and_reuse_common_widths() {

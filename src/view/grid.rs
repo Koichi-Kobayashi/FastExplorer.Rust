@@ -63,7 +63,7 @@ impl Grid {
         let (width, icon) = tab.mode.size(tab);
         let height = match tab.mode {
             Mode::List => tab.row_height(),
-            Mode::Tiles => 64.0f32.max(tab.row_height() * 2.0 + 8.0),
+            Mode::Tiles => 64.0f32.max(tab.row_height() * 3.0 + 8.0),
             Mode::Content => {
                 icon.max(content_text_height(tab.row_height(), 2)) + CONTENT_INSET * 2.0
             }
@@ -155,6 +155,7 @@ impl ListView<'_> {
         scroll.inner
     }
 
+    // ファイル名が実際に省略されたときだけ一覧側でヒントを出す。
     pub(super) fn card(
         &self,
         ui: &mut Ui,
@@ -163,7 +164,7 @@ impl ListView<'_> {
         index: usize,
         line: Rect,
         out: &mut Vec<Message>,
-    ) {
+    ) -> bool {
         let entry = &tab.entries[index];
         let p = self.colors;
         let vertical = matches!(tab.mode, Mode::Small | Mode::Medium | Mode::Large);
@@ -222,28 +223,17 @@ impl ListView<'_> {
                 .with_min_x(icon.right() + 7.0)
                 .with_max_x(line.right() - 5.0);
             if tab.mode == Mode::Tiles {
-                let detail = if entry.directory {
-                    tr("フォルダー").into()
-                } else {
-                    format!("{}   {}", entry.kind(), display_size(entry))
-                };
-                label(
-                    ui,
-                    field
-                        .with_min_y(field.center().y)
-                        .with_max_y(field.center().y + tab.row_height()),
-                    &detail,
-                    p.muted,
-                    tab.font_size - 1.0,
-                );
-                field = field
-                    .with_max_y(field.center().y)
-                    .with_min_y(field.center().y - tab.row_height());
+                // WPF の TilesViewModelTemplate と同じく、名前・サイズ・更新日時の3段。
+                let row = tab.row_height();
+                let size = strip(field, field.center().y - row * 0.5, row);
+                let date = strip(field, size.bottom(), row);
+                field = strip(field, size.top() - row, row);
+                self.metadata(ui, tab, entry, size, date, None);
             }
             field
         };
         if !field.is_positive() {
-            return;
+            return true;
         }
         let name = entry.name.to_string_lossy();
         let edit = self.edit.filter(
@@ -275,6 +265,7 @@ impl ListView<'_> {
                 tab.font_size,
                 out,
             )));
+            false
         } else if vertical || content {
             let mut job = egui::text::LayoutJob::simple(
                 name.into_owned(),
@@ -297,9 +288,11 @@ impl ListView<'_> {
                     .min;
                 (title, origin)
             };
+            let clipped = galley.elided || galley.size().y > title.height();
             ui.painter_at(title).galley(origin, galley, name_color);
+            clipped
         } else {
-            label(ui, field, &name, name_color, tab.font_size)
+            file_name_label(ui, field, &name, name_color, tab.font_size)
         }
     }
 
@@ -319,6 +312,19 @@ impl ListView<'_> {
         let size = strip(field, title.bottom() + 4.0, row);
         let date = strip(field, size.bottom() + 2.0, row);
         let extension = strip(field, date.bottom() + 2.0, row);
+        self.metadata(ui, tab, entry, size, date, Some(extension));
+        title
+    }
+
+    fn metadata(
+        &self,
+        ui: &Ui,
+        tab: &Tab,
+        entry: &Entry,
+        size: Rect,
+        date: Rect,
+        extension: Option<Rect>,
+    ) {
         let paint = |area: Rect, text: String| {
             if !area.is_positive() || !ui.is_rect_visible(area) {
                 return;
@@ -344,10 +350,11 @@ impl ListView<'_> {
                 ui.ctx().request_repaint_after(delay);
             }
         }
-        if let Some(kind) = kind_text(entry) {
+        if let Some(extension) = extension
+            && let Some(kind) = kind_text(entry)
+        {
             paint(extension, kind);
         }
-        title
     }
 }
 
@@ -387,6 +394,48 @@ mod tests {
         assert_eq!(state.tabs[0].mode, Mode::Content);
         app.execute_here("/view details", &workers);
         assert_eq!(app.tabs[0].mode, Mode::Details);
+    }
+
+    #[test]
+    fn tile_uses_three_non_overlapping_lines_for_name_size_and_modified_date() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut app = Explorer::create(None);
+        app.preferences.dates = dates::Format::Universal;
+        let modified = 133_800_000_000_000_000;
+        let tab = &mut app.tabs[0];
+        tab.history.visit(r"C:\資料".into());
+        tab.mode = Mode::Tiles;
+        tab.entries = Arc::new(vec![Entry::new("報告😀.txt".into(), 0, 1025, modified)]);
+        Arc::get_mut(&mut tab.order).unwrap().visible = Arc::new(vec![0]);
+        let mut screen = Screen::default();
+        for size in [13., 24.] {
+            app.tabs[0].font_size = size;
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect(0., 0., 1160., 660.)),
+                    ..Default::default()
+                },
+                |ui| {
+                    screen.draw(ui, &mut app);
+                },
+            );
+            frame.textures_delta.clear();
+            let date = dates::Clock::new(app.preferences.dates).text(modified);
+            let mut bottom = 0.;
+            for value in ["報告😀.txt", "2 KB", date.as_str()] {
+                let text = frame
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text() == value => Some(t),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{size} {value}"));
+                assert!(text.pos.y >= bottom);
+                bottom = text.pos.y + text.galley.size().y;
+            }
+        }
     }
 
     #[test]
