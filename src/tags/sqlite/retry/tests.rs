@@ -152,9 +152,15 @@ impl Fixture {
     }
 
     fn prepare(child: Option<&Path>) -> io::Result<Self> {
+        Self::prepare_rename(child, false)
+    }
+
+    fn prepare_rename(child: Option<&Path>, case_only: bool) -> io::Result<Self> {
         let tmp = tempfile::tempdir()?;
         let from = tmp.path().join("元.txt");
-        let to = if child.is_some() {
+        let to = if case_only {
+            tmp.path().join("元.TXT")
+        } else if child.is_some() {
             tmp.path().join("移動先").join("先.txt")
         } else {
             tmp.path().join("先.txt")
@@ -210,6 +216,56 @@ impl Fixture {
         assert_eq!(count, 1);
         Ok(())
     }
+}
+
+#[test]
+fn case_only_tag_rename_retries_and_preserves_spelling_on_undo_and_redo() -> io::Result<()> {
+    for child in [None, Some(Path::new(r"子\資料📁.txt"))] {
+        let mut f = Fixture::prepare_rename(child, true)?;
+        let steps = Arc::new(vec![f.step.clone()]);
+        for (index, forward) in [true, false, true].into_iter().enumerate() {
+            let (source, target) = f.step.paths(forward);
+            if index > 0 {
+                fs::rename(source, target)?;
+                f.peer.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
+            }
+            let edit = Edit::Moved(steps.clone(), forward);
+            let (saved, retry) = f
+                .writer
+                .save_with_pause(f.tmp.path(), &f.before, edit, || {
+                    f.peer.execute_batch("COMMIT").unwrap();
+                })?;
+            assert!(retry);
+            f.check(
+                &child.map_or_else(|| target.to_owned(), |p| target.join(p)),
+                "2001",
+            )?;
+            f.before = saved;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn case_only_tag_rename_refuses_reverted_name_or_replaced_item() -> io::Result<()> {
+    for replaced in [true, false] {
+        let mut f = Fixture::prepare_rename(None, true)?;
+        let edit = f.edit();
+        let mut paused = false;
+        let result = f.writer.save_with_pause(f.tmp.path(), &f.before, edit, || {
+            paused = true;
+            if replaced {
+                fs::rename(&f.step.to, f.tmp.path().join("退避")).unwrap();
+                fs::write(&f.step.to, "移動").unwrap();
+            } else {
+                fs::rename(&f.step.to, &f.step.from).unwrap();
+            }
+            f.peer.execute_batch("COMMIT").unwrap();
+        });
+        assert!(paused && result.is_err());
+        f.check(&f.step.from, "2001")?;
+    }
+    Ok(())
 }
 
 #[test]

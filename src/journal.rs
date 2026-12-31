@@ -230,10 +230,24 @@ impl Step {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
             .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
             .open(to)?;
-        if Version::inspect(&file)? != self.version
-            || !from
-                .symlink_metadata()
-                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        if Version::inspect(&file)? != self.version {
+            return Err(changed());
+        }
+        if from.parent() == to.parent() && crate::tags::key(from) == crate::tags::key(to) {
+            // 大小文字だけの改名では、元の名前でも同じファイルを開ける場合がある。
+            // 待機中に元の綴りへ戻された場合と、別の実体ができた場合を区別する。
+            if from == to
+                || std::fs::canonicalize(to)?.file_name() != to.file_name()
+                || match Version::read(from) {
+                    Ok(version) => version != self.version,
+                    Err(e) => e.kind() != io::ErrorKind::NotFound,
+                }
+            {
+                return Err(changed());
+            }
+        } else if !from
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
         {
             return Err(changed());
         }

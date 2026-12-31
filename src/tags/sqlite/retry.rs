@@ -179,7 +179,7 @@ pub(super) fn begin<'a>(
                 }
                 let (from, to) = s.paths(forward);
                 let old = key(from);
-                old != key(to)
+                from != to
                     && before
                         .paths
                         .range(old.clone()..)
@@ -257,7 +257,7 @@ pub(super) fn begin<'a>(
             return Err(db(first));
         };
         let mut to = step.paths(forward).1.to_path_buf();
-        if key(&to) == root || (root != old && !step.moves_directory()) {
+        if step.paths(forward).0 == to || (root != old && !step.moves_directory()) {
             return Err(db(first));
         }
         for part in path.components().skip(root.components().count()) {
