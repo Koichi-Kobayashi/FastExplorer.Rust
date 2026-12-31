@@ -1331,7 +1331,7 @@ mod tests {
                                     .expect("コマンド説明")
                             };
                             assert_eq!(
-                                left("ファイルを既定のアプリで開く"),
+                                left("エクスプローラーでファイルやフォルダーを開く"),
                                 left("フォルダーへ移動"),
                                 "{}",
                                 language.code()
