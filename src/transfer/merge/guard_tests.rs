@@ -4,6 +4,54 @@ use crate::transfer::Mode;
 use std::io;
 
 #[test]
+#[ignore = "scripts/Test-MergedPermissions.ps1 で専用の結合元を用意して実行する"]
+fn delegated_merge_keeps_protected_descendants_before_and_after_review() -> io::Result<()> {
+    let special = PathBuf::from(
+        std::env::var_os("FAST_EXPLORER_TEST_INHERITANCE")
+            .ok_or_else(|| io::Error::other("専用の継承元が必要です"))?,
+    );
+    let source = special.parent().unwrap();
+    let destination = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
+    let target = destination.path().join(source.file_name().unwrap());
+    let to = target.join(special.file_name().unwrap());
+    fs::create_dir_all(&to)?;
+    let probe = tempfile::tempdir_in(&special)?;
+    let expected = Version::read(&special)?;
+    let mut layout = Layout {
+        visited: LOCAL_LIMIT,
+        ..Layout::default()
+    };
+    assert!(layout.expand(source, &target).is_none());
+    // 通常の親ごと委譲するときと、追加比較で個別権限付きの子だけ委譲するときの両方。
+    for branch in [source, special.as_path()] {
+        assert!(layout.is_delegated(branch));
+        layout.validate(Mode::Copy).map_err(io::Error::other)?;
+        let paths = [branch.to_owned()];
+        for error in [
+            layout.validate(Mode::Move).unwrap_err(),
+            layout.recheck_trees(&paths, true).unwrap_err(),
+        ] {
+            assert!(error.contains(&special.display().to_string()), "{error}");
+            assert!(error.contains("アクセス権"), "{error}");
+        }
+        assert_eq!(Version::read(&special)?, expected);
+        assert!(probe.path().is_dir());
+        assert!(fs::read_dir(&to)?.next().is_none());
+        if branch == source {
+            layout.extend();
+            layout.visited = EXTENDED_LIMIT - 3;
+            let leaves = layout
+                .retry(source, destination.path())
+                .map_err(io::Error::other)?
+                .unwrap();
+            assert_eq!(leaves.len(), 1);
+            assert_eq!(leaves[0].source, special);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn extended_review_reindexes_conflicts_and_never_starts_the_transfer() -> io::Result<()> {
     use crate::transfer::{Choice, Message, ParentCache, Plan, Review};
     let tmp = tempfile::tempdir()?;
