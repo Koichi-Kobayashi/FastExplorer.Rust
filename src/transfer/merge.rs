@@ -16,10 +16,11 @@ mod guard_tests;
 mod safety;
 
 // WPF版 TransferConflicts.Discover と同じ初期予算。固定ディスク間なら
-// 既存の履歴の件数を上限に、同じペースで比較を続ける。途中結果は採用しない。
+// 既存の履歴の件数を上限に、同じペースで比較を続ける。列挙途中の階層は採用しない。
 const ENTRY_LIMIT: usize = 512;
 const TIME_LIMIT: Duration = Duration::from_millis(150);
 const LOCAL_LIMIT: usize = crate::journal::copies::MAX_ITEMS;
+const EXTENDED_LIMIT: usize = LOCAL_LIMIT * 4;
 const LOCAL_TIME: Duration = TIME_LIMIT.saturating_mul((LOCAL_LIMIT / ENTRY_LIMIT) as u32);
 
 pub(super) fn fixed_drive(path: &Path) -> bool {
@@ -62,6 +63,22 @@ struct Folder {
     from: Version,
     target: PathBuf,
     to: Version,
+}
+
+impl Folder {
+    fn read(source: PathBuf, target: PathBuf) -> Option<Self> {
+        let from = Version::read(&source).ok()?;
+        let to = Version::read(&target).ok()?;
+        if from.same_directory(to) {
+            return None;
+        }
+        Some(Self {
+            source,
+            from,
+            target,
+            to,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -127,6 +144,10 @@ impl Layout {
 
     pub(super) fn delegated(&self) -> impl ExactSizeIterator<Item = &Path> {
         self.delegated.keys().map(PathBuf::as_path)
+    }
+
+    pub(super) fn is_delegated(&self, path: &Path) -> bool {
+        self.delegated.contains_key(path)
     }
 
     pub(super) fn can_extend(&self) -> bool {
@@ -199,7 +220,7 @@ impl Layout {
             let elapsed = start.elapsed();
             let stop = if self.extended {
                 // 利用者が追加比較を選んだときだけ、低速な場所にも時間を割く。
-                visits >= LOCAL_LIMIT * 4 || elapsed >= Duration::from_secs(30)
+                visits >= EXTENDED_LIMIT || elapsed >= Duration::from_secs(30)
             } else {
                 (visits >= ENTRY_LIMIT || elapsed >= TIME_LIMIT)
                     && (visits >= LOCAL_LIMIT
@@ -215,25 +236,34 @@ impl Layout {
         let mut leaves = Vec::new();
         let mut targets = BTreeMap::new();
         let mut unchecked = Vec::new();
-        while let Some((from, to)) = stack.pop() {
+        let mut deferred = Vec::new();
+        'next_folder: while let Some((from, to)) = stack.pop() {
             if exhausted(self.visited) {
                 return None;
             }
             self.visited += 1;
-            let source_version = Version::read(&from).ok()?;
-            let target_version = Version::read(&to).ok()?;
-            if source_version == target_version {
-                return None;
-            }
-            folders.push(Folder {
-                source: from.clone(),
-                from: source_version,
-                target: to.clone(),
-                to: target_version,
-            });
-            for item in fs::read_dir(&from).ok()? {
-                if exhausted(self.visited) {
-                    return None;
+            let current = Folder::read(from, to)?;
+            let pending = stack.len();
+            let start = leaves.len();
+            for item in fs::read_dir(&current.source).ok()? {
+                // 追加比較では、未着手の兄弟の実体を確かめる予算も残す。件数超過時は
+                // 列挙中の階層だけを丸ごと戻し、既に列挙し終えた階層の競合を残す。
+                let reserved = if self.extended { stack.len() } else { 0 };
+                if exhausted(self.visited + reserved) {
+                    if !self.extended || folders.is_empty() || exhausted(0) {
+                        return None;
+                    }
+                    leaves.truncate(start);
+                    stack.truncate(pending);
+                    for (source, target) in stack.drain(..) {
+                        if exhausted(self.visited) {
+                            return None;
+                        }
+                        self.visited += 1;
+                        deferred.push(Folder::read(source, target)?);
+                    }
+                    deferred.push(current);
+                    break 'next_folder;
                 }
                 self.visited += 1;
                 let item = item.ok()?;
@@ -242,7 +272,7 @@ impl Layout {
                     self.reject_link(&item.path());
                     return None;
                 }
-                let dest = to.join(item.file_name());
+                let dest = current.target.join(item.file_name());
                 let conflict = match dest.symlink_metadata() {
                     Ok(other) if other.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 => {
                         self.reject_link(&dest);
@@ -253,16 +283,10 @@ impl Layout {
                         continue;
                     }
                     Ok(other) if metadata.is_file() && other.is_file() => Some(dest),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        if plain_dir(&metadata) {
-                            unchecked.push((item.path(), dest));
-                        }
-                        None
-                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                     _ => return None,
                 };
                 let path = item.path();
-                targets.insert(path.clone(), to.clone());
                 leaves.push(Item {
                     source: path,
                     conflict,
@@ -270,6 +294,16 @@ impl Layout {
                     directory: metadata.is_dir(),
                 });
             }
+            for item in &leaves[start..] {
+                targets.insert(item.source.clone(), current.target.clone());
+                if item.directory {
+                    unchecked.push((
+                        item.source.clone(),
+                        current.target.join(item.source.file_name()?),
+                    ));
+                }
+            }
+            folders.push(current);
         }
         // 最後の項目の照会中に時間切れになっていないか確認する。
         // 全階層が既存の空フォルダーなら、転送する葉はなくても移動元の整理が必要。
@@ -279,6 +313,16 @@ impl Layout {
         for folder in &folders {
             self.remember(folder);
         }
+        for folder in deferred {
+            self.remember(&folder);
+            leaves.push(Item {
+                source: folder.source.clone(),
+                conflict: None,
+                size: 0,
+                directory: true,
+            });
+            self.delegated.insert(folder.source.clone(), folder);
+        }
         self.folders.extend(folders);
         self.targets.extend(targets);
         self.unchecked.extend(unchecked);
@@ -286,7 +330,11 @@ impl Layout {
     }
 
     fn destination<'a>(&'a self, path: &Path, root: &'a Path) -> &'a Path {
-        self.targets.get(path).map_or(root, PathBuf::as_path)
+        self.targets
+            .get(path)
+            .map(PathBuf::as_path)
+            .or_else(|| self.delegated.get(path)?.target.parent())
+            .unwrap_or(root)
     }
 
     pub(super) fn validate(&self, mode: super::Mode) -> Result<(), String> {
@@ -431,7 +479,7 @@ impl Layout {
         keep_both: bool,
         completed: &mut Completed,
     ) -> Result<(), String> {
-        if self.targets.is_empty() {
+        if self.targets.is_empty() && self.delegated.is_empty() {
             return completed.batch(self, paths, root, root, moving, keep_both);
         }
         let mut groups = BTreeMap::<&Path, Vec<PathBuf>>::new();

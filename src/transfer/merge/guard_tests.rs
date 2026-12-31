@@ -59,6 +59,78 @@ fn extended_review_reindexes_conflicts_and_never_starts_the_transfer() -> io::Re
 }
 
 #[test]
+fn extended_review_delegates_only_whole_unfinished_branches() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("元/資料");
+    let destination = tmp.path().join("先");
+    let target = destination.join("資料");
+    for branch in ["春", "秋"] {
+        fs::create_dir_all(source.join(branch))?;
+        fs::create_dir_all(target.join(branch))?;
+        for file in ["前半", "後半"] {
+            fs::write(source.join(branch).join(file), b"source")?;
+            fs::write(target.join(branch).join(file), b"target")?;
+        }
+    }
+    fs::write(source.join("競合"), b"new")?;
+    fs::write(target.join("競合"), b"keep")?;
+    fs::write(source.join("追加"), b"add")?;
+    let mut layout = Layout {
+        visited: LOCAL_LIMIT,
+        ..Layout::default()
+    };
+    assert!(layout.expand(&source, &target).is_none());
+    layout.extend();
+    // 親1件＋直下4件＋子2件の実体照合＋先に開いた子の中の1件だけが収まる。
+    // どちらの子が先でも、途中の競合を個別処理と Shell の両方に渡さない。
+    layout.visited = EXTENDED_LIMIT - 8;
+    let leaves = layout
+        .retry(&source, &destination)
+        .map_err(io::Error::other)?
+        .unwrap();
+    assert_eq!(layout.visited, EXTENDED_LIMIT);
+    assert_eq!(leaves.len(), 4);
+    assert_eq!(layout.delegated().len(), 2);
+    assert_eq!(layout.folders.len(), 1);
+    assert_eq!(layout.targets.len(), 2);
+    assert_eq!(
+        leaves
+            .iter()
+            .filter_map(|i| i.conflict.as_ref())
+            .collect::<Vec<_>>(),
+        [&target.join("競合")]
+    );
+    for item in &leaves {
+        assert_eq!(item.source.parent(), Some(source.as_path()));
+        assert_eq!(layout.destination(&item.source, &destination), target);
+        assert_eq!(layout.is_delegated(&item.source), item.directory);
+        if item.directory {
+            let dest = target.join(item.source.file_name().unwrap());
+            assert!(
+                !layout
+                    .fresh(&item.source, &dest, false)
+                    .map_err(io::Error::other)?
+            );
+            assert!(
+                layout
+                    .guard_batch(&target, std::slice::from_ref(&item.source))
+                    .is_ok()
+            );
+        }
+    }
+    layout.validate(Mode::Copy).map_err(io::Error::other)?;
+    assert_eq!(fs::read(target.join("競合"))?, b"keep");
+    assert!(!target.join("追加").exists());
+    // 親自体が無傷でも、詳細確認中に未展開の子だけ入れ替われば中止する。
+    let child = target.join("春");
+    fs::rename(&child, target.join("旧"))?;
+    fs::create_dir(&child)?;
+    assert!(layout.guard_batch(&target, &[source.join("春")]).is_err());
+    assert!(layout.validate(Mode::Copy).is_err());
+    Ok(())
+}
+
+#[test]
 fn extended_review_rejects_replaced_roots_and_cancelled_scans() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let source = tmp.path().join("元");

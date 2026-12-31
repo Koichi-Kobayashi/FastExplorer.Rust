@@ -299,7 +299,7 @@ impl Plan {
                 break;
             }
             // 結合した親はコピーしない。比較時に取得済みの子のサイズを使う。
-            if !moving {
+            if !(moving || file.directory && self.layout.is_delegated(&file.source)) {
                 self.estimate
                     .include(&file.source, file.size, file.directory);
             }
