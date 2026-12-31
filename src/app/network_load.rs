@@ -298,6 +298,23 @@ mod tests {
     }
 
     #[test]
+    fn server_transition_cannot_leave_an_invisible_filter_editor() {
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        let server = Path::new(r"\\test-server");
+        let tab = app.current();
+        tab.history.visit(r"C:\通常".into());
+        let ticket = tab.request.advance();
+        tab.loading = true;
+        tab.pending_server = Some(Box::new((
+            ticket,
+            crate::network::Browser::simulated_server(server, None),
+        )));
+        app.update(crate::app::Message::Filter, &workers);
+        assert!(app.edit.is_none());
+    }
+
+    #[test]
     fn server_failure_preserves_the_previous_location_and_forward_history_until_retry() {
         let workers = Workers::new(egui::Context::default());
         let mut app = Explorer::create(None);

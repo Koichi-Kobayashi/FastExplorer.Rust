@@ -20,6 +20,44 @@ fn index(tab: &Tab, name: &str) -> usize {
 }
 
 #[test]
+fn filter_entered_during_load_and_rename_out_of_results_keep_last_query() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let folder = root.path();
+    for name in ["a.txt", "b.log", "c.txt", "検査　A.txt"] {
+        fs::write(folder.join(name), b"demo")?;
+    }
+    let ctx = Workers::new(egui::Context::default());
+    let mut app = Explorer::create(None);
+    app.navigate(folder.into(), &ctx);
+    wait(&mut app, &ctx);
+    app.current().load(Destination::Refresh, &ctx);
+    assert!(app.current().loading);
+    app.update(Message::Filter, &ctx);
+    let id = app.edit.as_ref().unwrap().id;
+    for query in ["*.log", "検査　A", "*.txt"] {
+        app.update(Message::FilterText(id, query.into()), &ctx);
+    }
+    wait(&mut app, &ctx);
+    assert_eq!(app.current().order.visible.len(), 3);
+    app.finish_filter_edit();
+    fs::rename(folder.join("a.txt"), folder.join("a.log"))?;
+    app.current().load(
+        Destination::Reveal(ItemChange::Renamed(
+            "a.txt".into(),
+            "a.log".into(),
+            Default::default(),
+        )),
+        &ctx,
+    );
+    wait(&mut app, &ctx);
+    let tab = app.current();
+    assert_eq!(tab.filter, "*.txt");
+    assert_eq!(tab.order.visible.len(), 2);
+    assert!(!tab.selection.contains(index(tab, "a.log")));
+    Ok(())
+}
+
+#[test]
 fn filter_preserves_only_matching_rows_and_watch_does_not_expand_an_old_selection() -> io::Result<()>
 {
     let root = tempfile::tempdir()?;

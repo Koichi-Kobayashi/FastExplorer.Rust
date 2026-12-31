@@ -710,6 +710,8 @@ pub struct Tab {
     // ファイルの情報はそのままに、表示順だけを entries 内の位置の並びで表す。
     pub order: Arc<ListOrder>,
     pub filter: String,
+    // 列挙の間に入力した最新の条件を、結果の到着後にだけ適用する。
+    filter_during_load: bool,
     select_first: bool,
     pub sort: Sort,
     pub dataset: u64,
@@ -1033,6 +1035,7 @@ impl Tab {
             entries: Arc::default(),
             order: Arc::default(),
             filter: String::new(),
+            filter_during_load: false,
             select_first: false,
             sort: Sort::default(),
             request: Generation::default(),
@@ -1093,6 +1096,8 @@ impl Tab {
         let hide_hidden = self.grouping.hide_hidden;
         let address = matches!(target, Destination::Address(_));
         let reveal = matches!(target, Destination::Reveal(_));
+        let renamed = matches!(target, Destination::Reveal(ItemChange::Renamed(..)));
+        self.filter_during_load = false;
         // 完全削除中にユーザーが選び直した行や、削除できずに残った行を名前で引き継ぐ。
         let preserve =
             matches!(target, Destination::Reconcile).then(|| self.selected_paths(path.clone()));
@@ -1215,6 +1220,13 @@ impl Tab {
                             order.tag_source = tag_source;
                         }
                         let reselect = reselect.and_then(|name| {
+                            // 改名で条件から外れた場合は、他の行まで表示し直さない。
+                            if renamed
+                                && !order.filter.is_empty()
+                                && !order.visible.iter().any(|&i| entries[i].name == name)
+                            {
+                                return None;
+                            }
                             order.find_item(&entries, &name, reveal || address_file)
                         });
                         let mut grouping = grouping.unwrap_or_else(|| sections::Settings {
@@ -2558,7 +2570,17 @@ impl Explorer {
                         );
                     let paste = tab.take_pending_paste(ticket, result.as_ref());
                     let follow = self.rename_follow.before_load(tab, ticket);
+                    let deferred = (tab.filter_during_load && tab.request.accepts(ticket))
+                        .then(|| (tab.filter.clone(), tab.select_first));
                     let rename = tab.receive(ticket, &result);
+                    if let Some((text, first)) = deferred {
+                        tab.filter_during_load = false;
+                        if tab.history.current().is_some() && tab.filter != text {
+                            tab.filter = text;
+                            tab.select_first = first;
+                            tab.request_order(context);
+                        }
+                    }
                     if visit
                         && let Some(path) = tab.history.current()
                         && let Some(store) = &self.store
@@ -2622,8 +2644,9 @@ impl Explorer {
                 }
             }
             Message::Filter => {
+                // 共有一覧へ遷移中は移動元が通常フォルダーでも、移動後に入力欄を表示できない。
                 if self.edit.is_none()
-                    && !self.current().loading
+                    && self.current().pending_server.is_none()
                     && self.current().history.current().is_some()
                 {
                     self.begin_edit(EditKind::Filter, self.tabs[self.active].filter.clone());
@@ -2633,9 +2656,13 @@ impl Explorer {
             Message::ClearFilter => {
                 self.cancel_edit();
                 let tab = self.current();
-                if !tab.loading && !tab.filter.is_empty() {
+                if !tab.filter.is_empty() {
                     tab.filter.clear();
-                    tab.request_order(context);
+                    if tab.loading {
+                        tab.filter_during_load = true;
+                    } else {
+                        tab.request_order(context);
+                    }
                 }
             }
             Message::Marquee {
@@ -2950,9 +2977,13 @@ impl Explorer {
                         edit.text.clone_from(&text);
                     }
                     let tab = self.current();
-                    if !tab.loading && tab.filter != text {
+                    if tab.filter != text {
                         tab.filter = text;
-                        tab.request_order(context);
+                        if tab.loading {
+                            tab.filter_during_load = true;
+                        } else {
+                            tab.request_order(context);
+                        }
                     }
                 }
             }
@@ -4049,7 +4080,7 @@ impl Explorer {
         match edit.kind {
             EditKind::Filter => {
                 let tab = self.current();
-                if tab.sort_task.is_some() {
+                if tab.loading || tab.sort_task.is_some() {
                     tab.select_first = true;
                 } else {
                     tab.select_top();
