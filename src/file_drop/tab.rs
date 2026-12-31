@@ -93,20 +93,33 @@ impl TabProbe {
             && match (&self.0.items, &transfer.items) {
                 (Items::Paths(a), Items::Paths(b)) => a == b,
                 (Items::Selection(a), Items::Selection(b)) => a.same_selection(b),
-                (
-                    Items::External {
-                        files: a,
-                        policy: x,
-                        tab: source_tab,
-                    },
-                    Items::External {
-                        files: b,
-                        policy: y,
-                        tab: target_tab,
-                    },
-                ) => source_tab == target_tab && x == y && a.same_payload(b),
+                (_, Items::External { files, policy, tab }) => {
+                    self.matches_external(files, *policy, *tab)
+                }
                 _ => false,
             }
+    }
+
+    pub(super) fn matches_external(
+        &self,
+        files: &fast_explorer::shell::drop_data::Files,
+        policy: DragPolicy,
+        tab: bool,
+    ) -> bool {
+        let Items::External {
+            files: previous,
+            policy: old,
+            tab: on_tab,
+        } = &self.0.items
+        else {
+            return false;
+        };
+        // 最後の DragOver から Drop の間にも Ctrl は変化する。Copy と ByDrive は
+        // 同じ項目を検査するので宛先の確認を再利用し、転送方法は解放時の指定に従う。
+        // SameDriveOnly は別ドライブの項目を除外するため、切り替えるときは再検査する。
+        tab == *on_tab
+            && previous.same_payload(files)
+            && (*old == DragPolicy::SameDriveOnly) == (policy == DragPolicy::SameDriveOnly)
     }
 
     pub fn ready(&self) -> bool {

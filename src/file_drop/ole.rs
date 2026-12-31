@@ -249,17 +249,16 @@ impl IDropTarget_Impl for Receiver_Impl {
         let action = drag.landing.borrow().as_ref().and_then(|target| {
             // タブだけでなく、タグ結果の実フォルダーも検証の対象。
             // 拒否済みなのにコピー成功や移動の引き受けを送信元へ通知しない。
-            if target
-                .check
-                .as_ref()
-                .map_or(target.tab, super::TabProbe::rejected)
-            {
+            let policy = drag.intent.policy(target.tab)?;
+            if target.check.as_ref().map_or(target.tab, |probe| {
+                probe.rejected() || !probe.matches_external(&drag.files, policy, target.tab)
+            }) {
                 return None;
             }
             let action = drag
                 .intent
                 .choose(&drag.first, &target.folder, target.tab)?;
-            Some((action, drag.intent.policy(target.tab)?, target.tab))
+            Some((action, policy, target.tab))
         });
         let Some((action, policy, tab)) = action else {
             return Ok(());

@@ -228,3 +228,91 @@ fn shell_sender_roundtrips_unicode_paths_without_deleting_sources_on_rejection_o
     }
     Ok(())
 }
+
+#[test]
+fn tagged_drop_uses_final_ctrl_state_after_the_last_preview() -> Result<()> {
+    use crate::{
+        app::Message,
+        file_drop::TabProbe,
+        journal::{ParentCache, TransferSource},
+    };
+    use fast_explorer::shell::menu::Prepared;
+    use std::fs;
+
+    let _ole = Apartment::enter()?;
+    let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+    for (before, after, final_allowed, expected) in [
+        (MK_SHIFT, MK_CONTROL, allowed, Some(Effect::Copy)),
+        (MK_CONTROL, MK_SHIFT, allowed, Some(Effect::Move)),
+        // 送信元が移動限定に変わると検査対象が変わり得る。再確認がなければ拒否する。
+        (MK_CONTROL, MK_SHIFT, DROPEFFECT_MOVE, None),
+    ] {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("タグの宛先");
+        let source = root.path().join("変更📄.txt");
+        fs::create_dir(&folder)?;
+        fs::write(&source, b"original")?;
+        let destination = folder.join(source.file_name().unwrap());
+        let tagged = TransferSource::capture(&folder, &mut ParentCache::default()).unwrap();
+        let data = Prepared::new(std::slice::from_ref(&source))?.drag_data()?;
+        let state = Rc::new(RefCell::new(State::default()));
+        let ctx = Context::default();
+        let receiver: IDropTarget = Receiver {
+            state: state.clone(),
+            ctx: ctx.clone(),
+        }
+        .into();
+        let point = POINTL::default();
+        let mut effect = allowed;
+        unsafe { receiver.DragEnter(&data, before, point, &mut effect)? };
+        let hover = Hover {
+            pos: Pos2::ZERO,
+            drag: state.borrow().current.clone().unwrap(),
+            released: false,
+        };
+        let initial = hover.confirm(&folder, false).unwrap();
+        let preview = hover.transfer(folder.clone(), false, initial).unwrap();
+        let probe = TabProbe::start_checked(&preview, &ctx, Some(tagged));
+        hover.set_probe(probe.clone());
+        effect = allowed;
+        unsafe { receiver.DragOver(before, point, &mut effect)? };
+        assert_eq!(effect, native(initial));
+
+        // 次の描画や DragOver を待たずに操作を変更して解放する。
+        effect = final_allowed;
+        unsafe { receiver.Drop(&data, after, point, &mut effect)? };
+        drop(data);
+        assert_eq!(
+            effect,
+            if expected == Some(Effect::Copy) {
+                DROPEFFECT_COPY
+            } else {
+                DROPEFFECT_NONE
+            }
+        );
+        let queued = state.borrow_mut().dropped.take();
+        assert_eq!(fs::read(&source)?, b"original");
+        let Some(expected) = expected else {
+            assert!(queued.is_none() && !destination.try_exists()?);
+            continue;
+        };
+        let released = Hover {
+            pos: Pos2::ZERO,
+            drag: queued.unwrap(),
+            released: true,
+        };
+        let action = released.confirm(&folder, false).unwrap();
+        assert_eq!(action, expected);
+        assert_ne!(action, initial);
+        let mut transfer = released.transfer(folder, false, action).unwrap();
+        assert!(probe.matches(&transfer));
+        transfer.tab_probe = Some(probe);
+        let Message::DropDone(done) = transfer.run(false) else {
+            panic!("競合のない専用フォルダー")
+        };
+        assert!(done.result.is_ok(), "{:?}", done.result);
+        assert_eq!(fs::read(destination)?, b"original");
+        assert_eq!(source.try_exists()?, expected == Effect::Copy);
+    }
+    Ok(())
+}
