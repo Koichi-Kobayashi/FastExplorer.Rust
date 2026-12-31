@@ -610,14 +610,9 @@ mod tests {
 
     #[test]
     fn tags_preserve_other_window_edits_and_invalid_data() -> io::Result<()> {
-        let file = std::env::temp_dir().join(format!(
-            "FastExplorer-tags-{}-{}.txt",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        // タグのテストデータと排他用の .lock を同じ一時フォルダーで片付ける。
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("tags.txt");
         let path = Path::new(r"C:\データ\TEST");
         Tags::save(
             &file,
