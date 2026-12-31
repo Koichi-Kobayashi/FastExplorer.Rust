@@ -7,7 +7,7 @@ mod path_tests;
 pub use files::Rows;
 
 const COMMANDS: &[(&str, &str)] = &[
-    ("open ", "ファイルを既定のアプリで開く"),
+    ("open ", "エクスプローラーでファイルやフォルダーを開く"),
     ("cd ", "フォルダーへ移動"),
     ("..", "上位フォルダー"),
     ("~", "ユーザーフォルダー"),
@@ -178,7 +178,7 @@ fn command_parts(text: &str) -> (&str, &str) {
     let text = text.trim().trim_start_matches('/');
     let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let args = args.trim_start();
-    // 引数なしは WPF と同じく現在地を Explorer に渡す。ファイル指定時は既定アプリを維持。
+    // 引数なしはどちらも現在地。ファイルを指定した場合だけ「開く」と「選択表示」が異なる。
     if name.eq_ignore_ascii_case("open") && args.is_empty() {
         ("explorer", "")
     } else {
@@ -593,13 +593,6 @@ impl Explorer {
         }
         let args = unquote(args);
         let message = match name.as_str() {
-            "open" => {
-                let Some(path) = resolve(self.current().history.current(), args) else {
-                    self.note = tr("開くファイルを指定してください").into();
-                    return;
-                };
-                Message::OpenRecent(path)
-            }
             "cd" => return self.go(args, false, ctx),
             "newtab" if !args.is_empty() => return self.go(args, true, ctx),
             "newtab" => Message::AddTab,
@@ -617,17 +610,25 @@ impl Explorer {
                 }
             }
             "refresh" => Message::Refresh,
-            "cmd" | "powershell" | "terminal" | "code" | "explorer" => {
+            "cmd" | "powershell" | "terminal" | "code" | "explorer" | "open" => {
                 use shell::terminal::{Program, open_with};
                 let program = match name.as_str() {
                     "cmd" => Program::Cmd,
                     "powershell" => Program::PowerShell,
                     "code" => Program::Code,
+                    "open" => Program::Open,
                     "explorer" => Program::Explorer,
                     _ => Program::Terminal,
                 };
                 let base = self.current().history.current();
-                let path = if args.is_empty() {
+                let path = if program == Program::Open {
+                    // 引用符だけの引数を現在地に読み替えない。
+                    let Some(path) = resolve(base, args) else {
+                        self.note = tr("開くファイルを指定してください").into();
+                        return;
+                    };
+                    Some(path)
+                } else if args.is_empty() {
                     base.map(Path::to_owned)
                 } else if matches!(program, Program::Code | Program::Explorer) {
                     resolve(base, args)

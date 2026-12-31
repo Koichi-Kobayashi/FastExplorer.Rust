@@ -12,6 +12,8 @@ pub enum Program {
     Cmd,
     Code,
     Explorer,
+    // WPF の open はファイルを開く。従来の /explorer は選択表示に使う。
+    Open,
 }
 
 pub(super) fn open(path: &Path) -> io::Result<()> {
@@ -42,7 +44,7 @@ fn launch(
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let directory = path.metadata()?.is_dir();
-    if !directory && !matches!(program, Program::Code | Program::Explorer) {
+    if !directory && !matches!(program, Program::Code | Program::Explorer | Program::Open) {
         return Err(io::Error::new(
             io::ErrorKind::NotADirectory,
             "作業フォルダーを確認してください",
@@ -88,6 +90,7 @@ fn launch(
             r"Microsoft VS Code\Code.exe",
         ),
         (Program::Explorer, FOLDERID_Windows, "explorer.exe"),
+        (Program::Open, FOLDERID_Windows, "explorer.exe"),
     ];
     for (kind, id, relative) in candidates {
         let allowed = if program == Program::Default {
@@ -124,7 +127,7 @@ fn launch(
                     cmd.current_dir(path);
                 }
             }
-            Program::Code => {
+            Program::Code | Program::Open => {
                 cmd.arg(path);
             }
             Program::Explorer => {
@@ -151,6 +154,39 @@ fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn open_passes_one_path_to_windows_explorer_while_explorer_selects_files() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("見積 1, & 😀.txt");
+        fs::write(&file, b"example")?;
+        for (program, path, select) in [
+            (Program::Open, file.as_path(), false),
+            (Program::Explorer, file.as_path(), true),
+            (Program::Open, root.path(), false),
+            (Program::Explorer, root.path(), false),
+        ] {
+            launch(
+                program,
+                path,
+                |id| {
+                    assert_eq!(*id, FOLDERID_Windows);
+                    Some(root.path().to_owned())
+                },
+                |command| {
+                    assert_eq!(command.get_program(), root.path().join("explorer.exe"));
+                    let mut args = command.get_args();
+                    if select {
+                        assert_eq!(args.next(), Some(std::ffi::OsStr::new("/select,")));
+                    }
+                    assert_eq!(args.next(), Some(path.as_os_str()));
+                    assert_eq!(args.next(), None);
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn explicit_program_never_falls_back_to_another_program() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
