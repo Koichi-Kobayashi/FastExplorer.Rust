@@ -372,7 +372,12 @@ impl Plan {
     }
 
     fn execute(&self, choices: &[Choice]) -> Message {
+        self.execute_with_history(choices, false)
+    }
+
+    fn execute_with_history(&self, choices: &[Choice], extended: bool) -> Message {
         let mut completed = merge::Completed {
+            budget: crate::journal::copies::Budget::new(extended),
             check_source: self.originals.as_ref().map(|originals| {
                 let originals = originals.clone();
                 Arc::new(move |path: &Path| {
@@ -458,6 +463,7 @@ impl Plan {
 }
 
 pub struct Review {
+    extended: bool,
     plan: Arc<Plan>,
     acknowledged: bool,
     choices: Vec<Choice>,
@@ -474,6 +480,7 @@ impl Review {
     pub fn new(plan: Arc<Plan>, ctx: egui::Context) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let review = Self {
+            extended: false,
             choices: vec![Choice::Pending; plan.conflicts.len()],
             pending: plan.conflicts.len(),
             acknowledged: false,
@@ -516,6 +523,7 @@ impl Review {
         let choices = std::mem::take(&mut self.choices);
         let language = crate::language::current();
         let acknowledged = self.acknowledged;
+        let extended = self.extended && plan.estimate.exceeded();
         _ = ctx.submit(
             move |_| {
                 language.with_active(|| {
@@ -524,7 +532,7 @@ impl Review {
                             plan.destination.clone(),
                         )));
                     }
-                    plan.execute(&choices)
+                    plan.execute_with_history(&choices, extended)
                 })
             },
             Message::DropDone(Arc::new(failed)),
@@ -750,6 +758,7 @@ mod tests {
         a.modified = b.modified + 1;
         conflict.details.set(Ok(Details(a, b, proof))).unwrap();
         let mut review = Review {
+            extended: false,
             plan: Arc::new(plan),
             acknowledged: false,
             choices: vec![Choice::Pending],

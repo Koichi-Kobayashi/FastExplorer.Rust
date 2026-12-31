@@ -14,6 +14,8 @@ pub(crate) const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Budget {
+    extended: bool,
+    tree_start: usize,
     progress: Option<Arc<shell::TransferProgress>>,
     items: usize,
     bytes: u64,
@@ -23,11 +25,25 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
+    pub(crate) fn new(extended: bool) -> Self {
+        Self {
+            extended,
+            ..Default::default()
+        }
+    }
+
     fn check(&self) -> io::Result<()> {
         if self.progress.as_ref().is_some_and(|p| p.cancelled()) {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
         Ok(())
+    }
+
+    fn full(&self, pending: usize) -> bool {
+        // 拡張するのは操作全体の予算だけ。Undo で同時に開く1本の木には
+        // 従来と同じ上限を適用し、途中までしか検証できない木は履歴に含めない。
+        self.items + pending >= MAX_ITEMS * if self.extended { 4 } else { 1 }
+            || self.items + pending - self.tree_start >= MAX_ITEMS
     }
 
     pub(crate) fn omit(&mut self, parent: &Path, name: &std::ffi::OsStr) {
@@ -39,11 +55,11 @@ impl Budget {
 
     fn charge(&mut self, version: Version) -> io::Result<()> {
         self.check()?;
-        self.items += 1;
         let bytes = self.bytes.saturating_add(version.size);
-        if self.items > MAX_ITEMS || bytes > MAX_BYTES {
+        if self.full(0) || bytes > MAX_BYTES * if self.extended { 4 } else { 1 } {
             return Err(io::Error::other("コピー履歴の上限を超えています"));
         }
+        self.items += 1;
         self.bytes = bytes;
         Ok(())
     }
@@ -56,7 +72,7 @@ struct Entry {
     streams: Streams,
 }
 
-pub(super) struct Snapshot(BTreeMap<PathBuf, Entry>);
+pub(super) struct Snapshot(BTreeMap<PathBuf, Entry>, bool);
 
 fn digest(file: &mut File, version: Version) -> io::Result<[u8; 32]> {
     digest_checked(file, version, &|| Ok(()))
@@ -103,6 +119,7 @@ pub(super) fn open(path: &Path, undo: bool) -> io::Result<File> {
 impl Snapshot {
     // 移動前のルートは空の相対パス。すべての子を親より後に処理する。
     fn capture(root: &Path, budget: &mut Budget) -> io::Result<Self> {
+        budget.tree_start = budget.items;
         let mut entries = BTreeMap::new();
         let mut pending = vec![root.to_owned()];
         while let Some(path) = pending.pop() {
@@ -118,7 +135,7 @@ impl Snapshot {
                 directory_streams(&file)?;
                 for child in fs::read_dir(&path)? {
                     budget.check()?;
-                    if pending.len() + budget.items >= MAX_ITEMS {
+                    if budget.full(pending.len()) {
                         return Err(io::Error::other("コピー履歴の上限を超えています"));
                     }
                     pending.push(child?.path());
@@ -138,7 +155,7 @@ impl Snapshot {
                 },
             );
         }
-        Ok(Self(entries))
+        Ok(Self(entries, budget.extended))
     }
 
     fn root(&self) -> io::Result<Version> {
@@ -150,7 +167,7 @@ impl Snapshot {
 
     fn verify_and_remove(&self, root: &Path) -> io::Result<()> {
         let mut locked = Vec::with_capacity(self.0.len());
-        let mut budget = Budget::default();
+        let mut budget = Budget::new(self.1);
         for (name, expected) in &self.0 {
             let path = if name.as_os_str().is_empty() {
                 root.to_owned()
@@ -261,7 +278,7 @@ pub(super) fn redo_batch(steps: &[Step]) -> VecDeque<io::Result<Step>> {
         }
     };
     let mut paths = Vec::with_capacity(count);
-    let mut budget = Budget::default();
+    let mut budget = Budget::new(matches!(&first.kind, Kind::Copy(saved) if saved.1));
     let checked: Vec<_> = group
         .iter()
         .map(|step| {
@@ -330,7 +347,7 @@ impl Step {
 
     fn publish_redo(&self, saved: &Snapshot, path: &Path) -> io::Result<Self> {
         // 最終名の再採番はしない。検査中に現れた同名ファイルも上書きしない。
-        let snapshot = Snapshot::capture(path, &mut Budget::default())?;
+        let snapshot = Snapshot::capture(path, &mut Budget::new(saved.1))?;
         let publish = || -> io::Result<()> {
             if !saved.same_data(&snapshot) {
                 return Err(changed());
@@ -467,6 +484,76 @@ mod tests {
         .map_err(io::Error::other)?;
         assert_eq!(history.len(), 1);
         Ok(history)
+    }
+
+    #[test]
+    fn extended_budget_is_local_to_the_transfer_and_preserves_the_tree_limit() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("確認");
+        fs::write(&file, b"1")?;
+        let version = Version::inspect(&open(&file, false)?)?;
+        let mut budget = Budget::new(true);
+        budget.items = MAX_ITEMS - 1;
+        budget.charge(version)?;
+        assert!(budget.charge(version).is_err());
+        budget.tree_start = budget.items;
+        budget.bytes = 4 * MAX_BYTES - 1;
+        budget.charge(version)?;
+        assert!(budget.charge(version).is_err());
+        budget.bytes = 0;
+        budget.items = 4 * MAX_ITEMS - 1;
+        budget.tree_start = budget.items;
+        budget.charge(version)?;
+        assert!(budget.charge(version).is_err());
+        let mut next = Budget {
+            bytes: MAX_BYTES,
+            ..Default::default()
+        };
+        assert!(next.charge(version).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn extended_history_records_a_tracked_copy_once_and_replays_it() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("受取");
+        let source = temp.path().join("資料");
+        fs::create_dir(&target)?;
+        fs::write(&source, b"1")?;
+        let mut budget = Budget {
+            items: MAX_ITEMS,
+            bytes: MAX_BYTES,
+            ..Budget::new(true)
+        };
+        let mut steps = Vec::new();
+        let progress = Arc::new(shell::TransferProgress::default());
+        let mut output = shell::Receipt {
+            progress: Some(progress.clone()),
+            ..Default::default()
+        };
+        copy_new(
+            &[source],
+            &target,
+            None,
+            &mut budget,
+            &mut steps,
+            &mut output,
+        )
+        .map_err(io::Error::other)?;
+        assert_eq!(
+            progress.stage(),
+            shell::TransferStage::Recording { done: 0, total: 1 }
+        );
+        assert_eq!((output.submitted, output.names.len()), (1, 1));
+        assert_eq!((budget.recorded, budget.unrecorded), (1, 0));
+        assert_eq!(steps.len(), 1);
+        let undo = replay(&steps, false);
+        assert_eq!(undo.done.len(), 1, "{}", undo.note());
+        assert!(!target.join("資料").try_exists()?);
+        let redo = replay(&undo.done, true);
+        assert_eq!(redo.done.len(), 1, "{}", redo.note());
+        assert_eq!(fs::read(target.join("資料"))?, b"1");
+        Ok(())
     }
 
     #[test]

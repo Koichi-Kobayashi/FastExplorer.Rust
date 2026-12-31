@@ -71,8 +71,10 @@ impl Review {
                         }
                     }
                     if let Some(path) = &self.plan.estimate.first {
-                        ui.label(tr("コピー履歴は 1 操作につき 4,096 項目、256 MiB までです。上限を超えたコピーは元に戻せません。"));
+                        ui.label(tr("コピー履歴の既定の上限は 1 操作につき 4,096 項目、256 MiB までです。上限を超えたコピーは元に戻せません。"));
                         path_label(ui, path);
+                        ui.checkbox(&mut self.extended, tr("今回だけ履歴を拡張する（合計16,384項目・1 GiBまで）"));
+                        ui.label(tr("記録に時間がかかります。単一のフォルダーは子を含め4,096項目までです。"));
                     }
                 });
             ui.separator();
