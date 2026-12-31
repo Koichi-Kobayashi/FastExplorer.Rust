@@ -204,7 +204,17 @@ pub(super) fn show(ui: &Ui, job: &Job, scheme: Scheme) {
 fn content(ui: &mut Ui, job: &Job, scheme: Scheme, elapsed: f64) {
     let dark = ui.visuals().dark_mode;
     let p = Palette::themed(dark, scheme);
-    let color = indicator(scheme, p, dark);
+    // Windowsのコントラストテーマではテーマ色よりシステムの強調色を優先する。
+    let color = if super::theme::high_contrast() {
+        p.accent
+    } else {
+        let suggested = indicator(scheme, p, dark);
+        if super::theme::contrast(suggested, p.list) >= 3.5 {
+            suggested
+        } else {
+            p.accent
+        }
+    };
     ui.set_width(420.);
     ui.spacing_mut().item_spacing = vec2(8., 10.);
     ui.heading(

@@ -2,7 +2,11 @@ use crate::{
     background::Design,
     dates::Format,
     language::Language,
-    preferences::{BackgroundRefresh, Density, Preferences, colors::COLORS, menu},
+    preferences::{
+        BackgroundRefresh, Density, Preferences,
+        colors::{COLORS, Scheme},
+        menu,
+    },
 };
 use eframe::egui::{Color32, ThemePreference};
 use serde_json::{Value, json};
@@ -33,8 +37,8 @@ pub fn read(d: &Value, p: &mut Preferences, design: &mut Design) {
         p.recent_folders = limit;
     }
     flag!("IsRecentFilesWidgetEnabled", hide_recent, true);
-    if let Some(s) = d["LanguageCode"].as_str() {
-        p.language = Language::parse(s);
+    if let Some(s) = d["LanguageCode"].as_str().filter(|s| !s.trim().is_empty()) {
+        p.language = Language::shared(s);
     }
     if let Some(s) = d["Theme"].as_str() {
         p.theme = match s {
@@ -43,12 +47,34 @@ pub fn read(d: &Value, p: &mut Preferences, design: &mut Design) {
             _ => ThemePreference::System,
         }
     }
-    if let Some(s) = COLORS.iter().find(|s| {
-        d["ThemeColorName"] == s.name
-            || d["ThemeColorName"] == s.key
-            || d["ThemeColorCode"] == hex(s.main)
-    }) {
-        p.scheme = *s;
+    let color = |key: &str| d[key].as_str().and_then(Scheme::rgb_code);
+    let main = color("ThemeColorCode");
+    let named = COLORS
+        .iter()
+        .find(|s| d["ThemeColorName"] == s.name || d["ThemeColorName"] == s.key);
+    let preset = COLORS
+        .iter()
+        .find(|s| Some(s.main) == main)
+        .or(named)
+        .copied()
+        .unwrap_or(p.scheme);
+    let primary = main.unwrap_or(preset.main);
+    let secondary = color("ThemeSecondaryColorCode").unwrap_or(preset.bar);
+    let third = color("ThemeThirdColorCode").unwrap_or_else(|| {
+        if primary == preset.main {
+            preset.secondary
+        } else {
+            // WPF の ThemeColor.CalculateLightColor と同じ白70%の補完。
+            let light = |channel: u8| ((u16::from(channel) * 3 + 255 * 7) / 10) as u8;
+            Color32::from_rgb(light(primary.r()), light(primary.g()), light(primary.b()))
+        }
+    });
+    if named.is_some()
+        || main.is_some()
+        || d.get("ThemeSecondaryColorCode").is_some()
+        || d.get("ThemeThirdColorCode").is_some()
+    {
+        p.scheme = Scheme::from_colors(primary, secondary, third);
     }
     let enumeration = |key: &str, names: &[&str]| {
         super::unsigned(&d[key]).or_else(|| {
@@ -146,5 +172,62 @@ pub fn merge(d: &mut Value, old: &Value, new: &Value) {
         } else {
             d[key] = value.clone();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_palette_and_fractional_opacity_survive_an_unrelated_save() -> std::io::Result<()> {
+        use crate::interop::Shared;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("window_settings.json");
+        let local = temp.path().join("preferences-v1.txt");
+        let original = json!({
+            "ThemeColorName":"Blue",
+            "ThemeColorCode":"#FFcaE2F4",
+            "ThemeSecondaryColorCode":"#a1B2c3",
+            "ThemeThirdColorCode":"#c0ffee",
+            "BackgroundImageOpacity":0.125,
+            "Unknown":{"keep":true}
+        });
+        std::fs::write(&path, original.to_string())?;
+        let mut shared = Shared::open(temp.path().to_owned());
+        let (mut prefs, design) = shared.preferences(&local)?;
+        assert_eq!(hex(prefs.scheme.main), "#CAE2F4");
+        assert_eq!(hex(prefs.scheme.bar), "#A1B2C3");
+        assert_eq!(hex(prefs.scheme.secondary), "#C0FFEE");
+        assert!(prefs.scheme.custom());
+        assert_eq!(snapshot(&prefs, &design)["BackgroundImageOpacity"], 0.125);
+        prefs.horizontal_lines = !prefs.horizontal_lines;
+        shared.save_preferences(&prefs, &design)?;
+        let result: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        for (key, value) in original.as_object().unwrap() {
+            assert_eq!(&result[key], value);
+        }
+        prefs.scheme = COLORS[2];
+        shared.save_preferences(&prefs, &design)?;
+        assert_eq!(shared.preferences(&local)?.0.scheme, COLORS[2]);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_theme_defaults_and_invalid_color_components_are_independent() {
+        let mut prefs = Preferences::default();
+        let mut design = Design::default();
+        read(
+            &json!({"ThemeColorCode":"#000000", "ThemeThirdColorCode":"#00ZZ99", "ThemeSecondaryColorCode":"#ffaabbee"}),
+            &mut prefs,
+            &mut design,
+        );
+        assert_eq!(prefs.scheme.main, Color32::BLACK);
+        assert_eq!(prefs.scheme.secondary, Color32::from_gray(178));
+        assert_eq!(hex(prefs.scheme.bar), "#AABBEE");
+        assert!(Scheme::rgb_code("#00AA7733").is_none());
+        assert!(Scheme::rgb_code("#aあbb").is_none());
+        read(&json!({"ThemeColorName":"Blue"}), &mut prefs, &mut design);
+        assert_eq!(prefs.scheme, Scheme::default());
     }
 }

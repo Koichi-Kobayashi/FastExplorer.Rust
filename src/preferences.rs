@@ -129,6 +129,12 @@ fn parse_dialog_bounds(value: &str) -> Option<[i32; 4]> {
 impl Preferences {
     fn parse(text: &str) -> Self {
         let mut value = Self::default();
+        if !text.lines().any(|l| {
+            l.strip_prefix("language=")
+                .is_some_and(|v| !v.trim().is_empty())
+        }) {
+            value.language = crate::language::Language::system();
+        }
         for line in text.lines() {
             let Some((key, v)) = line.split_once('=') else {
                 continue;
@@ -148,7 +154,9 @@ impl Preferences {
                         value.dialog_bounds = Some([x, y, w, h]);
                     }
                 }
-                "language" => value.language = crate::language::Language::parse(v),
+                "language" if !v.trim().is_empty() => {
+                    value.language = crate::language::Language::parse(v)
+                }
                 "resident" => value.resident = v == "true",
                 "toolbar" => value.toolbar = toolbar::Toolbar::parse(v),
                 "hide_command" => value.show_command = v == "false",
@@ -181,6 +189,14 @@ impl Preferences {
                 "color" => {
                     if let Some(scheme) = colors::COLORS.iter().find(|c| c.key == v) {
                         value.scheme = *scheme;
+                    }
+                }
+                "custom_colors" => {
+                    let mut parts = v.split(',').map(colors::Scheme::rgb_code);
+                    if let (Some(Some(main)), Some(Some(bar)), Some(Some(secondary)), None) =
+                        (parts.next(), parts.next(), parts.next(), parts.next())
+                    {
+                        value.scheme = colors::Scheme::from_colors(main, bar, secondary);
                     }
                 }
                 "theme" => {
@@ -219,7 +235,9 @@ impl Preferences {
     pub fn read(file: &Path) -> io::Result<(Self, Design)> {
         match fs::read_to_string(file) {
             Ok(text) => Ok((Self::parse(&text), Design::parse(&text))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Ok((Self::parse(""), Design::default()))
+            }
             Err(e) => Err(e),
         }
     }
@@ -257,6 +275,16 @@ impl Preferences {
             self.hide_windows_history
         );
         text.push_str(&format!("recent_folders={}\n", self.recent_folders.get()));
+        if self.scheme.custom() {
+            let code =
+                |c: eframe::egui::Color32| format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b());
+            text.push_str(&format!(
+                "custom_colors={},{},{}\n",
+                code(self.scheme.main),
+                code(self.scheme.bar),
+                code(self.scheme.secondary)
+            ));
+        }
         if let Some(width) = self.sidebar_width {
             text.push_str(&format!("sidebar_width={width}\n"));
         }
@@ -374,6 +402,13 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn custom_colors_round_trip_without_turning_into_a_preset() {
+        let value = Preferences::parse("color=Custom\ncustom_colors=#012345,#abcdef,#FEDCBA");
+        assert!(value.scheme.custom());
+        assert_eq!(Preferences::parse(&value.encode()), value);
     }
 
     #[test]

@@ -59,6 +59,8 @@ pub struct Design {
     pub(crate) border: bool,
     path: String,
     opacity: u8,
+    // 旧設定は整数パーセント。WPFの小数がその範囲で表せないときだけ別に保持する。
+    exact_opacity: Option<serde_json::Number>,
     mode: Stretch,
     x: Alignment,
     y: Alignment,
@@ -118,6 +120,7 @@ impl Default for Design {
             border: true,
             path: String::new(),
             opacity: 100,
+            exact_opacity: None,
             mode: Default::default(),
             x: Default::default(),
             y: Default::default(),
@@ -126,6 +129,26 @@ impl Default for Design {
 }
 
 impl Design {
+    fn set_opacity(&mut self, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        let value = value.clamp(0., 1.);
+        self.opacity = (value * 100.).round() as u8;
+        self.exact_opacity = if value == f64::from(self.opacity) / 100. {
+            None
+        } else {
+            serde_json::Number::from_f64(value)
+        };
+    }
+
+    fn opacity_ratio(&self) -> f64 {
+        self.exact_opacity
+            .as_ref()
+            .and_then(serde_json::Number::as_f64)
+            .unwrap_or_else(|| f64::from(self.opacity) / 100.)
+    }
+
     pub(crate) fn read_shared(&mut self, data: &serde_json::Value) {
         if let Some(on) = data["ShowWindowBorder"].as_bool() {
             self.border = on
@@ -134,7 +157,7 @@ impl Design {
             self.path = path.as_str().unwrap_or_default().into()
         }
         if let Some(opacity) = data["BackgroundImageOpacity"].as_f64() {
-            self.opacity = (opacity.clamp(0., 1.) * 100.).round() as u8;
+            self.set_opacity(opacity);
         }
         if let Some((mode, _)) = MODES
             .iter()
@@ -156,7 +179,7 @@ impl Design {
         use serde_json::json;
         data["ShowWindowBorder"] = json!(self.border);
         data["BackgroundImagePath"] = json!((!self.path.is_empty()).then_some(&self.path));
-        data["BackgroundImageOpacity"] = json!(self.opacity as f64 / 100.);
+        data["BackgroundImageOpacity"] = json!(self.opacity_ratio());
         data["BackgroundImageStretch"] = json!(format!("{:?}", self.mode));
         data["BackgroundImageHorizontalAlignment"] = json!(self.x.as_str());
         data["BackgroundImageVerticalAlignment"] = json!(self.y.as_str());
@@ -168,7 +191,14 @@ impl Design {
             match key {
                 "window_border" => design.border = value != "false",
                 "background" => design.path = value.into(),
-                "opacity" => design.opacity = value.parse::<u8>().unwrap_or(100).min(100),
+                "opacity" => {
+                    design.set_opacity(f64::from(value.parse::<u8>().unwrap_or(100)) / 100.)
+                }
+                "opacity_fraction" => {
+                    if let Ok(fraction) = value.parse::<f64>() {
+                        design.set_opacity(fraction);
+                    }
+                }
                 "stretch" => {
                     if let Some((mode, _)) = MODES.iter().find(|(m, _)| format!("{m:?}") == value) {
                         design.mode = *mode
@@ -182,7 +212,7 @@ impl Design {
         design
     }
     pub fn encode(&self) -> String {
-        format!(
+        let mut text = format!(
             "window_border={}\nbackground={}\nopacity={}\nstretch={:?}\nalign_x={}\nalign_y={}\n",
             self.border,
             self.path.replace(['\r', '\n'], ""),
@@ -190,7 +220,11 @@ impl Design {
             self.mode,
             self.x.as_str(),
             self.y.as_str()
-        )
+        );
+        if let Some(fraction) = &self.exact_opacity {
+            text.push_str(&format!("opacity_fraction={fraction}\n"));
+        }
+        text
     }
 
     pub fn edit(&mut self, ui: &mut Ui, picker: &mut Picker) {
@@ -212,11 +246,19 @@ impl Design {
             ui.colored_label(ui.visuals().error_fg_color, &picker.error);
         }
         self.path.retain(|c| !matches!(c, '\r' | '\n' | '"'));
-        ui.add(
-            egui::Slider::new(&mut self.opacity, 0..=100)
-                .suffix(" %")
-                .text(tr("不透明度")),
-        );
+        let mut percent = self.opacity_ratio() * 100.;
+        if ui
+            .add(
+                egui::Slider::new(&mut percent, 0.0..=100.0)
+                    .clamping(egui::SliderClamping::Edits)
+                    .max_decimals(2)
+                    .suffix(" %")
+                    .text(tr("不透明度")),
+            )
+            .changed()
+        {
+            self.set_opacity(percent / 100.);
+        }
         ui.horizontal_wrapped(|ui| {
             for &(mode, label) in MODES {
                 ui.selectable_value(&mut self.mode, mode, tr(label));
@@ -288,7 +330,7 @@ impl Background {
         let mut state = self.0.borrow_mut();
         let same = state.design.path == design.path;
         state.design = design;
-        if state.design.path.is_empty() || state.design.opacity == 0 {
+        if state.design.path.is_empty() || state.design.opacity_ratio() == 0. {
             state.image = None;
             state.loading = None;
             return;
@@ -352,7 +394,7 @@ impl Background {
             .design
             .placement(ui.ctx().content_rect(), image.original);
         if clip.intersects(rect) {
-            let color = Color32::WHITE.gamma_multiply(f32::from(state.design.opacity) / 100.);
+            let color = Color32::WHITE.gamma_multiply(state.design.opacity_ratio() as f32);
             ui.painter_at(clip)
                 .image(image.texture.id(), rect, uv, color);
         }
@@ -416,6 +458,29 @@ mod tests {
         design.mode = Stretch::Tile;
         assert_eq!(layout(&design).1.size(), vec2(2.5, 3.));
     }
+    #[test]
+    fn fractional_background_opacity_survives_shared_and_legacy_round_trips() {
+        use serde_json::json;
+        for value in [0., 0.001, 0.125, 0.1234567890123, 0.99, 1.] {
+            let mut d = Design::default();
+            d.read_shared(&json!({"BackgroundImageOpacity":value}));
+            assert_eq!(d.opacity_ratio(), value);
+            let ctx = egui::Context::default();
+            ctx.run_ui(Default::default(), |ui| d.edit(ui, &mut Picker::default()))
+                .textures_delta
+                .clear();
+            assert_eq!(d.opacity_ratio(), value, "表示しただけで精度を落とさない");
+            assert_eq!(Design::parse(&d.encode()), d);
+            d.border = !d.border;
+            let mut saved = json!({});
+            d.write_shared(&mut saved);
+            assert_eq!(saved["BackgroundImageOpacity"], value);
+            d.set_opacity(0.4);
+            assert_eq!(d.opacity, 40);
+            assert_eq!(d.exact_opacity, None);
+        }
+    }
+
     #[test]
     fn appearance_is_optional_and_survives_save() {
         assert_eq!(Design::parse("theme=Dark"), Design::default());

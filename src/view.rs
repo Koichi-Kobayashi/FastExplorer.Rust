@@ -20,6 +20,7 @@ mod sidebar;
 pub mod sort_file;
 mod tabs;
 pub mod tags;
+mod theme;
 pub mod title;
 mod toolbar;
 
@@ -131,7 +132,7 @@ impl Palette {
         v.window_fill = self.list;
         v.panel_fill = self.bar;
         v.window_stroke = (1., self.stroke).into();
-        v.extreme_bg_color = if v.dark_mode {
+        v.extreme_bg_color = if v.dark_mode || theme::high_contrast() {
             self.window
         } else {
             Color::WHITE
@@ -158,11 +159,16 @@ impl Palette {
     }
 
     // WPF版のUpdateFileDetailsPaletteに合わせる。
+    #[cfg(test)]
     fn new(dark: bool) -> Self {
         Self::themed(dark, Default::default())
     }
 
     fn themed(dark: bool, colors: crate::preferences::colors::Scheme) -> Self {
+        theme::palette(dark, colors)
+    }
+
+    fn base(dark: bool, colors: crate::preferences::colors::Scheme) -> Self {
         if dark {
             Self {
                 window: Color::from_gray(30),
@@ -202,13 +208,21 @@ pub fn apply_theme(ui: &Ui, app: &Explorer) {
     }
     let dark = ui.visuals().dark_mode;
     let p = Palette::themed(dark, app.preferences.scheme);
-    let selected = if dark { Color::from_gray(73) } else { p.window };
+    let selected = if theme::high_contrast() {
+        p.active_tab
+    } else if dark {
+        Color::from_gray(73)
+    } else {
+        p.window
+    };
     crate::context_menu::theme::update(
         ui.pixels_per_point(),
         [p.bar, selected, p.stroke, p.text, p.muted, p.accent],
     );
     if ui.ctx().global_style().visuals.window_fill != p.list
         || ui.ctx().global_style().visuals.panel_fill != p.bar
+        || ui.ctx().global_style().visuals.faint_bg_color != p.header
+        || ui.ctx().global_style().visuals.hyperlink_color != p.accent
     {
         ui.ctx().global_style_mut(|style| p.style(style));
     }

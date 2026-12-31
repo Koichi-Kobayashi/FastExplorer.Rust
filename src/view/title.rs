@@ -182,6 +182,8 @@ unsafe extern "system" fn callback(
         if matches!(msg, WM_DEVICECHANGE | WM_SETTINGCHANGE) {
             if msg == WM_DEVICECHANGE {
                 crate::app::network_load::invalidate_drives();
+            } else {
+                super::theme::invalidate();
             }
             PLACES_CHANGED.set(true);
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);

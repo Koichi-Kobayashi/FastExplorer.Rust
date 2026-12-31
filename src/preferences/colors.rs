@@ -56,6 +56,39 @@ pub const COLORS:&[Scheme]=&[
 ];
 
 impl Scheme {
+    /// WPFで保存した個別色も3色そろってプリセットと一致するときだけ同一扱いにする。
+    pub fn from_colors(main: Color32, bar: Color32, secondary: Color32) -> Self {
+        COLORS
+            .iter()
+            .find(|c| (c.main, c.bar, c.secondary) == (main, bar, secondary))
+            .copied()
+            .unwrap_or(Self {
+                name: "カスタム",
+                key: "Custom",
+                main,
+                bar,
+                secondary,
+            })
+    }
+
+    pub fn rgb_code(text: &str) -> Option<Color32> {
+        let raw = text.strip_prefix('#')?;
+        // WPFの不透明な #AARRGGBB と #RRGGBB のみ扱う。透過設定は原本に残す。
+        let rgb_text = if raw.len() == 8 && raw.get(..2)?.eq_ignore_ascii_case("ff") {
+            raw.get(2..)?
+        } else {
+            raw
+        };
+        if rgb_text.len() != 6 || !rgb_text.bytes().all(|ch| ch.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(rgb(u32::from_str_radix(rgb_text, 16).ok()?))
+    }
+
+    pub fn custom(self) -> bool {
+        self.key == "Custom"
+    }
+
     /// 表示だけを翻訳する。保存キーはWPF版と同じ英名のままにする。
     pub fn display_name(self) -> &'static str {
         crate::language::tr(self.name)

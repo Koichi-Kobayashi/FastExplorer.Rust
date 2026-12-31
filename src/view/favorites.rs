@@ -41,7 +41,7 @@ impl Dialog {
                     - isize::from(i.key_pressed(egui::Key::ArrowUp));
             }
         });
-        let p = Palette::new(ui.visuals().dark_mode);
+        let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
         let height = (ui.max_rect().height() - 155.0).clamp(120.0, 350.0);
         let modal = egui::Modal::new(Id::unique("favorites")).show(ui.ctx(), |ui| {
             ui.set_width(520.0);
@@ -58,7 +58,7 @@ impl Dialog {
                 let name = ui.add(
                     TextEdit::singleline(&mut f.name)
                         .id_salt("favorite-name")
-                        .hint_text("表示名")
+                        .hint_text(tr("表示名"))
                         .desired_width(f32::INFINITY),
                 );
                 if std::mem::take(&mut self.focus) {
