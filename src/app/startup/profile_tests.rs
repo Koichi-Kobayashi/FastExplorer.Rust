@@ -32,6 +32,62 @@ fn load(
 }
 
 #[test]
+fn startup_reads_only_the_selected_tab_of_a_visible_right_pane() -> io::Result<()> {
+    let workers = Workers::new(egui::Context::default());
+    for visible in [false, true] {
+        let profile = tempfile::tempdir()?;
+        let root = profile.path();
+        let left = root.join("左");
+        let right = root.join("右");
+        let other = root.join("未選択");
+        for path in [&left, &right, &other] {
+            fs::create_dir(path)?;
+        }
+        fs::write(left.join("左の一覧.txt"), b"left")?;
+        fs::write(right.join("右の一覧.txt"), b"right")?;
+        fs::write(
+            root.join("window_settings.json"),
+            json!({
+                "TabPaths": [left], "SelectedTabIndex": 0,
+                "IsSplitPaneEnabled": visible,
+                "LeftPaneTabPaths": [left], "SelectedLeftPaneTabIndex": 0,
+                "RightPaneTabPaths": [other, right], "SelectedRightPaneTabIndex": 1
+            })
+            .to_string(),
+        )?;
+        let mut app = load(root, None, false, &workers)?;
+        let (state, list) = app.restored_split.take().unwrap();
+        assert_eq!(state.visible, visible);
+        assert_eq!(list.is_some(), visible);
+        let right_workers = workers.for_pane();
+        let mut pane = app.other_pane(&right_workers);
+        pane.restore_with_prefetch(*state.right, list, None);
+        assert_eq!(pane.active, 1);
+        assert!(pane.tabs[0].deferred && !pane.tabs[0].loading);
+        if !visible {
+            assert!(pane.current().deferred && !pane.current().loading);
+            continue;
+        }
+        let ticket = pane.current().request;
+        assert!(pane.current().loading && !pane.current().deferred);
+        pane.activate_deferred(&right_workers);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.current().loading || pane.current().loading {
+            assert!(Instant::now() < deadline);
+            app.poll_settings(&workers);
+            pane.poll_startup(&right_workers);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(pane.current().request == ticket);
+        assert_eq!(app.current().entries[0].name, "左の一覧.txt");
+        assert_eq!(pane.current().entries[0].name, "右の一覧.txt");
+        assert!(app.startup.is_none() && pane.startup.is_none());
+        assert!(pane.tabs[0].deferred && pane.tabs[0].entries.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn explicit_folder_and_extra_tab_never_overwrite_normal_session_even_with_late_restore()
 -> io::Result<()> {
     let profile = tempfile::tempdir()?;

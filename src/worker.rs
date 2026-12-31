@@ -96,6 +96,19 @@ impl Workers {
         }
     }
 
+    // 起動直後、ほかの仕事を投入する前に使う。描画環境の準備中に読み終えた結果を
+    // そのまま作成コールバックへ渡し、UIのイベントや再描画は発生させない。
+    pub fn preload<T: Send + 'static>(
+        &self,
+        load: impl FnOnce() -> T + Send + 'static,
+    ) -> mpsc::Receiver<T> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.queue.try_send(Box::new(move || {
+            let _ = tx.send(load());
+        }));
+        rx
+    }
+
     fn queue(count: usize) -> mpsc::SyncSender<Job> {
         // フォルダー移動やキー入力ごとに新しいスレッドを作らない。
         let (queue, jobs) = mpsc::sync_channel::<Job>(64);

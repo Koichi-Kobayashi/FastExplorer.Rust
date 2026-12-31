@@ -547,7 +547,7 @@ pub struct Explorer {
     startup: Option<(u64, Generation, Workers)>,
     pub completion: commands::Completion,
     pub pane_action: Option<PaneAction>,
-    pub restored_split: Option<crate::session::Split>,
+    pub restored_split: Option<(crate::session::Split, Option<Box<Prefetch>>)>,
     column_version: u64,
     typing: TypeAhead,
     pub tabs: Vec<Tab>,
@@ -1968,14 +1968,20 @@ impl Explorer {
                     self.note = warning.lines().next().unwrap_or_default().to_owned();
                     self.restore_warning = Some(warning);
                 }
-                ResultMessage::Session(result, prefetch, writable, repairable) => {
+                ResultMessage::Session {
+                    result,
+                    left,
+                    right,
+                    writable,
+                    repairable,
+                } => {
                     self.can_repair_session = repairable && self.waiting_session;
                     self.session_protected = !writable && self.waiting_session;
                     self.save_session_on_close = writable && self.waiting_session;
                     match result {
                         Ok(Some(session)) if self.waiting_session => {
                             window = session.window;
-                            self.restore_with_prefetch(session, prefetch);
+                            self.restore_with_prefetch(session, left, right);
                         }
                         Err(e) => {
                             self.note = self
@@ -2050,19 +2056,20 @@ impl Explorer {
     }
 
     pub fn restore_session(&mut self, session: crate::session::Session) {
-        self.restore_with_prefetch(session, None);
+        self.restore_with_prefetch(session, None, None);
     }
 
-    fn restore_with_prefetch(
+    pub(crate) fn restore_with_prefetch(
         &mut self,
         session: crate::session::Session,
-        mut prefetch: Option<Prefetch>,
+        mut prefetch: Option<Box<Prefetch>>,
+        right: Option<Box<Prefetch>>,
     ) {
         self.startup = None;
         if session.active >= session.tabs.len() {
             return;
         }
-        self.restored_split = session.split;
+        self.restored_split = session.split.map(|state| (state, right));
         self.tabs.clear();
         self.active = session.active;
         self.pane = session.pane;
@@ -2075,7 +2082,7 @@ impl Explorer {
                 && let Some(ready) = prefetch.take()
             {
                 self.startup = Some((self.next_tab, ready.tab.request, ready.inbox));
-                *ready.tab
+                ready.tab
             } else {
                 Tab::new(self.next_tab)
             };

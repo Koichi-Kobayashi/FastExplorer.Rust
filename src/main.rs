@@ -130,6 +130,7 @@ fn main() {
     }
     // GPU・ウィンドウの初期化と並行して、フォルダー列挙、設定読み込み、ドライブ取得を進める。
     let workers = Workers::prepare();
+    let fonts = workers.preload(view::common_fonts);
     let restored_window = received.as_ref().and_then(|(session, _, _)| session.window);
     let (mut explorer, incoming) = if let Some((session, source, baseline)) = received {
         let Some(explorer) = Explorer::receive_session(session, baseline, &workers) else {
@@ -142,6 +143,7 @@ fn main() {
         explorer.update(Message::Start, &workers);
         (explorer, None)
     };
+    let before_ui = start.elapsed();
     let result = eframe::run_native(
         "Fast Explorer",
         options,
@@ -151,14 +153,21 @@ fn main() {
             let launch = desktop::Launch::begin(cc);
             // 先に届いた設定は、eguiが最初の描画領域とテーマを決める前に反映する。
             let placement = explorer.poll_settings(&workers).or(restored_window);
+            let restored = start.elapsed();
             if let Some(point) = drop_position {
                 session::position_at_drop(cc, point);
             } else if let Some(window) = placement {
                 window.restore(cc);
             }
             explorer.display_language.activate();
-            view::install_fonts(&cc.egui_ctx);
+            let placed = start.elapsed();
+            // ワーカーの起動失敗時にも、従来の方法でフォントを読み込み日本語表示を保つ。
+            view::install_prepared_fonts(
+                &cc.egui_ctx,
+                fonts.recv().unwrap_or_else(|_| view::common_fonts()),
+            );
             if explorer.probe.path.is_some() {
+                let installed = start.elapsed();
                 if let Some(gl) = cc.gl.as_ref() {
                     use eframe::glow::{HasContext, RENDERER};
                     // 描画環境に接続済みの作成コールバック内でだけ問い合わせる。
@@ -171,6 +180,15 @@ fn main() {
                     "startup,{:.3},{:.3}",
                     ready.as_secs_f64() * 1000.0,
                     start.elapsed().as_secs_f64() * 1000.0
+                ));
+                // main開始からの累積値。描画環境、設定反映、窓配置と書体の待ち時間を分ける。
+                explorer.probe.write(&format!(
+                    "startup_stages,{:.3},{:.3},{:.3},{:.3},{:.3}",
+                    before_ui.as_secs_f64() * 1000.0,
+                    ready.as_secs_f64() * 1000.0,
+                    restored.as_secs_f64() * 1000.0,
+                    placed.as_secs_f64() * 1000.0,
+                    installed.as_secs_f64() * 1000.0
                 ));
             }
             let mut desktop = desktop::Desktop::new(explorer, workers, incoming, launch);

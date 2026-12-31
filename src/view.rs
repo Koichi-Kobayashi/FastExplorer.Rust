@@ -53,44 +53,55 @@ const HEADER: f32 = 29.0;
 const STATUS: f32 = 27.0;
 const ICON_FONT: &str = "Fluent";
 
-pub fn install_fonts(ctx: &egui::Context) {
-    install_language_fonts(ctx, crate::language::current());
-}
-
-fn install_language_fonts(ctx: &egui::Context, language: crate::language::Language) {
+fn load_font(fonts: &mut egui::FontDefinitions, name: &str, files: &[(&str, u32)]) {
     // Windowsにあるフォントを利用し、配布物には含めない。
     let dir = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into()))
         .join("Fonts");
-    let mut fonts = egui::FontDefinitions::default();
     // TTCには複数の書体が入っている。各ファイルのUI用の書体を番号で選ぶ。
-    // 先頭に追加するため、欧文はSegoe UI、日本語はYu Gothic UIの順に探す。
+    if let Some((bytes, index)) = files
+        .iter()
+        .find_map(|&(f, index)| Some((std::fs::read(dir.join(f)).ok()?, index)))
+    {
+        let mut data = egui::FontData::from_owned(bytes);
+        data.index = index;
+        fonts.font_data.insert(name.into(), data.into());
+    }
+}
+
+// 表示言語の復元を待たずに読み込める4種類。起動時は既存のワーカーで準備する。
+pub fn common_fonts() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
     for (name, files) in [
         ("Emoji", &[("seguiemj.ttf", 0)][..]),
         (
             "Japanese",
             &[("YuGothM.ttc", 1), ("meiryo.ttc", 2), ("msgothic.ttc", 1)][..],
         ),
-        ("Language", language.font().as_slice()),
-        (
-            "Hindi",
-            if language.code() == "hi-IN" {
-                &[("Nirmala.ttf", 0)][..]
-            } else {
-                &[]
-            },
-        ),
         ("UI", &[("segoeui.ttf", 0)][..]),
         (ICON_FONT, &[("SegoeIcons.ttf", 0), ("segmdl2.ttf", 0)][..]),
     ] {
-        let Some((bytes, index)) = files
-            .iter()
-            .find_map(|&(f, index)| Some((std::fs::read(dir.join(f)).ok()?, index)))
-        else {
+        load_font(&mut fonts, name, files);
+    }
+    fonts
+}
+
+pub fn install_fonts(ctx: &egui::Context) {
+    install_prepared_fonts(ctx, common_fonts());
+}
+
+pub fn install_prepared_fonts(ctx: &egui::Context, mut fonts: egui::FontDefinitions) {
+    let language = crate::language::current();
+    if let Some(font) = language.font() {
+        load_font(&mut fonts, "Language", &[font]);
+    }
+    if language.code() == "hi-IN" {
+        load_font(&mut fonts, "Hindi", &[("Nirmala.ttf", 0)]);
+    }
+    // 読込順と検索順は別。従来どおりSegoe UI、言語固有の書体、日本語、絵文字の順に探す。
+    for name in ["Emoji", "Japanese", "Language", "Hindi", "UI", ICON_FONT] {
+        if !fonts.font_data.contains_key(name) {
             continue;
-        };
-        let mut data = egui::FontData::from_owned(bytes);
-        data.index = index;
-        fonts.font_data.insert(name.into(), data.into());
+        }
         let family = if name == ICON_FONT {
             FontFamily::Name(ICON_FONT.into())
         } else {
@@ -204,7 +215,7 @@ impl Palette {
 pub fn apply_theme(ui: &Ui, app: &Explorer) {
     let language = app.display_language;
     if language.activate().font() != language.font() {
-        install_language_fonts(ui.ctx(), language);
+        install_fonts(ui.ctx());
     }
     let dark = ui.visuals().dark_mode;
     let p = Palette::themed(dark, app.preferences.scheme);
@@ -2760,6 +2771,52 @@ fn status_bar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Me
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_fonts_keep_language_fallbacks_after_worker_preload() {
+        use crate::{language::Language, worker::Workers};
+        let workers = Workers::prepare();
+        let shared = workers
+            .preload(common_fonts)
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert!(!shared.font_data.contains_key("Language"));
+        for language in Language::all() {
+            let ctx = egui::Context::default();
+            language.with_active(|| install_prepared_fonts(&ctx, shared.clone()));
+            let mut frame = ctx.run_ui(Default::default(), |ui| {
+                ui.ctx().fonts(|fonts| {
+                    let defs = fonts.definitions();
+                    let actual = &defs.families[&FontFamily::Proportional];
+                    let order = ["UI", "Hindi", "Language", "Japanese", "Emoji"];
+                    let expected: Vec<_> = order
+                        .into_iter()
+                        .filter(|name| defs.font_data.contains_key(*name))
+                        .collect();
+                    assert_eq!(&actual[..expected.len()], expected);
+                    if language.font().is_none() {
+                        assert!(!defs.font_data.contains_key("Language"));
+                    }
+                    if let Some((file, index)) = language.font()
+                        && PathBuf::from(std::env::var_os("WINDIR").unwrap_or_default())
+                            .join("Fonts")
+                            .join(file)
+                            .is_file()
+                    {
+                        assert_eq!(defs.font_data["Language"].index, index);
+                    }
+                    if shared.font_data.contains_key(ICON_FONT) {
+                        assert_eq!(
+                            defs.families[&FontFamily::Name(ICON_FONT.into())][0],
+                            ICON_FONT
+                        );
+                    }
+                });
+            });
+            frame.textures_delta.clear();
+        }
+        assert!(workers.next().is_none());
+    }
 
     #[test]
     fn kind_column_keeps_dotfile_suffix_and_original_case() {

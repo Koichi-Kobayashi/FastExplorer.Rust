@@ -73,12 +73,13 @@ pub enum ResultMessage {
     Library(io::Result<Library>),
     Tags(io::Result<crate::tags::Tags>),
     TagMove(io::Result<crate::tags::Tags>),
-    Session(
-        io::Result<Option<crate::session::Session>>,
-        Option<crate::app::Prefetch>,
-        bool,
-        bool,
-    ),
+    Session {
+        result: io::Result<Option<crate::session::Session>>,
+        left: Option<Box<crate::app::Prefetch>>,
+        right: Option<Box<crate::app::Prefetch>>,
+        writable: bool,
+        repairable: bool,
+    },
 }
 
 // 変更の書き込みは1本のスレッドで順番に実行する。終了時も最後の保存を待つ。
@@ -132,11 +133,14 @@ impl Store {
                 let _ = tx.send(ResultMessage::Preferences(prefs));
                 if restore {
                     let saved = shared.restore(&session);
-                    let pending = saved
-                        .as_ref()
-                        .ok()
-                        .and_then(Option::as_ref)
-                        .and_then(|state| crate::app::Prefetch::start(state, inbox));
+                    let state = saved.as_ref().ok().and_then(Option::as_ref);
+                    // 右側の選択タブも、実際に分割表示を復元する場合だけ並行して読む。
+                    // 設定スレッドは完了を待たず、左右で独立した受信箱を画面へ渡す。
+                    let left = state.and_then(|s| crate::app::Prefetch::start(s, inbox.for_pane()));
+                    let right = state
+                        .and_then(|s| s.split.as_ref())
+                        .filter(|split| split.visible)
+                        .and_then(|split| crate::app::Prefetch::start(&split.right, inbox));
                     let writable = saved.is_ok() && shared.session_warning.is_none();
                     if let Some(reason) = &shared.session_warning {
                         shared
@@ -148,7 +152,13 @@ impl Store {
                         shared.warnings.push(format!("セッション（{e}）"));
                     }
                     let repairable = saved.is_ok() && shared.can_repair_session();
-                    let _ = tx.send(ResultMessage::Session(saved, pending, writable, repairable));
+                    let _ = tx.send(ResultMessage::Session {
+                        result: saved,
+                        left,
+                        right,
+                        writable,
+                        repairable,
+                    });
                 }
                 ctx.request_repaint();
                 let local = Library::read(&library).unwrap_or_else(|e| {

@@ -31,6 +31,36 @@ fn press_release(key: Key, modifiers: Modifiers) -> Vec<Event> {
 }
 
 #[test]
+fn startup_right_list_is_received_before_drawing_even_when_right_is_active() -> io::Result<()> {
+    let profile = tempfile::tempdir()?;
+    let folder = profile.path().join("右の初期表示");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("右だけ.txt"), b"right")?;
+    for active in [false, true] {
+        let mut d = Desktop::new(Explorer::create(None), Workers::prepare(), None, None);
+        let saved = session::Session::parse(&format!(
+            "0 false true\n-\n0\tfalse\t13\t\t\nS\ttrue\t{active}\t500\n0 false true\n-\n0\tfalse\t13\t{}\t\n",
+            folder.display()
+        ))?;
+        let right = crate::app::Prefetch::start(
+            &saved.split.as_ref().unwrap().right,
+            d.left.workers.for_pane(),
+        );
+        assert!(right.is_some());
+        d.left.explorer.restore_with_prefetch(saved, None, right);
+        d.restore_split();
+        assert!(d.split);
+        assert_eq!(d.right_active, active);
+        let right = d.right.as_mut().unwrap();
+        // draw_content やペインのフォーカス移動を待たずに結果を受け取れること。
+        wait_for_folder(right);
+        assert_eq!(right.explorer.tabs[0].entries[0].name, "右だけ.txt");
+        assert!(d.left.explorer.tabs[0].entries.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn hidden_right_pane_survives_shared_session_and_loads_only_when_split_again() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     let mut d = split_desktop();

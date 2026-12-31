@@ -30,6 +30,8 @@ impl Pane {
 
     fn process_with_peer(&mut self, mut peer: Option<&mut Pane>) -> bool {
         let mut bin_changed = false;
+        // 右がアクティブな場合も含め、通常の受信箱と同じく初回描画の前に一覧を反映する。
+        self.explorer.poll_startup(&self.workers);
         self.explorer.poll_servers(&self.workers);
         while let Some(message) = self.workers.next() {
             // 改名と移動元の一覧更新だけを伝え、履歴の記録は操作したペインで一度だけ行う。
@@ -259,11 +261,13 @@ impl Desktop {
     }
 
     fn restore_split(&mut self) {
-        if let Some(state) = self.left.explorer.restored_split.take() {
+        if let Some((state, prefetch)) = self.left.explorer.restored_split.take() {
             // 単一表示で保存された右タブは、再分割して Pane::render が走るまで列挙しない。
             self.enable_right();
             if let Some(right) = &mut self.right {
-                right.explorer.restore_session(*state.right);
+                right
+                    .explorer
+                    .restore_with_prefetch(*state.right, prefetch, None);
             }
             self.split = state.visible;
             self.right_active = state.visible && state.right_active;

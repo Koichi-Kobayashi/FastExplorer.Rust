@@ -3,12 +3,12 @@ use super::*;
 use crate::session::Session;
 
 pub(crate) struct Prefetch {
-    pub(super) tab: Box<Tab>,
+    pub(super) tab: Tab,
     pub(super) inbox: Workers,
 }
 
 impl Prefetch {
-    pub(crate) fn start(session: &Session, inbox: Workers) -> Option<Self> {
+    pub(crate) fn start(session: &Session, inbox: Workers) -> Option<Box<Self>> {
         let saved = session.tabs.get(session.active)?;
         // 設定スレッドから非表示タブや共有先には接続しない。
         // 通常の復元で並び順などの調整が必要な一覧も対象外にする。
@@ -20,18 +20,18 @@ impl Prefetch {
         {
             return None;
         }
-        let mut tab = Box::new(Tab::new(0));
+        let mut tab = Tab::new(0);
         tab.history.visit(saved.path.clone());
         tab.restore_view(saved.view);
         tab.deferred = true;
         // 初期化中の結果は専用の受信箱に届く。実行用スレッドは通常の移動と共用する。
         tab.load(Destination::Refresh, &inbox);
-        Some(Self { tab, inbox })
+        Some(Box::new(Self { tab, inbox }))
     }
 }
 
 impl Explorer {
-    pub(super) fn poll_startup(&mut self, ctx: &Workers) {
+    pub(crate) fn poll_startup(&mut self, ctx: &Workers) {
         let Some((id, request, inbox)) = &self.startup else {
             return;
         };
@@ -80,7 +80,7 @@ mod tests {
         let start = Prefetch::start(&saved, workers.for_pane()).unwrap();
         let request = start.tab.request;
         let mut app = Explorer::create(None);
-        app.restore_with_prefetch(saved, Some(start));
+        app.restore_with_prefetch(saved, Some(start), None);
         app.activate_deferred(&workers);
         let deadline = Instant::now() + Duration::from_secs(10);
         while app.current().loading {
@@ -96,7 +96,7 @@ mod tests {
         let saved = session();
         let start = Prefetch::start(&saved, workers.for_pane()).unwrap();
         let task = start.tab.load_task.clone().unwrap();
-        app.restore_with_prefetch(saved, Some(start));
+        app.restore_with_prefetch(saved, Some(start), None);
         app.update(Message::Home, &workers);
         app.poll_startup(&workers);
         assert!(app.current().history.is_home() && task.is_cancelled() && app.startup.is_none());
