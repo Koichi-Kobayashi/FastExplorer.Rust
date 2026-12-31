@@ -95,18 +95,56 @@ impl Review {
     }
 }
 
-pub(super) fn failure(error: &str, confirmed: usize, waiting: usize, target: &Path) -> String {
-    // Shell の一括処理内の成否は推測しない。未着手は後続のバッチのみ。
-    let mut message = tr(error).to_owned();
-    if confirmed > 0 {
-        message.push_str("  ");
-        message.push_str(&fill("転送先で確認した項目 {0} 件", confirmed));
+// Shell に送った項目と、送る前に中止した項目を分ける。Windows の中で
+// 完了通知がないものを「未着手」「失敗」「成功」のいずれにも決めつけない。
+pub(crate) fn completion(
+    result: Result<(), String>,
+    requested: usize,
+    submitted: usize,
+    confirmed: usize,
+    skipped_before_submission: usize,
+    issues: &fast_explorer::shell::TransferIssues,
+    target: &Path,
+) -> Result<(), String> {
+    let waiting = requested.saturating_sub(submitted + skipped_before_submission);
+    let unknown =
+        submitted.saturating_sub(confirmed + issues.failed + issues.interrupted + issues.skipped);
+    if result.is_ok()
+        && issues.failed == 0
+        && issues.interrupted == 0
+        && waiting == 0
+        && unknown == 0
+    {
+        return Ok(());
     }
-    if waiting > 0 {
-        message.push_str("  ");
-        message.push_str(&fill("未着手 {0} 件", waiting));
+    let mut parts = Vec::new();
+    if let Err(error) = result {
+        parts.push(tr(&error).to_owned());
     }
-    format!("{message}  {}　{}", tr("転送先"), target.display())
+    for (label, count) in [
+        ("転送先で確認した項目 {0} 件", confirmed),
+        ("{0} 件失敗", issues.failed),
+        ("中断 {0} 件", issues.interrupted),
+        (
+            "スキップ {0} 件",
+            skipped_before_submission + issues.skipped,
+        ),
+        ("未着手 {0} 件", waiting),
+        ("結果未確認 {0} 件", unknown),
+    ] {
+        if count > 0 {
+            parts.push(fill(label, count));
+        }
+    }
+    for (source, hr) in &issues.examples {
+        parts.push(format!(
+            "{}（{}）",
+            source.display(),
+            windows::core::Error::from_hresult(*hr)
+        ));
+    }
+    parts.push(format!("{}　{}", tr("転送先"), target.display()));
+    Err(parts.join("  "))
 }
 
 pub(crate) fn history_note(status: &str, outcome: &Outcome) -> String {
@@ -119,7 +157,8 @@ pub(crate) fn history_note(status: &str, outcome: &Outcome) -> String {
     } else {
         tr("Ctrl+Z は記録済みの項目だけが対象です。")
     };
-    let mut note = format!("{count}  {scope}  {status}");
+    let recorded = fill("取り消し可能なコピー {0} 件", outcome.recorded_copies);
+    let mut note = format!("{count}  {scope}  {recorded}  {status}");
     for path in &outcome.unrecorded_paths {
         note.push_str("  ");
         note.push_str(&path.to_string_lossy());
@@ -213,11 +252,49 @@ mod tests {
                 let note = history_note("ok", &outcome);
                 assert!(note.contains('7') && note.contains(r"C:\受取\資料 (2).txt"));
                 assert!(!note.contains("(5)") && note.ends_with('…'));
-                let error = failure("error", 2, 4, folder);
+                assert!(note.contains(&fill("取り消し可能なコピー {0} 件", 0)));
+                let error =
+                    completion(Err("error".into()), 6, 2, 2, 0, &Default::default(), folder)
+                        .unwrap_err();
                 assert!(error.contains(&fill("転送先で確認した項目 {0} 件", 2)));
                 assert!(error.contains(&fill("未着手 {0} 件", 4)));
-                assert!(!failure("error", 0, 0, folder).contains(&fill("未着手 {0} 件", 0)));
+                assert!(
+                    !completion(Err("error".into()), 0, 0, 0, 0, &Default::default(), folder)
+                        .unwrap_err()
+                        .contains(&fill("未着手 {0} 件", 0))
+                );
             });
         }
+    }
+
+    #[test]
+    fn mixed_transfer_distinguishes_cancelled_failed_skipped_unknown_and_waiting() {
+        use fast_explorer::shell::TransferIssues;
+        let path = Path::new(r"C:\元\日本語😀.txt");
+        let target = Path::new(r"C:\先");
+        let issues = TransferIssues {
+            failed: 1,
+            interrupted: 1,
+            skipped: 1,
+            examples: vec![(path.into(), windows::Win32::Foundation::E_ACCESSDENIED)],
+        };
+        for language in crate::language::Language::all() {
+            language.with_active(|| {
+                // 10件のうち事前スキップ2、送出6（成功2・失敗1・中断1・無視1・不明1）、未着手2。
+                let msg = completion(Ok(()), 10, 6, 2, 2, &issues, target).unwrap_err();
+                for (label, count) in [
+                    ("転送先で確認した項目 {0} 件", 2),
+                    ("{0} 件失敗", 1),
+                    ("中断 {0} 件", 1),
+                    ("スキップ {0} 件", 3),
+                    ("未着手 {0} 件", 2),
+                    ("結果未確認 {0} 件", 1),
+                ] {
+                    assert!(msg.contains(&fill(label, count)), "{msg}");
+                }
+                assert!(msg.contains("日本語😀.txt") && msg.contains(r"C:\先"));
+            });
+        }
+        assert!(completion(Ok(()), 5, 2, 2, 3, &Default::default(), target).is_ok());
     }
 }

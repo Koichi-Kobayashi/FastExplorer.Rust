@@ -789,3 +789,7 @@ SVGの画像を作成できません|Could not render the SVG.|无法呈现 SVG�
 カスタム|Custom|自定义|Personalizado|Benutzerdefiniert|Personnalisé|사용자 지정|कस्टम
 タブの配置|Tab layout|标签页布局|Disposición de las pestañas|Tabanordnung|Disposition des onglets|탭 배치|टैब लेआउट
 操作を選択…|Choose actions…|选择操作…|Elegir acciones…|Aktionen auswählen…|Choisir des actions…|작업 선택…|कार्रवाइयाँ चुनें…
+中断 {0} 件|Cancelled ({0})|已取消 {0} 项|Cancelados ({0})|Abgebrochen ({0})|Annulés ({0})|취소 {0}개|रद्द किए गए ({0})
+結果未確認 {0} 件|Unconfirmed ({0})|结果未确认 {0} 项|Sin confirmar ({0})|Unbestätigt ({0})|Résultat inconnu ({0})|결과 미확인 {0}개|अपुष्ट परिणाम ({0})
+取り消し可能なコピー {0} 件|Copies you can undo ({0})|可撤销的复制项 {0} 个|Copias que se pueden deshacer ({0})|Rückgängig zu machende Kopien ({0})|Copies annulables ({0})|실행 취소 가능한 복사 {0}개|पूर्ववत की जा सकने वाली कॉपियाँ ({0})
+スキップ {0} 件|Skipped ({0})|已跳过 {0} 项|Omitidos ({0})|Übersprungen ({0})|Ignorés ({0})|건너뜀 {0}개|छोड़े गए ({0})

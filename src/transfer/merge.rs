@@ -25,7 +25,7 @@ pub(super) struct Layout {
     directories: BTreeMap<PathBuf, Version>,
     folders: Vec<Folder>,
     delegated: BTreeMap<PathBuf, Folder>,
-    unchecked: Vec<(PathBuf, PathBuf)>,
+    unchecked: BTreeMap<PathBuf, PathBuf>,
     pub(super) blocked: Option<String>,
     started: Option<Instant>,
     visited: usize,
@@ -49,11 +49,14 @@ pub(super) struct Completed {
     pub tag_paths: Vec<(PathBuf, PathBuf)>,
     pub created: HashSet<OsString>,
     pub submitted: usize,
+    pub confirmed: usize,
+    pub issues: shell::TransferIssues,
 }
 
 pub(super) struct Item {
     pub source: PathBuf,
     pub conflict: Option<PathBuf>,
+    pub size: u64,
 }
 
 pub(super) fn plain_dir(metadata: &fs::Metadata) -> bool {
@@ -110,7 +113,6 @@ impl Layout {
         let mut leaves = Vec::new();
         let mut targets = BTreeMap::new();
         let mut unchecked = Vec::new();
-        let mut has_conflict = false;
         while let Some((from, to)) = stack.pop() {
             if self.visited >= ENTRY_LIMIT || start.elapsed() >= TIME_LIMIT {
                 return None;
@@ -148,10 +150,7 @@ impl Layout {
                         stack.push((item.path(), dest));
                         continue;
                     }
-                    Ok(other) if metadata.is_file() && other.is_file() => {
-                        has_conflict = true;
-                        Some(dest)
-                    }
+                    Ok(other) if metadata.is_file() && other.is_file() => Some(dest),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         if plain_dir(&metadata) {
                             unchecked.push((item.path(), dest));
@@ -165,11 +164,13 @@ impl Layout {
                 leaves.push(Item {
                     source: path,
                     conflict,
+                    size: metadata.len(),
                 });
             }
         }
-        // 競合がない場合もフォルダー単位で渡す方がShell本来の動作を保てる。
-        if !has_conflict || start.elapsed() >= TIME_LIMIT {
+        // 同名ファイルがなくても子ごとに履歴を作り、移動元の空フォルダーは
+        // 権限を復元できる場合だけ整理する。空の木だけの結合は従来どおり。
+        if leaves.is_empty() || start.elapsed() >= TIME_LIMIT {
             return None;
         }
         for folder in &folders {
@@ -211,6 +212,22 @@ impl Layout {
         }
         for (source, target) in &self.unchecked {
             safety::tree(source, target, mode.moves(source, target))?;
+        }
+        Ok(())
+    }
+
+    // 別の転送で Windows の確認を待つ間に、下位だけにリンクが追加されても
+    // 最上位の更新日時は変わらない。後続で送る木だけ、送出直前に再検査する。
+    fn recheck_trees(&self, paths: &[PathBuf], moving: bool) -> Result<(), String> {
+        if self.delegated.is_empty() && self.unchecked.is_empty() {
+            return Ok(());
+        }
+        for path in paths {
+            if let Some(folder) = self.delegated.get(path) {
+                safety::tree(path, &folder.target, moving)?;
+            } else if let Some(target) = self.unchecked.get(path) {
+                safety::tree(path, target, moving)?;
+            }
         }
         Ok(())
     }
@@ -272,6 +289,11 @@ impl Layout {
             Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 => {
                 Err(safety::link_error(target))
             }
+            // 展開時になかった同名ファイルが現れたら、未確認の置換は行わない。
+            Ok(_) if self.targets.contains_key(path) => Err(crate::language::fill(
+                "{0} を確認できません。",
+                target.display(),
+            )),
             Ok(meta) if meta.is_dir() || listed.is_some() => {
                 safety::ancestors(target)?;
                 if listed.is_some_and(|entry| {
@@ -323,9 +345,10 @@ impl Completed {
         let name = target.file_name().ok_or("置換先を確認できません")?;
         let moved = (item.moving && self.track_moves).then(|| item.from.clone());
         self.submitted += 1;
-        let backup = item
-            .publish()
-            .map_err(|e| format!("{}（{e}）", target.display()))?;
+        let backup = item.publish().map_err(|e| {
+            self.issues.failed += 1;
+            format!("{}（{e}）", target.display())
+        })?;
         // 退避の片付けだけが失敗しても、完了済みの移動や選択先は失わない。
         if let Some(source) = moved {
             self.tag_paths.push((source, target.clone()));
@@ -373,7 +396,6 @@ impl Completed {
         let _directories = layout.guard_batch(folder, paths)?;
         // 比較画面での置換は処理済み。既存フォルダーとの結合はShellへ渡す。新しく作るコピー
         // だけ、確定前に内容を記録する。「両方保持」と同じ場所への貼り付けを含む。
-        let mut names = HashSet::new();
         let mut regular = Vec::new();
         let paths = if moving {
             paths
@@ -387,20 +409,26 @@ impl Completed {
                     regular.push(path.clone());
                 }
             }
-            self.submitted += fresh.len();
-            let published = crate::journal::copies::copy_new(
+            if self.submitted > 0 {
+                layout.recheck_trees(&fresh, false)?;
+            }
+            let mut published = shell::Receipt {
+                check_source: self.check_source.clone(),
+                ..Default::default()
+            };
+            let result = crate::journal::copies::copy_new(
                 &fresh,
                 folder,
                 None,
-                self.check_source.clone(),
                 &mut self.budget,
                 &mut self.history,
-                &mut names,
+                &mut published,
             );
-            if let Err(error) = published {
-                self.add_names(folder, root, names)?;
-                return Err(error);
-            }
+            // 後続の結合を中止しても、すでに確定したコピーは結果に反映する。
+            self.submitted += published.submitted;
+            self.issues.append(published.issues);
+            self.add_names(folder, root, published.names)?;
+            result?;
             regular.as_slice()
         };
         let mut before = Vec::new();
@@ -424,15 +452,19 @@ impl Completed {
             check_source: self.check_source.clone(),
             ..Default::default()
         };
-        self.submitted += paths.len();
+        if self.submitted > 0 {
+            layout.recheck_trees(paths, moving)?;
+        }
         let result = shell::transfer_recorded(paths, folder, moving, keep_both, &mut receipt);
+        self.submitted += receipt.submitted;
+        self.issues.append(receipt.issues);
         if !moving {
             // Windowsに委ねた結合では子別の履歴は作れない。完了通知のある名前だけを報告する。
             for name in &receipt.names {
                 self.budget.omit(folder, name);
             }
         }
-        names.extend(receipt.names);
+        let names = receipt.names;
         self.tag_paths.extend(receipt.moves);
         // Shell側の一部成功でも、実際の出力と移動前のIDを照合できた項目だけを反映する。
         let steps = if before.is_empty() {
@@ -455,6 +487,8 @@ impl Completed {
         root: &Path,
         names: HashSet<OsString>,
     ) -> Result<(), String> {
+        // 表示上の選択は最上位1行でも、確定した子はそれぞれ1件として数える。
+        self.confirmed += names.len();
         if folder == root {
             self.created.extend(names);
         } else if !names.is_empty() {
@@ -472,6 +506,20 @@ impl Completed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmed_children_share_one_selection_without_losing_their_count() {
+        let mut completed = Completed::default();
+        let root = Path::new(r"C:\受取");
+        for folder in ["資料", r"資料\月別"] {
+            let names = HashSet::from(["明細.txt".into(), "一覧.txt".into()]);
+            completed
+                .add_names(&root.join(folder), root, names)
+                .unwrap();
+        }
+        assert_eq!(completed.confirmed, 4);
+        assert_eq!(completed.created, HashSet::from(["資料".into()]));
+    }
 
     #[test]
     fn exhausted_budget_leaves_the_entire_folder_to_the_shell() -> std::io::Result<()> {

@@ -2,7 +2,7 @@
 //! 比較結果の届いていない行でもスキップやキャンセルを選べる。
 use crate::language::{fill, tr};
 mod notice;
-pub(crate) use notice::{details, history_note};
+pub(crate) use notice::{completion, details, history_note};
 mod merge;
 mod paste;
 #[cfg(test)]
@@ -207,9 +207,6 @@ impl Plan {
             } else {
                 source.symlink_metadata().ok()
             };
-            if !moving && let Some(meta) = info.as_ref() {
-                plan.estimate.add(&source, meta.len());
-            }
             if let Some(existing) = existing {
                 if let Some(path) =
                     merge::collision_link(&source, info.as_ref(), &target, &existing)
@@ -233,6 +230,10 @@ impl Plan {
                     };
                     originals.merged.push(source);
                     for file in files {
+                        // 結合した親はコピーしない。比較時に取得済みの子のサイズを使う。
+                        if !moving {
+                            plan.estimate.add(&file.source, file.size);
+                        }
                         originals.capture(&file.source, &mut parents);
                         if let Some(dest) = file.conflict {
                             plan.conflict(dest);
@@ -241,6 +242,9 @@ impl Plan {
                     }
                     continue;
                 }
+            }
+            if !moving && let Some(meta) = info.as_ref() {
+                plan.estimate.add(&source, meta.len());
             }
             if plan.estimate.exceeded() && originals.entries.is_empty() {
                 originals.capture(&source, &mut ParentCache::default());
@@ -392,16 +396,15 @@ impl Plan {
         })();
         completed.finish_history();
         self.routing.finish(&completed.tag_paths);
-        let result = result.map_err(|error: String| {
-            notice::failure(
-                &error,
-                completed.created.len(),
-                self.paths.len().saturating_sub(
-                    completed.submitted + choices.iter().filter(|&&c| c == Choice::Skip).count(),
-                ),
-                &self.destination,
-            )
-        });
+        let result = notice::completion(
+            result,
+            self.paths.len() + self.routing.skipped,
+            completed.submitted,
+            completed.confirmed,
+            skipped,
+            &completed.issues,
+            &self.destination,
+        );
         Message::DropDone(Arc::new(Outcome {
             sources: self.routing.sources.clone(),
             mixed: self.routing.mode == Mode::Mixed,
@@ -410,7 +413,8 @@ impl Plan {
             history: Arc::new(completed.history),
             tag_paths: Arc::new(completed.tag_paths),
             created: Arc::new(completed.created),
-            skipped,
+            skipped: skipped + completed.issues.skipped,
+            recorded_copies: completed.budget.recorded,
             unrecorded: completed.budget.unrecorded,
             unrecorded_paths: completed.budget.examples,
         }))

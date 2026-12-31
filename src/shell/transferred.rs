@@ -10,10 +10,63 @@ use windows::core::{HRESULT, PCWSTR, Ref, Result, implement};
 
 pub type SourceCheck = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
+// 進捗画面が閉じた後も、Windows が通知した範囲だけを
+// 伝える。全件のパスを保持せず、該当する項目の例は最初の3件に絞る。
+#[derive(Default)]
+pub struct TransferIssues {
+    pub failed: usize,
+    pub interrupted: usize,
+    pub skipped: usize,
+    pub examples: Vec<(PathBuf, HRESULT)>,
+}
+
+impl TransferIssues {
+    fn record(&mut self, source: &Path, hr: HRESULT) {
+        use windows::Win32::{
+            Foundation::{E_ABORT, ERROR_CANCELLED},
+            UI::Shell::{
+                COPYENGINE_E_CANCELLED, COPYENGINE_E_USER_CANCELLED, COPYENGINE_S_USER_IGNORED,
+            },
+        };
+        if hr == COPYENGINE_S_USER_IGNORED {
+            self.skipped += 1;
+            return;
+        }
+        if matches!(
+            hr,
+            E_ABORT | COPYENGINE_E_CANCELLED | COPYENGINE_E_USER_CANCELLED
+        ) || hr == ERROR_CANCELLED.to_hresult()
+        {
+            self.interrupted += 1;
+        } else if hr.is_err() {
+            self.failed += 1;
+        } else {
+            return;
+        }
+        if self.examples.len() < 3 {
+            self.examples.push((source.to_owned(), hr));
+        }
+    }
+
+    pub fn append(&mut self, other: Self) {
+        self.failed += other.failed;
+        self.interrupted += other.interrupted;
+        self.skipped += other.skipped;
+        self.examples.extend(
+            other
+                .examples
+                .into_iter()
+                .take(3usize.saturating_sub(self.examples.len())),
+        );
+    }
+}
+
 /// コピー先の選択には名前だけ、タグの移動にはShellが通知した移動元と移動先の組を使う。
 #[derive(Default)]
 pub struct Receipt {
     pub check_source: Option<SourceCheck>,
+    pub submitted: usize,
+    pub issues: TransferIssues,
     pub names: HashSet<OsString>,
     pub moves: Vec<(PathBuf, PathBuf)>,
     pub track_moves: bool,
@@ -51,11 +104,20 @@ impl Completed_Impl {
     fn record(
         &self,
         result: HRESULT,
+        item: Ref<'_, IShellItem>,
         created: Ref<'_, IShellItem>,
-        original: Option<PathBuf>,
         copying: bool,
     ) {
-        if result.is_err() {
+        if result.is_err() || result == windows::Win32::UI::Shell::COPYENGINE_S_USER_IGNORED {
+            // 子の失敗を親の失敗として重ねて数えない。パス不明の場合は未確認とする。
+            // 余計な Shell 問い合わせは失敗・スキップ時だけに限定する。
+            if let Some(source) = matching_source(
+                self.original.as_deref(),
+                item.as_ref().and_then(item_path).as_deref(),
+            ) && let Ok(mut receipt) = self.receipt.lock()
+            {
+                receipt.issues.record(source, result);
+            }
             return;
         }
         let Some(path) = created.as_ref().and_then(item_path) else {
@@ -70,11 +132,11 @@ impl Completed_Impl {
             && let Ok(mut receipt) = self.receipt.lock()
         {
             receipt.names.insert(name.into());
-            if let Some(source) = original {
+            if let Some(source) = &self.original {
                 if copying {
-                    receipt.copies.push((source, path));
+                    receipt.copies.push((source.clone(), path));
                 } else if receipt.track_moves {
-                    receipt.moves.push((source, path));
+                    receipt.moves.push((source.clone(), path));
                 }
             }
         }
@@ -138,14 +200,14 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
     fn PostMoveItem(
         &self,
         _dwflags: u32,
-        _psiitem: Ref<'_, IShellItem>,
+        item: Ref<'_, IShellItem>,
         _psidestinationfolder: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
         result: HRESULT,
         created: Ref<'_, IShellItem>,
     ) -> Result<()> {
         // 移動後には元のShell項目からパスを復元できないことがある。
-        self.record(result, created, self.original.clone(), false);
+        self.record(result, item, created, false);
         Ok(())
     }
     fn PreCopyItem(
@@ -160,13 +222,13 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
     fn PostCopyItem(
         &self,
         _dwflags: u32,
-        _psiitem: Ref<'_, IShellItem>,
+        item: Ref<'_, IShellItem>,
         _psidestinationfolder: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
         result: HRESULT,
         created: Ref<'_, IShellItem>,
     ) -> Result<()> {
-        self.record(result, created, self.original.clone(), true);
+        self.record(result, item, created, true);
         Ok(())
     }
     fn PreDeleteItem(&self, flags: u32, item: Ref<'_, IShellItem>) -> Result<()> {
@@ -242,6 +304,36 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
     fn ResumeTimer(&self) -> Result<()> {
         Ok(())
     }
+}
+
+#[test]
+fn transfer_issues_count_only_failed_cancelled_and_ignored_items_and_limit_examples() {
+    use windows::Win32::{
+        Foundation::{E_ABORT, E_ACCESSDENIED, ERROR_CANCELLED, S_OK},
+        UI::Shell::{
+            COPYENGINE_E_CANCELLED, COPYENGINE_E_USER_CANCELLED, COPYENGINE_S_USER_IGNORED,
+        },
+    };
+    let path = Path::new(r"C:\元\項目");
+    let mut issues = TransferIssues::default();
+    for status in [S_OK, COPYENGINE_S_USER_IGNORED, E_ACCESSDENIED, E_ABORT] {
+        issues.record(path, status);
+    }
+    let mut next = TransferIssues::default();
+    for status in [
+        ERROR_CANCELLED.to_hresult(),
+        COPYENGINE_E_CANCELLED,
+        COPYENGINE_E_USER_CANCELLED,
+    ] {
+        next.record(path, status);
+    }
+    issues.append(next);
+    assert_eq!(
+        (issues.failed, issues.interrupted, issues.skipped),
+        (1, 4, 1)
+    );
+    assert_eq!(issues.examples.len(), 3);
+    assert_eq!(issues.examples[0].1, E_ACCESSDENIED);
 }
 
 #[test]

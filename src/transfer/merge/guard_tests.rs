@@ -3,6 +3,110 @@ use super::*;
 use crate::transfer::Mode;
 use std::io;
 
+#[test]
+fn merge_without_file_conflicts_tracks_children_and_preserves_existing_files() -> io::Result<()> {
+    for moving in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        // Shell に渡すパスは親を一段ずつ結合して Windows の区切りを使う。
+        let from = tmp.path().join("元").join("資料");
+        let root = tmp.path().join("先");
+        let to = root.join("資料").join("月別");
+        fs::create_dir_all(from.join("月別"))?;
+        fs::create_dir_all(&to)?;
+        let input = from.join("月別").join("項目");
+        let output = to.join("項目");
+        let unrelated = to.join("既存");
+        fs::write(&input, b"new")?;
+        fs::write(&unrelated, b"keep")?;
+        let plan = crate::transfer::Plan::new(vec![from], root, moving, None);
+        assert!(plan.conflicts.is_empty() && plan.layout.delegated().len() == 0);
+        assert_eq!(plan.paths.as_slice(), std::slice::from_ref(&input));
+        let crate::app::Message::DropDone(done) = plan.start(false) else {
+            panic!("競合も上限超過もない結合");
+        };
+        assert!(done.result.is_ok(), "{:?}", done.result);
+        assert_eq!(fs::read(&output)?, b"new");
+        assert_eq!(input.try_exists()?, !moving);
+        assert_eq!(done.unrecorded, 0);
+        assert!(done.history.iter().any(|step| step.to == output));
+        let undo = crate::journal::replay(&done.history, false);
+        assert_eq!(undo.done.len(), done.history.len(), "{}", undo.note());
+        assert_eq!(fs::read(input)?, b"new");
+        assert!(!output.try_exists()?);
+        assert_eq!(fs::read(unrelated)?, b"keep");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_late_conflict_in_a_previously_clear_merge_stops_before_dispatch() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("元");
+    let target = tmp.path().join("先");
+    fs::create_dir(&source)?;
+    fs::create_dir(&target)?;
+    fs::write(source.join("項目"), b"new")?;
+    let mut layout = Layout::default();
+    let leaves = layout.expand(&source, &target).unwrap();
+    assert_eq!(leaves[0].size, 3);
+    layout.validate(Mode::Copy).map_err(io::Error::other)?;
+    fs::write(target.join("項目"), b"keep")?;
+    for moving in [false, true] {
+        let mut completed = Completed::default();
+        assert!(
+            layout
+                .transfer(
+                    &[source.join("項目")],
+                    tmp.path(),
+                    moving,
+                    false,
+                    &mut completed
+                )
+                .is_err()
+        );
+        assert_eq!(completed.submitted, 0);
+    }
+    assert_eq!(fs::read(source.join("項目"))?, b"new");
+    assert_eq!(fs::read(target.join("項目"))?, b"keep");
+    Ok(())
+}
+
+#[test]
+fn later_delegated_merge_rechecks_descendants_after_earlier_batches() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("元/資料");
+    let target = tmp.path().join("先/資料");
+    fs::create_dir_all(source.join("下位"))?;
+    fs::create_dir_all(target.join("下位"))?;
+    fs::write(source.join("下位/項目"), b"old")?;
+    let mut layout = Layout {
+        visited: ENTRY_LIMIT,
+        ..Layout::default()
+    };
+    assert!(layout.expand(&source, &target).is_none());
+    layout.validate(Mode::Copy).map_err(io::Error::other)?;
+    fs::create_dir(target.join("下位/項目"))?;
+    let mut completed = Completed {
+        submitted: 1,
+        ..Completed::default()
+    };
+    assert!(
+        layout
+            .transfer(
+                std::slice::from_ref(&source),
+                &tmp.path().join("先"),
+                false,
+                false,
+                &mut completed
+            )
+            .is_err()
+    );
+    assert_eq!(completed.submitted, 1);
+    assert_eq!(fs::read(source.join("下位/項目"))?, b"old");
+    assert!(target.join("下位/項目").is_dir());
+    Ok(())
+}
+
 fn prepare(root: &Path) -> io::Result<(Layout, PathBuf, PathBuf)> {
     let source = root.join("元/資料");
     let target = root.join("先/資料");

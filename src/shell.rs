@@ -18,7 +18,7 @@ use std::{
     os::windows::ffi::OsStringExt,
     path::{Component, Path, PathBuf},
 };
-pub use transferred::{Receipt, SourceCheck};
+pub use transferred::{Receipt, SourceCheck, TransferIssues};
 use windows::{
     Win32::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
@@ -725,7 +725,7 @@ fn transfer_items(
         track_moves: receipt.track_moves,
         ..Default::default()
     }));
-    let result = with_file_operation(flags, |operation| unsafe {
+    let mut result = with_file_operation(flags, |operation| unsafe {
         let target = item(destination)?;
         let destination: std::sync::Arc<Path> = item_path(&target)
             .unwrap_or_else(|| destination.into())
@@ -740,7 +740,9 @@ fn transfer_items(
             }
             .into()
         };
-        let common = observer(None);
+        // 通常の複数項目では元の照合用のイベントを使い回す。単一の移動でも
+        // 元の名前を保持して、失敗・中断した対象を通知できるようにする。
+        let common = observer((paths.len() == 1).then(|| paths[0].clone()));
         let requested = new_name
             .as_ref()
             .map_or(PCWSTR::null(), |name| PCWSTR(name.as_ptr()));
@@ -766,9 +768,21 @@ fn transfer_items(
                 )?;
             }
         }
+        // キュー作成中の失敗なら PerformOperations は呼ばれず、全件が未着手。
+        receipt.submitted += paths.len();
         Ok(())
     });
     if let Ok(mut finished) = created.lock() {
+        // Shell全体の戻り値が成功でも、個々の中断・失敗は次のバッチに持ち越さない。
+        // 成功通知はこの後で必ず回収し、選択・取り消し・タグを失わないようにする。
+        if result.is_ok() {
+            if finished.issues.interrupted != 0 {
+                result = Err("ファイル操作が中断されました。一覧を更新しました".into());
+            } else if finished.issues.failed != 0 {
+                result = Err("ファイル転送を完了できませんでした".into());
+            }
+        }
+        receipt.issues.append(std::mem::take(&mut finished.issues));
         receipt.names.extend(finished.names.drain());
         receipt.copies.append(&mut finished.copies);
         // 完了通知が届いても、スキップや中断で元が残っているときはタグを変更しない。

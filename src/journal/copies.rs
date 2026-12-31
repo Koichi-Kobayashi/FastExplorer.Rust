@@ -16,6 +16,7 @@ pub(crate) const MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) struct Budget {
     items: usize,
     bytes: u64,
+    pub recorded: usize,
     pub unrecorded: usize,
     pub examples: Vec<PathBuf>,
 }
@@ -343,10 +344,9 @@ pub(crate) fn copy_new(
     paths: &[PathBuf],
     parent: &Path,
     requested: Option<&std::ffi::OsStr>,
-    check_source: Option<shell::SourceCheck>,
     budget: &mut Budget,
     history: &mut Vec<Step>,
-    created: &mut HashSet<OsString>,
+    published: &mut shell::Receipt,
 ) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());
@@ -357,10 +357,13 @@ pub(crate) fn copy_new(
     }
     let stage = Stage::create(parent).map_err(|e| e.to_string())?;
     let mut receipt = shell::Receipt {
-        check_source,
+        check_source: published.check_source.clone(),
         ..Default::default()
     };
     let mut result = shell::stage_copies(paths, &stage.0, &mut receipt);
+    // 作業場所での名前は選択に使わない。実際に公開した後の名前だけを返す。
+    published.submitted += receipt.submitted;
+    published.issues.append(receipt.issues);
     let mut parents = ParentCache::default();
     for (source, path) in receipt.copies {
         let mut publish = || -> io::Result<_> {
@@ -398,24 +401,30 @@ pub(crate) fn copy_new(
                     step.confirm_publication().ok()
                 }) {
                     history.push(step);
+                    budget.recorded += 1;
                 } else {
                     budget.omit(parent, &name);
                 }
-                created.insert(name);
+                published.names.insert(name);
             }
             Err(error) => {
+                published.issues.failed += 1;
                 result = Err(format!(
                     "コピーを確定できませんでした。{} ({error})",
-                    path.display()
+                    source.display()
                 ));
             }
         }
     }
     if fs::read_dir(&stage.0).is_ok_and(|mut files| files.next().is_some()) {
-        return Err(format!(
+        let pending = format!(
             "一時フォルダーに未確定の項目があります。{}",
             stage.0.display()
-        ));
+        );
+        return Err(match result {
+            Ok(()) => pending,
+            Err(error) => format!("{}  {pending}", crate::language::tr(&error)),
+        });
     }
     result
 }
@@ -429,14 +438,60 @@ mod tests {
             &[source.into()],
             destination,
             None,
-            None,
             &mut Budget::default(),
             &mut history,
-            &mut HashSet::new(),
+            &mut shell::Receipt::default(),
         )
         .map_err(io::Error::other)?;
         assert_eq!(history.len(), 1);
         Ok(history)
+    }
+
+    #[test]
+    fn only_the_confirmed_copy_within_each_limit_can_be_undone() -> io::Result<()> {
+        // 既に予算を使った状態から残り1件だけを記録する。大きな実データは不要。
+        for mut budget in [
+            Budget {
+                items: MAX_ITEMS - 1,
+                ..Default::default()
+            },
+            Budget {
+                bytes: MAX_BYTES - 1,
+                ..Default::default()
+            },
+        ] {
+            let temp = tempfile::tempdir()?;
+            let target = temp.path().join("受取");
+            fs::create_dir(&target)?;
+            let sources = ["青", "緑"].map(|name| temp.path().join(name));
+            for source in &sources {
+                fs::write(source, b"1")?;
+            }
+            let mut steps = Vec::new();
+            let mut output = shell::Receipt::default();
+            copy_new(
+                &sources,
+                &target,
+                None,
+                &mut budget,
+                &mut steps,
+                &mut output,
+            )
+            .map_err(io::Error::other)?;
+            assert_eq!((output.submitted, output.names.len()), (2, 2));
+            assert_eq!((budget.recorded, budget.unrecorded), (1, 1));
+            assert_eq!(budget.examples.len(), 1);
+            assert_eq!(steps.len(), 1);
+            assert_ne!(steps[0].to, budget.examples[0]);
+            let undo = replay(&steps, false);
+            assert_eq!(undo.done.len(), 1, "{}", undo.note());
+            assert!(!steps[0].to.try_exists()?);
+            assert_eq!(fs::read(&budget.examples[0])?, b"1");
+            for source in &sources {
+                assert_eq!(fs::read(source)?, b"1");
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -513,17 +568,15 @@ mod tests {
                     let target = tempfile::tempdir_in(root.path())?;
                     let mut steps = Vec::new();
                     let mut receipt = shell::Receipt::default();
-                    let mut created = HashSet::new();
                     let now = Instant::now();
                     if history {
                         copy_new(
                             &paths,
                             target.path(),
                             None,
-                            None,
                             &mut Budget::default(),
                             &mut steps,
-                            &mut created,
+                            &mut receipt,
                         )
                         .map_err(io::Error::other)?;
                     } else {
@@ -571,10 +624,9 @@ mod tests {
             &paths,
             &target,
             None,
-            None,
             &mut Budget::default(),
             &mut steps,
-            &mut HashSet::new(),
+            &mut shell::Receipt::default(),
         )
         .map_err(io::Error::other)?;
         let undo = replay(&steps, false);

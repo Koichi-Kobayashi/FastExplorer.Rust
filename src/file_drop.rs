@@ -109,6 +109,7 @@ pub struct Outcome {
     pub tag_paths: Arc<Vec<(PathBuf, PathBuf)>>,
     pub created: Arc<std::collections::HashSet<std::ffi::OsString>>,
     pub skipped: usize,
+    pub recorded_copies: usize,
     pub unrecorded: usize,
     pub unrecorded_paths: Vec<PathBuf>,
 }
@@ -124,6 +125,7 @@ impl Outcome {
             tag_paths: Arc::default(),
             created: Arc::default(),
             skipped: 0,
+            recorded_copies: 0,
             unrecorded: 0,
             unrecorded_paths: Vec::new(),
         }
@@ -225,7 +227,12 @@ impl Transfer {
 }
 
 // 指定先が既存のフォルダーなら通常の競合確認を使う。新しいパスなら最終名をShellに渡す。
-fn transfer_as(path: PathBuf, target: PathBuf, moving: bool, track_moves: bool) -> Message {
+pub(crate) fn transfer_as(
+    path: PathBuf,
+    target: PathBuf,
+    moving: bool,
+    track_moves: bool,
+) -> Message {
     use crate::journal::{Step, Version};
     let Some(parent) = target.parent() else {
         return Message::DropDone(Arc::new(Outcome::failed(target)));
@@ -242,15 +249,27 @@ fn transfer_as(path: PathBuf, target: PathBuf, moving: bool, track_moves: bool) 
         outcome.result = Err("同名の項目があるか、転送先を確認できません".into());
     } else if !moving {
         let mut budget = crate::journal::copies::Budget::default();
-        outcome.result = crate::journal::copies::copy_new(
+        let mut published = fast_explorer::shell::Receipt::default();
+        let result = crate::journal::copies::copy_new(
             &[path],
             parent,
             target.file_name(),
-            None,
             &mut budget,
             Arc::make_mut(&mut outcome.history),
-            Arc::make_mut(&mut outcome.created),
+            &mut published,
         );
+        outcome.result = crate::transfer::completion(
+            result,
+            1,
+            published.submitted,
+            published.names.len(),
+            0,
+            &published.issues,
+            parent,
+        );
+        outcome.skipped = published.issues.skipped;
+        outcome.created = Arc::new(published.names);
+        outcome.recorded_copies = budget.recorded;
         outcome.unrecorded = budget.unrecorded;
         outcome.unrecorded_paths = budget.examples;
     } else {
@@ -261,16 +280,23 @@ fn transfer_as(path: PathBuf, target: PathBuf, moving: bool, track_moves: bool) 
             track_moves,
             ..Default::default()
         };
-        outcome.result = fast_explorer::shell::transfer_as(&path, &target, moving, &mut receipt);
+        let result = fast_explorer::shell::transfer_as(&path, &target, moving, &mut receipt);
+        outcome.result = crate::transfer::completion(
+            result,
+            1,
+            receipt.submitted,
+            receipt.names.len(),
+            0,
+            &receipt.issues,
+            parent,
+        );
         let created = receipt.names;
         outcome.tag_paths = Arc::new(receipt.moves);
         outcome.sources.extend(path.parent().map(Path::to_owned));
         if let Some(step) = before {
             outcome.history = Arc::new(Step::renamed_moves(vec![step], parent, &created));
         }
-        if outcome.result.is_ok() && created.is_empty() {
-            outcome.skipped = 1;
-        }
+        outcome.skipped = receipt.issues.skipped;
         outcome.created = Arc::new(created);
     }
     Message::DropDone(Arc::new(outcome))
