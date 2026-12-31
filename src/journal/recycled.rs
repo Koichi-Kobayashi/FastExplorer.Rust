@@ -172,6 +172,12 @@ pub fn prepare_recycle(
 }
 
 impl RecyclePlan {
+    pub(crate) fn matches_source(&self, path: &Path, source: &TransferSource) -> bool {
+        self.targets
+            .get(path)
+            .is_some_and(|target| source.matches_step(&target.step))
+    }
+
     pub fn paths(&self) -> &[PathBuf] {
         &self.paths
     }

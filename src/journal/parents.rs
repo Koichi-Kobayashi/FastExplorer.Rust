@@ -169,7 +169,7 @@ impl DropLocation {
 
 // 取り消し履歴を作れないハードリンクや再解析ポイントも、転送時は項目自体を照合する。
 // 親の情報は同じ場所のファイルで共有し、確認画面が開いている間はロックを持たない。
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TransferSource {
     parent: Location,
     entry: Identity,
@@ -177,6 +177,25 @@ pub(crate) struct TransferSource {
 }
 
 impl TransferSource {
+    // タグ結果では、異なる親の同名ファイルも別々の対象になる。
+    // 一覧を読み込んだ時点の ID と親を、削除計画に実際に保存した値と照合する。
+    pub(super) fn matches_step(&self, step: &Step) -> bool {
+        self.parent == step.source
+            && self.entry == step.version.into()
+            && self.kind
+                == step.version.attrs
+                    & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0)
+    }
+
+    pub(crate) fn matches_destination(&self, location: &DropLocation) -> bool {
+        let Some((dir, ancestors)) = location.location.0.split_last() else {
+            return false;
+        };
+        self.kind == FILE_ATTRIBUTE_DIRECTORY.0
+            && self.entry == dir.entry
+            && self.parent.0.as_ref() == ancestors
+    }
+
     pub(crate) fn capture(path: &Path, parents: &mut ParentCache) -> Option<Self> {
         let parent = parents.capture(path.parent()?)?;
         let version = Version::inspect_entry(&handle(path, false).ok()?, true).ok()?;

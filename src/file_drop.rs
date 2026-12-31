@@ -211,7 +211,7 @@ impl Transfer {
         } else if create_today && let Err(e) = prepare_today(&paths[0], &destination) {
             failed.result = Err(format!("仕分け先を準備できません（{e}）"));
         } else if let Some(probe) = self.tab_probe {
-            match probe.plan(paths, destination, moving) {
+            match probe.plan(paths, destination, moving, sequence) {
                 Ok(plan) => return plan.start(track_moves),
                 Err(e) => failed.result = Err(e),
             }

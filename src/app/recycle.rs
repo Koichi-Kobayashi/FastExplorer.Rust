@@ -22,6 +22,7 @@ pub struct Prompt {
     generation: Generation,
     selection: Arc<Selection>,
     plan: Option<Arc<RecyclePlan>>,
+    tagged: Option<(Arc<()>, Arc<Selection>)>,
 }
 
 impl Drop for Prompt {
@@ -38,6 +39,7 @@ impl Prompt {
             generation: tab.request,
             selection: tab.selection.clone(),
             plan: None,
+            tagged: None,
         }
     }
 
@@ -64,6 +66,14 @@ impl Prompt {
         self.tab == tab.id
             && self.generation == tab.request
             && Arc::ptr_eq(&self.selection, &tab.selection)
+    }
+
+    fn matches_view(&self, app: &Explorer) -> bool {
+        self.current(&app.tabs[app.active])
+            && self.tagged.as_ref().is_none_or(|(ticket, selection)| {
+                app.active_tag_view()
+                    .is_some_and(|v| v.matches_selection(ticket, selection))
+            })
     }
 }
 
@@ -97,6 +107,22 @@ fn capture(paths: &SelectedPaths, task: &Task) -> Captured {
 }
 
 impl Explorer {
+    pub(super) fn prepare_tag_recycle(
+        &mut self,
+        ticket: Arc<()>,
+        selected: tag_view::TaggedSelection,
+        context: &Workers,
+    ) {
+        let id = self.edit_id.wrapping_add(1);
+        let selection = selected.selection.clone();
+        let task = context.submit(
+            move |task| Message::RecycleReady(id, selected.capture_recycle(&task)),
+            Message::RecycleReady(id, Err("選択内容を確認してください".into())),
+        );
+        let mut prompt = Prompt::pending(&self.tabs[self.active], task);
+        prompt.tagged = Some((ticket, selection));
+        self.begin_edit(EditKind::Recycle(prompt), String::new());
+    }
     // 同じフレームでは描画時の選択変更よりワーカーの応答が先に処理される。
     pub(crate) fn row_menu_input(&mut self, input: &egui::RawInput, frame_pressed: bool) {
         use egui::Event;
@@ -245,7 +271,7 @@ impl Explorer {
         if *active != id || self.busy {
             return;
         }
-        if !prompt.current(&self.tabs[self.active]) {
+        if !prompt.matches_view(self) {
             self.cancel_edit();
             return;
         }

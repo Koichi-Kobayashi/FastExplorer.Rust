@@ -845,6 +845,7 @@ impl Screen {
                         key,
                         view,
                         tags::Details {
+                            delete_focus: &mut self.delete_focus,
                             tags: &app.tags,
                             settings: &app.columns,
                             drag: &mut self.column_drag,

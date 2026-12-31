@@ -9,6 +9,7 @@ pub(crate) struct TabProbe(Arc<Check>);
 struct Check {
     folder: PathBuf,
     items: Items,
+    tagged: Option<crate::journal::TransferSource>,
     result: OnceLock<Result<DropLocation, String>>,
 }
 
@@ -40,10 +41,24 @@ impl Check {
 }
 
 impl TabProbe {
+    pub(crate) fn tagged(
+        folder: PathBuf,
+        source: crate::journal::TransferSource,
+        sequence: u32,
+    ) -> Self {
+        Self(Arc::new(Check {
+            folder,
+            items: Items::Clipboard(Some(sequence)),
+            tagged: Some(source),
+            result: OnceLock::new(),
+        }))
+    }
+
     pub fn start(transfer: &Transfer, ctx: &egui::Context) -> Self {
         let check = Arc::new(Check {
             folder: transfer.destination.clone(),
             items: transfer.items.clone(),
+            tagged: None,
             result: OnceLock::new(),
         });
         let weak = Arc::downgrade(&check);
@@ -93,10 +108,21 @@ impl TabProbe {
         paths: Vec<PathBuf>,
         folder: PathBuf,
         moving: bool,
+        sequence: Option<u32>,
     ) -> Result<Plan, String> {
         let check = &self.0;
         if folder != check.folder {
             return Err(fill("{0} を確認できません。", folder.display()));
+        }
+        // tag: 自体は貼り付け先にならない。選択した実フォルダーだけを受け付け、
+        // 確認画面の間も通常のタブ転送と同じ宛先検査を使う。
+        if let Some(expected) = &check.tagged {
+            let current =
+                DropLocation::capture(&folder, &paths, || false).map_err(|e| check.error(e))?;
+            if !expected.matches_destination(&current) {
+                return Err(fill("{0} を確認できません。", folder.display()));
+            }
+            return Ok(Plan::new(paths, folder, moving, sequence).checked_tab(current));
         }
         // 素早く離した場合やキューが満杯の場合は、転送ワーカーで同じ検証を完了する。
         let saved = check
@@ -116,6 +142,33 @@ impl TabProbe {
 mod tests {
     use super::*;
     use std::{fs, io};
+
+    #[test]
+    fn tagged_paste_rejects_replaced_folder_before_transfer() -> io::Result<()> {
+        use crate::journal::{ParentCache, TransferSource};
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("先");
+        let file = dir.path().join("資料.txt");
+        fs::create_dir(&folder)?;
+        fs::write(&file, "test")?;
+        let source = TransferSource::capture(&folder, &mut ParentCache::default()).unwrap();
+        let probe = TabProbe::tagged(folder.clone(), source, 7);
+        assert!(
+            probe
+                .plan(vec![file.clone()], folder.clone(), false, None)
+                .is_ok()
+        );
+        fs::rename(&folder, dir.path().join("旧"))?;
+        fs::create_dir(&folder)?;
+        assert!(
+            probe
+                .plan(vec![file.clone()], folder.clone(), false, None)
+                .is_err()
+        );
+        assert_eq!(fs::read(&file)?, b"test");
+        assert_eq!(fs::read_dir(folder)?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn tab_rejects_same_parent_and_descendant_under_verbatim_aliases() -> io::Result<()> {

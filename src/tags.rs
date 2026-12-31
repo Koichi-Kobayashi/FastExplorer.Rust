@@ -33,6 +33,7 @@ impl Default for Tag {
 pub enum Targets {
     Single(PathBuf),
     Selection(SelectedPaths),
+    Tagged(crate::app::tag_view::TaggedSelection),
 }
 
 impl Targets {
@@ -40,6 +41,7 @@ impl Targets {
         match self {
             Self::Single(path) => vec![path],
             Self::Selection(paths) => paths.collect(),
+            Self::Tagged(selected) => selected.paths(),
         }
     }
 }
@@ -52,6 +54,7 @@ pub enum Edit {
     Assign(u64, Targets, bool),
     Toggle(u64, Targets),
     Set(PathBuf, BTreeMap<u64, bool>),
+    SetTagged(crate::app::tag_view::TaggedSelection, BTreeMap<u64, bool>),
     Rename(PathBuf, PathBuf),
     Moved(Arc<Vec<crate::journal::Step>>, bool),
     Transferred(Arc<Vec<crate::journal::Step>>, Arc<Vec<(PathBuf, PathBuf)>>),
@@ -323,6 +326,13 @@ impl Tags {
                     return Err(invalid());
                 };
                 self.assign(id, path.clone(), !self.has(path, id))?;
+            }
+            Edit::SetTagged(selected, changes) => {
+                let paths = selected.paths();
+                let [path] = paths.as_slice() else {
+                    return Err(invalid());
+                };
+                self.apply(Edit::Set(path.clone(), changes))?;
             }
             Edit::Set(path, changes) => {
                 // ダイアログを開いている間に別ウィンドウで付いたタグは残す。

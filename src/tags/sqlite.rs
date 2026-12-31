@@ -424,7 +424,7 @@ fn check_targets(before: &Tags, current: &Tags, edit: &Edit) -> io::Result<()> {
         Edit::Update(id, _) | Edit::Remove(id) | Edit::Assign(id, ..) | Edit::Toggle(id, _) => {
             check(id)
         }
-        Edit::Set(_, changes) => changes.keys().try_for_each(check),
+        Edit::Set(_, changes) | Edit::SetTagged(_, changes) => changes.keys().try_for_each(check),
         // これらの処理はUIの数値IDを使用せず、取引内の最新の関連付けを使う。
         Edit::Add(..) | Edit::Rename(..) | Edit::Moved(..) | Edit::Transferred(..) => Ok(()),
     }
@@ -540,6 +540,16 @@ impl Database {
         edit: Edit,
         pause: impl FnOnce(),
     ) -> io::Result<(Tags, bool)> {
+        // ダイアログの入力中や書き込み待ちに同名の別ファイルへ変わっていれば、
+        // 1件でも違えば一括更新全体を中止する。ディスク照合は書き込みロックの前。
+        if let Edit::Add(_, Some(super::Targets::Tagged(selected)))
+        | Edit::Assign(_, super::Targets::Tagged(selected), _)
+        | Edit::Toggle(_, super::Targets::Tagged(selected))
+        | Edit::SetTagged(selected, _) = &edit
+            && !selected.unchanged()
+        {
+            return Err(io::Error::other("選択内容を確認してください"));
+        }
         let c = self.connection(&root.join("data.db"))?;
         let (tx, guards) = retry::begin(c, before, &edit, pause)?;
         if !version(&tx)? {

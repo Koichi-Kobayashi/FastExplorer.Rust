@@ -3,6 +3,9 @@ use super::*;
 use crate::tags::{Edit as TagEdit, Tag, Tags, Targets};
 use std::sync::{Arc, Weak};
 
+mod interaction;
+pub(crate) use interaction::Interaction;
+
 pub(super) fn color(tag: &Tag) -> Color {
     let [r, g, b] = tag.color;
     Color::from_rgb(r, g, b)
@@ -20,6 +23,7 @@ pub(super) fn location_title<'a>(path: &'a Path, tags: &'a Tags) -> std::borrow:
 }
 
 pub(super) struct Details<'a> {
+    pub(super) delete_focus: &'a mut delete::Focus,
     pub tags: &'a Tags,
     pub settings: &'a columns::Settings,
     pub drag: &'a mut Option<ColumnDrag>,
@@ -37,6 +41,7 @@ pub(super) fn tab(
 ) -> isize {
     use crate::app::tag_view::Action;
     let Details {
+        delete_focus,
         tags,
         settings,
         drag,
@@ -87,27 +92,40 @@ pub(super) fn tab(
     }
     let size = view.table.font_size;
     let clock = crate::dates::Clock::new(preferences.dates);
-    let row = 30. + size;
+    let row = view.table.row_height();
     let (_, header) = ui.allocate_space(vec2(ui.available_width(), HEADER));
     let list = ui.available_rect_before_wrap();
     let mut cols = Columns::new(
-        list,
+        // 自動幅の名前列から引くのは初期幅だけ。パスの幅変更が名前列の縮小に
+        // 相殺されると、広いウィンドウでつまみがポインターに追従しなくなる。
+        list.with_max_x(list.right() - interaction::PathColumn::default().width),
         size,
         settings.layout.for_cloud(false),
         settings.widths(view.table.folder_key),
         preferences.full_row,
     );
-    if can_resize && ui.is_enabled() && !egui::Popup::is_any_open(ui.ctx()) {
+    view.interaction.path.insert(&mut cols);
+    view.poll_drag(ui);
+    let enabled = ui.is_enabled() && !egui::Popup::is_any_open(ui.ctx());
+    if can_resize && enabled {
         cols.drag(ui, &view.table, header, drag, out);
     } else {
         *drag = None;
     }
     let body = cols.body(ui, list, items.len() as f32 * row);
+    delete_focus.body = Some(body.intersect(ui.clip_rect()));
     let width = cols.total.max(body.width());
     let mut sub = child(ui, list, "tag-rows");
     if let Some(pos) = view.table.reveal_position.take() {
         view.table.offset = reveal_offset(view.table.offset, body.height(), pos, row);
     }
+    let preview = interaction::selection(
+        ui,
+        view,
+        body,
+        &cols,
+        enabled && can_resize && drag.is_none(),
+    );
     let scroll = ScrollArea::both()
         .id_salt(("tag-items", key))
         .auto_shrink([false, false])
@@ -125,17 +143,39 @@ pub(super) fn tab(
                 // 仮想スクロールで画面内の行番号が変わってもメニューの対象は固定する。
                 let response = ui.interact(
                     r,
-                    ui.scope_id().with(("tag-row", key, path)),
-                    Sense::click(),
+                    ui.scope_id()
+                        .with(("tag-row", key, std::ptr::from_ref(items), path)),
+                    Sense::click_and_drag(),
                 );
                 let modifiers = accessibility::selection_modifiers(&response);
-                if response.secondary_clicked() || response.middle_clicked() {
-                    // メニューは右クリックした絶対パスの1件だけを対象とする。
-                    view.select(i);
-                } else if response.clicked() {
-                    view.click(i, modifiers.ctrl, modifiers.shift);
+                let name = cols.cell(r, Column::Name);
+                if preview.is_none() {
+                    if response.secondary_clicked() {
+                        view.context_select(i);
+                    } else if response.middle_clicked() {
+                        view.select(i);
+                    } else if response.clicked() {
+                        view.click(i, modifiers.ctrl, modifiers.shift);
+                    } else if enabled
+                        && can_resize
+                        && !view.loading()
+                        && response.drag_started_by(egui::PointerButton::Primary)
+                        && ui.input(|i| {
+                            !i.modifiers.alt
+                                && !i.modifiers.shift
+                                && i.pointer
+                                    .press_origin()
+                                    .is_some_and(|pos| name.intersect(body).contains(pos))
+                        })
+                    {
+                        view.context_select(i);
+                        out.push(view.action(i, Action::DragCopy));
+                    }
                 }
-                let selected = view.table.selection.contains(i);
+                let previous = view.table.selection.contains(i);
+                let selected = preview
+                    .as_ref()
+                    .map_or(previous, |v| v.selected(position, previous));
                 if selected || response.hovered() {
                     ui.painter()
                         .rect_filled(r, 4, if selected { p.active_tab } else { p.hover });
@@ -158,24 +198,13 @@ pub(super) fn tab(
                 } else {
                     '\u{e8a5}'
                 };
-                let name = cols.cell(r, Column::Name);
                 glyph(ui, name.with_max_x(name.left() + 22.), icon, p.muted, 15.);
                 let text = name.with_min_x(name.left() + 26.);
-                let split = text.bottom() - 19.;
-                label(
-                    ui,
-                    text.with_max_y(split),
-                    &entry.name.to_string_lossy(),
-                    p.text,
-                    size,
-                );
-                label(
-                    ui,
-                    text.with_min_y(split - 3.),
-                    &path.to_string_lossy(),
-                    p.muted,
-                    12.,
-                );
+                label(ui, text, &entry.name.to_string_lossy(), p.text, size);
+                let full_path = view.interaction.path.cell(&cols, r);
+                if ui.is_rect_visible(full_path) {
+                    label(ui, full_path, &path.to_string_lossy(), p.muted, size);
+                }
                 for c in cols.layout.order {
                     let cell = cols.cell(r, c);
                     if !cell.is_positive() || !ui.is_rect_visible(cell) {
@@ -213,12 +242,15 @@ pub(super) fn tab(
                         _ => {}
                     }
                 }
+                if preview.is_some() {
+                    continue;
+                }
                 if response.double_clicked() && !modifiers.ctrl && !modifiers.shift {
                     out.push(view.action(i, Action::Open));
                 } else if response.middle_clicked() && item.directory {
                     out.push(view.action(i, Action::NewTab));
                 }
-                if let Some(tag) = tag {
+                if let Some(current_id) = view.id {
                     response.context_menu(|ui| {
                         let mut button = |ui: &mut Ui, text: &str, action| {
                             if ui.button(text).clicked() {
@@ -226,23 +258,53 @@ pub(super) fn tab(
                                 ui.close();
                             }
                         };
-                        button(ui, tr("開く"), Action::Open);
-                        if item.directory {
-                            button(ui, tr("新しいタブで開く"), Action::NewTab);
+                        let single = view.table.selection.count(items.len()) == 1;
+                        if single {
+                            button(ui, tr("開く"), Action::Open);
+                            if item.directory {
+                                button(ui, tr("新しいタブで開く"), Action::NewTab);
+                            }
+                            if path.parent().is_some() {
+                                button(ui, tr("上位フォルダー"), Action::Parent);
+                            }
+                            button(ui, tr("パスをコピー"), Action::CopyPath);
+                            ui.separator();
+                        } else {
+                            ui.weak(crate::language::selected_count(
+                                view.table.selection.count(items.len()),
+                            ));
                         }
-                        if path.parent().is_some() {
-                            button(ui, tr("上位フォルダー"), Action::Parent);
+                        button(ui, tr("切り取り（Ctrl+X）"), Action::Cut);
+                        button(ui, tr("コピー（Ctrl+C）"), Action::Copy);
+                        if single && item.directory && path.parent().is_some() {
+                            button(ui, tr("貼り付け（Ctrl+V）"), Action::Paste);
                         }
-                        button(ui, tr("パスをコピー"), Action::CopyPath);
                         ui.separator();
-                        button(ui, tr("タグの割り当てを編集"), Action::Edit);
+                        if single {
+                            button(ui, tr("タグの割り当てを編集"), Action::Edit);
+                        }
+                        for (label, add) in
+                            [("選択項目に付ける", true), ("選択項目から外す", false)]
+                        {
+                            ui.menu_button(tr(label), |ui| {
+                                ScrollArea::vertical().max_height(300.).show(ui, |ui| {
+                                    for (&id, _) in tags.ordered() {
+                                        button(ui, tags.label(id), Action::Assign(id, add));
+                                    }
+                                });
+                            });
+                        }
+                        button(ui, tr("新しいタグを作成…"), Action::Create);
                         button(
                             ui,
-                            &format!("{} ({})", tr("選択項目から外す"), tag.name),
+                            &format!("{} ({})", tr("選択項目から外す"), tags.label(current_id)),
                             Action::Unassign,
                         );
                         ui.separator();
-                        button(ui, tr("プロパティ"), Action::Properties);
+                        button(ui, tr("ごみ箱へ（Delete）"), Action::Recycle);
+                        if single {
+                            button(ui, tr("プロパティ"), Action::Properties);
+                        }
                     });
                 }
                 response.on_hover_text(path.to_string_lossy());
@@ -253,7 +315,9 @@ pub(super) fn tab(
     view.table.offset = offset.y;
     view.table.horizontal_offset = offset.x;
     let y = body.top() + items.len() as f32 * row - offset.y;
-    if y < body.bottom()
+    if let Some(preview) = &preview {
+        preview.paint(ui, body, p);
+    } else if y < body.bottom()
         && ui
             .interact(
                 body.with_min_y(y),
@@ -266,6 +330,17 @@ pub(super) fn tab(
     }
     // ヘッダーの通常一覧用 Sort は外へ渡さず、対象を特定するチケットを付ける。
     let mut changes = Vec::new();
+    if let Some(sort) = interaction::path_header(
+        ui,
+        view,
+        &cols,
+        p,
+        header,
+        scroll.inner.clone(),
+        can_resize && enabled,
+    ) {
+        out.push(sort);
+    }
     if let Some(c) = cols.header(ui, &view.table, p, header, *drag, &mut changes)
         && can_resize
     {
@@ -489,6 +564,17 @@ pub struct Dialog {
 }
 
 impl Dialog {
+    pub fn assign_tagged(
+        path: PathBuf,
+        tags: Arc<Tags>,
+        selected: crate::app::tag_view::TaggedSelection,
+    ) -> Self {
+        Self {
+            targets: Some(Targets::Tagged(selected)),
+            ..Self::assign(path, tags)
+        }
+    }
+
     pub fn assign(path: PathBuf, tags: Arc<Tags>) -> Self {
         Self {
             selected: Some(path),
@@ -581,16 +667,23 @@ impl Dialog {
                     .add_enabled(!self.changes.is_empty(), egui::Button::new(tr("保存")))
                     .clicked()
                 {
-                    out.push(Message::TagEdit(
-                        tags.clone(),
-                        TagEdit::Set(path.clone(), std::mem::take(&mut self.changes)),
-                    ));
+                    let changes = std::mem::take(&mut self.changes);
+                    let edit = if let Some(Targets::Tagged(selected)) = self.targets.take() {
+                        TagEdit::SetTagged(selected, changes)
+                    } else {
+                        TagEdit::Set(path.clone(), changes)
+                    };
+                    out.push(Message::TagEdit(tags.clone(), edit));
                     done = true;
                 }
                 done |= ui.button(tr("キャンセル")).clicked();
             });
             if create {
-                *self = Self::create(Targets::Single(path.clone()));
+                *self = Self::create(
+                    self.targets
+                        .take()
+                        .unwrap_or_else(|| Targets::Single(path.clone())),
+                );
                 return false;
             }
             if done {

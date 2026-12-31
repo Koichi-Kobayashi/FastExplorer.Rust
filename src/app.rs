@@ -186,6 +186,7 @@ pub enum Message {
     Tagged(Arc<()>, Option<Arc<tag_view::Rows>>),
     TagSort(Arc<()>, Column),
     TagRow(Arc<()>, usize, tag_view::Action),
+    TagSelection(Arc<()>, Arc<Selection>, usize, tag_view::Action),
     TagRowReady(Arc<()>, bool),
     History(Direction),
     Up,
@@ -2343,6 +2344,14 @@ impl Explorer {
             Message::TagSort(ticket, column) => self.sort_tag_view(&ticket, column, context),
             Message::TagRow(ticket, row, action) => {
                 self.request_tag_action(ticket, row, action, context)
+            }
+            Message::TagSelection(ticket, selection, row, action) => {
+                if self
+                    .active_tag_view()
+                    .is_some_and(|view| Arc::ptr_eq(&selection, &view.table.selection))
+                {
+                    self.request_tag_action(ticket, row, action, context);
+                }
             }
             Message::TagRowReady(token, valid) => self.finish_tag_action(&token, valid, context),
             Message::RecentFiles(ticket, paths) => self.recent_files.receive(ticket, paths),

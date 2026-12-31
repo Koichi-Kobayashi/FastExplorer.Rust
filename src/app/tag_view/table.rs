@@ -4,6 +4,10 @@ use super::*;
 use crate::{app::ListOrder, keyboard::Key};
 use fast_explorer::entries::{self, Column, Sort};
 
+// 結果用の一時テーブルでは OneDrive 列は常に非表示。そのスロットを
+// フルパス順の識別にだけ使う。実タブの Sort や共通の列設定には渡さない。
+pub const FULL_PATH: Column = Column::Cloud;
+
 #[derive(Default)]
 pub struct Rows {
     paths: Arc<Vec<Item>>,
@@ -19,13 +23,20 @@ impl std::ops::Deref for Rows {
 }
 
 impl Rows {
-    pub(super) fn new(paths: Vec<Item>, entries: Vec<Entry>, task: &Task) -> Option<Arc<Self>> {
+    pub(super) fn new(
+        paths: Vec<Item>,
+        entries: Vec<Entry>,
+        sort: Sort,
+        explorer_order: bool,
+        tags: &Tags,
+        task: &Task,
+    ) -> Option<Arc<Self>> {
         let data = Self {
             paths: Arc::new(paths),
             entries: Arc::new(entries),
             ..Default::default()
         };
-        data.sorted(Sort::default(), false, None, task)
+        data.sorted(sort, explorer_order, Some(tags), task)
     }
 
     fn sorted(
@@ -36,7 +47,19 @@ impl Rows {
         task: &Task,
     ) -> Option<Arc<Self>> {
         let mut keys = Vec::new();
-        if let Some(tags) = tags.filter(|_| sort.column == Column::Tags) {
+        if sort.column == FULL_PATH {
+            keys.reserve(self.len());
+            for item in self.iter() {
+                if task.is_cancelled() {
+                    return None;
+                }
+                keys.push(
+                    crate::interop::file::upper(&item.path.to_string_lossy())
+                        .encode_utf16()
+                        .collect(),
+                );
+            }
+        } else if let Some(tags) = tags.filter(|_| sort.column == Column::Tags) {
             keys.reserve(self.len());
             for item in self.iter() {
                 if task.is_cancelled() {
@@ -53,7 +76,16 @@ impl Rows {
         if task.is_cancelled() {
             return None;
         }
-        let order = entries::sort_indices_with_tags(&self.entries, sort, &keys);
+        // フルパスとタグは共に、名前とは別の文字列キーを比較する。
+        let by = if sort.column == FULL_PATH {
+            Sort {
+                column: Column::Tags,
+                ..sort
+            }
+        } else {
+            sort
+        };
+        let order = entries::sort_indices_with_tags(&self.entries, by, &keys);
         let order = ListOrder::build(
             &self.entries,
             Arc::new(order),
@@ -84,6 +116,11 @@ impl Results {
         self.pending = None;
         self.table.selection = Arc::default();
         self.table.anchor = self.table.cursor;
+    }
+
+    pub fn select_range(&mut self, rows: std::ops::Range<usize>, append: bool, upwards: bool) {
+        self.pending = None;
+        self.table.select_marquee(rows, append, upwards);
     }
 
     pub(super) fn selected(&self) -> Option<usize> {
@@ -129,10 +166,9 @@ impl Explorer {
         column: Column,
         workers: &Workers,
     ) {
-        if column == Column::Cloud
-            || !self
-                .active_tag_view()
-                .is_some_and(|v| Arc::ptr_eq(ticket, &v.ticket))
+        if !self
+            .active_tag_view()
+            .is_some_and(|v| Arc::ptr_eq(ticket, &v.ticket))
         {
             return;
         }
@@ -175,19 +211,25 @@ impl Explorer {
         }
         match key {
             Key::Move(..)
+            | Key::Horizontal(_)
             | Key::FocusRow(_)
             | Key::ToggleRow
             | Key::SelectAll
             | Key::ClearSelection
             | Key::Enter => {}
+            Key::Copy | Key::Cut | Key::Paste | Key::Recycle => {
+                let action = match key {
+                    Key::Copy => Action::Copy,
+                    Key::Cut => Action::Cut,
+                    Key::Paste => Action::Paste,
+                    _ => Action::Recycle,
+                };
+                return self.selected_tag_action(action, workers);
+            }
             // サイドバーや通常一覧の操作へタグの選択を渡さない。
             Key::Group(_)
-            | Key::Copy
-            | Key::Cut
-            | Key::Paste
             | Key::Extract(_)
             | Key::PermanentDelete
-            | Key::Recycle
             | Key::Rename
             | Key::NewFolder
             | Key::NewTextFile => return true,
@@ -204,6 +246,10 @@ impl Explorer {
             return true;
         };
         match key {
+            Key::Horizontal(direction) => {
+                view.table.scroll_columns(direction);
+                return true;
+            }
             Key::ClearSelection => {
                 if !workers
                     .ctx()

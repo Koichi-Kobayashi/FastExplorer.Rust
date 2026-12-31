@@ -9,7 +9,10 @@ use std::{
 };
 
 mod table;
-pub use table::Rows;
+pub use table::{FULL_PATH, Rows};
+mod batch;
+pub use batch::TaggedSelection;
+mod drag;
 
 pub struct Item {
     pub path: Arc<Path>,
@@ -34,14 +37,6 @@ impl Identity {
 }
 
 impl Item {
-    fn unassign(&self, id: u64) -> crate::tags::Edit {
-        crate::tags::Edit::Assign(
-            id,
-            crate::tags::Targets::Single(self.path.to_path_buf()),
-            false,
-        )
-    }
-
     fn read(path: Arc<Path>, parents: &mut ParentCache) -> Option<(Self, Entry)> {
         if !path.is_absolute() || fast_explorer::navigation::virtual_place(&path).is_some() {
             return None;
@@ -81,6 +76,13 @@ pub enum Action {
     NewTab,
     Parent,
     CopyPath,
+    Copy,
+    DragCopy,
+    Cut,
+    Paste,
+    Recycle,
+    Assign(u64, bool),
+    Create,
     Edit,
     Unassign,
     Properties,
@@ -91,6 +93,9 @@ struct Pending {
     task: Task,
     row: usize,
     action: Action,
+    batch: Option<TaggedSelection>,
+    sequence: Option<u32>,
+    drag: Option<drag::Drag>,
 }
 
 impl Drop for Pending {
@@ -110,6 +115,7 @@ pub struct Results {
     pub items: Option<Arc<Rows>>,
     // 選択・幅・表示順だけ通常一覧と共用する。実タブの一覧や履歴には項目を入れない。
     pub table: Box<Tab>,
+    pub interaction: crate::view::tags::Interaction,
 }
 
 impl Results {
@@ -118,6 +124,14 @@ impl Results {
     }
 
     pub fn action(&self, row: usize, action: Action) -> Message {
+        if action.batch() {
+            return Message::TagSelection(
+                self.ticket.clone(),
+                self.table.selection.clone(),
+                row,
+                action,
+            );
+        }
         Message::TagRow(self.ticket.clone(), row, action)
     }
 
@@ -196,16 +210,60 @@ impl Explorer {
         let Some((view, _, _)) = self.tag_row(row) else {
             return;
         };
-        if !Arc::ptr_eq(&ticket, &view.ticket) {
+        if !Arc::ptr_eq(&ticket, &view.ticket) || view.loading() {
             return;
         }
         let Some(items) = view.items.clone() else {
             return;
         };
+        let batch = action.batch().then(|| TaggedSelection {
+            rows: items.clone(),
+            selection: view.table.selection.clone(),
+        });
+        if action == Action::Recycle {
+            if let Some(selected) = batch {
+                self.prepare_tag_recycle(ticket, selected, ctx);
+            }
+            return;
+        }
+        let sequence = if action == Action::Paste {
+            if view.table.single_index() != Some(row) || !items[row].directory {
+                return;
+            }
+            let sequence =
+                unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+            if sequence == 0 {
+                return;
+            }
+            Some(sequence)
+        } else {
+            None
+        };
+        let checked = batch.clone();
+        let drag = if action == Action::DragCopy {
+            let Some(drag) = drag::Drag::begin(&ctx.ctx()) else {
+                return;
+            };
+            Some(drag)
+        } else {
+            None
+        };
+        let prepare = drag.clone();
         let token = Arc::new(());
         let reply = token.clone();
         let task = ctx.submit_home(
-            move |t| Message::TagRowReady(reply, !t.is_cancelled() && items[row].current()),
+            move |t| {
+                Message::TagRowReady(
+                    reply,
+                    match checked {
+                        Some(selected) => {
+                            selected.validate(&t, action)
+                                && prepare.is_none_or(|d| d.prepare(&selected, &t))
+                        }
+                        None => !t.is_cancelled() && items[row].current(),
+                    },
+                )
+            },
             Message::TagRowReady(token.clone(), false),
         );
         if let Some(view) = self.tag_view.as_mut() {
@@ -214,6 +272,9 @@ impl Explorer {
                 task,
                 row,
                 action,
+                batch,
+                sequence,
+                drag,
             });
         }
     }
@@ -230,9 +291,15 @@ impl Explorer {
         if self.busy || self.edit.is_some() || self.modal_open() {
             return;
         }
-        let Some((_, item, id)) = self.tag_row(pending.row) else {
+        let Some((view, item, id)) = self.tag_row(pending.row) else {
             return;
         };
+        if pending.batch.as_ref().is_some_and(|b| !b.matches(view)) {
+            return;
+        }
+        if pending.drag.as_ref().is_some_and(|d| !d.held(&ctx.ctx())) {
+            return;
+        }
         if !valid {
             self.note = crate::language::tr("選択内容を確認してください").into();
             self.tag_view = None;
@@ -241,6 +308,59 @@ impl Explorer {
         let directory = item.directory;
         let path = item.path.as_ref();
         match pending.action {
+            Action::DragCopy => {
+                if let Some(drag) = &pending.drag
+                    && let Err(error) = drag.start()
+                {
+                    self.note = format!(
+                        "{} {error}",
+                        crate::language::tr("操作を完了できませんでした。")
+                    );
+                }
+            }
+            Action::Copy | Action::Cut => {
+                let cut = pending.action == Action::Cut;
+                let selected = pending.batch.clone();
+                if let Some(selected) = selected {
+                    self.run_background(
+                        move || {
+                            if !selected.validate(
+                                &Task::default(),
+                                if cut { Action::Cut } else { Action::Copy },
+                            ) {
+                                return Err("選択内容を確認してください".into());
+                            }
+                            fast_explorer::shell::Operation::Clipboard(selected.paths(), cut)
+                                .run()
+                                .map(|()| None)
+                        },
+                        false,
+                        ctx,
+                    );
+                }
+            }
+            Action::Paste => {
+                if let Some(sequence) = pending.sequence
+                    && let Some(transfer) = item.paste(sequence)
+                {
+                    self.update(Message::DropFiles(transfer), ctx);
+                }
+            }
+            Action::Assign(other, add) if self.tags.definitions.contains_key(&other) => {
+                if let Some(selected) = pending.batch.clone() {
+                    self.save_tags(crate::tags::Edit::Assign(
+                        other,
+                        crate::tags::Targets::Tagged(selected),
+                        add,
+                    ));
+                }
+            }
+            Action::Assign(..) | Action::Recycle => {}
+            Action::Create => {
+                if let Some(selected) = pending.batch.clone() {
+                    self.tag_dialog = Some(Dialog::create(crate::tags::Targets::Tagged(selected)));
+                }
+            }
             Action::Open if directory => self.navigate(path.into(), ctx),
             Action::Open => self.update(Message::OpenRecent(path.into()), ctx),
             Action::NewTab if directory => self.add_tab(Some(path.into()), ctx),
@@ -256,8 +376,26 @@ impl Explorer {
                 false,
                 ctx,
             ),
-            Action::Edit => self.tag_dialog = Some(Dialog::assign(path.into(), self.tags.clone())),
-            Action::Unassign => self.save_tags(item.unassign(id)),
+            Action::Edit => {
+                if let Some(selected) = pending.batch.clone()
+                    && view.table.single_index().is_some()
+                {
+                    self.tag_dialog = Some(Dialog::assign_tagged(
+                        path.into(),
+                        self.tags.clone(),
+                        selected,
+                    ));
+                }
+            }
+            Action::Unassign => {
+                if let Some(selected) = pending.batch.clone() {
+                    self.save_tags(crate::tags::Edit::Assign(
+                        id,
+                        crate::tags::Targets::Tagged(selected),
+                        false,
+                    ));
+                }
+            }
             Action::Properties => {
                 self.properties = Some(properties::Dialog::load(path.into(), ctx))
             }
@@ -325,6 +463,20 @@ impl Explorer {
             .unwrap_or_default();
         table.font_size = tab.font_size;
         table.explorer_order = tab.explorer_order;
+        let mut interaction = crate::view::tags::Interaction::default();
+        // F5 や別窓のタグ変更で同じ一覧を再構築する場合だけ表示順と位置を継承する。
+        // 通常フォルダーへ戻った際の並び順や、古い行の選択を上書きしない。
+        if let Some(old) = self.tag_view.as_ref()
+            && old.tab == tab.id
+            && old.id == id
+            && old.table.folder_key == table.folder_key
+        {
+            table.sort = old.table.sort;
+            table.offset = old.table.offset;
+            table.horizontal_offset = old.table.horizontal_offset;
+            interaction.path = old.interaction.path;
+        }
+        let (sort, explorer_order) = (table.sort, table.explorer_order);
         // 未登録キーは空のまま保持する。search(None, ...) は全件検索なので渡さない。
         let task = id.map(|id| {
             let tags = self.tags.clone();
@@ -338,7 +490,10 @@ impl Explorer {
                         .take_while(|_| !task.is_cancelled())
                         .filter_map(|path| Item::read(path, &mut parents))
                         .unzip();
-                    Message::Tagged(token, Rows::new(items, entries, &task))
+                    Message::Tagged(
+                        token,
+                        Rows::new(items, entries, sort, explorer_order, &tags, &task),
+                    )
                 },
                 Message::Tagged(ticket.clone(), None),
             )
@@ -353,6 +508,7 @@ impl Explorer {
             id,
             items: id.is_none().then(Arc::default),
             table,
+            interaction,
         });
     }
 }

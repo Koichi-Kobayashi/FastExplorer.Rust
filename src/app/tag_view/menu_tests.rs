@@ -19,6 +19,15 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn selected_all(&mut self) -> TaggedSelection {
+        let view = self.app.tag_view.as_mut().unwrap();
+        view.table.select_all();
+        TaggedSelection {
+            rows: view.items.clone().unwrap(),
+            selection: view.table.selection.clone(),
+        }
+    }
+
     fn new() -> io::Result<Self> {
         let root = tempfile::tempdir()?;
         let first = root.path().join("A").join("資料.txt");
@@ -93,6 +102,320 @@ impl Fixture {
         let message = view.action(row, action);
         self.app.update(message, &self.workers);
     }
+}
+
+#[test]
+fn batch_tag_operations_keep_both_parents_and_never_remove_files() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let selected = f.selected_all();
+    let view = f.app.tag_view.as_mut().unwrap();
+    view.context_select(0);
+    assert_eq!(view.table.selection.count(2), 2);
+    assert_eq!(view.selected(), Some(0));
+    assert!(selected.matches(view));
+    let task = Task::default();
+    for action in [
+        Action::Copy,
+        Action::DragCopy,
+        Action::Cut,
+        Action::Unassign,
+    ] {
+        assert!(selected.validate(&task, action));
+    }
+    assert_eq!(selected.paths(), [f.first.clone(), f.second.clone()]);
+    let root = f.root.path();
+    let original = f.app.tags.id_for_key("確認").unwrap();
+    let mut db = sqlite::Database::default();
+    let both = db.save(
+        root,
+        &f.app.tags,
+        Edit::Add(
+            Tag {
+                name: "一括".into(),
+                ..Default::default()
+            },
+            Some(Targets::Tagged(selected.clone())),
+        ),
+    )?;
+    let added = both.id_for_key("一括").unwrap();
+    let updated = db.save(
+        root,
+        &both,
+        Edit::Assign(original, Targets::Tagged(selected), false),
+    )?;
+    for path in [&f.first, &f.second] {
+        assert!(!updated.has(path, original));
+        assert!(updated.has(path, added));
+        assert_eq!(fs::read(path)?, b"test");
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_tag_selection_and_replaced_member_cancel_the_whole_command() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let selected = f.selected_all();
+    let view = f.app.tag_view.as_mut().unwrap();
+    view.context_select(0);
+    let old = view.action(0, Action::Create);
+    view.select(0);
+    f.app.update(old, &f.workers);
+    assert!(f.app.tag_view.as_ref().unwrap().pending.is_none());
+    let task = Task::default();
+    let original = f.root.path().join("保留.txt");
+    fs::rename(&f.second, &original)?;
+    fs::write(&f.second, b"test")?;
+    for action in [
+        Action::Copy,
+        Action::DragCopy,
+        Action::Cut,
+        Action::Assign(1, false),
+    ] {
+        assert!(!selected.validate(&task, action));
+    }
+    assert!(selected.capture_recycle(&task).is_err());
+    let id = f.app.tags.id_for_key("確認").unwrap();
+    let mut db = sqlite::Database::default();
+    let edit = Edit::Assign(id, Targets::Tagged(selected), false);
+    assert!(db.save(f.root.path(), &f.app.tags, edit).is_err());
+    let view = f.app.tag_view.as_mut().unwrap();
+    view.select(1);
+    let one = TaggedSelection {
+        rows: view.items.clone().unwrap(),
+        selection: view.table.selection.clone(),
+    };
+    let edit = Edit::SetTagged(one, [(id, false)].into());
+    assert!(db.save(f.root.path(), &f.app.tags, edit).is_err());
+    let saved = db.read(f.root.path(), &f.root.path().join("legacy.json"))?;
+    assert!(saved.has(&f.first, id) && saved.has(&f.second, id));
+    assert!(original.is_file() && f.first.is_file() && f.second.is_file());
+    Ok(())
+}
+
+#[test]
+fn tag_arrows_scroll_the_full_path_without_moving_the_selection() -> io::Result<()> {
+    use crate::keyboard::Key;
+    let mut f = Fixture::new()?;
+    f.app.tag_view.as_mut().unwrap().select(0);
+    let initial = f.app.active_tag_view().unwrap().selected();
+    assert_eq!(initial, Some(0));
+    for (direction, offset) in [(1, 40.), (-1, 0.), (-1, 0.)] {
+        f.app
+            .update(Message::Keyboard(Key::Horizontal(direction)), &f.workers);
+        let view = f.app.active_tag_view().unwrap();
+        assert_eq!(view.table.horizontal_offset, offset);
+        assert_eq!(view.selected(), initial);
+    }
+    Ok(())
+}
+
+#[test]
+fn tag_refresh_preserves_sort_and_scroll_but_does_not_select_a_new_row() -> io::Result<()> {
+    use fast_explorer::entries::Column;
+    let mut f = Fixture::new()?;
+    let message = f.app.tag_view.as_ref().unwrap().sort_request(Column::Size);
+    f.app.update(message, &f.workers);
+    f.wait();
+    let view = f.app.tag_view.as_mut().unwrap();
+    view.select(0);
+    view.table.offset = 20.;
+    view.table.horizontal_offset = 13.;
+    let id = view.id.unwrap();
+    f.app.tags = Arc::new(sqlite::save(
+        f.root.path(),
+        Edit::Assign(id, Targets::Single(f.first.clone()), false),
+    )?);
+    f.app.sync_tag_view(&f.workers);
+    f.wait();
+    let view = f.app.active_tag_view().unwrap();
+    assert_eq!(view.table.sort.column, Column::Size);
+    assert_eq!(
+        (view.table.offset, view.table.horizontal_offset),
+        (20., 13.)
+    );
+    assert_eq!(view.selected(), None);
+    assert_eq!(view.items.as_ref().unwrap()[0].path.as_ref(), f.second);
+    Ok(())
+}
+
+#[test]
+fn tag_full_path_sort_and_marquee_respect_same_name_in_two_locations() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    for expected in [[0, 1], [1, 0]] {
+        let sort = f.app.active_tag_view().unwrap().sort_request(FULL_PATH);
+        f.app.update(sort, &f.workers);
+        f.wait();
+        let view = f.app.tag_view.as_mut().unwrap();
+        assert_eq!(view.table.order.visible.as_slice(), expected);
+        view.select_range(0..1, false, false);
+        assert_eq!(view.selected(), Some(expected[0]));
+        view.select_range(1..2, true, true);
+        assert_eq!(view.table.selection.count(2), 2);
+        assert_eq!(view.selected(), Some(expected[1]));
+        assert!(f.app.tabs[0].entries.is_empty());
+        assert_eq!(
+            f.app.tabs[0].sort.column,
+            fast_explorer::entries::Column::Name
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn tag_marquee_and_file_drag_start_on_distinct_cells_and_released_drag_is_ignored() -> io::Result<()>
+{
+    let mut f = Fixture::new()?;
+    let ctx = f.workers.ctx();
+    view::install_fonts(&ctx);
+    let mut screen = view::Screen::default();
+    let mut draw = |app: &mut Explorer, events| {
+        let mut out = vec![];
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1780., 720.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| out = screen.draw(ui, app),
+        );
+        frame.textures_delta.clear();
+        (frame, out)
+    };
+    draw(&mut f.app, vec![]);
+    let (frame, _) = draw(&mut f.app, vec![]);
+    let locate = |label: &str| {
+        frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + egui::vec2(5., 6.))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{label}"))
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Default::default(),
+    };
+    let first = locate(f.first.to_str().unwrap());
+    let second = locate(f.second.to_str().unwrap()) + egui::vec2(40., 0.);
+    let name = locate("資料.txt");
+    let full = locate(tr("フルパス"));
+    assert!(full.x > name.x && full.x < locate(tr("サイズ")).x);
+    let (_, out) = draw(
+        &mut f.app,
+        vec![
+            Event::PointerMoved(full),
+            button(full, true),
+            button(full, false),
+        ],
+    );
+    assert!(
+        out.iter()
+            .any(|m| matches!(m, Message::TagSort(_, FULL_PATH)))
+    );
+    draw(
+        &mut f.app,
+        vec![Event::PointerMoved(first), button(first, true)],
+    );
+    let (_, moving) = draw(&mut f.app, vec![Event::PointerMoved(second)]);
+    assert!(
+        !moving
+            .iter()
+            .any(|m| matches!(m, Message::TagSelection(..)))
+    );
+    draw(&mut f.app, vec![button(second, false)]);
+    assert_eq!(f.app.active_tag_view().unwrap().table.selection.count(2), 2);
+
+    // Shell に実データを渡さず、ドロップ済みのメッセージが破棄されることまで確認。
+    let end = name + egui::vec2(50., 0.);
+    draw(
+        &mut f.app,
+        vec![Event::PointerMoved(name), button(name, true)],
+    );
+    let (_, out) = draw(&mut f.app, vec![Event::PointerMoved(end)]);
+    let drag = out
+        .into_iter()
+        .find(|m| matches!(m, Message::TagSelection(_, _, 0, Action::DragCopy)))
+        .unwrap();
+    assert_eq!(f.app.active_tag_view().unwrap().table.selection.count(2), 2);
+    draw(&mut f.app, vec![button(end, false)]);
+    f.app.update(drag, &f.workers);
+    assert!(f.app.active_tag_view().unwrap().pending.is_none());
+    Ok(())
+}
+
+#[test]
+fn tag_recycle_checks_every_parent_and_requires_confirmation() -> io::Result<()> {
+    use crate::{app::EditKind, keyboard::Key};
+    let mut f = Fixture::new()?;
+    let selected = f.selected_all();
+    let task = Task::default();
+    let plan = selected.capture_recycle(&task).map_err(io::Error::other)?;
+    assert_eq!(plan.paths(), [f.first.clone(), f.second.clone()]);
+    f.app.update(Message::Keyboard(Key::Recycle), &f.workers);
+    let limit = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < limit);
+        let edit = f.app.edit.as_ref().unwrap();
+        let EditKind::Recycle(prompt) = &edit.kind else {
+            panic!("ごみ箱の確認が必要です")
+        };
+        if prompt.ready() {
+            break;
+        }
+        if let Some(message) = f.workers.next() {
+            f.app.update(message, &f.workers);
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    // 実際のごみ箱は使わない。ダイアログでキャンセルしファイルを確認。
+    f.app.update(Message::Cancel, &f.workers);
+    assert!(f.app.edit.is_none() && !f.app.busy);
+    assert!(f.first.is_file() && f.second.is_file());
+    let folder = f.first.parent().unwrap();
+    let id = f.app.tags.id_for_key("確認").unwrap();
+    f.app.tags = Arc::new(sqlite::save(
+        f.root.path(),
+        Edit::Assign(id, Targets::Single(folder.into()), true),
+    )?);
+    f.app.sync_tag_view(&f.workers);
+    f.wait();
+    let nested = f.selected_all();
+    assert_eq!(nested.paths().len(), 3);
+    assert!(nested.capture_recycle(&task).is_err());
+    Ok(())
+}
+
+#[test]
+fn tag_clipboard_shortcuts_capture_the_selection_before_work_starts() -> io::Result<()> {
+    use crate::keyboard::Key;
+    let mut f = Fixture::new()?;
+    for (key, action) in [(Key::Copy, Action::Copy), (Key::Cut, Action::Cut)] {
+        f.selected_all();
+        f.app.update(Message::Keyboard(key), &f.workers);
+        let view = f.app.tag_view.as_mut().unwrap();
+        let pending = view.pending.as_ref().unwrap();
+        assert_eq!(pending.action, action);
+        assert_eq!(
+            pending.batch.as_ref().unwrap().paths(),
+            [f.first.clone(), f.second.clone()]
+        );
+        // 実クリップボードに渡す前に選択解除し、遅延応答も無視されることを検査。
+        let token = pending.token.clone();
+        view.clear();
+        f.app.update(Message::TagRowReady(token, true), &f.workers);
+        assert!(!f.app.busy);
+    }
+    Ok(())
 }
 
 #[test]
@@ -203,8 +526,16 @@ fn tag_row_removal_and_open_parent_use_only_the_selected_absolute_path() -> io::
     f.app.tag_view.as_mut().unwrap().select(1);
     assert!(f.app.tag_row(0).is_none());
     assert!(f.app.tag_row(9).is_none());
-    let (_, item, id) = f.app.tag_row(1).unwrap();
-    let tags = sqlite::Database::default().save(f.root.path(), &f.app.tags, item.unassign(id))?;
+    let (view, _, id) = f.app.tag_row(1).unwrap();
+    let one = TaggedSelection {
+        rows: view.items.clone().unwrap(),
+        selection: view.table.selection.clone(),
+    };
+    let tags = sqlite::Database::default().save(
+        f.root.path(),
+        &f.app.tags,
+        Edit::SetTagged(one, [(id, false)].into()),
+    )?;
     assert!(tags.has(&f.first, id) && !tags.has(&f.second, id));
     assert!(f.first.is_file() && f.second.is_file());
     f.request(0, Action::Parent);

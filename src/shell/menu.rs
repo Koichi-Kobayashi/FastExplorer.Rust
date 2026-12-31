@@ -144,6 +144,15 @@ impl Prepared {
     // パスの解決は既にワーカー側で完了している。Windowsに渡すデータと
     // マウスの追跡は、ドラッグを開始したウィンドウのスレッドで構築する。
     pub fn drag(&self) -> Result<bool> {
+        self.drag_with(true)
+    }
+
+    /// タグ結果のように親が複数になり得る一覧では、移動をドロップ先に許可しない。
+    pub fn drag_copy(&self) -> Result<()> {
+        self.drag_with(false).map(drop)
+    }
+
+    fn drag_with(&self, allow_move: bool) -> Result<bool> {
         use windows::Win32::{
             System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE},
             UI::Input::KeyboardAndMouse::{
@@ -168,7 +177,12 @@ impl Prepared {
                 return Ok(false);
             }
             // 実際の転送はドロップ先に任せる。移動通知から独自に元ファイルを消さない。
-            let effect = SHDoDragDrop(Some(owner), &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE)?;
+            let allowed = if allow_move {
+                DROPEFFECT_COPY | DROPEFFECT_MOVE
+            } else {
+                DROPEFFECT_COPY
+            };
+            let effect = SHDoDragDrop(Some(owner), &data, None, allowed)?;
             Ok(effect.contains(DROPEFFECT_MOVE))
         }
     }
