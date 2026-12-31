@@ -1,7 +1,7 @@
-//! ファイル操作は完了済み。確認済みの移動でタグの書き込みを開始できなかった
-//! 場合だけ、同じ設定スレッドで、最初の照合情報を維持したまま再試行する。
+//! タグの書き込み開始時だけ再試行する。待機中はファイルも DB もロックせず、
+//! 書き込み権を得た後で選択対象や移動結果が変わっていないことを照合する。
 use super::*;
-use crate::journal::{Guards, Step, Version};
+use crate::journal::{Guards, ParentCache, Step, TransferSource, Version};
 use rusqlite::Transaction;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -11,7 +11,8 @@ use std::{
     time::Instant,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
 fn conflict() -> io::Error {
@@ -25,8 +26,9 @@ type Assignments = BTreeMap<(String, i64), (u64, String)>;
 fn snapshot(
     c: &Connection,
     before: &Tags,
-    moves: &Relocations<'_>,
+    moves: Option<&Relocations<'_>>,
     affected: &BTreeSet<PathBuf>,
+    included: impl Fn(u64) -> bool,
 ) -> io::Result<Assignments> {
     if !version(c)? {
         return Err(invalid());
@@ -45,6 +47,7 @@ fn snapshot(
         .iter()
         .filter_map(|k| before.paths.get(k).map(|(_, ids)| (k, ids)))
         .flat_map(|(k, ids)| ids.iter().map(move |&id| (k, id)))
+        .filter(|&(_, id)| included(id))
         .collect();
     while let Some(row) = rows.next().map_err(db)? {
         let original: String = row.get(0).map_err(db)?;
@@ -53,12 +56,15 @@ fn snapshot(
         let path = Path::new(cleaned.as_ref());
         let old = key(path);
         let Some(k) = affected.get(&old) else {
-            if moves.destination(&old, path).is_some() {
+            if moves.is_some_and(|m| m.destination(&old, path).is_some()) {
                 return Err(conflict());
             }
             continue;
         };
         let id = u64::try_from(row.get::<_, i64>(2).map_err(db)?).map_err(|_| invalid())?;
+        if !included(id) {
+            continue;
+        }
         if !before.has(path, id)
             || before.key_for_id(id) != Some(row.get::<_, String>(4).map_err(db)?.as_str())
             || before.versions.get(&id).ok_or_else(conflict)?.created
@@ -78,6 +84,79 @@ fn snapshot(
     Ok(result)
 }
 
+// タグの編集は同じパスでも、変更するタグ以外の操作とは競合させない。
+// 定義だけの操作は、ロック取得後の check_targets と使用中判定で照合できる。
+fn retry_edit<'a>(
+    c: &Connection,
+    before: &Tags,
+    edit: &Edit,
+    resume: impl FnOnce() -> io::Result<Transaction<'a>>,
+) -> io::Result<(Transaction<'a>, Option<Vec<File>>)> {
+    let paths = match edit {
+        Edit::Add(_, Some(targets)) | Edit::Assign(_, targets, _) | Edit::Toggle(_, targets) => {
+            targets.clone().paths()
+        }
+        Edit::Set(path, _) => vec![path.clone()],
+        Edit::SetTagged(selected, _) => selected.paths(),
+        Edit::Add(_, None) | Edit::Update(..) | Edit::Remove(..) => return Ok((resume()?, None)),
+        _ => return Err(invalid()),
+    };
+    let affected = paths.iter().map(|p| key(p)).collect();
+    let assignments = |db: &Connection| {
+        // 新しい定義の ID はトランザクション内で初めて決まる。
+        if matches!(edit, Edit::Add(..)) {
+            return Ok(Assignments::new());
+        }
+        snapshot(db, before, None, &affected, |id| match edit {
+            Edit::Assign(target, ..) | Edit::Toggle(target, _) => *target == id,
+            Edit::Set(_, changes) | Edit::SetTagged(_, changes) => changes.contains_key(&id),
+            _ => false,
+        })
+    };
+    // 親ごと入れ替わった場合も検出する。タグ結果では一覧取得時の ID も再確認する。
+    #[derive(PartialEq)]
+    enum Identity {
+        Root(Version),
+        Item(TransferSource),
+    }
+    let inspect = || {
+        let mut parents = ParentCache::default();
+        paths
+            .iter()
+            .map(|path| {
+                if path.parent().is_none() {
+                    return Version::read(path).map(Identity::Root);
+                }
+                TransferSource::capture(path, &mut parents)
+                    .map(Identity::Item)
+                    .ok_or_else(|| io::Error::other("選択内容を確認してください"))
+            })
+            .collect::<io::Result<Vec<_>>>()
+    };
+    let identities = inspect()?;
+    let original = assignments(c)?;
+    let tx = resume()?;
+    if assignments(&tx)? != original {
+        return Err(conflict());
+    }
+    // 確定直前の照合から COMMIT までだけ移動・削除を防ぐ。本文は開かない。
+    let files = paths
+        .iter()
+        .map(|path| {
+            OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES.0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+                .open(path)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    if identities != inspect()? {
+        return Err(io::Error::other("選択内容を確認してください"));
+    }
+    check_selection(edit)?;
+    Ok((tx, Some(files)))
+}
+
 pub(super) fn begin<'a>(
     c: &'a mut Connection,
     before: &Tags,
@@ -85,33 +164,29 @@ pub(super) fn begin<'a>(
     pause: impl FnOnce(),
     mut wait_if_idle: impl FnMut(Duration) -> bool,
 ) -> io::Result<(Transaction<'a>, Option<Vec<File>>)> {
-    let (steps, forward) = match edit {
-        Edit::Moved(steps, forward) => (steps, *forward),
-        Edit::Transferred(steps, _) => (steps, true),
-        _ => {
-            return Ok((
-                c.transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(db)?,
-                None,
-            ));
-        }
+    let movement = match edit {
+        Edit::Moved(steps, forward) => Some((steps, *forward)),
+        Edit::Transferred(steps, _) => Some((steps, true)),
+        _ => None,
     };
     // 通常の busy_timeout の内側で待機が終わると、競合した事実を検出できない。
-    // 履歴にある対象の移動ではまず待機なしで試し、従来の2回分を再照合側に集める。
-    let retryable = !before.paths.is_empty()
-        && steps.iter().any(|s| {
-            if !s.moves_tags() {
-                return false;
-            }
-            let (from, to) = s.paths(forward);
-            let old = key(from);
-            old != key(to)
-                && before
-                    .paths
-                    .range(old.clone()..)
-                    .next()
-                    .is_some_and(|(path, _)| path.starts_with(&old))
-        });
+    // 履歴で確認できない移動は、後から同名の項目を根拠に再試行しない。
+    let retryable = movement.map_or(!matches!(edit, Edit::Rename(..)), |(steps, forward)| {
+        !before.paths.is_empty()
+            && steps.iter().any(|s| {
+                if !s.moves_tags() {
+                    return false;
+                }
+                let (from, to) = s.paths(forward);
+                let old = key(from);
+                old != key(to)
+                    && before
+                        .paths
+                        .range(old.clone()..)
+                        .next()
+                        .is_some_and(|(path, _)| path.starts_with(&old))
+            })
+    });
     if !retryable {
         return Ok((
             c.transaction_with_behavior(TransactionBehavior::Immediate)
@@ -137,6 +212,29 @@ pub(super) fn begin<'a>(
         Err(e) if busy(&e) => e,
         Err(e) => return Err(db(e)),
     };
+    // WPF のタグ用接続と同じ30秒を上限にする。通常待機の後は、保存依頼が
+    // 届いたり設定スレッドが終了したりした時点で延長を中断する。
+    let resume = |initial: Duration| {
+        pause();
+        let remaining = || Duration::from_secs(30).saturating_sub(started.elapsed());
+        let mut wait = initial.min(remaining());
+        loop {
+            match attempt(wait) {
+                Ok(tx) => return Ok(tx),
+                Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                    let interval = remaining().min(Duration::from_millis(125));
+                    if interval.is_zero() || !wait_if_idle(interval) {
+                        return Err(db(e));
+                    }
+                    wait = Duration::ZERO;
+                }
+                Err(e) => return Err(db(e)),
+            }
+        }
+    };
+    let Some((steps, forward)) = movement else {
+        return retry_edit(c, before, edit, || resume(timeout));
+    };
     let moves = edit.relocations().ok_or_else(invalid)?;
     let verified: HashMap<_, &Step> = steps
         .iter()
@@ -147,12 +245,15 @@ pub(super) fn begin<'a>(
     let mut descendants = BTreeSet::new();
     let mut affected = BTreeSet::new();
     for (old, (path, _)) in &before.paths {
-        let Some(root) = old.ancestors().find(|p| moves.0.contains_key(*p)) else {
+        let Some(destination) = moves.destination(old, path) else {
             continue;
         };
-        // Shell の通知だけの移動先には遅延適用しない。親の移動に子の個別指定が
-        // 重なった場合は、実際の書き込みと同じく深い指定を優先する。
-        let Some(&step) = verified.get(root) else {
+        // Shell が移動した親に加えて子の完了も通知する場合がある。確認済みの
+        // 親から辿って同じ移動先になる子だけを扱い、採番などで異なる先は推測しない。
+        let Some((root, step)) = old
+            .ancestors()
+            .find_map(|p| verified.get(p).map(|&s| (p, s)))
+        else {
             return Err(db(first));
         };
         let mut to = step.paths(forward).1.to_path_buf();
@@ -169,6 +270,9 @@ pub(super) fn begin<'a>(
             to.push(name);
             descendants.insert(to.clone());
         }
+        if to != destination {
+            return Err(db(first));
+        }
         targets.insert(root, step);
         affected.insert(old.clone());
         affected.insert(key(&to));
@@ -176,7 +280,8 @@ pub(super) fn begin<'a>(
     if targets.is_empty() {
         return Err(db(first));
     }
-    let original = snapshot(c, before, &moves, &affected)?;
+    let assignments = |db: &Connection| snapshot(db, before, Some(&moves), &affected, |_| true);
+    let original = assignments(c)?;
     if original.is_empty() {
         return Err(conflict());
     }
@@ -202,27 +307,8 @@ pub(super) fn begin<'a>(
         Ok((versions, files))
     };
     let versions = inspect()?.0;
-    pause();
-    // WPF のタグ用接続と同じ30秒を上限にする。従来の待機時間を使い切ったら、
-    // 次の保存要求・終了通知が届くまでの空き時間だけを使う。待機中には
-    // トランザクションもファイルハンドルも保持せず、移動そのものは繰り返さない。
-    const BUDGET: Duration = Duration::from_secs(30);
-    let remaining = || BUDGET.saturating_sub(started.elapsed());
-    let mut wait = timeout.saturating_mul(2).min(remaining());
-    let tx = loop {
-        match attempt(wait) {
-            Ok(tx) => break tx,
-            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
-                let interval = remaining().min(Duration::from_millis(125));
-                if interval.is_zero() || !wait_if_idle(interval) {
-                    return Err(db(e));
-                }
-                wait = Duration::ZERO;
-            }
-            Err(e) => return Err(db(e)),
-        }
-    };
-    if snapshot(&tx, before, &moves, &affected)? != original {
+    let tx = resume(timeout.saturating_mul(2))?;
+    if assignments(&tx)? != original {
         return Err(conflict());
     }
     let (current, files) = inspect()?;

@@ -1,5 +1,6 @@
 use super::*;
 use crate::journal::{ParentCache, Version};
+use crate::tags::Targets;
 use std::{fs, sync::Arc};
 
 // 実際のロックと二つの接続を使い、再試行の境界でロックを解く。
@@ -10,6 +11,139 @@ struct Fixture {
     before: Tags,
     step: Step,
     tmp: tempfile::TempDir,
+}
+
+#[test]
+fn delayed_edit_accepts_other_tags_and_private_assignments_without_a_move_notice() -> io::Result<()>
+{
+    let mut f = Fixture::moved()?;
+    let work = f.before.id_for_key("work").unwrap();
+    let hobby = f.before.id_for_key("hobby").unwrap();
+    let item = &f.step.to;
+    let mut waits = 0;
+    let (saved, move_notice) = f.writer.save_with_status(
+        f.tmp.path(),
+        &f.before,
+        Edit::Set(item.clone(), BTreeMap::from([(work, true)])),
+        |interval| {
+            assert!(!interval.is_zero());
+            waits += 1;
+            if waits == 1 {
+                return true;
+            }
+            // 同じパス・同じキーの個人用タグと、別の共有タグを並行して付ける。
+            f.peer
+                .execute(
+                    "INSERT INTO tags(tag_key_id,owner) VALUES(?,'private')",
+                    [work as i64],
+                )
+                .unwrap();
+            f.peer
+                .execute(
+                    "INSERT INTO tag_assignments SELECT ?1,tag_id,'2002' FROM tags
+                 WHERE owner='private' OR tag_key_id=?2",
+                    params![item.to_str().unwrap(), hobby as i64],
+                )
+                .unwrap();
+            f.peer.execute_batch("COMMIT").unwrap();
+            true
+        },
+    )?;
+    assert_eq!(waits, 2);
+    assert!(!move_notice);
+    assert!(saved.has(item, work) && saved.has(item, hobby));
+    let preserved: i64 = f
+        .peer
+        .query_row(
+            "SELECT count(*) FROM tag_assignments JOIN tags USING(tag_id)
+         WHERE path=? AND assigned_utc='2002' AND (tag_key_id=? OR owner='private')",
+            params![item.to_str().unwrap(), hobby as i64],
+            |r| r.get(0),
+        )
+        .map_err(db)?;
+    assert_eq!(preserved, 2);
+    Ok(())
+}
+
+#[test]
+fn delayed_toggle_rejects_replaced_files_and_concurrent_assignment_changes() -> io::Result<()> {
+    for replaced in [true, false] {
+        let mut f = Fixture::moved()?;
+        let item = &f.step.to;
+        let id = f.before.id_for_key("home").unwrap();
+        let result = f.writer.save_with_pause(
+            f.tmp.path(),
+            &f.before,
+            Edit::Toggle(id, Targets::Single(item.clone())),
+            || {
+                if replaced {
+                    fs::rename(item, f.tmp.path().join("退避.txt")).unwrap();
+                    fs::write(item, "移動").unwrap();
+                } else {
+                    f.peer.execute(
+                        "INSERT INTO tag_assignments SELECT ?,tag_id,'2002' FROM tag_assignments",
+                        [item.to_str().unwrap()],
+                    ).unwrap();
+                }
+                f.peer.execute_batch("COMMIT").unwrap();
+            },
+        );
+        assert!(result.is_err());
+        let saved = load(&f.peer)?;
+        assert_eq!(saved.has(item, id), !replaced);
+        assert!(saved.has(&f.step.from, id));
+    }
+    Ok(())
+}
+
+#[test]
+fn delayed_definition_rechecks_the_key_and_can_resume_after_an_interruption() -> io::Result<()> {
+    let mut f = Fixture::moved()?;
+    let new = || {
+        Edit::Add(
+            Tag {
+                name: "資料".into(),
+                ..Tag::default()
+            },
+            None,
+        )
+    };
+    let mut interrupted = false;
+    assert!(
+        f.writer
+            .save_with_status(f.tmp.path(), &f.before, new(), |_| {
+                interrupted = true;
+                false
+            })
+            .is_err()
+    );
+    assert!(interrupted);
+    f.peer.execute_batch("COMMIT").map_err(db)?;
+    assert!(load(&f.peer)?.id_for_key("資料").is_none());
+    f.peer.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
+    let (before, notice) = f
+        .writer
+        .save_with_status(f.tmp.path(), &f.before, new(), |_| {
+            f.peer.execute_batch("COMMIT").unwrap();
+            true
+        })?;
+    assert!(!notice);
+    let id = before.id_for_key("資料").unwrap();
+    f.peer.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
+    let result = f
+        .writer
+        .save_with_pause(f.tmp.path(), &before, Edit::Remove(id), || {
+            f.peer
+                .execute(
+                    "UPDATE tag_keys SET display_name='別の名前' WHERE tag_key_id=?",
+                    [id as i64],
+                )
+                .unwrap();
+            f.peer.execute_batch("COMMIT").unwrap();
+        });
+    assert!(result.is_err());
+    assert_eq!(load(&f.peer)?.definitions[&id].name, "別の名前");
+    Ok(())
 }
 
 impl Fixture {
@@ -246,6 +380,40 @@ fn locked_folder_move_undo_and_redo_keep_descendant_assignment() -> io::Result<(
         assert!(retry);
         f.check(&target.join(child), "2001")?;
         f.before = saved;
+    }
+    Ok(())
+}
+
+#[test]
+fn shell_child_receipt_requires_the_same_destination_as_the_verified_parent() -> io::Result<()> {
+    let child = Path::new(r"子\資料.txt");
+    for same in [true, false] {
+        let mut f = Fixture::prepare(Some(child))?;
+        let old = f.step.from.join(child);
+        let dest = f.step.to.join(child);
+        let reported = if same {
+            dest.clone()
+        } else {
+            let other = f.step.to.join(r"子\資料 (2).txt");
+            fs::write(&other, "移動")?;
+            other
+        };
+        let edit = Edit::Transferred(
+            Arc::new(vec![f.step.clone()]),
+            Arc::new(vec![(old.clone(), reported)]),
+        );
+        let result = f.writer.save_with_pause(f.tmp.path(), &f.before, edit, || {
+            assert!(same, "確認できない移動先は再試行しない");
+            f.peer.execute_batch("COMMIT").unwrap();
+        });
+        if same {
+            assert!(result?.1);
+            f.check(&dest, "2001")?;
+        } else {
+            assert!(result.is_err());
+            f.peer.execute_batch("ROLLBACK").map_err(db)?;
+            f.check(&old, "2001")?;
+        }
     }
     Ok(())
 }

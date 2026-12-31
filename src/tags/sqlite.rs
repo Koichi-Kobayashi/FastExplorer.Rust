@@ -430,6 +430,20 @@ fn check_targets(before: &Tags, current: &Tags, edit: &Edit) -> io::Result<()> {
     }
 }
 
+// タグ結果の一括操作は、一覧やダイアログを開いてから1件でも対象が
+// 入れ替わっていれば全体を中止する。ロック待ちが発生した場合だけ再確認する。
+fn check_selection(edit: &Edit) -> io::Result<()> {
+    if let Edit::Add(_, Some(super::Targets::Tagged(selected)))
+    | Edit::Assign(_, super::Targets::Tagged(selected), _)
+    | Edit::Toggle(_, super::Targets::Tagged(selected))
+    | Edit::SetTagged(selected, _) = edit
+        && !selected.unchanged()
+    {
+        return Err(io::Error::other("選択内容を確認してください"));
+    }
+    Ok(())
+}
+
 // 設定スレッドだけが保持する。作業中のトランザクションを描画や通知待ちに持ち越さない。
 #[derive(Default)]
 pub struct Database(Option<Connection>);
@@ -557,22 +571,16 @@ impl Database {
         pause: impl FnOnce(),
         wait_if_idle: impl FnMut(Duration) -> bool,
     ) -> io::Result<(Tags, bool)> {
-        // ダイアログの入力中や書き込み待ちに同名の別ファイルへ変わっていれば、
-        // 1件でも違えば一括更新全体を中止する。ディスク照合は書き込みロックの前。
-        if let Edit::Add(_, Some(super::Targets::Tagged(selected)))
-        | Edit::Assign(_, super::Targets::Tagged(selected), _)
-        | Edit::Toggle(_, super::Targets::Tagged(selected))
-        | Edit::SetTagged(selected, _) = &edit
-            && !selected.unchanged()
-        {
-            return Err(io::Error::other("選択内容を確認してください"));
-        }
+        check_selection(&edit)?;
         let c = self.connection(&root.join("data.db"))?;
         let (tx, guards) = retry::begin(c, before, &edit, pause, wait_if_idle)?;
         if !version(&tx)? {
             return Err(invalid());
         }
-        let mut tags = if let Some(moves) = edit.relocations() {
+        let moves = edit.relocations();
+        // 「再試行でタグの移動を保存」の通知は実際に移動した場合だけ。
+        let retried_move = moves.is_some() && guards.is_some();
+        let mut tags = if let Some(moves) = moves {
             relocate(&tx, moves)?;
             load(&tx)?
         } else {
@@ -582,7 +590,7 @@ impl Database {
         };
         load_usage(&tx, &mut tags)?;
         tx.commit().map_err(db)?;
-        Ok((tags, guards.is_some()))
+        Ok((tags, retried_move))
     }
 }
 
