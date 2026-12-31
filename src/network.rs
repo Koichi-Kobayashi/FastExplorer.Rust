@@ -273,6 +273,70 @@ struct Request {
 // 同じ場所を見ている別のタブからも実行中の要求を共用できる。
 static REQUESTS: Mutex<Vec<Arc<Request>>> = Mutex::new(Vec::new());
 
+// 同じ要求は REQUESTS で共有し、ワーカーは最大2本だけ作る。キュー内で
+// タブと共有キャッシュの両方から外れた要求は、待ち行列だけでは延命しない。
+#[derive(Default)]
+struct Queue {
+    workers: usize,
+    waiting: std::collections::VecDeque<std::sync::Weak<Request>>,
+}
+
+static QUEUE: std::sync::LazyLock<Mutex<Queue>> = std::sync::LazyLock::new(Mutex::default);
+
+impl Queue {
+    fn next(&mut self) -> Option<Arc<Request>> {
+        while let Some(weak) = self.waiting.pop_front() {
+            if let Some(job) = weak.upgrade() {
+                if job.start.elapsed() >= TIMEOUT {
+                    job.finish(Err(TIMEOUT_NOTE.into()));
+                } else if job.result.get().is_none() {
+                    return Some(job);
+                }
+            }
+        }
+        self.workers -= 1;
+        None
+    }
+
+    fn submit(&mut self, job: &Arc<Request>) -> bool {
+        self.waiting.retain(|r| r.strong_count() > 0);
+        if self.waiting.len() >= 16 {
+            job.finish(Err(
+                "他のネットワーク検索が進行中です。しばらく待って更新してください。".into(),
+            ));
+            return false;
+        }
+        self.waiting.push_back(Arc::downgrade(job));
+        if self.workers >= 2 {
+            return false;
+        }
+        self.workers += 1;
+        true
+    }
+}
+
+fn schedule(job: &Arc<Request>) {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if !queue.submit(job) {
+        return;
+    }
+    if let Err(error) = std::thread::Builder::new()
+        .name("shell-network".into())
+        .spawn(|| {
+            loop {
+                let next = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).next();
+                let Some(source) = next else { break };
+                // 列挙中のI/Oはキューやキャッシュのロックを保持しない。
+                source.finish(query(&source));
+            }
+        })
+    {
+        queue.workers -= 1;
+        queue.waiting.pop_back();
+        job.finish(Err(error.into()));
+    }
+}
+
 impl Request {
     fn new(folder: &Path) -> Self {
         Self {
@@ -400,32 +464,13 @@ impl Browser {
             };
         }
         let job = Arc::new(Request::new(folder));
-        if cache.iter().filter(|r| r.result.get().is_none()).count() >= 2 {
-            job.finish(Err(
-                "他のネットワーク検索が進行中です。しばらく待って更新してください。".into(),
-            ));
-            return Self {
-                job,
-                opening: Opening::Ready,
-                previous,
-                merged: false,
-            };
-        }
         if cache.len() >= 16
             && let Some(i) = cache.iter().position(|r| r.result.get().is_some())
         {
             cache.remove(i);
         }
         cache.push(job.clone());
-        let source = job.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name("shell-network".into())
-            .spawn(move || {
-                source.finish(query(&source));
-            })
-        {
-            job.finish(Err(error.into()));
-        }
+        schedule(&job);
         Self {
             job,
             opening: Opening::Ready,
@@ -519,6 +564,28 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn two_workers_service_waiting_requests_in_order_and_skip_expired_requests() {
+        let mut queue = Queue::default();
+        let new = || Request::new(Path::new(NETWORK));
+        let a = Arc::new(new());
+        let b = Arc::new(new());
+        assert!(queue.submit(&a));
+        assert!(queue.submit(&b));
+        assert!(Arc::ptr_eq(&queue.next().unwrap(), &a));
+        assert!(Arc::ptr_eq(&queue.next().unwrap(), &b));
+        let mut expired = new();
+        expired.start = Instant::now() - TIMEOUT;
+        let expired = Arc::new(expired);
+        let c = Arc::new(new());
+        assert!(!queue.submit(&expired));
+        assert!(!queue.submit(&c));
+        assert!(Arc::ptr_eq(&queue.next().unwrap(), &c));
+        assert!(expired.result.get().unwrap().error.is_some());
+        assert!(queue.next().is_none());
+        assert!(queue.next().is_none());
+        assert_eq!(queue.workers, 0);
+    }
     use fast_explorer::navigation::NETWORK;
 
     fn begin(path: &str) -> Browser {
