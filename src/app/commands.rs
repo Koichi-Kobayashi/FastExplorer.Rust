@@ -186,14 +186,7 @@ fn command_parts(text: &str) -> (&str, &str) {
     }
 }
 
-fn resolve(base: Option<&Path>, value: &str) -> Option<PathBuf> {
-    let value = unquote(value);
-    if value.is_empty() {
-        return None;
-    }
-    if fast_explorer::navigation::virtual_place(Path::new(value)).is_some() {
-        return Some(value.into());
-    }
+fn expand_variables(value: &str) -> OsString {
     let mut expanded = OsString::new();
     let mut rest = value;
     while let Some((left, right)) = rest.split_once('%') {
@@ -205,7 +198,18 @@ fn resolve(base: Option<&Path>, value: &str) -> Option<PathBuf> {
         rest = tail;
     }
     expanded.push(rest);
-    let path = PathBuf::from(expanded);
+    expanded
+}
+
+fn resolve(base: Option<&Path>, value: &str) -> Option<PathBuf> {
+    let value = unquote(value);
+    if value.is_empty() {
+        return None;
+    }
+    if fast_explorer::navigation::virtual_place(Path::new(value)).is_some() {
+        return Some(value.into());
+    }
+    let path = PathBuf::from(expand_variables(value));
     if fast_explorer::navigation::virtual_place(&path).is_some() {
         return Some(path);
     }
@@ -750,9 +754,9 @@ pub fn guide(ui: &mut egui::Ui) {
     ));
     ui.label(r#"/copy "sub\file name.txt" "new name.txt""#);
     ui.label(tr(
-        "既存の下位フォルダーに作成するときは、実行前にパスを確認します。",
+        "別の既存フォルダーに作成するときは、実行前にパスを確認します。",
     ));
-    ui.label(r"/mkdir sub\new    /touch sub\file.txt");
+    ui.label(r#"/mkdir sub\new    /touch ..\file.txt    /touch "%TEMP%\file.txt""#);
 }
 
 #[cfg(test)]

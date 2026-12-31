@@ -115,7 +115,7 @@ impl DropLocation {
         Ok(ancestors)
     }
 
-    // コマンド欄で下位の作成先を指定した場合も、ドロップ先と同様に
+    // コマンド欄で別の作成先を指定した場合も、ドロップ先と同様に
     // リンクを経由しない親だけを確認し、必要な追加権限を検査する。
     pub(crate) fn for_creation(
         folder: &Path,

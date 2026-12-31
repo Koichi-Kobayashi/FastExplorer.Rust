@@ -156,20 +156,43 @@ fn create(
     Ok(Step::created(path, file))
 }
 
-// 新しい作成先だけを許可する。現在地を外れる指定や「..」を正規化して
-// 意図しない場所を受け付けない。既存項目の操作は引き続き current_name を通す。
-fn descendant(parent: &Path, input: &str) -> Option<PathBuf> {
-    let raw = Path::new(input);
-    if !raw.is_absolute() && (raw.has_root() || input.contains(':')) {
-        return None;
+// 新規作成だけは、親や別のフォルダーも明示できる。作成する名前は
+// 入力のまま使い、環境変数を展開するのはフォルダーの指定だけに限る。
+fn creation_path(parent: &Path, input: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let leaf = input.rsplit(['\\', '/']).next().unwrap_or_default();
+    shell::validate_name(leaf).map_err(|e| e.to_string())?;
+    if input == leaf {
+        return Ok(parent.join(leaf));
     }
-    let path = parent.join(raw);
-    let leaf = input.rsplit(['\\', '/']).next()?;
-    (ordinary_path(&path)
-        && path.starts_with(parent)
-        && path.parent()? != parent
-        && path.file_name()? == OsStr::new(leaf))
-    .then_some(path)
+    let mut expanded = expand_variables(&input[..input.len() - leaf.len()]);
+    expanded.push(leaf);
+    let raw = PathBuf::from(expanded);
+    let invalid = "有効なパスを入力してください";
+    let path = if raw.is_absolute() {
+        raw
+    } else {
+        let mut path = parent.to_owned();
+        let mut leading = true;
+        for part in raw.components() {
+            match part {
+                Component::CurDir => {}
+                // 先頭の .. だけをたどる。途中の link\.. を消してしまうと
+                // リンクを経由していないか確認できず、表示する作成先も変わる。
+                Component::ParentDir if leading && path.pop() => {}
+                Component::Normal(name) => {
+                    leading = false;
+                    path.push(name);
+                }
+                _ => return Err(invalid.into()),
+            }
+        }
+        path
+    };
+    if !ordinary_path(&path) || path.file_name() != Some(OsStr::new(leaf)) {
+        return Err(invalid.into());
+    }
+    Ok(path)
 }
 
 // 「.\名前」や絶対パスも受け付けるが、別の親を指定したパスの末尾だけを
@@ -198,7 +221,7 @@ impl Explorer {
             return;
         };
         let language = current();
-        // 下位に作成した名前を現在地で再選択すると、別の同名項目に飛んでしまう。
+        // 別の場所に作成した名前を現在地で再選択すると、別の同名項目に飛んでしまう。
         // 履歴はどちらも記録し、現在地の直下に作成した場合だけ選択を更新する。
         let refresh = location.is_none();
         self.run_background(
@@ -240,17 +263,12 @@ impl Explorer {
                 } else {
                     NewItem::TextFile
                 };
-                match current_name(parent, input) {
-                    Ok(leaf) => {
-                        let path = parent.join(leaf);
-                        self.create_command(path, kind, None, ctx);
-                        return Ok(());
-                    }
-                    Err(error) => (
-                        *input,
-                        Intent::Create(descendant(parent, input).ok_or(error)?, kind),
-                    ),
+                let path = creation_path(parent, input)?;
+                if path.parent() == Some(parent) {
+                    self.create_command(path, kind, None, ctx);
+                    return Ok(());
                 }
+                (*input, Intent::Create(path, kind))
             }
             ("hidden", []) => {
                 tab.grouping.hide_hidden = !tab.grouping.hide_hidden;
@@ -287,7 +305,7 @@ impl Explorer {
                 );
             }
         };
-        // 表示中の同名項目に置き換えない。一覧外のコピーと下位への新規作成は
+        // 表示中の同名項目に置き換えない。一覧外のコピーと別の場所への新規作成は
         // ワーカーで実体を確認し、実行前にフルパスを提示する。
         let other =
             if matches!(intent, Intent::Transfer(_, Effect::Copy)) && query.contains(['\\', '/']) {
@@ -617,20 +635,82 @@ mod tests {
     }
 
     #[test]
-    fn nested_creation_rejects_escape_devices_and_streams() {
+    fn external_creation_confirms_parent_and_sibling_and_records_history() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let here = root.path().join("現在地");
+        let sibling = root.path().join("別の場所");
+        let file = sibling.join("表 1.txt");
+        std::fs::create_dir(&here)?;
+        let original = here.join("表 1.txt");
+        std::fs::write(&original, b"KEEP")?;
+        let workers = Workers::new(Default::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(here.clone());
+        run(&mut app, &workers, "");
+        run(&mut app, &workers, r#"/select "表 1.txt""#);
+        for (input, path) in [
+            (r#"/mkdir "..\別の場所""#.to_owned(), &sibling),
+            (format!(r#"/touch "{}""#, file.display()), &file),
+        ] {
+            for approved in [false, true] {
+                run(&mut app, &workers, &input);
+                let prompt = app.command_prompt.clone().expect("一覧外への作成を確認");
+                assert_eq!(prompt.destination(), path.as_path());
+                assert!(!path.try_exists()?);
+                app.update(Message::DecideCommand(prompt, approved), &workers);
+                wait_idle(&mut app, &workers, &input);
+                assert_eq!(path.try_exists()?, approved, "{}", app.note);
+                assert_eq!(app.current().single_path().as_ref(), Some(&original));
+            }
+            for (key, present) in [(Key::Undo, false), (Key::Redo, true)] {
+                app.update(Message::Keyboard(key), &workers);
+                wait_idle(&mut app, &workers, &input);
+                assert_eq!(path.try_exists()?, present, "{}", app.note);
+            }
+        }
+        assert_eq!(std::fs::read(file)?, b"");
+        assert_eq!(std::fs::read(original)?, b"KEEP");
+        Ok(())
+    }
+
+    #[test]
+    fn creation_resolves_only_leading_parents_and_keeps_the_literal_leaf() {
+        let base = Path::new(r"C:\work\sub");
+        for (input, expected) in [
+            (r"..\表.txt", r"C:\work\表.txt"),
+            (r"../../work2/名前", r"C:\work2\名前"),
+            (r"D:\別の場所\名前", r"D:\別の場所\名前"),
+            (r"\\server\share\名前", r"\\server\share\名前"),
+            (r"..\%TEMP%.txt", r"C:\work\%TEMP%.txt"),
+        ] {
+            assert_eq!(creation_path(base, input).unwrap(), Path::new(expected));
+        }
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        assert_eq!(
+            creation_path(base, r"%SystemRoot%\表.txt").unwrap(),
+            windows.join("表.txt")
+        );
+    }
+
+    #[test]
+    fn creation_rejects_ambiguous_paths_devices_and_streams() {
         let base = Path::new(r"C:\work");
         for input in [
-            r"..\escape",
+            r"..\..\escape",
             r"sub\..\other\escape",
+            r"sub\..\escape",
+            r"D:\sub\..\escape",
+            r"..\NUL\name",
+            r"..\name:stream",
             r"sub\NUL.txt",
             r"sub\name:stream",
             r"sub\.",
-            r"C:\work2\name",
+            r"\\server\share",
             r"C:sub\name",
             r"\sub\name",
             r"\\?\C:\work\sub\name",
         ] {
-            assert!(descendant(base, input).is_none(), "{input}");
+            assert!(creation_path(base, input).is_err(), "{input}");
         }
     }
 
