@@ -14,7 +14,8 @@ use {crate::library::encode, std::io::Write};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tag {
     pub name: String,
-    pub order: u32,
+    // WPF の表示順は負数を許す。旧テキスト形式の u32 の上限も保持する。
+    pub order: i64,
     pub color: [u8; 3],
 }
 
@@ -49,6 +50,7 @@ pub enum Edit {
     Update(u64, Tag),
     Remove(u64),
     Assign(u64, Targets, bool),
+    Toggle(u64, Targets),
     Set(PathBuf, BTreeMap<u64, bool>),
     Rename(PathBuf, PathBuf),
     Moved(Arc<Vec<crate::journal::Step>>, bool),
@@ -100,6 +102,10 @@ pub struct Tags {
     last: u64,
     pub definitions: BTreeMap<u64, Tag>,
     ordered: Vec<u64>,
+    // SQLite では表示名が同じでも固定キーが異なる。操作時だけキーを添える。
+    labels: BTreeMap<u64, String>,
+    // 旧表記を含まない通常のDBでは、元の WINDOWS_PATH 照合をそのまま使う。
+    aliases: bool,
     keys: TagKeys,
     // 表示用のRGB・表示順へ変換すると元の値を区別できないので、DBの原文も保持する。
     versions: BTreeMap<u64, sqlite::DefinitionVersion>,
@@ -132,7 +138,7 @@ impl TagKeys {
     }
 }
 
-fn key(path: &Path) -> PathBuf {
+pub(crate) fn key(path: &Path) -> PathBuf {
     match path.to_str() {
         Some(s) => PathBuf::from(crate::interop::file::upper(s)),
         None => path.to_owned(),
@@ -155,6 +161,17 @@ impl Tags {
 
     pub fn key_for_id(&self, id: u64) -> Option<&str> {
         self.keys.by_id.get(&id).map(String::as_str)
+    }
+
+    pub fn label(&self, id: u64) -> &str {
+        self.labels.get(&id).map_or_else(
+            || {
+                self.definitions
+                    .get(&id)
+                    .map_or("", |tag| tag.name.as_str())
+            },
+            String::as_str,
+        )
     }
 
     pub fn can_edit(&self, id: u64) -> bool {
@@ -226,10 +243,12 @@ impl Tags {
         {
             return Err(invalid());
         }
-        if self
-            .definitions
-            .iter()
-            .any(|(&k, t)| k != id && t.name.to_lowercase() == tag.name.to_lowercase())
+        // 固定キーのない旧テキスト形式では同名のタグを識別できない。
+        if self.versions.is_empty()
+            && self
+                .definitions
+                .iter()
+                .any(|(&k, t)| k != id && t.name.to_lowercase() == tag.name.to_lowercase())
         {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -297,6 +316,14 @@ impl Tags {
                     self.assign(id, path, add)?;
                 }
             }
+            Edit::Toggle(id, targets) => {
+                // メニュー表示時のチェック印を信頼せず、書き込みロックの中で反転。
+                let paths = targets.paths();
+                let [path] = paths.as_slice() else {
+                    return Err(invalid());
+                };
+                self.assign(id, path.clone(), !self.has(path, id))?;
+            }
             Edit::Set(path, changes) => {
                 // ダイアログを開いている間に別ウィンドウで付いたタグは残す。
                 if changes.keys().any(|id| !self.definitions.contains_key(id)) {
@@ -347,7 +374,7 @@ impl Tags {
                 ["T", id, rgb, name] | ["T", id, rgb, name, _] => {
                     let order = fields
                         .get(4)
-                        .map(|n| n.parse::<u32>().map_err(|_| invalid()))
+                        .map(|n| n.parse::<i64>().map_err(|_| invalid()))
                         .transpose()?
                         .unwrap_or(100);
                     let id = number(id)?;

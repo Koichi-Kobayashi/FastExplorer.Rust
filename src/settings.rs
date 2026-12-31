@@ -176,7 +176,11 @@ impl Store {
                 }
                 let mut tag_db = crate::tags::sqlite::Database::default();
                 let mut tag_stamp = Some(shared.stamp());
-                let _ = tx.send(ResultMessage::Tags(tag_db.read(&shared.root, &tags)));
+                let _ = tx.send(ResultMessage::Tags(tag_db.startup(
+                    &shared.root,
+                    &tags,
+                    seed_favorites,
+                )));
                 ctx.request_repaint();
                 let mut initial: Option<Pending> = None;
                 loop {

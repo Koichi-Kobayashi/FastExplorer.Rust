@@ -28,7 +28,9 @@ fn snapshot(c: &Connection, before: &Tags, moves: &Relocations<'_>) -> io::Resul
     let mut result = Assignments::new();
     while let Some(row) = rows.next().map_err(db)? {
         let original: String = row.get(0).map_err(db)?;
-        let path = Path::new(&original);
+        // 実際の移動と同じ表記で対象を判定し、行の同一性は元の表記で比較する。
+        let cleaned = stored_path(&original);
+        let path = Path::new(cleaned.as_ref());
         if !path.is_absolute() || moves.destination(&key(path), path).is_none() {
             continue;
         }

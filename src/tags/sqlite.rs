@@ -23,22 +23,50 @@ fn db(e: rusqlite::Error) -> io::Error {
 }
 const DDL: &str = include_str!("../../docs/interoperability/data-v1.sql");
 
+// WPF の GetTaggedItemsAsync と同じく、引用符や Win32 で無効な C0 だけを除去。
+// 絵文字をつなぐ U+200D は有効。拡張パスの末尾空白とルートの区切りは残す。
+fn stored_path(raw: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let path = if raw.starts_with(r"\\?\") {
+        raw
+    } else {
+        raw.trim().trim_matches('"')
+    };
+    let mut result = if path.bytes().any(|b| b < b' ' || b == b'/') {
+        Cow::Owned(
+            path.chars()
+                .filter(|c| *c >= ' ')
+                .map(|c| if c == '/' { '\\' } else { c })
+                .collect::<String>(),
+        )
+    } else {
+        Cow::Borrowed(path)
+    };
+    if result.ends_with('\\') && Path::new(result.as_ref()).parent().is_some() {
+        let len = result.trim_end_matches('\\').len();
+        result.to_mut().truncate(len);
+    }
+    result
+}
+
+fn ordinal(a: &str, b: &str) -> std::cmp::Ordering {
+    let a: Vec<_> = a.encode_utf16().collect();
+    let b: Vec<_> = b.encode_utf16().collect();
+    let result = unsafe { windows::Win32::Globalization::CompareStringOrdinal(&a, &b, true) };
+    result.0.cmp(&2)
+}
+
 fn open(path: &Path) -> io::Result<Connection> {
     std::fs::create_dir_all(path.parent().ok_or_else(invalid)?)?;
     let c = Connection::open(path).map_err(db)?;
     c.busy_timeout(Duration::from_secs(2)).map_err(db)?;
     c.execute_batch("PRAGMA foreign_keys=ON;").map_err(db)?;
     for name in ["WINDOWS_PATH", "ORDINAL_NOCASE"] {
-        c.create_collation(name, |a, b| {
-            let a: Vec<_> = a.encode_utf16().collect();
-            let b: Vec<_> = b.encode_utf16().collect();
-            // SQLite 組込み NOCASE では日本語を含む Windows パスの大小比較を表現できない。
-            let result =
-                unsafe { windows::Win32::Globalization::CompareStringOrdinal(&a, &b, true) };
-            result.0.cmp(&2)
-        })
-        .map_err(db)?;
+        c.create_collation(name, ordinal).map_err(db)?;
     }
+    // 旧データの解除時だけ明示的に使う。WPF の照合順序・テーブル・索引は変えない。
+    c.create_collation("TAG_PATH", |a, b| ordinal(&stored_path(a), &stored_path(b)))
+        .map_err(db)?;
     Ok(c)
 }
 
@@ -118,7 +146,7 @@ fn load_definitions(c: &Connection) -> io::Result<Tags> {
         let tag = Tag {
             name: row.get(1).map_err(db)?,
             color: color(&version.color).unwrap_or([59, 130, 246]),
-            order: version.order.clamp(0, u32::MAX as i64) as u32,
+            order: version.order,
         };
         tags.versions.insert(id, version);
         tags.last = tags.last.max(id);
@@ -128,6 +156,19 @@ fn load_definitions(c: &Connection) -> io::Result<Tags> {
         }
         tags.definitions.insert(id, tag);
         tags.ordered.push(id);
+    }
+    let mut names = BTreeMap::new();
+    for (&id, tag) in &tags.definitions {
+        if let Some(other) = names.insert(tag.name.to_lowercase(), id) {
+            for key in [other, id] {
+                let label = format!(
+                    "{} ({})",
+                    tags.definitions[&key].name,
+                    tags.key_for_id(key).ok_or_else(invalid)?
+                );
+                tags.labels.insert(key, label);
+            }
+        }
     }
     Ok(tags)
 }
@@ -139,7 +180,10 @@ fn load(c: &Connection) -> io::Result<Tags> {
     ).map_err(db)?;
     let mut rows = stmt.query([]).map_err(db)?;
     while let Some(row) = rows.next().map_err(db)? {
-        let path = std::path::PathBuf::from(row.get::<_, String>(0).map_err(db)?);
+        let raw: String = row.get(0).map_err(db)?;
+        let cleaned = stored_path(&raw);
+        tags.aliases |= cleaned != raw;
+        let path = PathBuf::from(cleaned.as_ref());
         if path.is_absolute() {
             tags.assign(
                 u64::try_from(row.get::<_, i64>(1).map_err(db)?).map_err(|_| invalid())?,
@@ -212,7 +256,8 @@ fn relocate(c: &Connection, moves: Relocations<'_>) -> io::Result<()> {
         let mut rows = stmt.query([]).map_err(db)?;
         while let Some(row) = rows.next().map_err(db)? {
             let original: String = row.get(0).map_err(db)?;
-            let path = Path::new(&original);
+            let cleaned = stored_path(&original);
+            let path = Path::new(cleaned.as_ref());
             if !path.is_absolute() {
                 continue;
             }
@@ -280,17 +325,21 @@ fn apply(c: &Connection, mut tags: Tags, edit: Edit) -> io::Result<Tags> {
         match old_defs.get(&id) {
             None => tags.keys.insert(id, add(c, id, tag)?),
             Some(old) if tag != old => {
+                let original = &tags.versions.get(&id).ok_or_else(invalid)?.color;
                 let [r, g, b] = tag.color;
+                let color = if tag.color == old.color {
+                    original.clone()
+                } else if color(original).is_some() && original.trim_start_matches('#').len() == 8 {
+                    // 色を変更しても WPF 側で指定したアルファ値は失わない。
+                    format!("{}{r:02X}{g:02X}{b:02X}", &original[..original.len() - 6])
+                } else {
+                    format!("#{r:02X}{g:02X}{b:02X}")
+                };
                 let changed = c
                     .execute(
                         "UPDATE tag_keys SET display_name=?,color=?,sort_order=?
                      WHERE tag_key_id=? AND is_system=0",
-                        params![
-                            tag.name,
-                            format!("#{r:02X}{g:02X}{b:02X}"),
-                            tag.order,
-                            id as i64
-                        ],
+                        params![tag.name, color, tag.order, id as i64],
                     )
                     .map_err(db)?;
                 if changed != 1 {
@@ -302,11 +351,16 @@ fn apply(c: &Connection, mut tags: Tags, edit: Edit) -> io::Result<Tags> {
     }
     // タグごとにパスの大小表記が違う場合や、同じタグに旧版の重複行がある場合も
     // WPF と同じ照合で対象の共有割当をすべて外す。未割当は差分自体が発生しない。
+    let comparison = if tags.aliases {
+        "TAG_PATH"
+    } else {
+        "WINDOWS_PATH"
+    };
     let mut remove = c
-        .prepare(
-            "DELETE FROM tag_assignments WHERE path=? COLLATE WINDOWS_PATH
-         AND tag_id IN (SELECT tag_id FROM tags WHERE tag_key_id=? AND owner IS NULL)",
-        )
+        .prepare(&format!(
+            "DELETE FROM tag_assignments WHERE path=? COLLATE {comparison}
+         AND tag_id IN (SELECT tag_id FROM tags WHERE tag_key_id=? AND owner IS NULL)"
+        ))
         .map_err(db)?;
     for (k, (path, ids)) in &old_paths {
         for id in ids {
@@ -342,6 +396,7 @@ fn apply(c: &Connection, mut tags: Tags, edit: Edit) -> io::Result<Tags> {
         // 新規作成・色の表記変更も含む、実際に保存された版を次の編集の基準にする。
         let mut saved = load_definitions(c)?;
         saved.paths = tags.paths;
+        saved.aliases = tags.aliases;
         return Ok(saved);
     }
     Ok(tags)
@@ -366,7 +421,9 @@ fn check_targets(before: &Tags, current: &Tags, edit: &Edit) -> io::Result<()> {
         }
     };
     match edit {
-        Edit::Update(id, _) | Edit::Remove(id) | Edit::Assign(id, ..) => check(id),
+        Edit::Update(id, _) | Edit::Remove(id) | Edit::Assign(id, ..) | Edit::Toggle(id, _) => {
+            check(id)
+        }
         Edit::Set(_, changes) => changes.keys().try_for_each(check),
         // これらの処理はUIの数値IDを使用せず、取引内の最新の関連付けを使う。
         Edit::Add(..) | Edit::Rename(..) | Edit::Moved(..) | Edit::Transferred(..) => Ok(()),
@@ -378,6 +435,14 @@ fn check_targets(before: &Tags, current: &Tags, edit: &Edit) -> io::Result<()> {
 pub struct Database(Option<Connection>);
 
 impl Database {
+    // 新規プロファイルに限り、設定スレッドで WPF と同じ初期定義を作る。
+    // 既存DBを見つけた場合は connect のトランザクションでも再確認して再投入しない。
+    pub fn startup(&mut self, root: &Path, legacy: &Path, new_profile: bool) -> io::Result<Tags> {
+        if new_profile {
+            self.connection(&root.join("data.db"))?;
+        }
+        self.read(root, legacy)
+    }
     fn connection(&mut self, path: &Path) -> io::Result<&mut Connection> {
         if self.0.is_none() {
             self.0 = Some(connect(path)?);
@@ -516,6 +581,112 @@ mod tests {
             name: name.into(),
             ..Tag::default()
         }
+    }
+
+    #[test]
+    fn startup_tags_only_seed_a_fresh_profile_and_keep_stored_keys() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let legacy = root.join("tags-v1.txt");
+        let mut database = Database::default();
+        assert!(
+            database
+                .startup(root, &legacy, false)?
+                .definitions
+                .is_empty()
+        );
+        assert!(!root.join("data.db").exists());
+        let fresh = database.startup(root, &legacy, true)?;
+        assert_eq!(fresh.definitions.len(), 5);
+        for key in ["home", "hobby", "work", "photos", "important"] {
+            assert!(!fresh.can_edit(fresh.id_for_key(key).unwrap()));
+        }
+        let c = database.0.as_ref().unwrap();
+        c.execute(
+            "UPDATE tag_keys SET display_name='家庭' WHERE key='home'",
+            [],
+        )
+        .map_err(db)?;
+        let next = database.startup(root, &legacy, true)?;
+        assert_eq!(next.definitions.len(), 5);
+        assert_eq!(
+            next.definitions[&next.id_for_key("home").unwrap()].name,
+            "家庭"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wpf_duplicate_names_keep_independent_keys_order_and_alpha() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        save(root, Edit::Add(tag("品質 QA"), None))?;
+        let pair = save(root, Edit::Add(tag("品質 QA"), None))?;
+        let first = pair.id_for_key("品質_qa").unwrap();
+        let other = pair.id_for_key("品質_qa_1").unwrap();
+        assert_ne!(pair.label(first), pair.label(other));
+        let c = connect(&root.join("data.db"))?;
+        c.execute(
+            "UPDATE tag_keys SET color='8011aa33',sort_order=-25 WHERE tag_key_id=?",
+            [first as i64],
+        )
+        .map_err(db)?;
+        let old = load(&c)?;
+        let mut edited = old.definitions[&first].clone();
+        assert_eq!(edited.order, -25);
+        edited.name = "品質管理".into();
+        let renamed = save(root, Edit::Update(first, edited.clone()))?;
+        assert_eq!(renamed.key_for_id(first), Some("品質_qa"));
+        assert_eq!(renamed.versions[&first].color, "8011aa33");
+        assert_eq!(renamed.definitions[&first].order, -25);
+        assert_eq!(renamed.label(other), "品質 QA");
+        edited.color = [23, 32, 39];
+        let recolored = save(root, Edit::Update(first, edited))?;
+        assert_eq!(recolored.versions[&first].color, "80172027");
+        Ok(())
+    }
+
+    #[test]
+    fn menu_toggle_uses_current_assignment_without_overwriting_a_reused_key() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let mut db = Database::default();
+        let old = save(root, Edit::Add(tag("確認"), None))?;
+        let id = old.id_for_key("確認").unwrap();
+        let file = root.join("資料.txt");
+        let toggle = || Edit::Toggle(id, Targets::Single(file.clone()));
+        save(root, Edit::Assign(id, Targets::Single(file.clone()), true))?;
+        let off = db.save(root, &old, toggle())?;
+        assert!(!off.has(&file, id));
+        let on = db.save(root, &off, toggle())?;
+        assert!(on.has(&file, id));
+        save(root, Edit::Update(id, tag("変更済み")))?;
+        assert!(db.save(root, &old, toggle()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn old_quoted_tag_paths_are_read_without_rewriting_unrelated_rows() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let c = connect(&root.join("data.db"))?;
+        let raw = "  \"C:/資料/\u{001f}👩‍💻/\" ";
+        let canonical = r"C:\資料\👩‍💻";
+        seed(&c, "home", raw, "2001")?;
+        seed(&c, "work", raw, "2002")?;
+        let before = load(&c)?;
+        let home = before.id_for_key("home").unwrap();
+        let work = before.id_for_key("work").unwrap();
+        assert!(before.has(Path::new(canonical), home));
+        check_rows(&c, &[("home", raw, "2001"), ("work", raw, "2002")])?;
+        let updated = save(
+            root,
+            Edit::Assign(home, Targets::Single(canonical.into()), false),
+        )?;
+        assert!(updated.has(Path::new(canonical), work));
+        check_rows(&c, &[("work", raw, "2002")])?;
+        save(root, Edit::Rename(canonical.into(), r"C:\移動先".into()))?;
+        check_rows(&c, &[("work", r"C:\移動先", "2002")])
     }
 
     // WPF から受け取った表記違いと、旧版で重複した行を表示用に統合せず作る。

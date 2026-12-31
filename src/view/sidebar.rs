@@ -432,6 +432,7 @@ fn children(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Vec
             for (&id, tag) in app.tags.ordered() {
                 let line = next_line(ui);
                 if ui.is_rect_visible(line) {
+                    let name = app.tags.label(id);
                     // 表示名は変更できるため、履歴と同じ固定キーを常に使う。
                     let path = app
                         .tags
@@ -441,28 +442,16 @@ fn children(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Vec
                     let selected = current
                         .zip(path.as_deref())
                         .is_some_and(|(active, target)| same_location(active, target));
-                    let response = button(
-                        ui,
-                        p,
-                        line,
-                        ui.scope_id().with((group, id)),
-                        &tag.name,
-                        selected,
-                    );
+                    let response =
+                        button(ui, p, line, ui.scope_id().with((group, id)), name, selected);
                     tag_icon(
                         ui,
                         pos2(line.left() + 54., line.center().y),
                         tags::color(tag),
                         p.window,
                     );
-                    label(
-                        ui,
-                        line.with_min_x(line.left() + 76.),
-                        &tag.name,
-                        p.text,
-                        14.,
-                    );
-                    let response = response.on_hover_text(&tag.name);
+                    label(ui, line.with_min_x(line.left() + 76.), name, p.text, 14.);
+                    let response = response.on_hover_text(name);
                     if response.secondary_clicked() {
                         out.push(Message::ShowTags(Some(id)));
                     } else if let Some(path) = path {

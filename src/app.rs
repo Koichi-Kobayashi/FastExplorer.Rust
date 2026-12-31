@@ -1792,6 +1792,7 @@ impl Explorer {
         match command {
             Add => self.tag_dialog = Some(view::tags::Dialog::create(targets)),
             Manage => self.tag_dialog = Some(Default::default()),
+            Toggle(id) => self.save_tags(tags::Edit::Toggle(id, targets)),
             Assign(id, add) => self.save_tags(tags::Edit::Assign(id, targets, add)),
         }
     }

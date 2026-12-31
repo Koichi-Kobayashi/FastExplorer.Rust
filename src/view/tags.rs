@@ -12,9 +12,9 @@ pub(super) fn color(tag: &Tag) -> Color {
 pub(super) fn location_title<'a>(path: &'a Path, tags: &'a Tags) -> std::borrow::Cow<'a, str> {
     if let Some(key) = fast_explorer::navigation::tag_key(path)
         && let Some(id) = tags.id_for_key(key)
-        && let Some(tag) = tags.definitions.get(&id)
+        && tags.definitions.contains_key(&id)
     {
-        return tag.name.as_str().into();
+        return tags.label(id).into();
     }
     location_label(path)
 }
@@ -56,7 +56,7 @@ pub(super) fn tab(
             tag.map(color).unwrap_or(p.accent),
             16.,
         );
-        let title = tag.map_or(key, |t| t.name.as_str());
+        let title = view.id.map_or(key, |id| tags.label(id));
         ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate())
             .on_hover_text(format!("tag:{key}"));
         if let Some(items) = items {
@@ -450,7 +450,7 @@ pub fn column(ui: &Ui, tags: &Tags, path: &Path, mut area: Rect, text: Color, si
 
 // 表示中の行だけ呼び出す。名前が長くてもバッジ用の幅は残す。
 pub fn badges(ui: &Ui, tags: &Tags, path: &Path, mut area: Rect) -> Rect {
-    for tag in tags.badges(path).take(3) {
+    for (index, tag) in tags.badges(path).take(3).enumerate() {
         if area.width() < 42.0 {
             break;
         }
@@ -459,7 +459,7 @@ pub fn badges(ui: &Ui, tags: &Tags, path: &Path, mut area: Rect) -> Rect {
         if ui.rect_contains_pointer(dot) {
             ui.interact(
                 dot,
-                ui.scope_id().with(("badge", path, &tag.name)),
+                ui.scope_id().with(("badge", path, index)),
                 Sense::hover(),
             )
             .on_hover_text(&tag.name);
@@ -556,7 +556,7 @@ impl Dialog {
                     let mut checked = self.changes.get(&id).copied().unwrap_or(original);
                     ui.horizontal(|ui| {
                         ui.colored_label(color(tag), "●");
-                        if ui.checkbox(&mut checked, &tag.name).changed() {
+                        if ui.checkbox(&mut checked, tags.label(id)).changed() {
                             if original == checked {
                                 self.changes.remove(&id);
                             } else {
@@ -625,7 +625,11 @@ impl Dialog {
             });
             ui.horizontal(|ui| {
                 ui.label(tr("表示順"));
-                ui.add(egui::DragValue::new(&mut tag.order).range(0..=i32::MAX as u32));
+                ui.add(
+                    egui::DragValue::new(&mut tag.order)
+                        .range(i32::MIN..=i32::MAX)
+                        .clamp_existing_to_range(false),
+                );
                 ui.weak(tr("小さい順に表示。同じ場合はタグ名順"));
             });
             let name = tag.name.trim();
@@ -646,10 +650,7 @@ impl Dialog {
                 // ダイアログを開いた後に他のウィンドウから更新される場合もある。
                 let editable = id.is_none_or(|key| tags.can_edit(key));
                 if ui
-                    .add_enabled(
-                        editable && !name.is_empty() && !duplicate,
-                        egui::Button::new(button),
-                    )
+                    .add_enabled(editable && !name.is_empty(), egui::Button::new(button))
                     .clicked()
                 {
                     let edit = match *id {
@@ -737,7 +738,18 @@ impl Dialog {
                     let (row_id, row) = ui.allocate_space(vec2(width, 30.));
                     let cells = definition_cells(row);
                     let selected = self.filter == Some(id);
-                    let response = definition_button(ui, row_id, &cells, tag, selected);
+                    let label = tags.label(id);
+                    let display = (label != tag.name).then(|| Tag {
+                        name: label.to_owned(),
+                        ..tag.clone()
+                    });
+                    let response = definition_button(
+                        ui,
+                        row_id,
+                        &cells,
+                        display.as_ref().unwrap_or(tag),
+                        selected,
+                    );
                     // サイドバーから一覧の下の方のタグを開いたときも、選択行を最初に見せる。
                     if selected && self.snapshot.strong_count() == 0 {
                         response.scroll_to_me(None);
@@ -899,7 +911,7 @@ mod tests {
         crate::view::install_fonts(&ctx);
         let tag = Tag {
             name: "日本語の長いタグ名😀".repeat(5),
-            order: i32::MAX as u32,
+            order: i64::from(i32::MAX),
             ..Default::default()
         };
         for language in Language::all() {

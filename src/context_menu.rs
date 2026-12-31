@@ -59,6 +59,7 @@ pub enum RowCommand {
 pub enum TagCommand {
     Add,
     Manage,
+    Toggle(u64),
     Assign(u64, bool),
 }
 
@@ -70,16 +71,11 @@ fn tag_menu<T>(
     wrap: fn(TagCommand) -> T,
 ) -> Result<()> {
     menu.submenu(tr("タグ"), |child| {
-        for (&id, tag) in tags.ordered() {
-            let label = tag.name.replace('&', "&&");
+        for (&id, _) in tags.ordered() {
+            let label = tags.label(id).replace('&', "&&");
             if let Some(path) = path {
                 let checked = tags.has(path, id);
-                child.option(
-                    &label,
-                    wrap(TagCommand::Assign(id, !checked)),
-                    true,
-                    checked,
-                )?;
+                child.option(&label, wrap(TagCommand::Toggle(id)), true, checked)?;
             } else {
                 child.submenu(&label, |choice| {
                     choice.add(tr("選択項目に付ける"), wrap(TagCommand::Assign(id, true)))?;
