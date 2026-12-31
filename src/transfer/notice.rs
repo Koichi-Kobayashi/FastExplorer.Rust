@@ -8,20 +8,89 @@ pub(super) struct Estimate {
     bytes: u64,
     first: Option<PathBuf>,
     pub(super) extend_history: bool,
+    pub(super) folders: Vec<PathBuf>,
 }
 
 impl Estimate {
-    // 比較のためにフォルダーの中身を全件走査しない。実際の履歴は公開名で報告する。
-    pub(super) fn add(&mut self, path: &Path, size: u64) {
+    // 最初に上限を超えた名前を案内する。実際の履歴は公開名で報告する。
+    fn account(&mut self, size: u64) -> bool {
         self.items += 1;
         self.bytes = self.bytes.saturating_add(size);
-        if self.first.is_none() && (self.items > MAX_ITEMS || self.bytes > MAX_BYTES) {
+        self.items > MAX_ITEMS || self.bytes > MAX_BYTES
+    }
+
+    fn add(&mut self, path: &Path, size: u64) {
+        if self.first.is_none() && self.account(size) {
             self.first = Some(path.into());
         }
     }
 
     pub(super) fn exceeded(&self) -> bool {
         self.first.is_some()
+    }
+
+    pub(super) fn include(&mut self, path: &Path, size: u64, directory: bool) {
+        self.add(path, size);
+        if directory && !self.exceeded() {
+            self.folders.push(path.to_owned());
+        }
+    }
+
+    // 競合検査の時間を使わないよう、全選択項目を調べた後にワーカーで一度だけ見積もる。
+    // 内容は読まず、固定ドライブ上でリンク・オフライン属性のない木だけを短時間調べる。
+    // 見積もりが不完全でも、転送後の履歴作成時には必ず実際の内容を検証する。
+    pub(super) fn scan(&mut self, progress: &TransferProgress) {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        let folders = std::mem::take(&mut self.folders);
+        if folders.is_empty() || self.exceeded() {
+            return;
+        }
+        let start = Instant::now();
+        let stop = || progress.cancelled() || start.elapsed() >= Duration::from_millis(150);
+        let skip = FILE_ATTRIBUTE_OFFLINE.0 | FILE_ATTRIBUTE_REPARSE_POINT.0;
+        for root in folders {
+            if stop() {
+                return;
+            }
+            if !merge::local_folder(&root) {
+                continue;
+            }
+            let mut pending = vec![root];
+            while let Some(folder) = pending.pop() {
+                if stop() {
+                    return;
+                }
+                if !folder
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_dir() && m.file_attributes() & skip == 0)
+                {
+                    continue;
+                }
+                let Ok(children) = std::fs::read_dir(&folder) else {
+                    continue;
+                };
+                for child in children {
+                    if stop() {
+                        return;
+                    }
+                    let Ok(child) = child else { break };
+                    let Ok(meta) = child.metadata() else { continue };
+                    if meta.file_attributes() & skip != 0 {
+                        continue;
+                    }
+                    if self.account(meta.len()) {
+                        self.first = Some(child.path());
+                        return;
+                    }
+                    if meta.is_dir() {
+                        pending.push(child.path());
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -188,6 +257,55 @@ pub(crate) fn history_note(status: &str, outcome: &Outcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_copy_estimate_covers_direct_and_merged_trees_before_transfer() -> std::io::Result<()>
+    {
+        use std::fs;
+        let temp = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
+        if !merge::fixed_drive(temp.path()) {
+            return Ok(());
+        }
+        let source = temp.path().join("資料");
+        let destination = temp.path().join("先");
+        let folder = source.join("下位");
+        fs::create_dir_all(&folder)?;
+        fs::create_dir(&destination)?;
+        let path = folder.join("容量の検査");
+        let file = fs::File::create(&path)?;
+        // ファイル終端だけ設定し、本文を転送しない。
+        for merging in [false, true] {
+            if merging {
+                fs::create_dir(destination.join("資料"))?;
+            }
+            file.set_len(MAX_BYTES)?;
+            let prepare = || Plan::new(vec![source.clone()], destination.clone(), false, None);
+            let small = prepare();
+            assert!(!small.has_notice());
+            assert_eq!(small.estimate.items, if merging { 2 } else { 3 });
+            file.set_len(MAX_BYTES + 1)?;
+            let plan = prepare();
+            assert_eq!(plan.estimate.first.as_ref(), Some(&path));
+            assert!(plan.originals.is_some());
+            assert!(matches!(plan.start(false), Message::ReviewTransfer(_)));
+            assert!(!destination.join("資料/下位").try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_estimate_does_not_visit_children() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("中止"), b"data")?;
+        let progress = TransferProgress::default();
+        progress.cancel();
+        let mut estimate = Estimate::default();
+        estimate.include(dir.path(), 0, true);
+        estimate.scan(&progress);
+        assert_eq!((estimate.items, estimate.bytes), (1, 0));
+        assert!(estimate.folders.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn copy_estimate_prompts_only_beyond_the_count_or_size_limit() {

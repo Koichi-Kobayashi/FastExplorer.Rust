@@ -249,12 +249,34 @@ impl Plan {
                 }
             }
             if !moving && let Some(meta) = info.as_ref() {
-                plan.estimate.add(&source, meta.len());
+                plan.estimate
+                    .include(&source, meta.len(), merge::plain_dir(meta));
             }
             if plan.estimate.exceeded() && originals.entries.is_empty() {
                 originals.capture(&source, &mut ParentCache::default());
             }
             plan.paths.push(source);
+        }
+        if plan.layout.blocked.is_none() {
+            // 単独の通常コピーは確認画面が必要な場合だけ照合を追加する。
+            // 見積もりの前に得た実体を保存し、確認中の同名差し替えを検出する。
+            let candidate = if originals.entries.is_empty()
+                && let [folder] = plan.estimate.folders.as_slice()
+                && merge::fixed_drive(folder)
+            {
+                Some((
+                    folder.clone(),
+                    TransferSource::capture(folder, &mut ParentCache::default()),
+                ))
+            } else {
+                None
+            };
+            plan.estimate.scan(&plan.layout.progress);
+            if plan.estimate.exceeded()
+                && let Some((path, entry)) = candidate
+            {
+                originals.entries.insert(path, entry);
+            }
         }
         if !originals.entries.is_empty() {
             plan.originals = Some(Arc::new(originals));
@@ -278,7 +300,8 @@ impl Plan {
             }
             // 結合した親はコピーしない。比較時に取得済みの子のサイズを使う。
             if !moving {
-                self.estimate.add(&file.source, file.size);
+                self.estimate
+                    .include(&file.source, file.size, file.directory);
             }
             originals.capture(&file.source, parents);
             if let Some(dest) = file.conflict {
@@ -315,6 +338,7 @@ impl Plan {
             self.paths.push(source);
         }
         self.originals = Some(originals);
+        self.estimate.scan(&self.layout.progress);
         self.check_cancel()
     }
 

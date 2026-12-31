@@ -22,7 +22,7 @@ const TIME_LIMIT: Duration = Duration::from_millis(150);
 const LOCAL_LIMIT: usize = crate::journal::copies::MAX_ITEMS;
 const LOCAL_TIME: Duration = TIME_LIMIT.saturating_mul((LOCAL_LIMIT / ENTRY_LIMIT) as u32);
 
-fn fixed_drive(path: &Path) -> bool {
+pub(super) fn fixed_drive(path: &Path) -> bool {
     use std::path::{Component, Prefix};
     use windows::{Win32::Storage::FileSystem::GetDriveTypeW, core::PCWSTR};
 
@@ -36,6 +36,10 @@ fn fixed_drive(path: &Path) -> bool {
     let root = [u16::from(letter), b':' as u16, b'\\' as u16, 0];
     // 呼び出しが終わるまで有効な終端付きドライブ名を渡す。3 は DRIVE_FIXED。
     unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == 3 }
+}
+
+pub(super) fn local_folder(path: &Path) -> bool {
+    fixed_drive(path) && safety::ancestors(path).is_ok()
 }
 
 #[derive(Default)]
@@ -79,6 +83,7 @@ pub(super) struct Item {
     pub source: PathBuf,
     pub conflict: Option<PathBuf>,
     pub size: u64,
+    pub directory: bool,
 }
 
 pub(super) fn plain_dir(metadata: &fs::Metadata) -> bool {
@@ -262,6 +267,7 @@ impl Layout {
                     source: path,
                     conflict,
                     size: metadata.len(),
+                    directory: metadata.is_dir(),
                 });
             }
         }
