@@ -307,6 +307,10 @@ impl List {
     pub fn key(&self, id: u32) -> Option<Selection> {
         let index = id.checked_sub(FIRST_APP)? as usize;
         self.loaded.get()?.get(index)?;
+        // 挿入に失敗した候補や、別の拡張が流用しただけの番号は選択しない。
+        if !has_command(self.menu, id) {
+            return None;
+        }
         Some(Selection {
             index,
             invoke: self.invoke.clone(),
@@ -351,6 +355,53 @@ mod tests {
             assert_eq!(list.key(GetMenuItemID(others, 18)).unwrap().index, 19);
         }
         assert!(list.key(FIRST_APP - 1).is_none() && list.key(FIRST_APP + 20).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_candidates_dispatch_only_the_attached_same_named_handler() -> Result<()> {
+        let menu = Menu(unsafe { CreatePopupMenu()? });
+        unsafe { AppendMenuW(menu.0, MF_STRING, 1, w!("別のアプリを選択…"))? };
+        let (tx, pending) = mpsc::channel();
+        let (invoke, requests) = mpsc::channel();
+        let list = List {
+            menu: menu.0,
+            others: "その他のプログラム",
+            invoke,
+            pending,
+            loaded: OnceCell::new(),
+        };
+        list.populate();
+        assert_eq!(unsafe { GetMenuItemID(menu.0, 0) }, 1);
+        assert!(list.key(FIRST_APP).is_none());
+        tx.send(
+            [true, false, false]
+                .into_iter()
+                .map(|recommended| Program {
+                    title: "同名".into(),
+                    recommended,
+                    image: None,
+                })
+                .collect(),
+        )
+        .unwrap();
+        list.populate();
+        let others = unsafe { GetSubMenu(menu.0, 1) };
+        unsafe { DeleteMenu(others, 0, MF_BYPOSITION)? };
+        assert!(list.key(FIRST_APP + 1).is_none());
+        let picked = list.key(unsafe { GetMenuItemID(others, 0) }).unwrap();
+        drop(list);
+        // 実アプリは起動せず、STAへ渡す要求の番号と対象だけを調べる。
+        let worker = std::thread::spawn(move || {
+            let request = requests
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let _ = request.reply.send(Ok(()));
+            (request.index, request.path)
+        });
+        let path = PathBuf::from(r"C:\隔離\資料📂.txt");
+        open(path.clone(), picked)?;
+        assert_eq!(worker.join().unwrap(), (2, path));
         Ok(())
     }
 

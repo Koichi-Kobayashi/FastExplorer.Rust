@@ -302,10 +302,35 @@ fn ansi_directory(directory: &[u16]) -> Option<Vec<u8>> {
     }
 }
 
+// QueryContextMenu の成功値の下位16ビットは、割り当てた最大の相対番号 + 1。
+// 予約した上限までをすべて実行してよいわけではない。遅延生成される子項目にも適用する。
+fn command_ids(result: HRESULT, first: u32, last: u32) -> Result<std::ops::Range<u32>> {
+    result.ok()?;
+    let count = result.0 as u32 & 0xffff;
+    if first > last || count > last - first + 1 {
+        return Err(E_INVALIDARG.into());
+    }
+    Ok(first..first + count)
+}
+
+// コマンド番号で照会すると、指定したメニューの子孫も検索される。
+// 別の提供元が同じ番号を返した場合に、アプリ本体の操作と混同しないために使う。
+fn has_command(menu: HMENU, id: u32) -> bool {
+    let mut info = MENUITEMINFOW {
+        cbSize: size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_FTYPE | MIIM_SUBMENU | MIIM_STATE,
+        ..Default::default()
+    };
+    unsafe { GetMenuItemInfoW(menu, id, false, &mut info) }.is_ok()
+        && info.hSubMenu.is_invalid()
+        && !info.fType.contains(MFT_SEPARATOR)
+        && !info.fState.contains(MFS_DISABLED)
+}
+
 struct Commands {
     context: IContextMenu,
     handler: Handler,
-    first: u32,
+    ids: std::ops::Range<u32>,
     background: Option<PathBuf>,
     sharing: Option<sharing::Sharing>,
 }
@@ -320,16 +345,20 @@ impl Commands {
         } else {
             (CMF_NORMAL, sharing::LAST)
         };
-        unsafe { context.QueryContextMenu(menu, 0, first, last, flags).ok()? };
+        let ids = command_ids(
+            unsafe { context.QueryContextMenu(menu, 0, first, last, flags) },
+            first,
+            last,
+        )?;
         let sharing = if background.is_some() {
-            sharing::Sharing::supplement(prepared, menu, &context, &handler, first)
+            sharing::Sharing::supplement(prepared, menu, &context, &handler, &ids)
         } else {
             None
         };
         Ok(Self {
             context,
             handler,
-            first,
+            ids,
             background,
             sharing,
         })
@@ -343,7 +372,10 @@ impl Commands {
                 .ok_or(E_INVALIDARG)?
                 .execute(selected, parent);
         }
-        let offset = selected.checked_sub(self.first).ok_or(E_INVALIDARG)? as usize;
+        if !self.ids.contains(&selected) {
+            return Err(E_INVALIDARG.into());
+        }
+        let offset = (selected - self.ids.start) as usize;
         let Some(folder) = &self.background else {
             return invoke(&self.context, offset, parent);
         };
@@ -409,6 +441,23 @@ fn classic(prepared: &Prepared, point: POINT, parent: HWND) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_ids_are_relative_and_do_not_overlap_adjacent_menus() -> Result<()> {
+        for (first, last) in [
+            (1, sharing::FIRST - 1),
+            (extensions::FIRST, sharing::LAST),
+            (sharing::FIRST, sharing::LAST),
+        ] {
+            assert!(command_ids(HRESULT(0), first, last)?.is_empty());
+            assert_eq!(command_ids(HRESULT(3), first, last)?, first..first + 3);
+            let size = (last - first + 1) as i32;
+            assert_eq!(command_ids(HRESULT(size), first, last)?, first..last + 1);
+            assert!(command_ids(HRESULT(size + 1), first, last).is_err());
+            assert!(command_ids(E_INVALIDARG, first, last).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn background_command_passes_unicode_directory_offset_and_click_without_changing_process_cwd()

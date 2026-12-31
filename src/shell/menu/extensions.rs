@@ -67,31 +67,33 @@ impl Session {
         self.loading.set(false);
     }
 
-    fn populate(&self) -> std::result::Result<(), PCWSTR> {
+    fn prepared(&self, wait: Duration) -> std::result::Result<Prepared, PCWSTR> {
         let failed = w!("拡張機能を読み込めませんでした");
         let rx = self.ready.take().ok_or(failed)?;
-        let prepared = match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Ok(items)) => items,
+        match rx.recv_timeout(wait) {
+            Ok(Ok(items)) => Ok(items),
             Err(RecvTimeoutError::Timeout) => {
                 self.ready.set(Some(rx));
-                return Err(w!("準備中です。もう一度開いてください"));
+                Err(w!("準備中です。もう一度開いてください"))
             }
-            _ => return Err(failed),
-        };
+            _ => Err(failed),
+        }
+    }
+
+    fn populate(&self) -> std::result::Result<(), PCWSTR> {
+        let failed = w!("拡張機能を読み込めませんでした");
+        let prepared = self.prepared(Duration::from_millis(100))?;
         unsafe {
             DeleteMenu(self.child, 0, MF_BYPOSITION).map_err(|_| failed)?;
             let commands =
                 Commands::load(&prepared, self.parent, self.child, FIRST).map_err(|_| failed)?;
             self.context.set(commands).map_err(|_| failed)?;
-            let context = &self.context.get().ok_or(failed)?.context;
+            let commands = self.context.get().ok_or(failed)?;
             // 位置の大きい順に取り除くと、残りの項目の位置は変わらない。
             for pos in (0..GetMenuItemCount(Some(self.child))).rev() {
-                let id = GetMenuItemID(self.child, pos);
-                let mut label = [0u16; 2];
-                if GetMenuStringW(self.child, pos as u32, Some(&mut label), MF_BYPOSITION) == 0
-                    || ((FIRST..=LAST).contains(&id)
-                        && verb(context, id - FIRST).is_some_and(|v| built_in(&v)))
-                {
+                if !keep_extension(self.child, pos as u32, &commands.ids, |offset| {
+                    verb(&commands.context, offset).is_some_and(|v| built_in(&v))
+                }) {
                     let _ = DeleteMenu(self.child, pos as u32, MF_BYPOSITION);
                 }
             }
@@ -101,6 +103,33 @@ impl Session {
         }
         Ok(())
     }
+}
+
+fn keep_extension(
+    menu: HMENU,
+    pos: u32,
+    ids: &std::ops::Range<u32>,
+    duplicate: impl FnOnce(u32) -> bool,
+) -> bool {
+    let mut info = MENUITEMINFOW {
+        cbSize: size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_ID | MIIM_FTYPE | MIIM_SUBMENU | MIIM_BITMAP,
+        ..Default::default()
+    };
+    if unsafe { GetMenuItemInfoW(menu, pos, true, &mut info) }.is_err()
+        || info.fType.contains(MFT_SEPARATOR)
+    {
+        return false;
+    }
+    // 子メニューは開いた時点で初めて項目を用意する場合がある。独自描画や
+    // ビットマップだけの項目も GetMenuStringW が空になるため、文字数だけで消さない。
+    if info.hSubMenu.is_invalid() && (!ids.contains(&info.wID) || duplicate(info.wID - ids.start)) {
+        return false;
+    }
+    info.fType.contains(MFT_OWNERDRAW)
+        || info.fType.contains(MFT_BITMAP)
+        || !info.hbmpItem.is_invalid()
+        || unsafe { GetMenuStringW(menu, pos, Some(&mut [0u16; 2]), MF_BYPOSITION) } > 0
 }
 
 pub(super) fn verb(menu: &IContextMenu, offset: u32) -> Option<String> {
@@ -234,6 +263,9 @@ pub unsafe fn track<S>(
     drop(skin);
     match selected {
         0 => Ok(Choice::Cancelled),
+        // 遅延作成された子項目の番号が本体や関連付け候補と衝突した場合も、
+        // 本体の「削除」などを誤って呼び出さない。
+        n if !(FIRST..=LAST).contains(&n) && has_command(session.child, n) => Ok(Choice::Cancelled),
         n if n < FIRST => Ok(Choice::BuiltIn(n as usize - 1)),
         n if let Some(key) = session.apps.as_ref().and_then(|a| a.key(n)) => {
             Ok(Choice::Application(key))
@@ -249,6 +281,58 @@ pub unsafe fn track<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_prepare_can_be_collected_once_after_the_submenu_reopens() {
+        let (sender, ready) = mpsc::channel();
+        let session = Session {
+            apps: None,
+            child: HMENU::default(),
+            parent: HWND::default(),
+            prepare: Cell::new(None),
+            ready: Cell::new(Some(ready)),
+            context: OnceCell::new(),
+            loading: Cell::new(false),
+        };
+        assert!(session.prepared(Duration::ZERO).is_err());
+        let path = PathBuf::from(r"C:\隔離\余白");
+        sender
+            .send(Ok(Prepared(vec![], Some(path.clone()))))
+            .unwrap();
+        let prepared = session.prepared(Duration::ZERO).unwrap();
+        assert_eq!(prepared.1.as_ref(), Some(&path));
+        assert!(session.prepared(Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn keeps_owner_draw_and_lazy_submenus_and_rejects_command_collisions() -> Result<()> {
+        let menu = Menu(unsafe { CreatePopupMenu()? });
+        let child = unsafe { CreatePopupMenu()? };
+        unsafe {
+            AppendMenuW(menu.0, MF_OWNERDRAW, FIRST as usize, None)?;
+            AppendMenuW(menu.0, MF_POPUP, child.0 as usize, w!("遅延読み込み"))?;
+            AppendMenuW(menu.0, MF_STRING, (FIRST + 1) as usize, w!("組み込み"))?;
+            AppendMenuW(menu.0, MF_STRING, (FIRST + 2) as usize, w!("予約範囲外"))?;
+            AppendMenuW(menu.0, MF_SEPARATOR, 0, None)?;
+        }
+        let ids = FIRST..FIRST + 2;
+        for (i, keep) in [true, true, false, false, false].into_iter().enumerate() {
+            assert_eq!(keep_extension(menu.0, i as u32, &ids, |id| id == 1), keep);
+        }
+        assert!(!has_command(menu.0, 1));
+        unsafe {
+            AppendMenuW(child, MF_STRING, 1, w!("本体と重複"))?;
+            AppendMenuW(
+                child,
+                MF_STRING,
+                associations::FIRST_APP as usize,
+                w!("候補と重複"),
+            )?;
+        }
+        assert!(has_command(menu.0, 1));
+        assert!(has_command(menu.0, associations::FIRST_APP));
+        Ok(())
+    }
 
     #[test]
     fn background_preparation_runs_once_without_waiting_for_shell() {

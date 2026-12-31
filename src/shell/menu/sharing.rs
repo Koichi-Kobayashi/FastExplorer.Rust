@@ -8,6 +8,7 @@ pub(super) const LAST: u32 = 0x7fff;
 
 pub(super) struct Sharing {
     context: IContextMenu,
+    ids: std::ops::Range<u32>,
     pub(super) handler: Handler,
     child: HMENU,
     _folder: Menu,
@@ -38,7 +39,7 @@ fn visible(menu: HMENU) -> bool {
     }
 }
 
-fn find(menu: HMENU, context: &IContextMenu, first: u32, last: u32) -> Option<(u32, HMENU)> {
+fn find(menu: HMENU, context: &IContextMenu, ids: &std::ops::Range<u32>) -> Option<(u32, HMENU)> {
     unsafe {
         for pos in 0..GetMenuItemCount(Some(menu)) {
             // GetMenuItemID はサブメニューの場合 -1 を返すため、MIIM_ID で照会する。
@@ -49,8 +50,8 @@ fn find(menu: HMENU, context: &IContextMenu, first: u32, last: u32) -> Option<(u
             };
             if GetMenuItemInfoW(menu, pos as u32, true, &mut info).is_ok()
                 && !info.hSubMenu.is_invalid()
-                && (first..=last).contains(&info.wID)
-                && extensions::verb(context, info.wID - first)
+                && ids.contains(&info.wID)
+                && extensions::verb(context, info.wID - ids.start)
                     .is_some_and(|v| v.eq_ignore_ascii_case("Windows.Share"))
             {
                 return Some((pos as u32, info.hSubMenu));
@@ -107,9 +108,9 @@ impl Sharing {
         menu: HMENU,
         base: &IContextMenu,
         primary: &Handler,
-        first: u32,
+        base_ids: &std::ops::Range<u32>,
     ) -> Option<Self> {
-        let (position, empty) = find(menu, base, first, FIRST - 1)?;
+        let (position, empty) = find(menu, base, base_ids)?;
         if visible(empty) {
             return None;
         }
@@ -122,14 +123,18 @@ impl Sharing {
             unsafe { prepared.items().ok()?.BindToHandler(None, &BHID_SFUIObject) }.ok()?;
         let handler = Handler::new(&context);
         let folder = Menu(unsafe { CreatePopupMenu() }.ok()?);
-        unsafe { context.QueryContextMenu(folder.0, 0, FIRST, LAST, CMF_NORMAL | CMF_EXPLORE) }
-            .ok()
-            .ok()?;
-        let item = find(folder.0, &context, FIRST, LAST)?;
+        let ids = command_ids(
+            unsafe { context.QueryContextMenu(folder.0, 0, FIRST, LAST, CMF_NORMAL | CMF_EXPLORE) },
+            FIRST,
+            LAST,
+        )
+        .ok()?;
+        let item = find(folder.0, &context, &ids)?;
         initialize(&handler, item);
         let child = replace(menu, position, folder.0, item.0).ok()?;
         Some(Self {
             context,
+            ids,
             handler,
             child,
             _folder: folder,
@@ -138,7 +143,8 @@ impl Sharing {
     }
 
     pub(super) fn execute(&self, id: u32, parent: HWND) -> Result<()> {
-        if !(FIRST..=LAST).contains(&id) {
+        // 問い合わせ先はフォルダー全体だが、余白に載せたのは共有の枝だけ。
+        if !self.ids.contains(&id) || !has_command(self.child, id) {
             return Err(E_INVALIDARG.into());
         }
         invoke(&self.context, (id - FIRST) as usize, parent)
@@ -151,11 +157,11 @@ impl Sharing {
             WM_MENUCHAR => contains(self.child, HMENU(l.0 as _), 32),
             WM_DRAWITEM if l.0 != 0 => {
                 let item = unsafe { &*(l.0 as *const DRAWITEMSTRUCT) };
-                item.CtlType == ODT_MENU && (FIRST..=LAST).contains(&item.itemID)
+                item.CtlType == ODT_MENU && self.ids.contains(&item.itemID)
             }
             WM_MEASUREITEM if l.0 != 0 => {
                 let item = unsafe { &*(l.0 as *const MEASUREITEMSTRUCT) };
-                item.CtlType == ODT_MENU && (FIRST..=LAST).contains(&item.itemID)
+                item.CtlType == ODT_MENU && self.ids.contains(&item.itemID)
             }
             _ => false,
         }
