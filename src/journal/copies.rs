@@ -12,6 +12,15 @@ use streams::Streams;
 pub(crate) const MAX_ITEMS: usize = 4096;
 pub(crate) const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
+pub(crate) fn stream_totals(path: &Path) -> io::Result<(usize, u64)> {
+    let file = handle(path, false)?;
+    let version = Version::inspect(&file)?;
+    if version.attrs & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_OFFLINE.0) != 0 {
+        return Err(changed());
+    }
+    streams::totals(&file)
+}
+
 #[derive(Default)]
 pub(crate) struct Budget {
     extended: bool,

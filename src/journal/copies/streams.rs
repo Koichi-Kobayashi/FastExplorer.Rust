@@ -6,6 +6,23 @@ use std::os::windows::ffi::OsStringExt;
 pub(in crate::journal) type Streams = BTreeMap<OsString, [u8; 32]>;
 
 pub(in crate::journal) fn names(file: &File) -> io::Result<Vec<OsString>> {
+    let mut result = Vec::new();
+    visit(file, |wide, _| result.push(OsString::from_wide(wide)))?;
+    Ok(result)
+}
+
+// 転送前は名前付きストリームを開かず、履歴で検証するものと同じ一覧から集計する。
+pub(super) fn totals(file: &File) -> io::Result<(usize, u64)> {
+    let mut count = 0;
+    let mut bytes = 0u64;
+    visit(file, |_, size| {
+        count += 1;
+        bytes = bytes.saturating_add(size);
+    })?;
+    Ok((count, bytes))
+}
+
+fn visit(file: &File, mut named: impl FnMut(&[u16], u64)) -> io::Result<()> {
     let mut buffer = [0u64; 512];
     // 8バイト境界に揃えたバッファに、可変長のレコードをまとめて受け取る。
     unsafe {
@@ -17,7 +34,6 @@ pub(in crate::journal) fn names(file: &File) -> io::Result<Vec<OsString>> {
         )?;
     }
     let mut offset = 0;
-    let mut result = Vec::new();
     let mut default_seen = false;
     loop {
         let available = size_of_val(&buffer)
@@ -41,14 +57,13 @@ pub(in crate::journal) fn names(file: &File) -> io::Result<Vec<OsString>> {
                 bytes / 2,
             )
         };
-        let name = OsString::from_wide(wide);
-        if name == "::$DATA" {
+        if wide.iter().copied().eq("::$DATA".encode_utf16()) {
             default_seen = true;
         } else {
             if wide.first() != Some(&58) || wide.iter().any(|c| matches!(c, 0 | 47 | 92)) {
                 return Err(changed());
             }
-            result.push(name);
+            named(wide, u64::try_from(info.StreamSize).map_err(|_| changed())?);
         }
         if next == 0 {
             break;
@@ -58,7 +73,7 @@ pub(in crate::journal) fn names(file: &File) -> io::Result<Vec<OsString>> {
     if !default_seen {
         return Err(changed());
     }
-    Ok(result)
+    Ok(())
 }
 
 pub(super) fn capture(

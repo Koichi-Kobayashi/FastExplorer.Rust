@@ -2,25 +2,29 @@
 use super::*;
 use crate::journal::copies::{MAX_BYTES, MAX_ITEMS};
 
+// ファイルごとにハンドルを開く補助調査は先頭の一部に限定する。
+const STREAM_SAMPLE: usize = 512;
+
 #[derive(Default)]
 pub(super) struct Estimate {
     items: usize,
     bytes: u64,
     first: Option<PathBuf>,
     pub(super) extend_history: bool,
-    pub(super) folders: Vec<PathBuf>,
+    folders: Vec<PathBuf>,
+    files: Vec<PathBuf>,
 }
 
 impl Estimate {
     // 最初に上限を超えた名前を案内する。実際の履歴は公開名で報告する。
-    fn account(&mut self, size: u64) -> bool {
-        self.items += 1;
+    fn account(&mut self, count: usize, size: u64) -> bool {
+        self.items += count;
         self.bytes = self.bytes.saturating_add(size);
         self.items > MAX_ITEMS || self.bytes > MAX_BYTES
     }
 
     fn add(&mut self, path: &Path, size: u64) {
-        if self.first.is_none() && self.account(size) {
+        if self.first.is_none() && self.account(1, size) {
             self.first = Some(path.into());
         }
     }
@@ -31,8 +35,20 @@ impl Estimate {
 
     pub(super) fn include(&mut self, path: &Path, size: u64, directory: bool) {
         self.add(path, size);
-        if directory && !self.exceeded() {
+        if self.exceeded() {
+            return;
+        }
+        if directory {
             self.folders.push(path.to_owned());
+        } else if self.files.len() < STREAM_SAMPLE {
+            self.files.push(path.to_owned());
+        }
+    }
+
+    pub(super) fn single_root(&self) -> Option<&PathBuf> {
+        match (self.folders.as_slice(), self.files.as_slice()) {
+            ([path], []) | ([], [path]) => Some(path),
+            _ => None,
         }
     }
 
@@ -45,7 +61,8 @@ impl Estimate {
             FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT,
         };
         let folders = std::mem::take(&mut self.folders);
-        if folders.is_empty() || self.exceeded() {
+        let mut files = std::mem::take(&mut self.files);
+        if (folders.is_empty() && files.is_empty()) || self.exceeded() {
             return;
         }
         let start = Instant::now();
@@ -81,14 +98,39 @@ impl Estimate {
                     if meta.file_attributes() & skip != 0 {
                         continue;
                     }
-                    if self.account(meta.len()) {
+                    if self.account(1, meta.len()) {
                         self.first = Some(child.path());
                         return;
                     }
                     if meta.is_dir() {
                         pending.push(child.path());
+                    } else if files.len() < STREAM_SAMPLE {
+                        files.push(child.path());
                     }
                 }
+            }
+        }
+        // 通常の列挙を優先し、残り時間だけで名前付きストリームの項目数と容量を足す。
+        // 履歴の作成時にはこの概算を使わず、コピー結果を最初から検証する。
+        let mut checked_parent = None;
+        for file in &files {
+            if stop() {
+                return;
+            }
+            let Some(parent) = file.parent() else {
+                continue;
+            };
+            if checked_parent != Some(parent) {
+                if !merge::local_folder(parent) {
+                    continue;
+                }
+                checked_parent = Some(parent);
+            }
+            if let Ok((count, size)) = crate::journal::copies::stream_totals(file)
+                && self.account(count, size)
+            {
+                self.first = Some(file.clone());
+                return;
             }
         }
     }
@@ -257,6 +299,50 @@ pub(crate) fn history_note(status: &str, outcome: &Outcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_estimate_includes_named_streams_once_for_files_and_trees() -> std::io::Result<()> {
+        use std::fs;
+        let temp = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
+        if !merge::local_folder(temp.path()) {
+            return Ok(());
+        }
+        let path = temp.path().join("資料");
+        fs::write(&path, b"x")?;
+        fs::write(temp.path().join("資料:検証"), b"abc")?;
+        fs::write(temp.path().join("資料:空"), b"")?;
+        // 既に見積もった分だけを合成し、実データは4バイトに留める。
+        let estimate = |root: &Path, items, bytes| {
+            let mut estimate = Estimate {
+                items,
+                bytes,
+                ..Default::default()
+            };
+            let directory = root == temp.path();
+            estimate.include(root, u64::from(!directory), directory);
+            assert_eq!(estimate.single_root().map(PathBuf::as_path), Some(root));
+            estimate.scan(&TransferProgress::default());
+            estimate
+        };
+        for (root, count) in [(path.as_path(), 3), (temp.path(), 4)] {
+            let exact = estimate(root, MAX_ITEMS - count, MAX_BYTES - 4);
+            assert_eq!((exact.items, exact.bytes), (MAX_ITEMS, MAX_BYTES));
+            assert!(!exact.exceeded());
+            assert_eq!(estimate(root, 0, MAX_BYTES - 3).first.as_ref(), Some(&path));
+            assert_eq!(
+                estimate(root, MAX_ITEMS - count + 1, 0).first.as_ref(),
+                Some(&path)
+            );
+        }
+        let progress = TransferProgress::default();
+        progress.cancel();
+        let mut cancelled = Estimate::default();
+        cancelled.include(&path, 1, false);
+        cancelled.scan(&progress);
+        assert_eq!((cancelled.items, cancelled.bytes), (1, 1));
+        assert!(cancelled.files.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn nested_copy_estimate_covers_direct_and_merged_trees_before_transfer() -> std::io::Result<()>

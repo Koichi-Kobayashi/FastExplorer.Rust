@@ -261,12 +261,12 @@ impl Plan {
             // 単独の通常コピーは確認画面が必要な場合だけ照合を追加する。
             // 見積もりの前に得た実体を保存し、確認中の同名差し替えを検出する。
             let candidate = if originals.entries.is_empty()
-                && let [folder] = plan.estimate.folders.as_slice()
-                && merge::fixed_drive(folder)
+                && let Some(path) = plan.estimate.single_root()
+                && merge::fixed_drive(path)
             {
                 Some((
-                    folder.clone(),
-                    TransferSource::capture(folder, &mut ParentCache::default()),
+                    path.clone(),
+                    TransferSource::capture(path, &mut ParentCache::default()),
                 ))
             } else {
                 None
