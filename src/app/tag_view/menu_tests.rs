@@ -29,11 +29,15 @@ impl Fixture {
     }
 
     fn new() -> io::Result<Self> {
+        Self::pair("B", "資料.txt")
+    }
+
+    fn pair(parent: &str, name: &str) -> io::Result<Self> {
         let root = tempfile::tempdir()?;
         let first = root.path().join("A").join("資料.txt");
-        let second = root.path().join("B").join("資料.txt");
+        let second = root.path().join(parent).join(name);
         for path in [&first, &second] {
-            fs::create_dir(path.parent().unwrap())?;
+            fs::create_dir_all(path.parent().unwrap())?;
             fs::write(path, b"test")?;
         }
         let tags = sqlite::save(
@@ -680,7 +684,8 @@ fn tag_open_commands_reject_wrong_kinds_and_multiple_selection_before_launch() -
     let rows = f.app.active_tag_view().unwrap().items.clone().unwrap();
     let dir = rows.iter().position(|i| i.directory).unwrap();
     let file = rows.iter().position(|i| !i.directory).unwrap();
-    let menu = Menu::build(&rows[dir], 1, f.app.preferences, &f.app.tags, id).unwrap();
+    let menu = Menu::build(&rows[dir], 1, true, f.app.preferences, &f.app.tags, id).unwrap();
+    assert!(menu.has_extensions());
     for expected in [
         Action::NewTab,
         Action::NewWindow,
@@ -878,7 +883,8 @@ fn right_click_uses_the_clicked_tag_result_even_when_names_are_identical() -> io
     );
     // ネイティブメニューの組み立てと実行要求を検査する。TrackPopupMenu は呼ばない。
     let (view, item, id) = f.app.tag_row(1).unwrap();
-    let menu = Menu::build(item, 1, f.app.preferences, &f.app.tags, id).unwrap();
+    let menu = Menu::build(item, 1, true, f.app.preferences, &f.app.tags, id).unwrap();
+    assert!(menu.has_extensions());
     let actions: Vec<_> = menu
         .commands()
         .iter()
@@ -913,17 +919,62 @@ fn right_click_uses_the_clicked_tag_result_even_when_names_are_identical() -> io
 }
 
 #[test]
-fn tag_shell_menu_binds_mixed_parents_and_rechecks_identity() -> io::Result<()> {
+fn mixed_parents_keep_batch_actions_without_offering_an_invalid_shell_menu() -> io::Result<()> {
     use crate::context_menu::tagged::{Choice, Menu};
     let mut f = Fixture::new()?;
     let selected = f.selected_all();
+    assert!(!selected.shared_menu_parent());
+    assert!(selected.prepare_menu().is_err());
+    f.app.tag_view.as_mut().unwrap().context_select(1);
+    let (_, item, id) = f.app.tag_row(1).unwrap();
+    let menu = Menu::build(
+        item,
+        2,
+        selected.shared_menu_parent(),
+        f.app.preferences,
+        &f.app.tags,
+        id,
+    )
+    .unwrap();
+    assert!(!menu.has_extensions());
+    assert!(!menu.commands().iter().any(|c| matches!(c, Choice::Classic)));
+    for action in [
+        Action::Copy,
+        Action::CopyPath,
+        Action::GroupProperties,
+        Action::Unassign,
+    ] {
+        assert!(
+            menu.commands()
+                .iter()
+                .any(|c| matches!(c, Choice::Action(a) if *a == action))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn tag_shell_menu_binds_same_parent_and_rechecks_identity() -> io::Result<()> {
+    use crate::context_menu::tagged::{Choice, Menu};
+    let mut f = Fixture::pair("A", "追加.txt")?;
+    let selected = f.selected_all();
+    assert!(selected.shared_menu_parent());
     f.app.tag_view.as_mut().unwrap().context_select(1);
     let (view, item, id) = f.app.tag_row(1).unwrap();
     let request = view.action(1, Action::Menu(0, 0));
     for hide_legacy in [false, true] {
         let mut prefs = f.app.preferences;
         prefs.hide_legacy = hide_legacy;
-        let menu = Menu::build(item, 2, prefs, &f.app.tags, id).unwrap();
+        let menu = Menu::build(
+            item,
+            2,
+            selected.shared_menu_parent(),
+            prefs,
+            &f.app.tags,
+            id,
+        )
+        .unwrap();
+        assert!(menu.has_extensions());
         let commands = menu.commands();
         assert_eq!(
             commands.iter().any(|c| matches!(c, Choice::Classic)),

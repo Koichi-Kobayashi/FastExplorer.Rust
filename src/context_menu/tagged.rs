@@ -16,7 +16,7 @@ pub(crate) enum Choice {
 
 pub(crate) struct Menu {
     popup: PopupMenu<Choice>,
-    extensions: HMENU,
+    extensions: Option<HMENU>,
     apps: Option<associations::Source>,
 }
 
@@ -24,6 +24,7 @@ impl Menu {
     pub(crate) fn build(
         item: &TaggedItem,
         count: usize,
+        common_parent: bool,
         prefs: Preferences,
         tags: &Tags,
         current: u64,
@@ -55,7 +56,7 @@ impl Menu {
         .collect();
         let mut popup = PopupMenu::new()?;
         let mut apps = None;
-        let mut extensions = HMENU::default();
+        let mut extensions = None;
         frequent(&mut popup, prefs, &commands, &[], |_, _| Ok(()))?;
         for (kind, command) in commands {
             match kind {
@@ -108,7 +109,16 @@ impl Menu {
                         ),
                         Act(A::Unassign),
                     )?;
-                    extensions = popup.extensions()?;
+                    if common_parent {
+                        extensions = Some(popup.extensions()?);
+                    } else {
+                        popup.option(
+                            tr("Windowsのメニューは同じフォルダー内の項目で使えます"),
+                            Choice::Refresh,
+                            false,
+                            false,
+                        )?;
+                    }
                     popup.separator()?;
                     popup.add(tr("ごみ箱へ（Delete）"), command)?;
                 }
@@ -116,7 +126,7 @@ impl Menu {
             }
             popup.icon(symbol::glyph(kind));
         }
-        if !prefs.hide_legacy {
+        if common_parent && !prefs.hide_legacy {
             popup.separator()?;
             popup.add(tr("従来のWindowsメニューを表示"), Choice::Classic)?;
         }
@@ -130,7 +140,7 @@ impl Menu {
     pub(crate) fn show(self, point: POINT, selected: TaggedSelection) -> Result<Option<Choice>> {
         self.popup.show_extensions(
             point,
-            Some(self.extensions),
+            self.extensions,
             self.apps,
             Some(Choice::Application),
             move || selected.prepare_menu(),
@@ -140,7 +150,11 @@ impl Menu {
 
     #[cfg(test)]
     pub(crate) fn commands(&self) -> &[Choice] {
-        assert!(!self.extensions.is_invalid());
         &self.popup.commands
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_extensions(&self) -> bool {
+        self.extensions.is_some_and(|menu| !menu.is_invalid())
     }
 }

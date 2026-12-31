@@ -6,6 +6,9 @@ use windows::Win32::Foundation::{E_ABORT, POINT};
 
 impl TaggedSelection {
     pub(crate) fn prepare_menu(&self) -> windows::core::Result<Prepared> {
+        if !self.shared_menu_parent() {
+            return Err(E_ABORT.into());
+        }
         // Shell 拡張と従来メニューはどちらもワーカーで絶対 PIDL を生成する。
         // 遅い名前解決中に親や対象が入れ替わった場合、別の項目へ引き継がない。
         let check = || {
@@ -37,7 +40,8 @@ impl Explorer {
             return;
         };
         let count = selected.selection.count(selected.rows.len());
-        let result = Menu::build(item, count, self.preferences, &self.tags, id)
+        let common = count == 1 || selected.shared_menu_parent();
+        let result = Menu::build(item, count, common, self.preferences, &self.tags, id)
             .and_then(|menu| menu.show(point, selected.clone()));
         match result {
             Ok(Some(Choice::Action(action))) => self.update(view.action(row, action), ctx),

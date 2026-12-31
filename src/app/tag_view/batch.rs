@@ -99,6 +99,17 @@ impl TaggedSelection {
             .collect()
     }
 
+    // Shell の項目メニューは同じ親の選択を要求する。絶対 PIDL の配列を
+    // 作れた場合でも、別々の親では BHID_SFUIObject を取得できない。
+    // 表示済みのパスだけで判定し、メニューのための追加のファイル照会は行わない。
+    pub(super) fn shared_menu_parent(&self) -> bool {
+        let mut parents = self.indices().map(|i| self.rows[i].path.parent());
+        let Some(Some(first)) = parents.next() else {
+            return false;
+        };
+        parents.all(|p| p.is_some_and(|folder| crate::file_drop::same_folder(folder, first)))
+    }
+
     pub(crate) fn unchanged(&self) -> bool {
         self.validate(&Task::default(), Action::Create)
     }
