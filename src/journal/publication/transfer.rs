@@ -3,6 +3,20 @@
 use super::*;
 use fast_explorer::shell;
 
+// Shell の通知では、8.3 形式の親が長い表記に展開される場合がある。
+// 表記が違うときは作業フォルダーの実体を照合し、必ずロック中の親から開き直す。
+fn staged_output(stage: &copies::Stage, reported: &Path) -> io::Result<PathBuf> {
+    let parent = reported.parent().ok_or_else(changed)?;
+    if parent != stage.0 && !Version::read(parent)?.same_directory(stage.1.ok_or_else(changed)?) {
+        return Err(changed());
+    }
+    let leaf = reported.file_name().ok_or_else(changed)?;
+    if leaf.as_encoded_bytes().contains(&b':') {
+        return Err(changed());
+    }
+    Ok(stage.0.join(leaf))
+}
+
 #[derive(Debug)]
 pub(crate) struct Comparison {
     source: TargetVersion,
@@ -89,13 +103,14 @@ impl Replacement {
             let [(original, path)] = receipt.copies.as_slice() else {
                 return Err(changed());
             };
-            if *original != from || path.parent() != Some(stage.0.as_path()) {
+            if *original != from {
                 return Err(changed());
             }
-            let mut output = copies::open(path, true)?;
+            let path = staged_output(&stage, path)?;
+            let mut output = copies::open(&path, true)?;
             let version = Version::inspect(&output)?;
             let mut streams = Vec::new();
-            let copy = TargetVersion::read(path, &mut output, version, &mut streams, &|| Ok(()))?;
+            let copy = TargetVersion::read(&path, &mut output, version, &mut streams, &|| Ok(()))?;
             if copy.content != source.version.content || copy.streams != source.version.streams {
                 return Err(changed());
             }
@@ -123,4 +138,20 @@ impl Replacement {
             }
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shell_receipt_accepts_another_spelling_only_for_the_guarded_stage() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let stage = copies::Stage::create(root.path())?;
+    let alias = std::fs::canonicalize(&stage.0)?;
+    let _lease = guard_directory(&stage.0, stage.1.ok_or_else(changed)?)?;
+    assert_eq!(
+        staged_output(&stage, &alias.join("資料.txt"))?,
+        stage.0.join("資料.txt")
+    );
+    assert!(staged_output(&stage, &root.path().join("資料.txt")).is_err());
+    assert!(staged_output(&stage, &alias.join("資料.txt:extra")).is_err());
+    Ok(())
 }
