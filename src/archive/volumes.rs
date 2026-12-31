@@ -89,24 +89,38 @@ impl Job {
                     continue 'candidate;
                 }
             }
-            self.finishing.store(true, Relaxed);
-            for index in (1..=count).rev() {
-                fast_explorer::shell::move_without_replace(
-                    &numbered(output, index),
-                    &numbered(&base, index),
-                )
-                .map_err(|e| {
-                    let message = crate::language::fill(
-                        "分割書庫の確定中に失敗しました。公開済み {0} 件は残ります。",
-                        count - index,
-                    );
-                    io::Error::other(format!("{message} {e}"))
-                })?;
-            }
+            self.publish_parts(output, &base, count, |_| Ok(()))?;
             name.push(".001");
             return Ok(name);
         }
         Err(io::Error::other("分割書庫の出力名を決められません"))
+    }
+
+    // .001 が現れるまでは読み手に未完成の書庫を渡さない。途中で競合したら、
+    // 今回移動した実体だけを保持中のハンドルで巻き戻す。既存の同名片は触らない。
+    fn publish_parts(
+        &self,
+        output: &Path,
+        base: &Path,
+        count: u64,
+        mut before: impl FnMut(u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        crate::journal::publication::Batch::run(|batch| {
+            for index in (1..=count).rev() {
+                before(index)?;
+                if index == 1 {
+                    self.finishing.store(true, Relaxed);
+                    if possible_next_part(base, count + 1)
+                        && numbered(base, count + 1).try_exists()?
+                    {
+                        return Err(io::ErrorKind::AlreadyExists.into());
+                    }
+                }
+                self.check()?;
+                batch.file(&numbered(output, index), numbered(base, index), None)?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -227,6 +241,40 @@ impl Seek for Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_part_collision_and_cancel_roll_back_only_our_volumes() -> io::Result<()> {
+        for conflict in [0, 1, 2, 4] {
+            let temp = tempfile::tempdir()?;
+            let staged = temp.path().join("result");
+            let dest = temp.path().join("資料.7z");
+            let job = Job::new(Mode::Seven(5));
+            for i in 1..=3 {
+                fs::write(numbered(&staged, i), [i as u8])?;
+            }
+            let result = job.publish_parts(&staged, &dest, 3, |i| {
+                if i == 2 {
+                    assert!(numbered(&dest, 3).try_exists()?);
+                    assert!(!numbered(&dest, 1).try_exists()?);
+                    if conflict == 0 {
+                        job.cancelled.store(true, Relaxed);
+                    } else {
+                        fs::write(numbered(&dest, conflict), b"other")?;
+                    }
+                }
+                Ok(())
+            });
+            assert!(result.is_err());
+            for i in 1..=4 {
+                if i == conflict {
+                    assert_eq!(fs::read(numbered(&dest, i))?, b"other");
+                } else {
+                    assert!(!numbered(&dest, i).try_exists()?);
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn validate_last_part_before_writing_and_skip_impossible_next_number() -> io::Result<()> {
