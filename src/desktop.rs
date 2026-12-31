@@ -119,14 +119,15 @@ impl Pane {
         }) {
             self.explorer.stop_typing();
         }
-        if self.explorer.edit.is_some() || self.explorer.modal_open() {
-            if self.explorer.edit.is_some() {
-                self.view.edit_input(input);
-            }
-            keyboard::text_shortcuts(input);
+        if self.explorer.edit.is_some() {
+            self.view.edit_input(input);
+        } else if self.explorer.modal_open() {
+            self.view.modal_input(ctx, input);
         } else {
             self.view.shortcuts(input, ctx);
+            return;
         }
+        keyboard::text_shortcuts(input);
     }
 }
 

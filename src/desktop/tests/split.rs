@@ -308,6 +308,58 @@ fn tab_completion_and_ime_do_not_retarget_the_other_pane() {
 }
 
 #[test]
+fn modal_ime_keeps_tab_enter_and_escape_in_the_editor_until_composition_ends() {
+    use egui::ImeEvent;
+
+    for right in [false, true] {
+        let mut d = split_desktop();
+        d.right_active = right;
+        draw(&mut d, vec![]);
+        let ctx = d.left.workers.ctx();
+        let owner = d.pane(!right);
+        if right {
+            owner.explorer.group_editor = Some(view::groups::Editor::create(0));
+        } else {
+            owner
+                .explorer
+                .update(Message::Favorites(Some("テスト".into())), &owner.workers);
+        }
+        draw(&mut d, vec![]);
+        draw(&mut d, vec![]);
+        let editor = ctx.memory(|m| m.focused()).expect("名前の入力欄");
+        let layer = ctx.memory(|m| m.top_modal_layer()).unwrap();
+        assert_eq!(ctx.read_response(editor).unwrap().layer_id, layer);
+
+        // 入力欄とフォーカスを保ったまま、候補移動・取り消し・確定を行う。
+        // 変換文字の到着フレームだけを見ていると、次の Shift+Tab が欄外に抜ける。
+        for (key, value) in [(Key::Escape, ""), (Key::Enter, "候補📁")] {
+            let mut events = vec![Event::Ime(ImeEvent::Preedit {
+                text: "こうほ".into(),
+                active_range_chars: None,
+            })];
+            events.extend(press_release(Key::Tab, Modifiers::NONE));
+            draw(&mut d, events);
+            assert_eq!(ctx.memory(|m| m.focused()), Some(editor));
+            assert_eq!(tab_step(&mut d, Modifiers::SHIFT).unwrap().id, editor);
+            let mut events = press_release(key, Modifiers::NONE);
+            events.push(Event::Ime(ImeEvent::Commit(value.into())));
+            draw(&mut d, events);
+            draw(&mut d, vec![]);
+            assert_eq!(d.modal_owner(), Some(!right));
+            assert_eq!(ctx.memory(|m| m.focused()), Some(editor));
+            assert_eq!(d.right_active, right);
+        }
+        let next = tab_step(&mut d, Modifiers::NONE).unwrap();
+        assert_ne!(next.id, editor);
+        assert_eq!(next.layer_id, layer);
+        assert_eq!(tab_step(&mut d, Modifiers::SHIFT).unwrap().id, editor);
+        draw(&mut d, press_release(Key::Escape, Modifiers::NONE));
+        assert_eq!(d.modal_owner(), None);
+        assert_eq!(d.right_active, right);
+    }
+}
+
+#[test]
 fn tab_focus_in_inactive_pane_dialog_returns_keys_to_the_original_pane() {
     for right in [false, true] {
         let mut d = split_desktop();

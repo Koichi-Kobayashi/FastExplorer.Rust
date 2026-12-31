@@ -367,6 +367,7 @@ pub struct Screen {
     published: Option<(u64, u64)>,
     first_layout_logged: bool,
     pub(crate) composing: bool,
+    modal_ime: Option<Id>,
     preedit: String,
     shortcuts: Vec<Message>,
     page: isize,
@@ -378,19 +379,57 @@ impl Screen {
     // eguiは画面を描く前にEscでフォーカスを外す。IMEの変換中だけは先に
     // Enter・Esc・Tabを取り除き、変換候補や確定文字はそのまま入力欄に渡す。
     pub fn edit_input(&self, input: &mut egui::RawInput) {
-        use egui::{Event, Key};
-        if self.composing || input.events.iter().any(|e| matches!(e, Event::Ime(_))) {
-            input.events.retain(|event| {
-                !matches!(
-                    event,
-                    Event::Key {
-                        key: Key::Enter | Key::Escape | Key::Tab,
-                        pressed: true,
-                        ..
-                    }
-                )
-            });
+        if self.composing
+            || input
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Ime(_)))
+        {
+            Self::protect_ime_keys(input);
         }
+    }
+
+    // ダイアログの入力欄は一覧のインライン編集とは別。変換を開始した欄だけを
+    // 記憶し、次のフレームで候補移動キーだけが届いた場合も欄外への移動を防ぐ。
+    pub(crate) fn modal_input(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        use egui::{Event, ImeEvent, text_edit::TextEditState};
+        let previous = self.modal_ime.take();
+        let received = input.events.iter().any(|e| matches!(e, Event::Ime(_)));
+        if previous.is_none() && !received {
+            return;
+        }
+        let Some(id) = ctx.memory(|m| m.focused()) else {
+            return;
+        };
+        if previous == Some(id) {
+            self.modal_ime = previous;
+        } else if !received || TextEditState::load(ctx, id).is_none() {
+            return;
+        }
+        for event in &input.events {
+            match event {
+                Event::Ime(ImeEvent::Preedit { text, .. }) => {
+                    self.modal_ime = (!text.is_empty()).then_some(id);
+                }
+                Event::Ime(_) | Event::WindowFocused(false) => self.modal_ime = None,
+                _ => {}
+            }
+        }
+        Self::protect_ime_keys(input);
+    }
+
+    fn protect_ime_keys(input: &mut egui::RawInput) {
+        use egui::{Event, Key};
+        input.events.retain(|event| {
+            !matches!(
+                event,
+                Event::Key {
+                    key: Key::Enter | Key::Escape | Key::Tab,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
     }
 
     pub fn shortcuts(&mut self, input: &mut egui::RawInput, ctx: &egui::Context) {
@@ -546,6 +585,9 @@ impl Screen {
     }
 
     pub fn draw(&mut self, ui: &mut Ui, app: &mut Explorer) -> Vec<Message> {
+        if self.modal_ime.is_some() && !app.modal_open() {
+            self.modal_ime = None;
+        }
         if ui.is_enabled() && app.modal_open() {
             disable_background(ui);
         }
