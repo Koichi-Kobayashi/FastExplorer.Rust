@@ -140,9 +140,7 @@ pub enum Message {
     RecycleReady(u64, Result<Arc<crate::journal::RecyclePlan>, String>),
     ConfirmRecycle(u64),
     DeleteReady(
-        u64,
-        Generation,
-        Arc<Selection>,
+        permanent::Scope,
         Option<Arc<crate::journal::permanent::Plan>>,
     ),
     ConfirmPermanent(u64),
@@ -683,7 +681,7 @@ pub enum EditKind {
     Address,
     Rename(PathBuf),
     Recycle(recycle::Prompt),
-    Permanent(Arc<crate::journal::permanent::Plan>),
+    Permanent(permanent::Prompt),
     DeleteFailure,
 }
 
@@ -3070,9 +3068,7 @@ impl Explorer {
                     }
                 }
             }
-            Message::DeleteReady(id, generation, selection, plan) => {
-                self.delete_ready(id, generation, &selection, plan)
-            }
+            Message::DeleteReady(scope, plan) => self.delete_ready(scope, plan),
             Message::RecycleReady(id, result) => self.recycle_ready(id, result),
             Message::ConfirmRecycle(id) => self.confirm_recycle(id, context),
             Message::ConfirmPermanent(id) => self.confirm_permanent(id, context),

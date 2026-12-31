@@ -195,14 +195,25 @@ impl RecyclePlan {
         }) && rows.next().is_none()
     }
 
-    fn current(&self) -> bool {
+    // タグ一覧の完全削除も、確認前に取得した複数の親・実体の組をそのまま使う。
+    // ここでは Shell の呼び出しやごみ箱への移動を行わない。
+    pub(super) fn steps(&self) -> impl Iterator<Item = &Step> {
+        self.paths.iter().map(|path| &self.targets[path].step)
+    }
+
+    pub(super) fn first_changed(&self) -> Option<&Path> {
         let mut guards = Guards::default();
-        self.paths.iter().all(|path| {
+        self.paths.iter().find_map(|path| {
             let target = &self.targets[path];
-            target
+            (!target
                 .step
-                .can_recycle(path, target.reversible, &mut guards)
+                .can_recycle(path, target.reversible, &mut guards))
+            .then_some(path.as_path())
         })
+    }
+
+    fn current(&self) -> bool {
+        self.first_changed().is_none()
     }
 
     pub fn execute(&self) -> Recycled {

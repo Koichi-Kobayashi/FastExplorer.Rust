@@ -4,6 +4,41 @@ use super::*;
 use crate::journal::permanent::{Plan, Report};
 use crate::language::{fill, tr};
 
+// 通常一覧とタグ結果では選択を持つテーブルが異なる。同じスナップショットを
+// 準備完了時と「はい」を押した時の両方で照合する。
+#[derive(Clone)]
+pub struct Scope {
+    tab: u64,
+    generation: Generation,
+    selection: Arc<Selection>,
+    tag_ticket: Option<Arc<()>>,
+}
+
+impl Scope {
+    fn current(&self, app: &Explorer) -> bool {
+        let tab = &app.tabs[app.active];
+        tab.accepts_operation(self.tab, self.generation)
+            && !tab.filtering()
+            && match &self.tag_ticket {
+                Some(ticket) => app
+                    .active_tag_view()
+                    .is_some_and(|v| !v.loading() && v.matches_selection(ticket, &self.selection)),
+                None => Arc::ptr_eq(&tab.selection, &self.selection),
+            }
+    }
+}
+
+pub struct Prompt {
+    scope: Scope,
+    plan: Arc<Plan>,
+}
+
+impl Prompt {
+    pub fn question(&self) -> (&'static str, String) {
+        self.plan.question()
+    }
+}
+
 impl Explorer {
     pub(crate) fn cancel_permanent(&mut self) -> bool {
         if matches!(
@@ -40,39 +75,57 @@ impl Explorer {
             return;
         }
         let paths = tab.selected_paths(folder.into());
-        let selection = paths.selection.clone();
-        let (id, generation) = (tab.id, tab.request);
+        let scope = Scope {
+            tab: tab.id,
+            generation: tab.request,
+            selection: paths.selection.clone(),
+            tag_ticket: None,
+        };
+        self.capture_permanent(scope, context, move |_| {
+            Plan::capture(&paths.parent, paths.rows())
+        });
+    }
+
+    pub(super) fn prepare_tag_permanent(
+        &mut self,
+        ticket: Arc<()>,
+        selected: tag_view::TaggedSelection,
+        context: &Workers,
+    ) {
+        let tab = &self.tabs[self.active];
+        let scope = Scope {
+            tab: tab.id,
+            generation: tab.request,
+            selection: selected.selection.clone(),
+            tag_ticket: Some(ticket),
+        };
+        self.capture_permanent(scope, context, move |task| {
+            selected.capture_delete(&task).ok().map(Plan::tagged)
+        });
+    }
+
+    fn capture_permanent(
+        &mut self,
+        scope: Scope,
+        context: &Workers,
+        prepare: impl FnOnce(Task) -> Option<Plan> + Send + 'static,
+    ) {
         self.busy = true;
         self.note.clear();
-        let failed = Message::DeleteReady(id, generation, selection.clone(), None);
+        let failed = Message::DeleteReady(scope.clone(), None);
         _ = context.submit(
-            move |_| {
-                let plan = Plan::capture(&paths.parent, paths.rows());
-                Message::DeleteReady(id, generation, selection, plan.map(Arc::new))
-            },
+            move |task| Message::DeleteReady(scope, prepare(task).map(Arc::new)),
             failed,
         );
     }
 
-    pub(super) fn delete_ready(
-        &mut self,
-        id: u64,
-        generation: Generation,
-        selection: &Arc<Selection>,
-        plan: Option<Arc<Plan>>,
-    ) {
+    pub(super) fn delete_ready(&mut self, scope: Scope, plan: Option<Arc<Plan>>) {
         self.busy = false;
-        let tab = &self.tabs[self.active];
-        if !tab.accepts_operation(id, generation)
-            || !Arc::ptr_eq(&tab.selection, selection)
-            || self.edit.is_some()
-            || self.modal_open()
-            || tab.filtering()
-        {
+        if !scope.current(self) || self.edit.is_some() || self.modal_open() {
             return;
         }
         if let Some(plan) = plan {
-            self.begin_edit(EditKind::Permanent(plan), String::new());
+            self.begin_edit(EditKind::Permanent(Prompt { scope, plan }), String::new());
         } else {
             self.begin_edit(
                 EditKind::DeleteFailure,
@@ -83,7 +136,7 @@ impl Explorer {
 
     pub(super) fn confirm_permanent(&mut self, id: u64, context: &Workers) {
         let Some(Edit {
-            kind: EditKind::Permanent(plan),
+            kind: EditKind::Permanent(prompt),
             id: current,
             ..
         }) = &self.edit
@@ -93,7 +146,12 @@ impl Explorer {
         if self.busy || *current != id {
             return;
         }
-        let plan = plan.clone();
+        if !prompt.scope.current(self) {
+            self.cancel_edit();
+            self.note = tr("選択内容を確認してください").into();
+            return;
+        }
+        let plan = prompt.plan.clone();
         self.cancel_edit();
         self.busy = true;
         let tab = self.current();

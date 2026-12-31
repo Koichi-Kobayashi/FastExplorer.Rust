@@ -116,7 +116,7 @@ impl Explorer {
         let id = self.edit_id.wrapping_add(1);
         let selection = selected.selection.clone();
         let task = context.submit(
-            move |task| Message::RecycleReady(id, selected.capture_recycle(&task)),
+            move |task| Message::RecycleReady(id, selected.capture_delete(&task)),
             Message::RecycleReady(id, Err("選択内容を確認してください".into())),
         );
         let mut prompt = Prompt::pending(&self.tabs[self.active], task);

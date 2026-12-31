@@ -279,7 +279,7 @@ fn stale_tag_selection_and_replaced_member_cancel_the_whole_command() -> io::Res
     ] {
         assert!(!selected.validate(&task, action));
     }
-    assert!(selected.capture_recycle(&task).is_err());
+    assert!(selected.capture_delete(&task).is_err());
     let id = f.app.tags.id_for_key("確認").unwrap();
     let mut db = sqlite::Database::default();
     let edit = Edit::Assign(id, Targets::Tagged(selected), false);
@@ -464,7 +464,7 @@ fn tag_recycle_checks_every_parent_and_requires_confirmation() -> io::Result<()>
     let mut f = Fixture::new()?;
     let selected = f.selected_all();
     let task = Task::default();
-    let plan = selected.capture_recycle(&task).map_err(io::Error::other)?;
+    let plan = selected.capture_delete(&task).map_err(io::Error::other)?;
     assert_eq!(plan.paths(), [f.first.clone(), f.second.clone()]);
     f.app.update(Message::Keyboard(Key::Recycle), &f.workers);
     let limit = Instant::now() + Duration::from_secs(10);
@@ -497,7 +497,101 @@ fn tag_recycle_checks_every_parent_and_requires_confirmation() -> io::Result<()>
     f.wait();
     let nested = f.selected_all();
     assert_eq!(nested.paths().len(), 3);
-    assert!(nested.capture_recycle(&task).is_err());
+    assert!(nested.capture_delete(&task).is_err());
+    Ok(())
+}
+
+fn permanent_prompt(f: &mut Fixture) -> (u64, String) {
+    use crate::{app::EditKind, keyboard::Key};
+    f.app
+        .update(Message::Keyboard(Key::PermanentDelete), &f.workers);
+    f.wait();
+    let edit = f.app.edit.as_ref().unwrap();
+    let EditKind::Permanent(prompt) = &edit.kind else {
+        panic!("完全削除の確認が必要です")
+    };
+    assert!(f.first.exists() && f.second.exists());
+    (edit.id, prompt.question().1)
+}
+
+#[test]
+fn tag_permanent_rejects_stale_prompts_and_selection_changes() -> io::Result<()> {
+    use crate::keyboard::Key;
+    let mut f = Fixture::new()?;
+    f.selected_all();
+    f.app
+        .update(Message::Keyboard(Key::PermanentDelete), &f.workers);
+    assert!(f.app.busy);
+    f.app.tag_view.as_mut().unwrap().select(1);
+    f.wait();
+    assert!(f.app.edit.is_none());
+    let (old, question) = permanent_prompt(&mut f);
+    assert!(question.contains(f.second.to_str().unwrap()));
+    f.app.update(Message::Cancel, &f.workers);
+    f.selected_all();
+    let (id, _) = permanent_prompt(&mut f);
+    f.app.update(Message::ConfirmPermanent(old), &f.workers);
+    assert!(f.app.modal_open() && !f.app.busy);
+    f.app.tag_view.as_mut().unwrap().select(0);
+    f.app.update(Message::ConfirmPermanent(id), &f.workers);
+    assert!(!f.app.busy && !f.app.modal_open());
+    assert!(f.first.exists() && f.second.exists());
+    Ok(())
+}
+
+#[test]
+fn tag_permanent_checks_every_parent_before_deleting_the_first_file() -> io::Result<()> {
+    use crate::app::EditKind;
+    for replace_parent in [false, true] {
+        let mut f = Fixture::new()?;
+        f.selected_all();
+        let (id, _) = permanent_prompt(&mut f);
+        let saved = f.root.path().join("差し替え前");
+        if replace_parent {
+            let folder = f.second.parent().unwrap();
+            fs::rename(folder, &saved)?;
+            fs::create_dir(folder)?;
+            fs::rename(saved.join(f.second.file_name().unwrap()), &f.second)?;
+        } else {
+            fs::rename(&f.second, &saved)?;
+            fs::write(&f.second, b"test")?;
+        }
+        f.app.update(Message::ConfirmPermanent(id), &f.workers);
+        f.wait();
+        assert!(matches!(
+            f.app.edit.as_ref().map(|e| &e.kind),
+            Some(EditKind::DeleteFailure)
+        ));
+        assert!(f.first.exists() && f.second.exists());
+        assert!(f.app.journal.next(false).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn tag_permanent_only_removes_confirmed_temp_files_in_mixed_parents() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let unselected = f.first.with_file_name("選択外.txt");
+    fs::write(&unselected, b"keep")?;
+    f.selected_all();
+    let (id, question) = permanent_prompt(&mut f);
+    assert!(question.contains('2'));
+    f.app.update(Message::ConfirmPermanent(id), &f.workers);
+    f.wait();
+    assert!(!f.first.try_exists()? && !f.second.try_exists()?);
+    assert_eq!(fs::read(&unselected)?, b"keep");
+    assert!(f.app.journal.next(false).is_none());
+    f.app.sync_tag_view(&f.workers);
+    f.wait();
+    assert!(
+        f.app
+            .active_tag_view()
+            .unwrap()
+            .items
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
     Ok(())
 }
 

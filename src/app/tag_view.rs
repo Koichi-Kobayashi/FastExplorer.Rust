@@ -90,6 +90,7 @@ pub enum Action {
     Paste,
     Rename,
     Recycle,
+    Permanent,
     Assign(u64, bool),
     Create,
     Edit,
@@ -260,9 +261,13 @@ impl Explorer {
             rows: items.clone(),
             selection: view.table.selection.clone(),
         });
-        if action == Action::Recycle {
+        if matches!(action, Action::Recycle | Action::Permanent) {
             if let Some(selected) = batch {
-                self.prepare_tag_recycle(ticket, selected, ctx);
+                if action == Action::Permanent {
+                    self.prepare_tag_permanent(ticket, selected, ctx);
+                } else {
+                    self.prepare_tag_recycle(ticket, selected, ctx);
+                }
             }
             return;
         }
@@ -403,7 +408,7 @@ impl Explorer {
                     ));
                 }
             }
-            Action::Assign(..) | Action::Recycle => {}
+            Action::Assign(..) | Action::Recycle | Action::Permanent => {}
             Action::Create => {
                 if let Some(selected) = pending.batch.clone() {
                     self.tag_dialog = Some(Dialog::create(crate::tags::Targets::Tagged(selected)));

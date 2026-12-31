@@ -217,22 +217,24 @@ impl Explorer {
             | Key::SelectAll
             | Key::ClearSelection
             | Key::Enter => {}
-            Key::Copy | Key::Cut | Key::Paste | Key::Recycle | Key::Rename => {
+            Key::Copy
+            | Key::Cut
+            | Key::Paste
+            | Key::Recycle
+            | Key::PermanentDelete
+            | Key::Rename => {
                 let action = match key {
                     Key::Copy => Action::Copy,
                     Key::Cut => Action::Cut,
                     Key::Paste => Action::Paste,
                     Key::Rename => Action::Rename,
+                    Key::PermanentDelete => Action::Permanent,
                     _ => Action::Recycle,
                 };
                 return self.selected_tag_action(action, workers);
             }
             // サイドバーや通常一覧の操作へタグの選択を渡さない。
-            Key::Group(_)
-            | Key::Extract(_)
-            | Key::PermanentDelete
-            | Key::NewFolder
-            | Key::NewTextFile => return true,
+            Key::Group(_) | Key::Extract(_) | Key::NewFolder | Key::NewTextFile => return true,
             _ => return false,
         }
         if self.edit.is_some()

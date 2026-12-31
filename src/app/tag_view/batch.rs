@@ -27,6 +27,7 @@ impl Action {
                 | Self::Paste
                 | Self::Rename
                 | Self::Recycle
+                | Self::Permanent
                 | Self::Assign(..)
                 | Self::Edit
                 | Self::Create
@@ -147,7 +148,8 @@ impl TaggedSelection {
         count != 0 && count == self.selection.count(self.rows.len())
     }
 
-    pub(in crate::app) fn capture_recycle(&self, task: &Task) -> Result<Arc<RecyclePlan>, String> {
+    // ごみ箱への移動と完全削除で共用する、実行を伴わない対象確認。
+    pub(in crate::app) fn capture_delete(&self, task: &Task) -> Result<Arc<RecyclePlan>, String> {
         let error = "削除対象を確認できないか、項目が変更されました";
         let mut paths = Vec::new();
         let mut folders = std::collections::HashSet::new();

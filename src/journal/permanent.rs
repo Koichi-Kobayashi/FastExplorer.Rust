@@ -1,5 +1,5 @@
 //! Shift+Delete 専用。確認に使った項目と親を照合し、開いた実体だけを削除する。
-//! ごみ箱や取り消し履歴の Step は作らない。
+//! ごみ箱への移動や取り消し履歴への登録は行わない。
 use super::*;
 use fast_explorer::entries::{Entry, extended};
 use std::fs;
@@ -13,10 +13,15 @@ struct Target {
     version: Option<Version>,
 }
 
-pub(crate) struct Plan {
-    folder: PathBuf,
-    parents: Location,
-    targets: Vec<Target>,
+pub(crate) struct Plan(Source);
+
+enum Source {
+    Folder {
+        folder: PathBuf,
+        parents: Location,
+        targets: Vec<Target>,
+    },
+    Tagged(Arc<RecyclePlan>),
 }
 
 pub(crate) struct Report {
@@ -51,48 +56,73 @@ impl Plan {
                 version,
             });
         }
-        (!targets.is_empty()).then_some(Self {
+        (!targets.is_empty()).then_some(Self(Source::Folder {
             folder,
             parents,
             targets,
-        })
+        }))
+    }
+
+    pub(crate) fn tagged(selection: Arc<RecyclePlan>) -> Self {
+        Self(Source::Tagged(selection))
     }
 
     pub fn question(&self) -> (&'static str, String) {
         use crate::language::{fill, tr};
-        match self.targets.as_slice() {
-            [one] if one.directory => (
+        // タグ結果の同名ファイルを区別できるよう、単一項目では親も明示する。
+        let (one, count) = match &self.0 {
+            Source::Folder { targets, .. } => (
+                targets.first().map(|t| (t.name.as_os_str(), t.directory)),
+                targets.len(),
+            ),
+            Source::Tagged(plan) => (
+                plan.steps()
+                    .next()
+                    .map(|s| (s.from.as_os_str(), s.moves_directory())),
+                plan.paths().len(),
+            ),
+        };
+        match (one, count) {
+            (Some((name, true)), 1) => (
                 tr("フォルダーの完全削除"),
                 fill(
                     "「{0}」とその中の項目を完全に削除しますか？",
-                    one.name.to_string_lossy(),
+                    name.to_string_lossy(),
                 ),
             ),
-            [one] => (
+            (Some((name, false)), 1) => (
                 tr("ファイルの完全削除"),
-                fill("「{0}」を完全に削除しますか？", one.name.to_string_lossy()),
+                fill("「{0}」を完全に削除しますか？", name.to_string_lossy()),
             ),
-            many => (
+            _ => (
                 tr("項目の完全削除"),
-                fill("選択した{0}件の項目を完全に削除しますか？", many.len()),
+                fill("選択した{0}件の項目を完全に削除しますか？", count),
             ),
         }
     }
 
     pub fn execute(&self) -> Report {
+        let (folder, parents, targets) = match &self.0 {
+            Source::Folder {
+                folder,
+                parents,
+                targets,
+            } => (folder, parents, targets),
+            Source::Tagged(plan) => return delete_tagged(plan),
+        };
         // 一覧の全項目は同じ親を持つ。祖先のハンドルはまとめて一度だけ保持する。
         let mut leases = Vec::new();
         let mut report = Report {
             done: 0,
-            failed: self.targets.len(),
+            failed: targets.len(),
             first_error: None,
         };
-        if let Err(error) = self.parents.guard_folder(&self.folder, &mut leases) {
-            report.first_error = Some((self.folder.clone().into_os_string(), error.to_string()));
+        if let Err(error) = parents.guard_folder(folder, &mut leases) {
+            report.first_error = Some((folder.clone().into_os_string(), error.to_string()));
             return report;
         }
-        for target in &self.targets {
-            let path = self.folder.join(&target.name);
+        for target in targets {
+            let path = folder.join(&target.name);
             match delete_one(&path, target.version) {
                 Ok(()) => {
                     report.done += 1;
@@ -106,6 +136,40 @@ impl Plan {
         }
         report
     }
+}
+
+fn delete_tagged(plan: &RecyclePlan) -> Report {
+    let mut report = Report {
+        done: 0,
+        failed: plan.paths().len(),
+        first_error: None,
+    };
+    // 確認中の差し替えは最初の1件を削除する前に全件確認する。各項目の
+    // 処理時にも親を保護し、実際に削除するハンドルで ID を再確認する。
+    if let Some(changed) = plan.first_changed() {
+        report.first_error = Some((
+            changed.as_os_str().to_owned(),
+            "削除対象を確認できないか、項目が変更されました".into(),
+        ));
+        return report;
+    }
+    let mut guards = Guards::default();
+    for step in plan.steps() {
+        let result = guards
+            .check(step)
+            .and_then(|()| delete_one(&extended(&step.from), Some(step.version)));
+        match result {
+            Ok(()) => {
+                report.done += 1;
+                report.failed -= 1;
+            }
+            Err(e) => {
+                report.first_error = Some((step.from.clone().into_os_string(), e.to_string()));
+                break;
+            }
+        }
+    }
+    report
 }
 
 // 読み取り専用の場合でも属性を変更しない。同じ実体を指す別のハードリンクに影響させない。
