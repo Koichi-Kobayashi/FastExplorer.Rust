@@ -173,6 +173,29 @@ pub struct Step {
 }
 
 impl Step {
+    // 一覧外のコピーでは、確認した通常ファイルと両方の親をコピー完了まで保持する。
+    // 確認画面を表示している間はハンドルを保持しない。
+    pub(crate) fn guard_command_copy(&self) -> io::Result<(Guards, File)> {
+        if self.source.includes_link()
+            || self.destination.includes_link()
+            || self.version.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+        {
+            return Err(changed());
+        }
+        let mut parents = Guards::default();
+        parents.check(self)?;
+        let file = copies::open(&self.from, false)?;
+        if Version::inspect(&file)? != self.version
+            || !self
+                .to
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(changed());
+        }
+        Ok((parents, file))
+    }
+
     pub(crate) fn moves_directory(&self) -> bool {
         matches!(self.kind, Kind::Move) && self.version.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0
     }

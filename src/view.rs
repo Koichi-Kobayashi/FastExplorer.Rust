@@ -566,6 +566,31 @@ impl Screen {
             let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
             return delete::show(ui, edit, p).into_iter().collect();
         }
+        if let Some(prompt) = &app.copy_prompt {
+            let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
+            let dialog = egui::Modal::new(ui.scope_id().with("command-copy")).show(ui.ctx(), |ui| {
+                delete::heading(ui, tr("コピー"), p, '\u{e8c8}', 540.);
+                ui.label(tr("別のフォルダーのファイルをコピーするときは、実行前に両方のパスを確認します。"));
+                ScrollArea::vertical().max_height(ui.ctx().content_rect().height() * 0.4).show(ui, |ui| {
+                    for (label, path) in [("元の場所", &prompt.step.from), ("転送先", &prompt.step.to)] {
+                        ui.strong(tr(label));
+                        ui.add(egui::Label::new(path.to_string_lossy()).wrap().selectable(true));
+                    }
+                });
+                ui.separator();
+                delete::choice(ui, false, "コピー")
+            });
+            let decision =
+                if dialog.should_close() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    Some(false)
+                } else {
+                    dialog.inner
+                };
+            if let Some(approved) = decision {
+                out.push(Message::DecideCopy(prompt.clone(), approved));
+            }
+            return out;
+        }
         if let Some(review) = &mut app.review {
             review.show(ui, &mut out);
             return out;

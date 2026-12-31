@@ -309,6 +309,10 @@ pub(super) fn rebind(following: &mut VecDeque<Group>, rebound: &HashMap<Version,
 }
 
 impl Location {
+    pub(super) fn includes_link(&self) -> bool {
+        self.0.iter().any(|parent| parent.target.is_some())
+    }
+
     // 同じ操作の準備時に取得した、同一の親と祖先の記録を共有しているか。
     pub(super) fn shared(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)

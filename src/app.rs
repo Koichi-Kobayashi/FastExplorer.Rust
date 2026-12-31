@@ -177,6 +177,7 @@ pub enum Message {
     ShowTags(Option<u64>),
     TagEdit(Arc<tags::Tags>, tags::Edit),
     CommandRows(Option<Arc<commands::Rows>>),
+    DecideCopy(Arc<commands::CopyPrompt>, bool),
     Home,
     OpenRecent(PathBuf),
     OpenNetworkDevice(Box<fast_explorer::shell::NetworkItem>),
@@ -597,6 +598,7 @@ pub struct Explorer {
     pub tag_view: Option<tag_view::Results>,
     pub tag_dialog: Option<view::tags::Dialog>,
     pub review: Option<crate::transfer::Review>,
+    pub copy_prompt: Option<Arc<commands::CopyPrompt>>,
     pub sort_dialog: Option<view::sort_file::Dialog>,
     pub archive: Option<Arc<crate::archive::Job>>,
     pub archive_options: Option<crate::archive::Options>,
@@ -1864,6 +1866,7 @@ impl Explorer {
             tag_view: None,
             tag_dialog: None,
             review: None,
+            copy_prompt: None,
             sort_dialog: None,
             archive: None,
             archive_options: None,
@@ -1892,6 +1895,7 @@ impl Explorer {
                 .and_then(|tab| tab.bin.as_ref())
                 .is_some_and(|b| b.blocked())
             || self.review.is_some()
+            || self.copy_prompt.is_some()
             || self.options.is_some()
             || self.group_editor.is_some()
             || self.tag_dialog.is_some()
@@ -2394,6 +2398,7 @@ impl Explorer {
             }
             Message::TagEdit(before, edit) => self.save_tag_edit(before, edit),
             Message::CommandRows(rows) => self.command_rows(rows, context),
+            Message::DecideCopy(prompt, approved) => self.decide_copy(prompt, approved, context),
             Message::Favorites(path) => {
                 self.cancel_edit();
                 self.favorites = Some(view::favorites::Dialog::new(&self.library, path.as_deref()));

@@ -4,7 +4,7 @@ use crate::language::{current, tr};
 mod files;
 #[cfg(test)]
 mod path_tests;
-pub use files::Rows;
+pub use files::{CopyPrompt, Rows};
 
 const COMMANDS: &[(&str, &str)] = &[
     ("open ", "エクスプローラーでファイルやフォルダーを開く"),
@@ -742,6 +742,13 @@ pub fn guide(ui: &mut egui::Ui) {
     ui.label("/select    *.txt    /select    file?.txt");
     ui.label(tr("空白入りの名前は二重引用符で囲みます。"));
     ui.label(r#"/ren "old name.txt" "new name.txt""#);
+    ui.label(tr(
+        "移動・改名・削除の対象は、表示中の名前と完全に一致する項目に限ります。",
+    ));
+    ui.label(tr(
+        "別のフォルダーのファイルをコピーするときは、実行前に両方のパスを確認します。",
+    ));
+    ui.label(r#"/copy "sub\file name.txt" "new name.txt""#);
 }
 
 #[cfg(test)]

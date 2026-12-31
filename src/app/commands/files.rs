@@ -1,6 +1,52 @@
 //! ファイル操作コマンド。名前をシェルのコマンドとして実行しない。
 use super::*;
 use crate::file_drop::{Effect, Items};
+use crate::journal::{ParentCache, Step, Version};
+
+pub struct CopyPrompt {
+    tab: u64,
+    pub step: Step,
+}
+
+impl CopyPrompt {
+    fn prepare(tab: u64, from: &Path, to: &Path) -> Option<Self> {
+        use std::path::{Component, Prefix};
+        // デバイス名・代替ストリーム・ワイルドカードをShellに渡さない。
+        for path in [from, to] {
+            if !path.is_absolute()
+                || !path.components().all(|part| match part {
+                    Component::Normal(name) => name
+                        .to_str()
+                        .is_some_and(|s| shell::validate_name(s).is_ok()),
+                    Component::Prefix(p) => matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..)),
+                    Component::RootDir => true,
+                    _ => false,
+                })
+            {
+                return None;
+            }
+        }
+        let target = if to.is_dir() {
+            to.join(from.file_name()?)
+        } else {
+            to.to_owned()
+        };
+        let version = Version::read(from).ok()?;
+        let step = ParentCache::default().prepare(from, &target, version)?;
+        // この時点でコピー不可なら確認を出さない。実行時に同じ検査をやり直す。
+        step.guard_command_copy().ok()?;
+        Some(Self { tab, step })
+    }
+
+    fn copy(&self) -> Message {
+        let Ok(_held) = self.step.guard_command_copy() else {
+            let mut failed = Outcome::failed(self.step.to.parent().unwrap_or(&self.step.to).into());
+            failed.result = Err("対象を確認できませんでした".into());
+            return Message::DropDone(Arc::new(failed));
+        };
+        file_drop::transfer_as(self.step.from.clone(), self.step.to.clone(), false, false)
+    }
+}
 
 enum Intent {
     Select,
@@ -16,6 +62,7 @@ pub struct Rows {
     selected: Arc<Selection>,
     first: Option<(usize, usize)>,
     intent: Intent,
+    prompt: Option<Arc<CopyPrompt>>,
 }
 
 // Windowsのパス区切り「\」はそのまま残す。引用符が閉じていない入力を実行しない。
@@ -146,7 +193,15 @@ impl Explorer {
                 );
             }
         };
-        let query = if matches!(intent, Intent::Select) {
+        // 表示中の同名項目に置き換えない。明示した別フォルダーのコピーだけは
+        // ワーカーで実体を確認し、操作元と保存先のフルパスを提示する。
+        let other =
+            if matches!(intent, Intent::Transfer(_, Effect::Copy)) && query.contains(['\\', '/']) {
+                resolve(Some(parent), query).filter(|p| p.parent() != Some(parent))
+            } else {
+                None
+            };
+        let query = if matches!(intent, Intent::Select) || other.is_some() {
             query
         } else {
             current_name(parent, query)?
@@ -162,7 +217,13 @@ impl Explorer {
             move |task| {
                 let mut selected = Selection::default();
                 let mut first = None;
-                if matches!(intent, Intent::Select) {
+                let mut prompt = None;
+                if let (Some(source), Intent::Transfer(to, Effect::Copy)) = (other, &intent) {
+                    let Some(plan) = CopyPrompt::prepare(id, &source, to) else {
+                        return Message::CommandRows(None);
+                    };
+                    prompt = Some(Arc::new(plan));
+                } else if matches!(intent, Intent::Select) {
                     let matches =
                         entries::filter_indices(&entries, &visible, &query, || task.is_cancelled());
                     for &i in matches.iter() {
@@ -191,6 +252,7 @@ impl Explorer {
                     selected: Arc::new(selected),
                     first,
                     intent,
+                    prompt,
                 })))
             },
             Message::CommandRows(None),
@@ -214,6 +276,10 @@ impl Explorer {
             || tab.loading
             || tab.filtering()
         {
+            return;
+        }
+        if let Some(prompt) = &rows.prompt {
+            self.copy_prompt = Some(prompt.clone());
             return;
         }
         if matches!(rows.intent, Intent::Select) {
@@ -254,6 +320,44 @@ impl Explorer {
             ),
             Intent::Select => {}
         }
+    }
+
+    pub(in crate::app) fn decide_copy(
+        &mut self,
+        prompt: Arc<CopyPrompt>,
+        approved: bool,
+        ctx: &Workers,
+    ) {
+        if !self
+            .copy_prompt
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &prompt))
+        {
+            return;
+        }
+        self.copy_prompt = None;
+        if !approved || self.busy || self.modal_open() || self.edit.is_some() {
+            return;
+        }
+        let tab = self.current();
+        if tab.id != prompt.tab {
+            return;
+        }
+        let Some(folder) = prompt.step.to.parent() else {
+            return;
+        };
+        self.transfer_target = tab
+            .history
+            .current()
+            .filter(|p| file_drop::same_folder(p, folder))
+            .map(|_| (tab.id, tab.request));
+        self.busy = true;
+        let failed = Outcome::failed(folder.into());
+        let language = current();
+        _ = ctx.submit(
+            move |_| language.with_active(|| prompt.copy()),
+            Message::DropDone(Arc::new(failed)),
+        );
     }
 }
 
@@ -401,6 +505,12 @@ mod tests {
             assert!(app.edit.is_none(), "{command}");
             assert!(source.is_file() && !root.path().join("new.txt").exists());
             assert_eq!(std::fs::read(&hidden)?, b"KEEP");
+            if command.starts_with("/copy ") {
+                let pending = app.copy_prompt.clone().expect("一覧外のパスは実行前に確認");
+                assert_eq!(pending.step.from, hidden);
+                app.update(Message::DecideCopy(pending, false), &workers);
+                assert!(!app.modal_open() && !root.path().join("new.txt").exists());
+            }
         }
         run(&mut app, &workers, "/filter *.png");
         run(
@@ -430,6 +540,52 @@ mod tests {
         ));
         app.update(Message::Cancel, &workers);
         assert!(renamed.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn nested_copy_confirms_both_paths_once_and_rechecks_identity_before_dispatch() -> io::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("sub");
+        std::fs::create_dir(&folder)?;
+        let original = folder.join("資料 1.txt");
+        let output = root.path().join("複製.txt");
+        std::fs::write(&original, b"first")?;
+        let workers = Workers::new(Default::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(root.path().into());
+        let input = r#"/copy "sub\資料 1.txt" 複製.txt"#;
+        run(&mut app, &workers, input);
+        let first = app.copy_prompt.clone().unwrap();
+        assert_eq!(first.step.to, output);
+        assert!(app.modal_open() && !output.try_exists()?);
+        std::fs::rename(&original, folder.join("退避"))?;
+        std::fs::write(&original, b"second")?;
+        app.update(Message::DecideCopy(first.clone(), true), &workers);
+        wait_idle(&mut app, &workers, "差し替え");
+        assert!(!output.try_exists()?);
+        run(
+            &mut app,
+            &workers,
+            &format!(r#"/copy "{}" 複製.txt"#, original.display()),
+        );
+        let second = app.copy_prompt.clone().unwrap();
+        app.update(Message::DecideCopy(first, true), &workers);
+        assert!(app.modal_open() && !app.busy);
+        app.update(Message::DecideCopy(second, true), &workers);
+        wait_idle(&mut app, &workers, "コピー");
+        assert_eq!(std::fs::read(&output)?, b"second");
+        app.update(Message::Keyboard(Key::Undo), &workers);
+        wait_idle(&mut app, &workers, "Undo");
+        assert!(!output.try_exists()?);
+        assert_eq!(std::fs::read(&original)?, b"second");
+        run(&mut app, &workers, input);
+        let third = app.copy_prompt.clone().unwrap();
+        std::fs::write(&output, b"keep")?;
+        app.update(Message::DecideCopy(third, true), &workers);
+        wait_idle(&mut app, &workers, "既存の出力");
+        assert_eq!(std::fs::read(output)?, b"keep");
         Ok(())
     }
 }
