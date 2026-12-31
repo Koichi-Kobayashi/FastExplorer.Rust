@@ -1,4 +1,4 @@
-//! 同じプロセス内の読み取り専用の送信元。実ファイル、クリップボード、外部ウィンドウは使わない。
+//! 同じプロセス内の模擬送信元と Shell の一時ファイル。クリップボードや外部ウィンドウは使わない。
 use super::*;
 use std::cell::Cell;
 use windows::{
@@ -84,17 +84,25 @@ impl IDataObject_Impl for ReadOnlySender_Impl {
     }
 }
 
+struct Apartment;
+
+impl Apartment {
+    fn enter() -> Result<Self> {
+        unsafe { OleInitialize(None)? };
+        Ok(Self)
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { OleUninitialize() }
+    }
+}
+
 #[test]
 fn external_drop_rejects_changed_second_item_or_refused_move_but_allows_explicit_copy() -> Result<()>
 {
-    unsafe { OleInitialize(None)? };
-    struct Apartment;
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            unsafe { OleUninitialize() }
-        }
-    }
-    let _ole = Apartment;
+    let _ole = Apartment::enter()?;
     let plain = MODIFIERKEYS_FLAGS(0);
     for (change, keys, refused, accepted) in [
         (true, plain, false, false),
@@ -141,6 +149,82 @@ fn external_drop_rejects_changed_second_item_or_refused_move_but_allows_explicit
         assert_eq!(denied.get(), refused);
         assert_eq!(state.borrow().dropped.is_some(), accepted);
         assert!(state.borrow().current.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn shell_sender_roundtrips_unicode_paths_without_deleting_sources_on_rejection_or_move()
+-> Result<()> {
+    use fast_explorer::shell::menu::Prepared;
+    use std::fs;
+
+    let _ole = Apartment::enter()?;
+    let root = tempfile::tempdir()?;
+    let folder = root.path().join("受け取り先");
+    fs::create_dir(&folder)?;
+    let paths = [
+        root.path().join("元 😀.txt"),
+        root.path().join("日本語の資料📄.txt"),
+    ];
+    fs::write(&paths[0], b"first")?;
+    fs::write(&paths[1], b"second")?;
+    let prepared = Prepared::new(&paths)?;
+    for expected in [None, Some(Effect::Copy), Some(Effect::Move)] {
+        let source = prepared.drag_data()?;
+        let state = Rc::new(RefCell::new(State::default()));
+        let receiver: IDropTarget = Receiver {
+            state: state.clone(),
+            ctx: Context::default(),
+        }
+        .into();
+        let keys = if expected == Some(Effect::Copy) {
+            MK_CONTROL
+        } else {
+            MK_SHIFT
+        };
+        let point = POINTL::default();
+        let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        let mut effect = allowed;
+        unsafe { receiver.DragEnter(&source, keys, point, &mut effect)? };
+        let hover = Hover {
+            pos: Pos2::ZERO,
+            drag: state.borrow().current.clone().unwrap(),
+            released: false,
+        };
+        // 元のフォルダーへの移動は拒否する。Shell が一時パスの短い表記を展開する場合もある。
+        let target = if expected.is_none() {
+            hover.drag.first.parent().unwrap()
+        } else {
+            &folder
+        };
+        assert_eq!(hover.confirm(target, false), expected);
+        effect = allowed;
+        unsafe { receiver.DragOver(keys, point, &mut effect)? };
+        assert_eq!(effect, expected.map_or(DROPEFFECT_NONE, native));
+        effect = allowed;
+        unsafe { receiver.Drop(&source, keys, point, &mut effect)? };
+        drop(source);
+        // 移動の実行は受信側のワーカーに委ねる。送信側には削除を依頼しない。
+        assert_eq!(
+            effect,
+            if expected == Some(Effect::Copy) {
+                DROPEFFECT_COPY
+            } else {
+                DROPEFFECT_NONE
+            }
+        );
+        let queued = state.borrow_mut().dropped.take();
+        assert_eq!(queued.is_some(), expected.is_some());
+        let received = queued.unwrap_or(hover.drag);
+        let files: Vec<_> = received.files.paths().collect();
+        assert_eq!(files.len(), paths.len());
+        for (file, expected_path) in files.iter().zip(&paths) {
+            assert_eq!(fs::canonicalize(file)?, fs::canonicalize(expected_path)?);
+        }
+        assert_eq!(fs::read(&paths[0])?, b"first");
+        assert_eq!(fs::read(&paths[1])?, b"second");
+        assert_eq!(fs::read_dir(&folder)?.count(), 0);
     }
     Ok(())
 }
