@@ -123,6 +123,11 @@ fn paste_paths(parent: &Path, paths: Vec<PathBuf>) -> io::Result<OsString> {
         if !valid(&target) || !seen.insert(target.clone()) {
             continue;
         }
+        // クリップボードの元項目が消えていても、後続の有効な項目は処理する。
+        // 作成先の消失や権限エラーはこれまで通り中断する。
+        if !target.try_exists()? {
+            continue;
+        }
         last = Some(create(parent, &target, false).map_err(|e| {
             io::Error::other(format!(
                 "{} 件作成後に中断しました。{}  {}",
@@ -151,6 +156,23 @@ pub fn paste(parent: &Path) -> io::Result<OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_input_does_not_hide_a_later_shortcut() -> io::Result<()> {
+        let _com = ComApartment::initialize().unwrap();
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let valid = root.join("実在.txt");
+        fs::write(&valid, b"test")?;
+        let missing = root.join("消失.txt");
+        assert_eq!(
+            paste_paths(root, vec![missing.clone(), valid])?,
+            "実在.txt.lnk"
+        );
+        assert!(paste_paths(root, vec![missing]).is_err());
+        assert!(!root.join("消失.txt.lnk").exists());
+        Ok(())
+    }
+
     #[test]
     fn link_round_trip_never_overwrites_or_launches() -> io::Result<()> {
         let _com = ComApartment::initialize().unwrap();
