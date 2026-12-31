@@ -1,30 +1,60 @@
 //! ファイル操作コマンド。名前をシェルのコマンドとして実行しない。
 use super::*;
 use crate::file_drop::{Effect, Items};
-use crate::journal::{ParentCache, Step, Version};
+use crate::journal::{DropLocation, ParentCache, Step, Version};
 
-pub struct CopyPrompt {
+pub struct CommandPrompt {
     tab: u64,
-    pub step: Step,
+    request: Generation,
+    operation: Pending,
 }
 
-impl CopyPrompt {
-    fn prepare(tab: u64, from: &Path, to: &Path) -> Option<Self> {
-        use std::path::{Component, Prefix};
-        // デバイス名・代替ストリーム・ワイルドカードをShellに渡さない。
-        for path in [from, to] {
-            if !path.is_absolute()
-                || !path.components().all(|part| match part {
-                    Component::Normal(name) => name
-                        .to_str()
-                        .is_some_and(|s| shell::validate_name(s).is_ok()),
-                    Component::Prefix(p) => matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..)),
-                    Component::RootDir => true,
-                    _ => false,
-                })
-            {
-                return None;
-            }
+enum Pending {
+    Copy(Step),
+    Create(PathBuf, NewItem, DropLocation),
+}
+
+// デバイス名・代替ストリーム・ワイルドカードを渡さない。
+fn ordinary_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.is_absolute()
+        && path.components().all(|part| match part {
+            Component::Normal(name) => name
+                .to_str()
+                .is_some_and(|s| shell::validate_name(s).is_ok()),
+            Component::Prefix(p) => matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..)),
+            Component::RootDir => true,
+            _ => false,
+        })
+}
+
+impl CommandPrompt {
+    pub fn source(&self) -> Option<&Path> {
+        match &self.operation {
+            Pending::Copy(step) => Some(&step.from),
+            Pending::Create(..) => None,
+        }
+    }
+
+    pub fn destination(&self) -> &Path {
+        match &self.operation {
+            Pending::Copy(step) => &step.to,
+            Pending::Create(path, ..) => path,
+        }
+    }
+
+    pub fn creation(&self) -> Option<NewItem> {
+        match &self.operation {
+            Pending::Copy(_) => None,
+            Pending::Create(_, kind, _) => Some(*kind),
+        }
+    }
+}
+
+impl Pending {
+    fn prepare_copy(from: &Path, to: &Path) -> Option<Self> {
+        if !ordinary_path(from) || !ordinary_path(to) {
+            return None;
         }
         let target = if to.is_dir() {
             to.join(from.file_name()?)
@@ -35,20 +65,32 @@ impl CopyPrompt {
         let step = ParentCache::default().prepare(from, &target, version)?;
         // この時点でコピー不可なら確認を出さない。実行時に同じ検査をやり直す。
         step.guard_command_copy().ok()?;
-        Some(Self { tab, step })
+        Some(Self::Copy(step))
     }
 
-    fn copy(&self) -> Message {
-        let Ok(_held) = self.step.guard_command_copy() else {
-            let mut failed = Outcome::failed(self.step.to.parent().unwrap_or(&self.step.to).into());
+    fn prepare_creation(path: &Path, kind: NewItem) -> Option<Self> {
+        let location = DropLocation::for_creation(path.parent()?, kind).ok()?;
+        if !path
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            return None;
+        }
+        Some(Self::Create(path.into(), kind, location))
+    }
+
+    fn copy(step: &Step) -> Message {
+        let Ok(_held) = step.guard_command_copy() else {
+            let mut failed = Outcome::failed(step.to.parent().unwrap_or(&step.to).into());
             failed.result = Err("対象を確認できませんでした".into());
             return Message::DropDone(Arc::new(failed));
         };
-        file_drop::transfer_as(self.step.from.clone(), self.step.to.clone(), false, false)
+        file_drop::transfer_as(step.from.clone(), step.to.clone(), false, false)
     }
 }
 
 enum Intent {
+    Create(PathBuf, NewItem),
     Select,
     Rename(String),
     Recycle,
@@ -62,7 +104,7 @@ pub struct Rows {
     selected: Arc<Selection>,
     first: Option<(usize, usize)>,
     intent: Intent,
-    prompt: Option<Arc<CopyPrompt>>,
+    prompt: Option<Arc<CommandPrompt>>,
 }
 
 // Windowsのパス区切り「\」はそのまま残す。引用符が閉じていない入力を実行しない。
@@ -92,14 +134,42 @@ fn arguments(mut input: &str) -> Result<Vec<&str>, String> {
     Ok(args)
 }
 
-fn create(path: &Path, folder: bool) -> io::Result<crate::journal::Group> {
-    let kind = if folder {
-        NewItem::Folder
-    } else {
-        NewItem::TextFile
-    };
+fn create(
+    path: &Path,
+    kind: NewItem,
+    location: Option<DropLocation>,
+) -> io::Result<crate::journal::Group> {
+    let _parents;
+    if let Some(location) = location {
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("親フォルダーがありません"))?;
+        _parents = location.guard(parent)?;
+        // 親を照合したまま新規作成し、同名の既存項目は上書きしない。
+        // ディレクトリも作成と同時に開き、履歴の採取前に入れ替わるのを防ぐ。
+        if matches!(kind, NewItem::Folder) {
+            let _folder = crate::journal::create_directory(path)?;
+            return Ok(Step::created(path, None));
+        }
+    }
     let file = kind.create_exact(path)?;
-    Ok(crate::journal::Step::created(path, file))
+    Ok(Step::created(path, file))
+}
+
+// 新しい作成先だけを許可する。現在地を外れる指定や「..」を正規化して
+// 意図しない場所を受け付けない。既存項目の操作は引き続き current_name を通す。
+fn descendant(parent: &Path, input: &str) -> Option<PathBuf> {
+    let raw = Path::new(input);
+    if !raw.is_absolute() && (raw.has_root() || input.contains(':')) {
+        return None;
+    }
+    let path = parent.join(raw);
+    let leaf = input.rsplit(['\\', '/']).next()?;
+    (ordinary_path(&path)
+        && path.starts_with(parent)
+        && path.parent()? != parent
+        && path.file_name()? == OsStr::new(leaf))
+    .then_some(path)
 }
 
 // 「.\名前」や絶対パスも受け付けるが、別の親を指定したパスの末尾だけを
@@ -117,6 +187,37 @@ fn current_name<'a>(parent: &Path, input: &'a str) -> Result<&'a str, String> {
 }
 
 impl Explorer {
+    fn create_command(
+        &mut self,
+        path: PathBuf,
+        kind: NewItem,
+        location: Option<DropLocation>,
+        ctx: &Workers,
+    ) {
+        let Some(name) = path.file_name().map(OsStr::to_owned) else {
+            return;
+        };
+        let language = current();
+        // 下位に作成した名前を現在地で再選択すると、別の同名項目に飛んでしまう。
+        // 履歴はどちらも記録し、現在地の直下に作成した場合だけ選択を更新する。
+        let refresh = location.is_none();
+        self.run_background(
+            move || {
+                create(&path, kind, location)
+                    .map(|record| {
+                        Some(ItemChange::Created {
+                            name,
+                            rename: false,
+                            record,
+                        })
+                    })
+                    .map_err(|e| language.setting_error("新規作成できませんでした（{0}）", &e))
+            },
+            refresh,
+            ctx,
+        );
+    }
+
     pub(super) fn file_command(
         &mut self,
         name: &str,
@@ -133,30 +234,23 @@ impl Explorer {
         let parent = tab.history.current().ok_or("フォルダーを開いてください")?;
         let args = arguments(args)?;
         let (query, intent) = match (name, args.as_slice()) {
-            ("mkdir" | "touch", [leaf]) => {
-                let leaf = current_name(parent, leaf)?;
-                let path = parent.join(leaf);
-                let file_name = OsString::from(leaf);
-                let folder = name == "mkdir";
-                let language = current();
-                self.run_background(
-                    move || {
-                        create(&path, folder)
-                            .map(|record| {
-                                Some(ItemChange::Created {
-                                    name: file_name,
-                                    rename: false,
-                                    record,
-                                })
-                            })
-                            .map_err(|e| {
-                                language.setting_error("新規作成できませんでした（{0}）", &e)
-                            })
-                    },
-                    true,
-                    ctx,
-                );
-                return Ok(());
+            ("mkdir" | "touch", [input]) => {
+                let kind = if name == "mkdir" {
+                    NewItem::Folder
+                } else {
+                    NewItem::TextFile
+                };
+                match current_name(parent, input) {
+                    Ok(leaf) => {
+                        let path = parent.join(leaf);
+                        self.create_command(path, kind, None, ctx);
+                        return Ok(());
+                    }
+                    Err(error) => (
+                        *input,
+                        Intent::Create(descendant(parent, input).ok_or(error)?, kind),
+                    ),
+                }
             }
             ("hidden", []) => {
                 tab.grouping.hide_hidden = !tab.grouping.hide_hidden;
@@ -193,22 +287,22 @@ impl Explorer {
                 );
             }
         };
-        // 表示中の同名項目に置き換えない。明示した別フォルダーのコピーだけは
-        // ワーカーで実体を確認し、操作元と保存先のフルパスを提示する。
+        // 表示中の同名項目に置き換えない。一覧外のコピーと下位への新規作成は
+        // ワーカーで実体を確認し、実行前にフルパスを提示する。
         let other =
             if matches!(intent, Intent::Transfer(_, Effect::Copy)) && query.contains(['\\', '/']) {
                 resolve(Some(parent), query).filter(|p| p.parent() != Some(parent))
             } else {
                 None
             };
-        let query = if matches!(intent, Intent::Select) || other.is_some() {
+        let query = if matches!(intent, Intent::Select | Intent::Create(..)) || other.is_some() {
             query
         } else {
             current_name(parent, query)?
         };
         let query = query.to_owned();
         let prior = tab.selection.clone();
-        let (id, revision) = (tab.id, tab.order_revision);
+        let (id, revision, request) = (tab.id, tab.order_revision, tab.request);
         let visible = tab.order.visible.clone();
         let entries = tab.entries.clone();
         self.busy = true;
@@ -218,11 +312,22 @@ impl Explorer {
                 let mut selected = Selection::default();
                 let mut first = None;
                 let mut prompt = None;
-                if let (Some(source), Intent::Transfer(to, Effect::Copy)) = (other, &intent) {
-                    let Some(plan) = CopyPrompt::prepare(id, &source, to) else {
+                let pending = match (other, &intent) {
+                    (_, Intent::Create(path, kind)) => Some(Pending::prepare_creation(path, *kind)),
+                    (Some(source), Intent::Transfer(to, Effect::Copy)) => {
+                        Some(Pending::prepare_copy(&source, to))
+                    }
+                    _ => None,
+                };
+                if let Some(result) = pending {
+                    let Some(operation) = result else {
                         return Message::CommandRows(None);
                     };
-                    prompt = Some(Arc::new(plan));
+                    prompt = Some(Arc::new(CommandPrompt {
+                        tab: id,
+                        request,
+                        operation,
+                    }));
                 } else if matches!(intent, Intent::Select) {
                     let matches =
                         entries::filter_indices(&entries, &visible, &query, || task.is_cancelled());
@@ -279,7 +384,9 @@ impl Explorer {
             return;
         }
         if let Some(prompt) = &rows.prompt {
-            self.copy_prompt = Some(prompt.clone());
+            if tab.request == prompt.request {
+                self.command_prompt = Some(prompt.clone());
+            }
             return;
         }
         if matches!(rows.intent, Intent::Select) {
@@ -318,32 +425,39 @@ impl Explorer {
                 }),
                 ctx,
             ),
-            Intent::Select => {}
+            Intent::Select | Intent::Create(..) => {}
         }
     }
 
-    pub(in crate::app) fn decide_copy(
+    pub(in crate::app) fn decide_command(
         &mut self,
-        prompt: Arc<CopyPrompt>,
+        prompt: Arc<CommandPrompt>,
         approved: bool,
         ctx: &Workers,
     ) {
         if !self
-            .copy_prompt
+            .command_prompt
             .as_ref()
             .is_some_and(|active| Arc::ptr_eq(active, &prompt))
         {
             return;
         }
-        self.copy_prompt = None;
+        self.command_prompt = None;
         if !approved || self.busy || self.modal_open() || self.edit.is_some() {
             return;
         }
         let tab = self.current();
-        if tab.id != prompt.tab {
+        if tab.id != prompt.tab || tab.request != prompt.request {
             return;
         }
-        let Some(folder) = prompt.step.to.parent() else {
+        let step = match &prompt.operation {
+            Pending::Create(path, kind, location) => {
+                self.create_command(path.clone(), *kind, Some(location.clone()), ctx);
+                return;
+            }
+            Pending::Copy(step) => step.clone(),
+        };
+        let Some(folder) = step.to.parent() else {
             return;
         };
         self.transfer_target = tab
@@ -355,7 +469,7 @@ impl Explorer {
         let failed = Outcome::failed(folder.into());
         let language = current();
         _ = ctx.submit(
-            move |_| language.with_active(|| prompt.copy()),
+            move |_| language.with_active(|| Pending::copy(&step)),
             Message::DropDone(Arc::new(failed)),
         );
     }
@@ -376,7 +490,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let path = root.path().join("A 1");
         std::fs::write(&path, "KEEP")?;
-        assert!(create(&path, false).is_err());
+        assert!(create(&path, NewItem::TextFile, None).is_err());
         assert_eq!(std::fs::read_to_string(path)?, "KEEP");
         Ok(())
     }
@@ -425,6 +539,97 @@ mod tests {
             assert_eq!(app.current().single_path(), Some(path));
         }
         Ok(())
+    }
+
+    #[test]
+    fn nested_creation_confirms_path_and_preserves_selection_and_history() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let workers = Workers::new(Default::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(root.path().into());
+        let sub = root.path().join("sub");
+        let folder = sub.join("作業 1");
+        let file = folder.join("表.txt");
+        std::fs::create_dir(&sub)?;
+        std::fs::write(root.path().join("表.txt"), b"KEEP")?;
+        run(&mut app, &workers, "");
+        run(&mut app, &workers, "/select sub");
+        for (input, path) in [
+            (r#"/mkdir "sub\作業 1""#.to_owned(), &folder),
+            (format!(r#"/touch "{}""#, file.display()), &file),
+        ] {
+            run(&mut app, &workers, &input);
+            let prompt = app.command_prompt.clone().expect("下位への作成を確認");
+            assert_eq!(prompt.destination(), path.as_path());
+            assert!(prompt.source().is_none() && !path.try_exists()?);
+            app.update(Message::DecideCommand(prompt, true), &workers);
+            wait_idle(&mut app, &workers, &input);
+            assert!(path.try_exists()?, "{}", app.note);
+            assert_eq!(app.current().single_path().as_ref(), Some(&sub));
+            for (key, present) in [(Key::Undo, false), (Key::Redo, true)] {
+                app.update(Message::Keyboard(key), &workers);
+                wait_idle(&mut app, &workers, &input);
+                assert_eq!(path.try_exists()?, present, "{}", app.note);
+            }
+        }
+        assert_eq!(std::fs::read(file)?, b"");
+        assert_eq!(std::fs::read(root.path().join("表.txt"))?, b"KEEP");
+        Ok(())
+    }
+
+    #[test]
+    fn nested_creation_rechecks_parent_absence_and_confirmation() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let workers = Workers::new(Default::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(root.path().into());
+        let folder = root.path().join("sub");
+        let path = folder.join("new.txt");
+        let input = r"/touch sub\new.txt";
+        run(&mut app, &workers, input);
+        assert!(!app.modal_open() && !folder.try_exists()?);
+        std::fs::create_dir(&folder)?;
+        run(&mut app, &workers, input);
+        let cancelled = app.command_prompt.clone().unwrap();
+        app.update(Message::DecideCommand(cancelled.clone(), false), &workers);
+        assert!(!app.modal_open() && !path.try_exists()?);
+        run(&mut app, &workers, input);
+        let first = app.command_prompt.clone().unwrap();
+        app.update(Message::DecideCommand(cancelled, true), &workers);
+        assert!(app.modal_open() && !app.busy);
+        let moved = root.path().join("original");
+        std::fs::rename(&folder, &moved)?;
+        std::fs::create_dir(&folder)?;
+        app.update(Message::DecideCommand(first, true), &workers);
+        wait_idle(&mut app, &workers, input);
+        assert!(!path.try_exists()? && !moved.join("new.txt").try_exists()?);
+        run(&mut app, &workers, input);
+        let second = app.command_prompt.clone().unwrap();
+        std::fs::write(&path, b"KEEP")?;
+        app.update(Message::DecideCommand(second, true), &workers);
+        wait_idle(&mut app, &workers, input);
+        assert_eq!(std::fs::read(&path)?, b"KEEP");
+        run(&mut app, &workers, input);
+        assert!(!app.modal_open() && app.journal.next(false).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn nested_creation_rejects_escape_devices_and_streams() {
+        let base = Path::new(r"C:\work");
+        for input in [
+            r"..\escape",
+            r"sub\..\other\escape",
+            r"sub\NUL.txt",
+            r"sub\name:stream",
+            r"sub\.",
+            r"C:\work2\name",
+            r"C:sub\name",
+            r"\sub\name",
+            r"\\?\C:\work\sub\name",
+        ] {
+            assert!(descendant(base, input).is_none(), "{input}");
+        }
     }
 
     #[test]
@@ -506,9 +711,12 @@ mod tests {
             assert!(source.is_file() && !root.path().join("new.txt").exists());
             assert_eq!(std::fs::read(&hidden)?, b"KEEP");
             if command.starts_with("/copy ") {
-                let pending = app.copy_prompt.clone().expect("一覧外のパスは実行前に確認");
-                assert_eq!(pending.step.from, hidden);
-                app.update(Message::DecideCopy(pending, false), &workers);
+                let pending = app
+                    .command_prompt
+                    .clone()
+                    .expect("一覧外のパスは実行前に確認");
+                assert_eq!(pending.source(), Some(hidden.as_path()));
+                app.update(Message::DecideCommand(pending, false), &workers);
                 assert!(!app.modal_open() && !root.path().join("new.txt").exists());
             }
         }
@@ -557,12 +765,12 @@ mod tests {
         app.current().history.visit(root.path().into());
         let input = r#"/copy "sub\資料 1.txt" 複製.txt"#;
         run(&mut app, &workers, input);
-        let first = app.copy_prompt.clone().unwrap();
-        assert_eq!(first.step.to, output);
+        let first = app.command_prompt.clone().unwrap();
+        assert_eq!(first.destination(), output);
         assert!(app.modal_open() && !output.try_exists()?);
         std::fs::rename(&original, folder.join("退避"))?;
         std::fs::write(&original, b"second")?;
-        app.update(Message::DecideCopy(first.clone(), true), &workers);
+        app.update(Message::DecideCommand(first.clone(), true), &workers);
         wait_idle(&mut app, &workers, "差し替え");
         assert!(!output.try_exists()?);
         run(
@@ -570,10 +778,10 @@ mod tests {
             &workers,
             &format!(r#"/copy "{}" 複製.txt"#, original.display()),
         );
-        let second = app.copy_prompt.clone().unwrap();
-        app.update(Message::DecideCopy(first, true), &workers);
+        let second = app.command_prompt.clone().unwrap();
+        app.update(Message::DecideCommand(first, true), &workers);
         assert!(app.modal_open() && !app.busy);
-        app.update(Message::DecideCopy(second, true), &workers);
+        app.update(Message::DecideCommand(second, true), &workers);
         wait_idle(&mut app, &workers, "コピー");
         assert_eq!(std::fs::read(&output)?, b"second");
         app.update(Message::Keyboard(Key::Undo), &workers);
@@ -581,9 +789,9 @@ mod tests {
         assert!(!output.try_exists()?);
         assert_eq!(std::fs::read(&original)?, b"second");
         run(&mut app, &workers, input);
-        let third = app.copy_prompt.clone().unwrap();
+        let third = app.command_prompt.clone().unwrap();
         std::fs::write(&output, b"keep")?;
-        app.update(Message::DecideCopy(third, true), &workers);
+        app.update(Message::DecideCommand(third, true), &workers);
         wait_idle(&mut app, &workers, "既存の出力");
         assert_eq!(std::fs::read(output)?, b"keep");
         Ok(())

@@ -91,16 +91,11 @@ pub(crate) struct DropLocation {
 }
 
 impl DropLocation {
-    pub(crate) fn capture(
-        folder: &Path,
-        paths: &[PathBuf],
-        cancelled: impl Fn() -> bool,
-    ) -> io::Result<Self> {
-        if paths.is_empty() || !folder.is_absolute() || cancelled() {
+    fn ancestors(folder: &Path, cancelled: impl Fn() -> bool) -> io::Result<Vec<Parent>> {
+        if !folder.is_absolute() || cancelled() {
             return Err(changed());
         }
         let mut ancestors = Vec::new();
-        let mut ids = HashSet::new();
         for part in chain(folder) {
             if matches!(
                 part.components().next_back(),
@@ -112,12 +107,45 @@ impl DropLocation {
             if link || cancelled() {
                 return Err(changed());
             }
-            ids.insert((entry.volume, entry.file));
             ancestors.push(Parent {
                 entry,
                 target: None,
             });
         }
+        Ok(ancestors)
+    }
+
+    // コマンド欄で下位の作成先を指定した場合も、ドロップ先と同様に
+    // リンクを経由しない親だけを確認し、必要な追加権限を検査する。
+    pub(crate) fn for_creation(
+        folder: &Path,
+        kind: fast_explorer::shell::NewItem,
+    ) -> io::Result<Self> {
+        use fast_explorer::shell::NewItem;
+        let result = Self {
+            location: Location(Self::ancestors(folder, || false)?.into()),
+            access: match kind {
+                NewItem::Folder => FILE_ADD_SUBDIRECTORY.0,
+                NewItem::TextFile => FILE_ADD_FILE.0,
+            },
+        };
+        result.guard(folder)?;
+        Ok(result)
+    }
+
+    pub(crate) fn capture(
+        folder: &Path,
+        paths: &[PathBuf],
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<Self> {
+        if paths.is_empty() {
+            return Err(changed());
+        }
+        let ancestors = Self::ancestors(folder, &cancelled)?;
+        let ids: HashSet<_> = ancestors
+            .iter()
+            .map(|p| (p.entry.volume, p.entry.file))
+            .collect();
         let dest = ancestors.last().ok_or_else(changed)?.entry;
         let mut checked = HashSet::new();
         let mut access = 0;

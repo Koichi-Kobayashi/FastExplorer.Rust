@@ -4,7 +4,7 @@ use crate::language::{current, tr};
 mod files;
 #[cfg(test)]
 mod path_tests;
-pub use files::{CopyPrompt, Rows};
+pub use files::{CommandPrompt, Rows};
 
 const COMMANDS: &[(&str, &str)] = &[
     ("open ", "エクスプローラーでファイルやフォルダーを開く"),
@@ -749,6 +749,10 @@ pub fn guide(ui: &mut egui::Ui) {
         "別のフォルダーのファイルをコピーするときは、実行前に両方のパスを確認します。",
     ));
     ui.label(r#"/copy "sub\file name.txt" "new name.txt""#);
+    ui.label(tr(
+        "既存の下位フォルダーに作成するときは、実行前にパスを確認します。",
+    ));
+    ui.label(r"/mkdir sub\new    /touch sub\file.txt");
 }
 
 #[cfg(test)]

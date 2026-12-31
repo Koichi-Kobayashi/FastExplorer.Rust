@@ -577,19 +577,28 @@ impl Screen {
             let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
             return delete::show(ui, edit, p).into_iter().collect();
         }
-        if let Some(prompt) = &app.copy_prompt {
+        if let Some(prompt) = &app.command_prompt {
             let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
-            let dialog = egui::Modal::new(ui.scope_id().with("command-copy")).show(ui.ctx(), |ui| {
-                delete::heading(ui, tr("コピー"), p, '\u{e8c8}', 540.);
-                ui.label(tr("別のフォルダーのファイルをコピーするときは、実行前に両方のパスを確認します。"));
+            let dialog = egui::Modal::new(ui.scope_id().with("command-confirm")).show(ui.ctx(), |ui| {
+                let (title, icon, action) = match prompt.creation() {
+                    Some(NewItem::Folder) => ("新しいフォルダー", '\u{e8f4}', "作成"),
+                    Some(NewItem::TextFile) => ("空のファイルを新規作成", '\u{e7c3}', "作成"),
+                    None => ("コピー", '\u{e8c8}', "コピー"),
+                };
+                delete::heading(ui, tr(title), p, icon, 540.);
+                if prompt.source().is_some() {
+                    ui.label(tr("別のフォルダーのファイルをコピーするときは、実行前に両方のパスを確認します。"));
+                }
                 ScrollArea::vertical().max_height(ui.ctx().content_rect().height() * 0.4).show(ui, |ui| {
-                    for (label, path) in [("元の場所", &prompt.step.from), ("転送先", &prompt.step.to)] {
-                        ui.strong(tr(label));
+                    if let Some(path) = prompt.source() {
+                        ui.strong(tr("元の場所"));
                         ui.add(egui::Label::new(path.to_string_lossy()).wrap().selectable(true));
+                        ui.strong(tr("転送先"));
                     }
+                    ui.add(egui::Label::new(prompt.destination().to_string_lossy()).wrap().selectable(true));
                 });
                 ui.separator();
-                delete::choice(ui, false, "コピー")
+                delete::choice(ui, false, action)
             });
             let decision =
                 if dialog.should_close() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -598,7 +607,7 @@ impl Screen {
                     dialog.inner
                 };
             if let Some(approved) = decision {
-                out.push(Message::DecideCopy(prompt.clone(), approved));
+                out.push(Message::DecideCommand(prompt.clone(), approved));
             }
             return out;
         }
