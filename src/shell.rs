@@ -737,7 +737,10 @@ fn transfer_items(
                 receipt: created.clone(),
                 original,
                 check_delete: None,
-                check_source: receipt.check_source.clone(),
+                check_source: receipt
+                    .check_source
+                    .as_ref()
+                    .map(|check| (check.clone(), receipt.progress.clone())),
             }
             .into()
         };
@@ -901,6 +904,16 @@ fn with_observer(
             Err("ファイル操作が中断されました。一覧を更新しました".into())
         }
         Ok(_) => Ok(()),
+        Err(error)
+            if error.code() == windows::Win32::Foundation::ERROR_CANCELLED.to_hresult()
+                || matches!(
+                    error.code(),
+                    windows::Win32::UI::Shell::COPYENGINE_E_CANCELLED
+                        | windows::Win32::UI::Shell::COPYENGINE_E_USER_CANCELLED
+                ) =>
+        {
+            Err("ファイル操作が中断されました。一覧を更新しました".into())
+        }
         Err(error) => Err(error.to_string()),
     }
 }

@@ -557,6 +557,61 @@ mod tests {
     }
 
     #[test]
+    fn shell_cancel_during_second_source_check_preserves_only_finished_copies() -> io::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("受け取り");
+        fs::create_dir(&target)?;
+        let sources = ["赤", "青", "緑"].map(|name| temp.path().join(name));
+        for source in &sources {
+            fs::write(source, b"sample")?;
+        }
+        let progress = Arc::new(shell::TransferProgress::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut receipt = shell::Receipt {
+            progress: Some(progress.clone()),
+            check_source: Some(Arc::new({
+                let progress = progress.clone();
+                let calls = calls.clone();
+                move |_| {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                        progress.cancel();
+                    }
+                    true
+                }
+            })),
+            ..Default::default()
+        };
+        let mut history = Vec::new();
+        let mut budget = Budget::default();
+        let result = copy_new(
+            &sources,
+            &target,
+            None,
+            &mut budget,
+            &mut history,
+            &mut receipt,
+        );
+        assert!(result.is_err() && progress.cancelled(), "{result:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(receipt.submitted, sources.len());
+        assert_eq!(receipt.names.len(), 1);
+        assert_eq!((budget.recorded, budget.unrecorded), (0, 1));
+        assert!(history.is_empty());
+        // 完了した1件だけを公開。保存元は全件残し、作業フォルダーも残さない。
+        assert_eq!(fs::read_dir(&target)?.count(), 1);
+        for source in &sources {
+            assert_eq!(fs::read(source)?, b"sample");
+            let name = source.file_name().unwrap();
+            assert_eq!(
+                target.join(name).try_exists()?,
+                receipt.names.contains(name)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cancelling_during_recording_never_authorizes_removal() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("転送済み");

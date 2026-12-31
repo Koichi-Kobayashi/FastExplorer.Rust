@@ -134,7 +134,7 @@ pub(super) struct Completed {
     pub(super) receipt: Arc<Mutex<Receipt>>,
     pub(super) original: Option<PathBuf>,
     pub(super) check_delete: Option<Arc<RecycleCheck>>,
-    pub(super) check_source: Option<SourceCheck>,
+    pub(super) check_source: Option<(SourceCheck, Option<Arc<TransferProgress>>)>,
 }
 
 impl Completed_Impl {
@@ -144,10 +144,18 @@ impl Completed_Impl {
         }
         // Shellが前の項目を処理している間にも、次の転送元は差し替わり得る。
         // 再帰通知でも照合する対象は、この操作に登録した最上位の項目。
-        if let Some(check) = &self.check_source
-            && !self.original.as_deref().is_some_and(|path| check(path))
-        {
-            return Err(windows::Win32::Foundation::E_ABORT.into());
+        if let Some((check, progress)) = &self.check_source {
+            if let Some(progress) = progress {
+                progress.check()?;
+            }
+            if !self.original.as_deref().is_some_and(|path| check(path)) {
+                return Err(windows::Win32::Foundation::E_ABORT.into());
+            }
+            // 全体の通知から個別の照合が終わる間にも「中止」は押せる。
+            // 次の進捗通知まで待たず、この項目を開始する前に Shell へ伝える。
+            if let Some(progress) = progress {
+                progress.check()?;
+            }
         }
         Ok(())
     }
