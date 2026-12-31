@@ -300,7 +300,25 @@ impl Desktop {
                 self.right_active = false;
                 self.bounds = None;
             }
-            PaneAction::Toggle => self.enable_right(),
+            PaneAction::Toggle => {
+                // 初回分割だけ現在地を右にも開く。隠した右ペインやセッション復元には触れない。
+                let folder = self
+                    .right
+                    .is_none()
+                    .then(|| {
+                        self.left.explorer.tabs[self.left.explorer.active]
+                            .history
+                            .current()
+                            .map(std::path::Path::to_owned)
+                    })
+                    .flatten();
+                self.enable_right();
+                if let (Some(folder), Some(right)) = (folder, self.right.as_mut()) {
+                    right
+                        .explorer
+                        .update(Message::Navigate(folder), &right.workers);
+                }
+            }
             PaneAction::Command { right, input } => {
                 // 1画面では左右の指定があっても、隠れているペインに操作を送らない。
                 let target_right = right && self.split && self.right.is_some();
@@ -937,6 +955,25 @@ mod tests {
     use eframe::App;
     use egui::{Event, PointerButton, pos2};
     use std::{path::PathBuf, sync::Arc};
+
+    #[test]
+    fn first_split_opens_the_active_folder_only_once() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let mut desktop = Desktop::new(Explorer::create(None), Workers::new(ctx), None, None);
+        desktop.left.explorer.tabs[0]
+            .history
+            .visit(tmp.path().into());
+        desktop.action(false, PaneAction::Toggle);
+        let right = &desktop.right.as_ref().unwrap().explorer.tabs[0];
+        assert_eq!(right.pending_path.as_deref(), Some(tmp.path()));
+        desktop.action(false, PaneAction::Toggle);
+        desktop.left.explorer.tabs[0].history.visit(PathBuf::new());
+        desktop.action(false, PaneAction::Toggle);
+        let right = &desktop.right.as_ref().unwrap().explorer.tabs[0];
+        assert_eq!(right.pending_path.as_deref(), Some(tmp.path()));
+        Ok(())
+    }
 
     fn split_desktop() -> Desktop {
         use fast_explorer::entries::Entry;
