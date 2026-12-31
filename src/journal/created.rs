@@ -55,6 +55,35 @@ fn initial_version(path: &Path, file: Option<File>) -> io::Result<Version> {
 }
 
 impl Step {
+    // 呼び出し側で既存の親を固定済み。確認後に誰かが途中のフォルダーを
+    // 作っていたら、その中へ進まない。新規の親も最後まで同じハンドルで守る。
+    pub(crate) fn create_folders(parents: &[PathBuf], leaf: &Path) -> io::Result<Group> {
+        let mut held = Vec::new();
+        let mut cache = ParentCache::default();
+        let mut steps = Vec::new();
+        let result = (|| {
+            for path in parents.iter().map(PathBuf::as_path).chain([leaf]) {
+                let directory = create_directory(path)?;
+                let version = Version::inspect(&directory);
+                held.push(directory);
+                let mut step = cache.prepare(path, path, version?).ok_or_else(changed)?;
+                step.kind = Kind::Created;
+                steps.push(step);
+            }
+            Ok(Arc::new(steps))
+        })();
+        if result.is_err() {
+            // 子から先に閉じる。他の操作が追加したファイルや名前付きストリームを
+            // 巻き込まないよう、空のままの新規フォルダー以外は残す。
+            for directory in held.into_iter().rev() {
+                if directory_streams(&directory).is_ok() {
+                    let _ = dispose(&directory);
+                }
+            }
+        }
+        result
+    }
+
     // Shellの作成自体に成功していれば、履歴を安全に取得できない環境でも操作は成功とする。
     pub fn created(path: &Path, file: Option<File>) -> Group {
         let step = initial_version(path, file)
@@ -70,14 +99,14 @@ impl Step {
     pub(super) fn replay_creation(&self, redo: bool) -> io::Result<Self> {
         let directory = self.version.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
         let mut next = self.clone();
-        if redo {
+        if redo && directory {
+            // 続けて子を再作成するため、別の同名フォルダーを開き直して
+            // その ID を子の履歴に引き継いでしまわないようにする。
+            let created = create_directory(&self.to)?;
+            next.version = Version::inspect(&created)?;
+        } else if redo {
             // やり直しは元の名前を厳守。別の同名項目ができた場合は上書きも採番もしない。
-            let kind = if directory {
-                NewItem::Folder
-            } else {
-                NewItem::TextFile
-            };
-            let created = kind.create_exact(&self.to)?;
+            let created = NewItem::TextFile.create_exact(&self.to)?;
             next.version = initial_version(&self.to, created)?;
         } else if directory {
             // 同一IDの空ディレクトリだけを操作できる。最終的な空判定はWindowsに任せる。

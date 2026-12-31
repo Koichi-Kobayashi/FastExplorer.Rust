@@ -630,12 +630,17 @@ impl Screen {
                 delete::heading(ui, tr(title), p, icon, 540.);
                 if prompt.source().is_some() {
                     ui.label(tr("別のフォルダーのファイルをコピーするときは、実行前に両方のパスを確認します。"));
+                } else if !prompt.missing_parents().is_empty() {
+                    ui.strong(crate::language::item_count(prompt.missing_parents().len() + 1));
                 }
                 ScrollArea::vertical().max_height(ui.ctx().content_rect().height() * 0.4).show(ui, |ui| {
                     if let Some(path) = prompt.source() {
                         ui.strong(tr("元の場所"));
                         ui.add(egui::Label::new(path.to_string_lossy()).wrap().selectable(true));
                         ui.strong(tr("転送先"));
+                    }
+                    for parent in prompt.missing_parents() {
+                        ui.add(egui::Label::new(parent.to_string_lossy()).wrap().selectable(true));
                     }
                     ui.add(egui::Label::new(prompt.destination().to_string_lossy()).wrap().selectable(true));
                 });

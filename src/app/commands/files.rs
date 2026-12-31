@@ -11,7 +11,14 @@ pub struct CommandPrompt {
 
 enum Pending {
     Copy(Step),
-    Create(PathBuf, NewItem, DropLocation),
+    Create(PathBuf, NewItem, Creation),
+}
+
+#[derive(Clone)]
+struct Creation {
+    location: DropLocation,
+    // /mkdir で不足していた親だけを、作成する順番で保持する。
+    parents: Vec<PathBuf>,
 }
 
 // デバイス名・代替ストリーム・ワイルドカードを渡さない。
@@ -49,6 +56,13 @@ impl CommandPrompt {
             Pending::Create(_, kind, _) => Some(*kind),
         }
     }
+
+    pub fn missing_parents(&self) -> &[PathBuf] {
+        match &self.operation {
+            Pending::Create(_, _, plan) => &plan.parents,
+            Pending::Copy(_) => &[],
+        }
+    }
 }
 
 impl Pending {
@@ -69,14 +83,36 @@ impl Pending {
     }
 
     fn prepare_creation(path: &Path, kind: NewItem) -> Option<Self> {
-        let location = DropLocation::for_creation(path.parent()?, kind).ok()?;
         if !path
             .symlink_metadata()
             .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
         {
             return None;
         }
-        Some(Self::Create(path.into(), kind, location))
+        // WPF の Directory.CreateDirectory と同じく /mkdir だけが不足親を作る。
+        // アクセス拒否やリンクを「未作成」と解釈して上位にさかのぼらない。
+        let mut existing = path.parent()?;
+        let mut parents = Vec::new();
+        if matches!(kind, NewItem::Folder) {
+            while existing
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                // 作成中は全階層のハンドルを同時に保持する。極端に深い指定は着手前に断る。
+                if parents.len() >= 127 {
+                    return None;
+                }
+                parents.push(existing.to_owned());
+                existing = existing.parent()?;
+            }
+            parents.reverse();
+        }
+        let location = DropLocation::for_creation(existing, kind).ok()?;
+        Some(Self::Create(
+            path.into(),
+            kind,
+            Creation { location, parents },
+        ))
     }
 
     fn copy(step: &Step, progress: Arc<shell::TransferProgress>) -> Message {
@@ -134,20 +170,22 @@ fn arguments(mut input: &str) -> Result<Vec<&str>, String> {
     Ok(args)
 }
 
-fn create(
-    path: &Path,
-    kind: NewItem,
-    location: Option<DropLocation>,
-) -> io::Result<crate::journal::Group> {
+fn create(path: &Path, kind: NewItem, plan: Option<Creation>) -> io::Result<crate::journal::Group> {
     let _parents;
-    if let Some(location) = location {
-        let parent = path
+    if let Some(plan) = plan {
+        let parent = plan
+            .parents
+            .first()
+            .map_or(path, PathBuf::as_path)
             .parent()
             .ok_or_else(|| io::Error::other("親フォルダーがありません"))?;
-        _parents = location.guard(parent)?;
+        _parents = plan.location.guard(parent)?;
         // 親を照合したまま新規作成し、同名の既存項目は上書きしない。
         // ディレクトリも作成と同時に開き、履歴の採取前に入れ替わるのを防ぐ。
         if matches!(kind, NewItem::Folder) {
+            if !plan.parents.is_empty() {
+                return Step::create_folders(&plan.parents, path);
+            }
             let _folder = crate::journal::create_directory(path)?;
             return Ok(Step::created(path, None));
         }
@@ -214,19 +252,23 @@ impl Explorer {
         &mut self,
         path: PathBuf,
         kind: NewItem,
-        location: Option<DropLocation>,
+        plan: Option<Creation>,
         ctx: &Workers,
     ) {
-        let Some(name) = path.file_name().map(OsStr::to_owned) else {
+        // 一覧の直下に親も作るときは、末尾と同名の別項目へ移動しないよう
+        // 新たに見える最上位のフォルダーを選ぶ。別の場所では選択を変えない。
+        let top = plan
+            .as_ref()
+            .and_then(|p| p.parents.first())
+            .unwrap_or(&path);
+        let Some(name) = top.file_name().map(OsStr::to_owned) else {
             return;
         };
         let language = current();
-        // 別の場所に作成した名前を現在地で再選択すると、別の同名項目に飛んでしまう。
-        // 履歴はどちらも記録し、現在地の直下に作成した場合だけ選択を更新する。
-        let refresh = location.is_none();
+        let refresh = top.parent() == self.current().history.current();
         self.run_background(
             move || {
-                create(&path, kind, location)
+                create(&path, kind, plan)
                     .map(|record| {
                         Some(ItemChange::Created {
                             name,
@@ -469,8 +511,8 @@ impl Explorer {
             return;
         }
         let step = match &prompt.operation {
-            Pending::Create(path, kind, location) => {
-                self.create_command(path.clone(), *kind, Some(location.clone()), ctx);
+            Pending::Create(path, kind, plan) => {
+                self.create_command(path.clone(), *kind, Some(plan.clone()), ctx);
                 return;
             }
             Pending::Copy(step) => step.clone(),
@@ -594,6 +636,97 @@ mod tests {
         }
         assert_eq!(std::fs::read(file)?, b"");
         assert_eq!(std::fs::read(root.path().join("表.txt"))?, b"KEEP");
+        Ok(())
+    }
+
+    #[test]
+    fn mkdir_creates_missing_parents_and_replays_as_one_group() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let workers = Workers::new(Default::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(root.path().into());
+        let first = root.path().join("資料 1");
+        let second = first.join("画像😀");
+        let leaf = second.join("提出");
+        let keep = root.path().join("提出");
+        std::fs::write(&keep, b"keep")?;
+        let input = r#"/mkdir "資料 1\画像😀\提出""#;
+        for approved in [false, true] {
+            run(&mut app, &workers, input);
+            let prompt = app.command_prompt.clone().expect("作成する親もすべて確認");
+            assert_eq!(prompt.missing_parents(), &[first.clone(), second.clone()]);
+            assert_eq!(prompt.destination(), leaf);
+            assert!(!first.try_exists()?);
+            app.update(Message::DecideCommand(prompt, approved), &workers);
+            wait_idle(&mut app, &workers, input);
+            assert_eq!(first.try_exists()?, approved, "{}", app.note);
+        }
+        assert_eq!(app.current().single_path().as_ref(), Some(&first));
+        for redo in [false, true, false, true] {
+            assert_eq!(app.journal.next(redo).unwrap().len(), 3);
+            let key = if redo { Key::Redo } else { Key::Undo };
+            app.update(Message::Keyboard(key), &workers);
+            wait_idle(&mut app, &workers, "入れ子の再作成");
+            assert_eq!(first.try_exists()?, redo, "{}", app.note);
+            assert_eq!(leaf.is_dir(), redo, "{}", app.note);
+        }
+        assert_eq!(std::fs::read(keep)?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn mkdir_refuses_parent_replacement_or_collision_and_preserves_others_on_undo() -> io::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let workers = Workers::new(Default::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(root.path().into());
+        let parent = root.path().join("existing");
+        let first = parent.join("sub");
+        let leaf = first.join("new");
+        let other = first.join("keep.txt");
+        std::fs::create_dir(&parent)?;
+        let input = r"/mkdir existing\sub\new";
+        run(&mut app, &workers, input);
+        let prompt = app.command_prompt.clone().unwrap();
+        std::fs::rename(&parent, root.path().join("original"))?;
+        std::fs::create_dir(&parent)?;
+        app.update(Message::DecideCommand(prompt, true), &workers);
+        wait_idle(&mut app, &workers, "確認後に既存親が交代");
+        assert!(!first.try_exists()?);
+        run(&mut app, &workers, input);
+        let prompt = app.command_prompt.clone().unwrap();
+        std::fs::create_dir(&first)?;
+        std::fs::write(&other, b"keep")?;
+        app.update(Message::DecideCommand(prompt, true), &workers);
+        wait_idle(&mut app, &workers, "確認後に不足親が出現");
+        assert!(!leaf.try_exists()? && app.journal.next(false).is_none());
+        assert_eq!(std::fs::read(&other)?, b"keep");
+        std::fs::rename(&first, parent.join("other"))?;
+        run(&mut app, &workers, input);
+        let prompt = app.command_prompt.clone().unwrap();
+        app.update(Message::DecideCommand(prompt, true), &workers);
+        wait_idle(&mut app, &workers, "作成");
+        assert!(leaf.is_dir());
+        std::fs::write(&other, b"later")?;
+        app.update(Message::Keyboard(Key::Undo), &workers);
+        wait_idle(&mut app, &workers, "追加済みの子は残す");
+        assert!(!leaf.try_exists()?);
+        assert_eq!(std::fs::read(other)?, b"later");
+        Ok(())
+    }
+
+    #[test]
+    fn mkdir_rolls_back_only_its_new_directories_on_failure() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let existing = root.path().join("keep");
+        std::fs::create_dir(&existing)?;
+        let first = existing.join("sub");
+        let second = first.join("nested");
+        // 通常のコマンドでは事前検証で弾かれる名前を渡し、末尾だけ失敗させる。
+        let leaf = second.join("invalid:leaf");
+        assert!(Step::create_folders(&[first.clone(), second], &leaf).is_err());
+        assert!(existing.is_dir() && !first.try_exists()?);
         Ok(())
     }
 

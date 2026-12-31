@@ -405,7 +405,11 @@ fn replay_steps(
             .unwrap_or_else(|| step.execute(redo, &mut guards));
         match result {
             Ok(next) => {
-                if matches!(step.kind, Kind::RemovedFolder(_)) && !redo {
+                // /mkdir でまとめて作った親も Redo で ID が変わる。
+                // このグループで再作成に成功した親だけを後続の子へ引き継ぐ。
+                if (matches!(step.kind, Kind::RemovedFolder(_)) && !redo)
+                    || (matches!(step.kind, Kind::Created) && redo)
+                {
                     restored.remember(step.version, next.version);
                 }
                 if next.version != step.version && !following.is_empty() {
