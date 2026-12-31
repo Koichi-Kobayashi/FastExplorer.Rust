@@ -1,6 +1,100 @@
 use super::*;
 use std::{fs, io};
 
+// 別ドライブのコピーを先に確定し、同じドライブからの2件目の移動で
+// 中止する。実際のShell通知、画面に渡す結果、Undo/Redoの対象を照合する。
+#[test]
+#[ignore = "別の固定ドライブにテスト専用の一時ディレクトリを作成する"]
+fn mixed_volume_cancel_keeps_only_the_published_copy_and_first_move() -> io::Result<()> {
+    let here = std::env::current_dir()?.join("target");
+    let there = std::env::var_os("FAST_EXPLORER_TEST_OTHER_VOLUME")
+        .map(PathBuf::from)
+        .expect("別ドライブの既存フォルダーを指定してください");
+    assert!(there.is_absolute() && !same_root(&here, &there));
+    assert!(merge::local_folder(&here) && merge::local_folder(&there));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("fe-mixed-");
+    let local = builder.tempdir_in(here)?;
+    let remote = builder.tempdir_in(there)?;
+    let target = local.path().join("転送先");
+    fs::create_dir(&target)?;
+    let other = remote.path().join("コピー.txt");
+    let first = local.path().join("移動A.txt");
+    let second = local.path().join("移動B.txt");
+    for path in [&first, &other, &second] {
+        fs::write(path, path.file_name().unwrap().as_encoded_bytes())?;
+    }
+    let mut plan = Plan::for_drop(
+        vec![first.clone(), other.clone(), second.clone()],
+        target.clone(),
+        true,
+        0,
+    );
+    assert_eq!(plan.routing.mode, Mode::Mixed);
+    plan.track_moves = true;
+    let mut receipts = plan.receipts(false);
+    let check = receipts.check_source.take().unwrap();
+    let progress = plan.layout.progress.clone();
+    // 実際の転送元照合を通す。ShellがA/Bを入れ替えても後の方だけで中止。
+    let started = OnceLock::new();
+    receipts.check_source = Some(Arc::new(move |path| {
+        let valid = check(path);
+        if same_root(path, &target) && started.get_or_init(|| path.to_owned()) != path {
+            progress.cancel();
+        }
+        valid
+    }));
+    let Message::DropDone(done) = plan.execute_batches(&[], receipts) else {
+        panic!("転送結果がありません");
+    };
+    assert!(plan.layout.progress.cancelled() && done.mixed);
+    let error = done.result.as_ref().unwrap_err();
+    assert!(
+        error.contains(&fill("転送先で確認した項目 {0} 件", 2)),
+        "{error}"
+    );
+    assert_eq!((done.recorded_copies, done.unrecorded), (1, 0));
+    assert_eq!(
+        (done.history.len(), done.created.len(), done.tag_paths.len()),
+        (2, 2, 1)
+    );
+    let (moved, pending) = if first.try_exists()? {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    let output = |path: &Path| done.destination.join(path.file_name().unwrap());
+    assert_eq!(done.tag_paths[0], (moved.clone(), output(&moved)));
+    let verify = |undone: bool| -> io::Result<()> {
+        for path in [&other, &moved, &pending] {
+            let copied_or_moved = !undone && path != &pending;
+            assert_eq!(output(path).try_exists()?, copied_or_moved);
+            assert_eq!(path.try_exists()?, undone || path != &moved);
+            if copied_or_moved {
+                assert!(done.created.contains(path.file_name().unwrap()));
+                assert_eq!(
+                    fs::read(output(path))?,
+                    path.file_name().unwrap().as_encoded_bytes()
+                );
+            }
+            if undone || path != &moved {
+                assert_eq!(
+                    fs::read(path)?,
+                    path.file_name().unwrap().as_encoded_bytes()
+                );
+            }
+        }
+        Ok(())
+    };
+    verify(false)?;
+    let undo = crate::journal::replay(&done.history, false);
+    assert_eq!(undo.done.len(), 2, "{}", undo.note());
+    verify(true)?;
+    let redo = crate::journal::replay(&undo.done, true);
+    assert_eq!(redo.done.len(), 2, "{}", redo.note());
+    verify(false)
+}
+
 // A だけが競合し、B は比較画面に出ない。
 fn files(root: &Path) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
     let source = root.join("転送元");

@@ -441,7 +441,11 @@ impl Plan {
     }
 
     fn execute_with_history(&self, choices: &[Choice], extended: bool) -> Message {
-        let mut completed = merge::Completed {
+        self.execute_batches(choices, self.receipts(extended))
+    }
+
+    fn receipts(&self, extended: bool) -> merge::Completed {
+        merge::Completed {
             budget: crate::journal::copies::Budget::new(extended),
             check_source: self.originals.as_ref().map(|originals| {
                 let originals = originals.clone();
@@ -451,7 +455,10 @@ impl Plan {
             }),
             track_moves: self.track_moves || self.routing.needs_receipts(),
             ..Default::default()
-        };
+        }
+    }
+
+    fn execute_batches(&self, choices: &[Choice], mut completed: merge::Completed) -> Message {
         let skipped = self.routing.skipped + choices.iter().filter(|&&c| c == Choice::Skip).count();
         let result = (|| {
             self.check_cancel()?;
