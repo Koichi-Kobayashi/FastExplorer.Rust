@@ -14,16 +14,27 @@ struct Fixture {
 
 impl Fixture {
     fn moved() -> io::Result<Self> {
+        Self::prepare(None)
+    }
+
+    fn prepare(child: Option<&Path>) -> io::Result<Self> {
         let tmp = tempfile::tempdir()?;
         let from = tmp.path().join("元.txt");
-        let to = tmp.path().join("先.txt");
-        fs::write(&from, "移動")?;
+        let to = if child.is_some() {
+            tmp.path().join("移動先").join("先.txt")
+        } else {
+            tmp.path().join("先.txt")
+        };
+        fs::create_dir_all(to.parent().unwrap())?;
+        let item = child.map_or_else(|| from.clone(), |name| from.join(name));
+        fs::create_dir_all(item.parent().unwrap())?;
+        fs::write(&item, "移動")?;
         let path = tmp.path().join("data.db");
         let peer = connect(&path)?;
         peer.execute(
             "INSERT INTO tag_assignments SELECT ?1,t.tag_id,'2001'
              FROM tags t JOIN tag_keys k USING(tag_key_id) WHERE k.key='home' AND t.owner IS NULL",
-            [from.to_str().unwrap()],
+            [item.to_str().unwrap()],
         )
         .map_err(db)?;
         let before = load(&peer)?;
@@ -65,6 +76,105 @@ impl Fixture {
         assert_eq!(count, 1);
         Ok(())
     }
+}
+
+#[test]
+fn locked_folder_move_undo_and_redo_keep_descendant_assignment() -> io::Result<()> {
+    let child = Path::new(r"子\資料📁.txt");
+    let mut f = Fixture::prepare(Some(child))?;
+    let steps = Arc::new(vec![f.step.clone()]);
+    for forward in [true, false, true] {
+        let (source, target) = f.step.paths(forward);
+        if !target.try_exists()? {
+            fs::rename(source, target)?;
+            f.peer.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
+        }
+        let edit = Edit::Moved(steps.clone(), forward);
+        let (saved, retry) = f
+            .writer
+            .save_with_pause(f.tmp.path(), &f.before, edit, || {
+                f.peer.execute_batch("COMMIT").unwrap();
+            })?;
+        assert!(retry);
+        f.check(&target.join(child), "2001")?;
+        f.before = saved;
+    }
+    Ok(())
+}
+
+#[test]
+fn locked_folder_move_rejects_descendant_replacement_during_wait() -> io::Result<()> {
+    let child = Path::new(r"子\資料.txt");
+    let mut f = Fixture::prepare(Some(child))?;
+    let destination = f.step.to.join(child);
+    let edit = f.edit();
+    let result = f.writer.save_with_pause(f.tmp.path(), &f.before, edit, || {
+        fs::rename(&destination, f.tmp.path().join("旧版")).unwrap();
+        fs::write(&destination, "移動").unwrap();
+        f.peer.execute_batch("COMMIT").unwrap();
+    });
+    assert!(result.is_err());
+    f.check(&f.step.from.join(child), "2001")
+}
+
+#[test]
+fn lock_shorter_than_timeout_rechecks_the_destination_and_restores_timeout() -> io::Result<()> {
+    let mut f = Fixture::moved()?;
+    f.writer
+        .0
+        .as_ref()
+        .unwrap()
+        .busy_timeout(Duration::from_millis(50))
+        .map_err(db)?;
+    let edit = f.edit();
+    let mut inspected = false;
+    let result = f.writer.save_with_pause(f.tmp.path(), &f.before, edit, || {
+        inspected = true;
+        f.peer
+            .execute(
+                "INSERT INTO tag_assignments SELECT ?1,tag_id,'2002' FROM tag_assignments",
+                [f.step.to.to_str().unwrap()],
+            )
+            .unwrap();
+        f.peer.execute_batch("COMMIT").unwrap();
+    });
+    assert!(inspected);
+    assert!(result.is_err());
+    let c = f.writer.0.as_ref().unwrap();
+    let timeout: i64 = c
+        .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+        .map_err(db)?;
+    assert_eq!(timeout, 50);
+    let count: i64 = c
+        .query_row("SELECT count(*) FROM tag_assignments", [], |r| r.get(0))
+        .map_err(db)?;
+    assert_eq!(count, 2);
+    Ok(())
+}
+
+#[test]
+fn missing_source_tag_prevents_partial_relocation() -> io::Result<()> {
+    let mut f = Fixture::moved()?;
+    f.peer
+        .execute(
+            "INSERT INTO tag_assignments SELECT ?1,t.tag_id,'2002'
+         FROM tags t JOIN tag_keys k USING(tag_key_id) WHERE k.key='work' AND t.owner IS NULL",
+            [f.step.from.to_str().unwrap()],
+        )
+        .map_err(db)?;
+    f.before = load(&f.peer)?;
+    f.peer
+        .execute_batch(
+            "COMMIT; DELETE FROM tag_assignments WHERE assigned_utc='2002'; BEGIN IMMEDIATE",
+        )
+        .map_err(db)?;
+    let edit = f.edit();
+    let result = f
+        .writer
+        .save_with_pause(f.tmp.path(), &f.before, edit, || panic!("stale selection"));
+    assert!(result.is_err());
+    f.peer.execute_batch("ROLLBACK").map_err(db)?;
+    f.check(&f.step.from, "2001")
 }
 
 #[test]
