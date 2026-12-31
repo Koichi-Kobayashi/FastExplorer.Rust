@@ -5,6 +5,7 @@ use std::cell::Cell;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
     Graphics::Gdi::ScreenToClient,
+    System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener},
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
@@ -129,6 +130,7 @@ impl Drop for Caption {
         if let Some(hwnd) = self.0 {
             SESSION_END.set(SessionEnd::Running);
             unsafe {
+                let _ = RemoveClipboardFormatListener(hwnd);
                 let _ = RemoveWindowSubclass(hwnd, Some(callback), SUBCLASS);
             }
         }
@@ -170,6 +172,11 @@ unsafe extern "system" fn callback(
         }
         if matches!(msg, WM_QUERYENDSESSION | WM_ENDSESSION) {
             session_message(msg, w.0 != 0);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+        }
+        if msg == WM_CLIPBOARDUPDATE {
+            // 切り取りの薄い表示を更新する。クリップボードの中身は読まず、
+            // 通常描画時に保存済みのシーケンス番号との比較だけを行う。
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
         }
         if matches!(msg, WM_DEVICECHANGE | WM_SETTINGCHANGE) {
@@ -266,6 +273,8 @@ impl Caption {
             && unsafe { SetWindowSubclass(hwnd, Some(callback), SUBCLASS, 0) }.as_bool()
         {
             self.0 = Some(hwnd);
+            // 登録に失敗した場合も従来のフォーカス復帰時の照合は有効。
+            let _ = unsafe { AddClipboardFormatListener(hwnd) };
         }
     }
 }
