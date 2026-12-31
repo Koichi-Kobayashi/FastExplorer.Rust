@@ -4,6 +4,105 @@ use crate::transfer::Mode;
 use std::io;
 
 #[test]
+fn empty_tree_merge_keeps_the_destination_and_replays_only_the_source() -> io::Result<()> {
+    // 履歴に戻せる継承権限を持つ親の下でのみ、空の木の整理を試す。
+    let tmp = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
+    let source = tmp.path().join("元").join("資料");
+    let child = source.join("月別");
+    let destination = tmp.path().join("先");
+    let target = destination.join("資料").join("月別");
+    fs::create_dir_all(&child)?;
+    fs::create_dir_all(&target)?;
+    let keep = target.join("既存.txt");
+    fs::write(&keep, b"keep")?;
+    let previous = Version::read(&target)?;
+    for moving in [false, true] {
+        let plan =
+            crate::transfer::Plan::new(vec![source.clone()], destination.clone(), moving, None);
+        assert!(plan.paths.is_empty() && !plan.has_notice());
+        let crate::app::Message::DropDone(done) = plan.start(true) else {
+            panic!("空の木に Windows 側の結合は不要");
+        };
+        assert!(done.result.is_ok(), "{:?}", done.result);
+        if !moving {
+            assert!(child.is_dir());
+            assert!(done.history.is_empty() && done.tag_paths.is_empty());
+            continue;
+        }
+        assert!(!source.try_exists()?);
+        assert_eq!(done.history.len(), 2);
+        assert!(done.tag_paths.contains(&(child.clone(), target.clone())));
+        let mut group = done.history.clone();
+        for redo in [false, true] {
+            let report = crate::journal::replay(&group, redo);
+            assert_eq!(report.done.len(), 2, "{}", report.note());
+            assert_eq!(source.is_dir(), !redo);
+            assert_eq!(child.is_dir(), !redo);
+            assert_eq!(Version::read(&target)?, previous);
+            assert_eq!(fs::read(&keep)?, b"keep");
+            group = report.done;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_tree_rechecks_ancestors_even_without_a_shell_batch() -> io::Result<()> {
+    for swap_destination in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("元").join("資料");
+        let target = tmp.path().join("先").join("資料");
+        fs::create_dir_all(&source)?;
+        fs::create_dir_all(&target)?;
+        let mut layout = Layout::default();
+        assert!(layout.expand(&source, &target).unwrap().is_empty());
+        layout.validate(Mode::Move).map_err(io::Error::other)?;
+        let leaf = if swap_destination { &target } else { &source };
+        let parent = leaf.parent().unwrap();
+        let old = tmp.path().join("旧");
+        // 末端は同一のまま親だけを差し替える。末端の ID と作成時刻だけでは検出できない。
+        fs::rename(parent, &old)?;
+        fs::create_dir(parent)?;
+        fs::rename(old.join("資料"), leaf)?;
+        let mut completed = Completed::default();
+        assert!(layout.finish_move(Mode::Move, &mut completed).is_err());
+        assert!(source.is_dir() && target.is_dir());
+        assert!(completed.removed.is_empty() && completed.tag_paths.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_drive_merge_compares_conflicts_beyond_the_initial_budget() -> io::Result<()> {
+    assert!(!fixed_drive(Path::new(r"\\test-server\folder")));
+    let tmp = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
+    if !fixed_drive(tmp.path()) {
+        return Ok(());
+    }
+    let source = tmp.path().join("元").join("資料");
+    let destination = tmp.path().join("先");
+    let target = destination.join("資料");
+    fs::create_dir_all(&source)?;
+    fs::create_dir_all(&target)?;
+    for i in 0..ENTRY_LIMIT {
+        fs::write(source.join(format!("{i:04}")), [])?;
+    }
+    fs::write(source.join("末尾.txt"), b"new")?;
+    fs::write(target.join("末尾.txt"), b"keep")?;
+    let plan = crate::transfer::Plan::new(vec![source], destination, false, None);
+    assert_eq!(plan.layout.delegated().len(), 0);
+    assert_eq!(plan.paths.len(), ENTRY_LIMIT + 1);
+    assert_eq!(plan.conflicts.len(), 1);
+    assert_eq!(plan.conflicts[0].target, target.join("末尾.txt"));
+    let batches = plan
+        .batches(&[crate::transfer::Choice::Skip])
+        .map_err(io::Error::other)?;
+    assert_eq!(batches.normal.len(), ENTRY_LIMIT);
+    assert_eq!(fs::read(target.join("末尾.txt"))?, b"keep");
+    Ok(())
+}
+
+#[test]
 fn merge_without_file_conflicts_tracks_children_and_preserves_existing_files() -> io::Result<()> {
     for moving in [false, true] {
         let tmp = tempfile::tempdir()?;
@@ -80,7 +179,7 @@ fn later_delegated_merge_rechecks_descendants_after_earlier_batches() -> io::Res
     fs::create_dir_all(target.join("下位"))?;
     fs::write(source.join("下位/項目"), b"old")?;
     let mut layout = Layout {
-        visited: ENTRY_LIMIT,
+        visited: LOCAL_LIMIT,
         ..Layout::default()
     };
     assert!(layout.expand(&source, &target).is_none());
@@ -163,6 +262,18 @@ fn late_merge_swap_blocks_copy_move_and_keep_both_before_submission() -> io::Res
             b"keep"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn merge_rechecks_child_kind_with_the_parent_pinned() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (layout, from, to) = prepare(tmp.path())?;
+    let path = from.join("新規");
+    fs::rename(&path, from.join("退避"))?;
+    fs::create_dir(&path)?;
+    assert!(layout.guard_batch(&to, &[path]).is_err());
+    assert_eq!(fs::read(from.join("退避"))?, b"new");
     Ok(())
 }
 

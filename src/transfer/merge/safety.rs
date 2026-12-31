@@ -142,6 +142,14 @@ impl Layout {
             {
                 pin(parent)?;
             }
+            // 展開時に見た通常項目が、比較情報の取得前や別グループの処理中に
+            // リンクや別種の項目になった場合は、親を固定したまま送出を拒否する。
+            if self.targets.contains_key(path) {
+                let flags = attributes(path).map_err(|e| failure(path, e))?;
+                if check(path, flags)? != self.unchecked.contains_key(path) {
+                    return Err(fill("{0} を確認できません。", path.display()));
+                }
+            }
         }
         Ok(handles)
     }
@@ -168,7 +176,7 @@ fn target_chain(path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-// 512件・150ms は比較画面の予算。実行前は転送元と、対応する転送先だけを確認する。
+// 探索上限は比較画面だけに適用。実行前は転送元と、対応する転送先だけを確認する。
 // ディレクトリを開く直前にも属性を確認し、列挙中は親を移動できないようにする。
 pub(super) fn tree(source: &Path, target: &Path, moving: bool) -> Result<(), String> {
     let mut stack = vec![(source.to_owned(), target.to_owned())];

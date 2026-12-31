@@ -15,9 +15,28 @@ use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 mod guard_tests;
 mod safety;
 
-// WPF版 TransferConflicts.Discover と同じ探索上限。途中までの結果は採用しない。
+// WPF版 TransferConflicts.Discover と同じ初期予算。固定ディスク間なら
+// 既存の履歴の件数を上限に、同じペースで比較を続ける。途中結果は採用しない。
 const ENTRY_LIMIT: usize = 512;
 const TIME_LIMIT: Duration = Duration::from_millis(150);
+const LOCAL_LIMIT: usize = crate::journal::copies::MAX_ITEMS;
+const LOCAL_TIME: Duration = TIME_LIMIT.saturating_mul((LOCAL_LIMIT / ENTRY_LIMIT) as u32);
+
+fn fixed_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::{Win32::Storage::FileSystem::GetDriveTypeW, core::PCWSTR};
+
+    // UNC はドライブ種別の問い合わせでも接続を待つことがある。
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    let root = [u16::from(letter), b':' as u16, b'\\' as u16, 0];
+    // 呼び出しが終わるまで有効な終端付きドライブ名を渡す。3 は DRIVE_FIXED。
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == 3 }
+}
 
 #[derive(Default)]
 pub(super) struct Layout {
@@ -108,13 +127,23 @@ impl Layout {
 
     fn preview(&mut self, source: &Path, target: &Path) -> Option<Vec<Item>> {
         let start = *self.started.get_or_insert_with(Instant::now);
+        let mut local = None;
+        let mut exhausted = |visits: usize| {
+            let elapsed = start.elapsed();
+            if visits < ENTRY_LIMIT && elapsed < TIME_LIMIT {
+                return false;
+            }
+            visits >= LOCAL_LIMIT
+                || elapsed >= LOCAL_TIME
+                || !*local.get_or_insert_with(|| fixed_drive(source) && fixed_drive(target))
+        };
         let mut stack = vec![(source.to_owned(), target.to_owned())];
         let mut folders = Vec::new();
         let mut leaves = Vec::new();
         let mut targets = BTreeMap::new();
         let mut unchecked = Vec::new();
         while let Some((from, to)) = stack.pop() {
-            if self.visited >= ENTRY_LIMIT || start.elapsed() >= TIME_LIMIT {
+            if exhausted(self.visited) {
                 return None;
             }
             self.visited += 1;
@@ -130,7 +159,7 @@ impl Layout {
                 to: target_version,
             });
             for item in fs::read_dir(&from).ok()? {
-                if self.visited >= ENTRY_LIMIT || start.elapsed() >= TIME_LIMIT {
+                if exhausted(self.visited) {
                     return None;
                 }
                 self.visited += 1;
@@ -168,9 +197,9 @@ impl Layout {
                 });
             }
         }
-        // 同名ファイルがなくても子ごとに履歴を作り、移動元の空フォルダーは
-        // 権限を復元できる場合だけ整理する。空の木だけの結合は従来どおり。
-        if leaves.is_empty() || start.elapsed() >= TIME_LIMIT {
+        // 最後の項目の照会中に時間切れになっていないか確認する。
+        // 全階層が既存の空フォルダーなら、転送する葉はなくても移動元の整理が必要。
+        if exhausted(0) {
             return None;
         }
         for folder in &folders {
@@ -244,6 +273,11 @@ impl Layout {
             }
             // スキップしたファイル、転送中に追加されたファイルがある階層はそのまま残す。
             let source = &folder.source;
+            // 中身のない木は batch を通らない。子を移した場合も、整理の直前に
+            // 再度両方の祖先を固定し、移動元自身だけは削除用に開けるようにする。
+            let parent = source.parent().ok_or("結合先を確認できませんでした")?;
+            let _source_parent = self.guard_batch(parent, &[])?;
+            let _target = self.guard_batch(&folder.target, &[])?;
             let cleanup = || -> std::io::Result<Option<Step>> {
                 if !Version::read(source)?.same_directory(folder.from) {
                     return Err(std::io::Error::other(
@@ -532,11 +566,11 @@ mod tests {
         fs::write(to.join("同名"), b"two")?;
         for mut layout in [
             Layout {
-                visited: ENTRY_LIMIT - 1,
+                visited: LOCAL_LIMIT - 1,
                 ..Layout::default()
             },
             Layout {
-                started: Some(Instant::now() - TIME_LIMIT),
+                started: Some(Instant::now() - LOCAL_TIME),
                 ..Layout::default()
             },
         ] {

@@ -135,6 +135,7 @@ pub struct Plan {
     track_moves: bool,
     conflicts: Vec<Conflict>,
     layout: merge::Layout,
+    empty_move: bool,
     estimate: notice::Estimate,
 }
 
@@ -188,6 +189,7 @@ impl Plan {
             track_moves: false,
             conflicts: Vec::new(),
             layout: merge::Layout::default(),
+            empty_move: false,
             estimate: notice::Estimate::default(),
         };
         for source in paths {
@@ -228,6 +230,7 @@ impl Plan {
                         plan.paths.push(source);
                         continue;
                     };
+                    plan.empty_move |= moving && files.is_empty();
                     originals.merged.push(source);
                     for file in files {
                         // 結合した親はコピーしない。比較時に取得済みの子のサイズを使う。
@@ -370,7 +373,8 @@ impl Plan {
                 replacements,
             } = self.batches(choices)?;
             let mode = self.routing.mode;
-            let mut moved = false;
+            // 既存の空の木どうしの結合には、Shell に送る子がない。
+            let mut moved = self.empty_move;
             for item in replacements {
                 moved |= item.moving;
                 completed.replace(item, &self.destination)?;
