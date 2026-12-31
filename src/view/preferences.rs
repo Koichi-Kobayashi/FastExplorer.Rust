@@ -8,6 +8,8 @@ pub(crate) use restart::RestartAction;
 #[derive(Default)]
 pub struct Dialog {
     pub draft: Preferences,
+    // 配置は共有セッションの一部。明示的に閉じたときだけタイトルバーと同じ操作を送る。
+    vertical: Option<bool>,
     design: crate::background::Design,
     picker: crate::background::Picker,
     section: usize,
@@ -159,6 +161,7 @@ impl Dialog {
         self.draft != app.preferences || self.design != app.background.design()
     }
     pub fn show(&mut self, ui: &Ui, app: &mut Explorer, out: &mut Vec<Message>) -> bool {
+        self.vertical.get_or_insert(app.vertical);
         // 描画後に保存結果を読むと、完了したフレームでも設定画面が無効表示になる。
         self.poll_restart(app);
         let dark = match self.draft.theme {
@@ -211,6 +214,12 @@ impl Dialog {
         let commit = response.inner || ui.input(|i| i.viewport().close_requested());
         if commit && self.other_changes(app) {
             out.push(Message::Preferences(self.draft, self.design.clone()));
+        }
+        if commit
+            && let Some(vertical) = self.vertical
+            && vertical != app.vertical
+        {
+            out.push(Message::Vertical(vertical));
         }
         commit || response.should_close()
     }
@@ -412,15 +421,20 @@ impl Dialog {
         {
             self.draft = Preferences::default();
             self.design = Default::default();
+            self.vertical = Some(false);
         }
         if ui
             .place(
                 button(body.right() - 112., 112.),
-                egui::Button::new(egui::RichText::new(tr("閉じる")).color(if dark {
-                    Color::BLACK
-                } else {
-                    Color::WHITE
-                }))
+                egui::Button::new(egui::RichText::new(tr("閉じる")).color(
+                    if super::theme::high_contrast() {
+                        p.window
+                    } else if dark {
+                        Color::BLACK
+                    } else {
+                        Color::WHITE
+                    },
+                ))
                 .fill(p.accent),
             )
             .clicked()
@@ -521,7 +535,7 @@ impl Dialog {
                 );
                 self.design.edit(ui, &mut self.picker);
             }
-            2 => list_settings(ui, &mut self.draft),
+            2 => list_settings(ui, &mut self.draft, self.vertical.get_or_insert(false)),
             3 => {
                 heading(ui, tr("ホームに表示する"));
                 for (hidden, name) in [
@@ -687,7 +701,7 @@ fn appearance(ui: &mut Ui, draft: &mut Preferences, p: Palette) {
     );
 }
 
-fn list_settings(ui: &mut Ui, draft: &mut Preferences) {
+fn list_settings(ui: &mut Ui, draft: &mut Preferences, vertical: &mut bool) {
     ui.collapsing(tr("操作バーのボタンをカスタマイズ"), |ui| {
         ui.weak(tr(
             "チェックを外した操作や、幅に収まらない操作は「…」に入ります。",
@@ -767,7 +781,7 @@ fn list_settings(ui: &mut Ui, draft: &mut Preferences) {
         "行全体を選ぶと、サイズや日時の列でも項目を開いたりドラッグしたりできます。",
     ));
     ui.strong(tr("日時の表示形式"));
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         use crate::dates::Format::*;
         for (mode, label) in [
             (App, tr("アプリ")),
@@ -777,7 +791,18 @@ fn list_settings(ui: &mut Ui, draft: &mut Preferences) {
             ui.radio_value(&mut draft.dates, mode, label);
         }
     });
-    ui.strong(tr("縦タブ"));
+    ui.add(
+        egui::Label::new(crate::language::fill(
+            "例　{0}",
+            crate::dates::Clock::new(draft.dates).example(),
+        ))
+        .wrap(),
+    );
+    ui.strong(tr("タブの配置"));
+    ui.horizontal_wrapped(|ui| {
+        ui.radio_value(vertical, false, tr("横タブ"));
+        ui.radio_value(vertical, true, tr("縦タブ"));
+    });
     ui.checkbox(
         &mut draft.after_selected,
         tr("新規タブを選択中のタブの直後に追加"),
@@ -796,19 +821,19 @@ fn menu_settings(ui: &mut Ui, draft: &mut Preferences) {
     ui.separator();
     ui.strong(tr("よく使う操作"));
     ui.label(tr("右クリックした場所で使える操作だけを表示します。"));
-    let current = draft.menu;
     egui::ComboBox::from_id_salt("add-menu")
-        .selected_text(tr("操作を追加…"))
+        .selected_text(tr("操作を選択…"))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .width(240.0)
         .show_ui(ui, |ui| {
             for &item in Item::ALL {
-                if !current.items().any(|i| i == item)
-                    && ui.selectable_label(false, item.title()).clicked()
-                {
-                    draft.menu.add(item);
+                let mut selected = draft.menu.items().any(|i| i == item);
+                if ui.checkbox(&mut selected, item.title()).changed() {
+                    draft.menu.select(item, selected);
                 }
             }
         });
+    let current = draft.menu;
     for (index, item) in current.items().enumerate() {
         ui.horizontal(|ui| {
             ui.add_sized([210.0, 26.0], egui::Label::new(item.title()));
@@ -1000,6 +1025,55 @@ mod tests {
     }
 
     #[test]
+    fn layout_is_applied_only_on_explicit_close() {
+        for save in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = Explorer::create(None);
+            let mut dialog = Dialog::new(app.preferences, app.background.design());
+            let changed = !app.vertical;
+            dialog.vertical = Some(changed);
+            dialog.section = 2;
+            let mut out = Vec::new();
+            let mut closed = false;
+            for frame in 0..3 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(rect(0., 0., 960., 620.)),
+                    ..Default::default()
+                };
+                if frame == 2 {
+                    if save {
+                        input
+                            .viewports
+                            .get_mut(&input.viewport_id)
+                            .unwrap()
+                            .events
+                            .push(egui::ViewportEvent::Close);
+                    } else {
+                        input.events.push(egui::Event::Key {
+                            key: egui::Key::Escape,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: Default::default(),
+                        });
+                    }
+                }
+                ctx.run_ui(input, |ui| {
+                    closed |= dialog.show(ui, &mut app, &mut out);
+                })
+                .textures_delta
+                .clear();
+            }
+            assert!(closed);
+            if save {
+                assert!(matches!(out.as_slice(),[Message::Vertical(v)] if *v==changed));
+            } else {
+                assert!(out.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn quick_drag_updates_both_position_and_size() {
         let screen = rect(0., 0., 1160., 760.);
         let bounds = placement(screen, Some([-45, 5, 870, 560]));
@@ -1059,7 +1133,8 @@ mod tests {
             let ctx = egui::Context::default();
             install_fonts(&ctx);
             // 「全般」「外観」「一覧とタブ」のラジオボタン。背景画像の配置も含む。
-            for (section, expected) in [(0, 3), (1, 9), (2, 10)] {
+            // 一覧とタブでは密度3、並び順2、選択範囲2、日時3、タブ配置2を検査。
+            for (section, expected) in [(0, 3), (1, 9), (2, 12)] {
                 dialog.section = section;
                 let mut input = egui::RawInput {
                     screen_rect: Some(rect(0., 0., 1240., 980.)),

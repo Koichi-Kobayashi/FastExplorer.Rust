@@ -87,6 +87,15 @@ impl Favorites {
         }
     }
 
+    /// 候補を続けて選べるよう、既存の並び順は維持し、新しい選択だけ末尾に足す。
+    pub fn select(&mut self, item: Item, selected: bool) {
+        if selected {
+            self.add(item);
+        } else if let Some(index) = self.0.iter().position(|entry| *entry == Some(item)) {
+            self.remove(index);
+        }
+    }
+
     pub fn remove(&mut self, index: usize) {
         if let Some(rest) = self.0.get_mut(index..)
             && let Some((first, _)) = rest.split_first_mut()
@@ -123,6 +132,21 @@ impl Favorites {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn menu_selection_keeps_order_when_changing_several_actions() {
+        use Item::*;
+        let mut list = Favorites::default();
+        for item in [Paste, Copy, Rename, Paste] {
+            list.select(item, true);
+        }
+        list.select(Copy, false);
+        list.select(Copy, true);
+        assert_eq!(list.items().collect::<Vec<_>>(), [Paste, Rename, Copy]);
+        list.move_up(2);
+        assert_eq!(list.items().collect::<Vec<_>>(), [Paste, Copy, Rename]);
+        assert_eq!(Favorites::parse(&list.encode()), list);
+    }
+
     #[test]
     fn every_command_fits_and_round_trips() {
         let mut favorites = Favorites::default();

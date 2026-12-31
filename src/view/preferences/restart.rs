@@ -44,12 +44,18 @@ impl Dialog {
         session: Option<crate::session::Session>,
         primary: bool,
     ) {
-        let Some(session) = session else {
+        let Some(mut session) = session else {
             self.restart = Some(State::Error(
                 tr("ファイル操作の完了後に再起動してください。").into(),
             ));
             return;
         };
+        if let Some(vertical) = self.vertical {
+            session.vertical = vertical;
+            if let Some(split) = &mut session.split {
+                split.right.vertical = vertical;
+            }
+        }
         let (tx, rx) = mpsc::channel();
         app.queue_setting(Save::Restart {
             preferences: self
