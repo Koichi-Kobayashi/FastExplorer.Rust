@@ -220,6 +220,13 @@ impl History {
                     return None;
                 };
                 match prefix.kind() {
+                    // ドライブの上には実フォルダーがない。共有ルートは従来どおり
+                    // サーバーへ、それ以外のドライブの直下はホームのドライブ一覧へ戻す。
+                    std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+                        if path.has_root() =>
+                    {
+                        Some(PathBuf::new())
+                    }
                     std::path::Prefix::UNC(server, _)
                     | std::path::Prefix::VerbatimUNC(server, _) => {
                         let mut name = std::ffi::OsString::from(r"\\");
@@ -340,6 +347,19 @@ fn tag_history_preserves_literal_keys_and_never_becomes_a_disk_target() {
         "C:\\tag:品質",
     ] {
         assert_eq!(virtual_place(Path::new(s)), None);
+    }
+}
+
+#[test]
+fn drive_root_opens_home_and_can_be_revisited_without_a_disk_probe() {
+    for root in [r"C:\", r"\\?\D:\"] {
+        let mut h = History::default();
+        h.visit(root.into());
+        h.visit(h.parent().unwrap());
+        assert!(h.current().is_none());
+        assert_eq!(h.parent(), None);
+        h.step(Direction::Back);
+        assert_eq!(h.current(), Some(Path::new(root)));
     }
 }
 
