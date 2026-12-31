@@ -1,6 +1,9 @@
 //! ファイルの転送。ドラッグ中はパスの比較だけを行い、実際のアクセスはワーカーに任せる。
 use crate::app::{SelectedPaths, Tab};
-use crate::{app::Message, transfer::Plan};
+use crate::{
+    app::Message,
+    transfer::{Plan, Source},
+};
 use eframe::egui::{self, Pos2, Ui};
 pub mod ole;
 mod tab;
@@ -152,7 +155,16 @@ impl Transfer {
         })
     }
 
+    #[cfg(test)]
     pub fn run(self, track_moves: bool) -> Message {
+        self.run_tracked(track_moves, Arc::default())
+    }
+
+    pub fn run_tracked(
+        self,
+        track_moves: bool,
+        progress: Arc<fast_explorer::shell::TransferProgress>,
+    ) -> Message {
         let destination = self.destination;
         let create_today = matches!(&self.items, Items::Sort(_, true));
         let paste = matches!(&self.items, Items::Clipboard(_));
@@ -166,7 +178,7 @@ impl Transfer {
         let mut failed = Outcome::failed(destination.clone());
         let paths = match self.items {
             Items::Command(path) if !destination.is_dir() => {
-                return transfer_as(path, destination, moving, track_moves);
+                return transfer_as(path, destination, moving, track_moves, progress);
             }
             Items::Command(path) | Items::Sort(path, _) => vec![path],
             Items::Selection(selection) => selection.collect(),
@@ -199,7 +211,9 @@ impl Transfer {
             },
         };
         // 貼り付けで同じフォルダーに複製する場合は、Windows標準の採番を利用する。
-        if paths.is_empty() {
+        if progress.cancelled() {
+            failed.result = Err("転送をキャンセルしました".into());
+        } else if paths.is_empty() {
             failed.result = Err("転送するファイルがありません".into());
         } else if !destination.is_absolute()
             || paths.iter().any(|path| {
@@ -212,15 +226,21 @@ impl Transfer {
             failed.result = Err("元の場所や選択したフォルダーの中には移動できません".into());
         } else if create_today && let Err(e) = prepare_today(&paths[0], &destination) {
             failed.result = Err(format!("仕分け先を準備できません（{e}）"));
-        } else if let Some(probe) = self.tab_probe {
-            match probe.plan(paths, destination, moving, sequence) {
-                Ok(plan) => return plan.start(track_moves),
-                Err(e) => failed.result = Err(e),
-            }
-        } else if drag {
-            return Plan::for_drop(paths, destination, moving, skipped).start(track_moves);
         } else {
-            return Plan::new(paths, destination, moving, sequence).start(track_moves);
+            let source = if drag {
+                Source::Drop(skipped)
+            } else {
+                sequence.map_or(Source::Explicit, Source::Cut)
+            };
+            if let Some(probe) = self.tab_probe {
+                match probe.plan(paths, destination, moving, source, progress) {
+                    Ok(plan) => return plan.start(track_moves),
+                    Err(e) => failed.result = Err(e),
+                }
+            } else {
+                return Plan::prepare(paths, destination, moving, source, progress)
+                    .start(track_moves);
+            }
         }
         Message::DropDone(Arc::new(failed))
     }
@@ -232,6 +252,7 @@ pub(crate) fn transfer_as(
     target: PathBuf,
     moving: bool,
     track_moves: bool,
+    progress: Arc<fast_explorer::shell::TransferProgress>,
 ) -> Message {
     use crate::journal::{Step, Version};
     let Some(parent) = target.parent() else {
@@ -249,7 +270,10 @@ pub(crate) fn transfer_as(
         outcome.result = Err("同名の項目があるか、転送先を確認できません".into());
     } else if !moving {
         let mut budget = crate::journal::copies::Budget::default();
-        let mut published = fast_explorer::shell::Receipt::default();
+        let mut published = fast_explorer::shell::Receipt {
+            progress: Some(progress),
+            ..Default::default()
+        };
         let result = crate::journal::copies::copy_new(
             &[path],
             parent,
@@ -277,6 +301,7 @@ pub(crate) fn transfer_as(
             crate::journal::ParentCache::default().prepare(&path, &target, version)
         });
         let mut receipt = fast_explorer::shell::Receipt {
+            progress: Some(progress),
             track_moves,
             ..Default::default()
         };

@@ -917,12 +917,15 @@ impl Screen {
                     );
                 }
             });
-            let info = tab.error.as_deref().unwrap_or(if tab.loading {
-                tr("読み込み中…")
-            } else {
-                &app.note
-            });
-            label(ui, status.shrink2(vec2(12., 0.)), info, p.muted, 13.);
+            if !transfer_status(ui, app, p, status) {
+                let tab = &app.tabs[app.active];
+                let info = tab.error.as_deref().unwrap_or(if tab.loading {
+                    tr("読み込み中…")
+                } else {
+                    &app.note
+                });
+                label(ui, status.shrink2(vec2(12., 0.)), info, p.muted, 13.);
+            }
             out.extend(finish);
             return (out, tab_grip);
         }
@@ -2677,7 +2680,48 @@ fn restore_warning(ui: &Ui, app: &mut Explorer, p: Palette, mut area: Rect) -> R
     area
 }
 
+// ホームやタグにタブを切り替えた後も、進捗と中止操作を同じ場所に残す。
+fn transfer_status(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect) -> bool {
+    let Some(progress) = app.transfer_progress.as_ref().filter(|_| app.busy) else {
+        return false;
+    };
+    let mut area = r.shrink2(vec2(12.0, 0.0));
+    let status: String = {
+        use fast_explorer::shell::TransferStage;
+        // 通知ごとに UI を起こさず、表示しているペインだけ最新の進捗を読む。
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+        if progress.cancelled() {
+            tr("中止しています…").into()
+        } else {
+            let width = area.width().clamp(0., 106.);
+            let button = Rect::from_min_max(pos2(area.right() - width, area.top()), area.max)
+                .shrink2(vec2(0., 2.));
+            area.max.x = button.left() - 8.;
+            if button.is_positive() && ui.place(button, egui::Button::new(tr("キャンセル")))
+                .on_hover_text(tr("中止後も転送済みの項目は残ります。記録が終わっていないコピーは元に戻せません。"))
+                .clicked() {
+                progress.cancel();
+            }
+            match progress.stage() {
+                TransferStage::Preparing => tr("転送を準備しています…").into(),
+                TransferStage::Shell(None) => tr("転送中…").into(),
+                TransferStage::Shell(Some(percent)) => format!("{} {percent}%", tr("転送中…")),
+                TransferStage::Recording { done, total } => {
+                    format!("{} {done} / {total}", tr("コピー履歴を記録中…"))
+                }
+            }
+        }
+    };
+    accessibility::status(ui, area, || status.clone());
+    label(ui, area, &status, p.muted, 13.0);
+    true
+}
+
 fn status_bar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {
+    if transfer_status(ui, app, p, r) {
+        return;
+    }
     let t = &app.tabs[app.active];
     let mut area = r.shrink2(vec2(12.0, 0.0));
     let status = if let Some(error) = &t.error {
@@ -2780,6 +2824,55 @@ fn status_bar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Me
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_status_shows_the_batch_and_cancels_only_the_running_transfer() {
+        use fast_explorer::shell::{TransferProgress, TransferStage};
+        let ctx = egui::Context::default();
+        let mut app = Explorer::create(None);
+        let progress = std::sync::Arc::new(TransferProgress::default());
+        app.transfer_progress = Some(progress.clone());
+        let pos = pos2(450., 24.);
+        let draw = |app: &Explorer, pressed: Option<bool>| {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = pressed {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: Default::default(),
+                });
+            }
+            let mut frame = ctx.run_ui(input, |ui| {
+                assert_eq!(
+                    transfer_status(ui, app, Palette::new(false), rect(0., 10., 512., 28.)),
+                    app.busy
+                );
+            });
+            frame.textures_delta.clear();
+            frame
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(draw(&app, None).is_empty());
+        app.busy = true;
+        progress.report(TransferStage::Shell(Some(33)));
+        assert!(draw(&app, None).iter().any(|s| s.contains("33%")));
+        progress.report(TransferStage::Recording { done: 2, total: 5 });
+        assert!(draw(&app, Some(true)).iter().any(|s| s.contains("2 / 5")));
+        assert!(!progress.cancelled());
+        draw(&app, Some(false));
+        assert!(progress.cancelled());
+        assert!(draw(&app, None).iter().any(|s| s == tr("中止しています…")));
+        app.busy = false;
+        assert!(draw(&app, None).is_empty());
+    }
 
     #[test]
     fn startup_fonts_keep_language_fallbacks_after_worker_preload() {

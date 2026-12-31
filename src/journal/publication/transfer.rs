@@ -79,7 +79,20 @@ pub(crate) struct Replacement {
 }
 
 impl Replacement {
-    pub(crate) fn publish(self) -> io::Result<Backup> {
+    pub(crate) fn publish(
+        self,
+        progress: &std::sync::Arc<shell::TransferProgress>,
+    ) -> io::Result<Backup> {
+        let check = || -> io::Result<()> {
+            if progress.cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    crate::language::tr("転送をキャンセルしました").to_owned(),
+                ));
+            }
+            Ok(())
+        };
+        check()?;
         let Self {
             from,
             to,
@@ -96,9 +109,13 @@ impl Replacement {
         // Shellには空の作業先だけを渡す。比較したファイルをShellに上書きさせない。
         let stage = copies::Stage::create(to.parent().ok_or_else(changed)?)?;
         let _folder = guard_directory(&stage.0, stage.1.ok_or_else(changed)?)?;
-        let mut receipt = shell::Receipt::default();
+        let mut receipt = shell::Receipt {
+            progress: Some(progress.clone()),
+            ..Default::default()
+        };
         let result = shell::stage_copies(std::slice::from_ref(&from), &stage.0, &mut receipt);
         let publish = || {
+            check()?;
             result.map_err(io::Error::other)?;
             let [(original, path)] = receipt.copies.as_slice() else {
                 return Err(changed());
@@ -110,12 +127,14 @@ impl Replacement {
             let mut output = copies::open(&path, true)?;
             let version = Version::inspect(&output)?;
             let mut streams = Vec::new();
-            let copy = TargetVersion::read(&path, &mut output, version, &mut streams, &|| Ok(()))?;
+            let copy = TargetVersion::read(&path, &mut output, version, &mut streams, &check)?;
             if copy.content != source.version.content || copy.streams != source.version.streams {
                 return Err(changed());
             }
             // 新しいストリームが追加された場合も古い同意で続けない。
             let applied = source.version.check_entry(&source.original).and_then(|()| {
+                // 既存ファイルの退避と置換は一組。開始した後は途中で中止しない。
+                check()?;
                 replace_confirmed(&to, target, || {
                     copy.check_entry(&output)?;
                     rename_handle(&output, &to)
@@ -129,10 +148,13 @@ impl Replacement {
         };
         publish().map_err(|e| {
             if std::fs::read_dir(&stage.0).is_ok_and(|mut entries| entries.next().is_some()) {
-                io::Error::other(format!(
-                    "{e}。作業用のコピーを {} に保管しました。",
-                    stage.0.display()
-                ))
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{e}。作業用のコピーを {} に保管しました。",
+                        stage.0.display()
+                    ),
+                )
             } else {
                 e
             }

@@ -79,13 +79,13 @@ impl Pending {
         Some(Self::Create(path.into(), kind, location))
     }
 
-    fn copy(step: &Step) -> Message {
+    fn copy(step: &Step, progress: Arc<shell::TransferProgress>) -> Message {
         let Ok(_held) = step.guard_command_copy() else {
             let mut failed = Outcome::failed(step.to.parent().unwrap_or(&step.to).into());
             failed.result = Err("対象を確認できませんでした".into());
             return Message::DropDone(Arc::new(failed));
         };
-        file_drop::transfer_as(step.from.clone(), step.to.clone(), false, false)
+        file_drop::transfer_as(step.from.clone(), step.to.clone(), false, false, progress)
     }
 }
 
@@ -467,9 +467,11 @@ impl Explorer {
             .map(|_| (tab.id, tab.request));
         self.busy = true;
         let failed = Outcome::failed(folder.into());
+        let progress = Arc::default();
+        self.transfer_progress = Some(Arc::clone(&progress));
         let language = current();
         _ = ctx.submit(
-            move |_| language.with_active(|| Pending::copy(&step)),
+            move |_| language.with_active(|| Pending::copy(&step, progress)),
             Message::DropDone(Arc::new(failed)),
         );
     }

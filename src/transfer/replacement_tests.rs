@@ -143,6 +143,26 @@ fn cancelled_comparison_and_locked_target_allow_no_destructive_choice() -> io::R
 }
 
 #[test]
+fn cancelling_locked_replacement_keeps_both_files() -> io::Result<()> {
+    for moving in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let plan = compared(root, moving, false)?;
+        let destination = root.join("転送先").join("資料.txt");
+        let before = fs::read(&destination)?;
+        let mut batch = plan.batches(&[Choice::Replace]).map_err(io::Error::other)?;
+        let replacement = batch.replacements.pop().unwrap();
+        plan.layout.progress.cancel();
+        assert!(
+            matches!(replacement.publish(&plan.layout.progress), Err(e) if e.kind() == io::ErrorKind::Interrupted)
+        );
+        assert_eq!(fs::read(root.join("資料.txt"))?, b"new");
+        assert_eq!(fs::read(destination)?, before);
+    }
+    Ok(())
+}
+
+#[test]
 fn replacement_publishes_streams_and_only_new_items_enter_history() -> io::Result<()> {
     for moving in [false, true] {
         for mixed in [false, true] {

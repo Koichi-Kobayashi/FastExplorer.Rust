@@ -108,7 +108,8 @@ impl TabProbe {
         paths: Vec<PathBuf>,
         folder: PathBuf,
         moving: bool,
-        sequence: Option<u32>,
+        source: Source,
+        progress: Arc<fast_explorer::shell::TransferProgress>,
     ) -> Result<Plan, String> {
         let check = &self.0;
         if folder != check.folder {
@@ -117,24 +118,24 @@ impl TabProbe {
         // tag: 自体は貼り付け先にならない。選択した実フォルダーだけを受け付け、
         // 確認画面の間も通常のタブ転送と同じ宛先検査を使う。
         if let Some(expected) = &check.tagged {
-            let current =
-                DropLocation::capture(&folder, &paths, || false).map_err(|e| check.error(e))?;
+            let current = DropLocation::capture(&folder, &paths, || progress.cancelled())
+                .map_err(|e| check.error(e))?;
             if !expected.matches_destination(&current) {
                 return Err(fill("{0} を確認できません。", folder.display()));
             }
-            return Ok(Plan::new(paths, folder, moving, sequence).checked_tab(current));
+            return Ok(Plan::prepare(paths, folder, moving, source, progress).checked_tab(current));
         }
         // 素早く離した場合やキューが満杯の場合は、転送ワーカーで同じ検証を完了する。
         let saved = check
             .result
-            .get_or_init(|| check.validate(|| false))
+            .get_or_init(|| check.validate(|| progress.cancelled()))
             .as_ref()
             .map_err(Clone::clone)?;
         let _leases = saved.guard(&folder).map_err(|e| check.error(e))?;
         // ホバー中に選択元が別種類へ変わった場合も、現在の全件で権限と包含関係を再確認。
-        let current =
-            DropLocation::capture(&folder, &paths, || false).map_err(|e| check.error(e))?;
-        Ok(Plan::for_drop(paths, folder, moving, 0).checked_tab(current))
+        let current = DropLocation::capture(&folder, &paths, || progress.cancelled())
+            .map_err(|e| check.error(e))?;
+        Ok(Plan::prepare(paths, folder, moving, source, progress).checked_tab(current))
     }
 }
 
@@ -155,14 +156,26 @@ mod tests {
         let probe = TabProbe::tagged(folder.clone(), source, 7);
         assert!(
             probe
-                .plan(vec![file.clone()], folder.clone(), false, None)
+                .plan(
+                    vec![file.clone()],
+                    folder.clone(),
+                    false,
+                    Source::Explicit,
+                    Arc::default()
+                )
                 .is_ok()
         );
         fs::rename(&folder, dir.path().join("旧"))?;
         fs::create_dir(&folder)?;
         assert!(
             probe
-                .plan(vec![file.clone()], folder.clone(), false, None)
+                .plan(
+                    vec![file.clone()],
+                    folder.clone(),
+                    false,
+                    Source::Explicit,
+                    Arc::default()
+                )
                 .is_err()
         );
         assert_eq!(fs::read(&file)?, b"test");

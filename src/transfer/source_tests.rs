@@ -107,7 +107,8 @@ fn scanning_destinations_cannot_refresh_a_replaced_selection() -> io::Result<()>
             vec![b.clone(), a.clone()]
         };
         let routing = Routing::new(&mut paths, &target, true, Source::Explicit);
-        let originals = Originals::selected(&paths);
+        let progress = Arc::new(TransferProgress::default());
+        let originals = Originals::selected(&paths, &progress);
         // 転送先の照会が戻る前に、比較に出ないファイルまたは結合元ごと入れ替わる。
         if merge {
             fs::rename(source, temp.path().join("old"))?;
@@ -117,7 +118,7 @@ fn scanning_destinations_cannot_refresh_a_replaced_selection() -> io::Result<()>
             fs::rename(&b, temp.path().join("old"))?;
         }
         fs::write(&b, "other")?;
-        let plan = Plan::discover(paths, target, routing, originals);
+        let plan = Plan::discover(paths, target, routing, originals, progress);
         assert_rejected(&plan, Choice::Skip);
         assert_eq!(fs::read(&b)?, b"other");
     }

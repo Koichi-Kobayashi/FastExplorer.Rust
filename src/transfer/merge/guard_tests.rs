@@ -47,6 +47,24 @@ fn empty_tree_merge_keeps_the_destination_and_replays_only_the_source() -> io::R
 }
 
 #[test]
+fn cancelled_merge_does_not_start_cleaning_empty_parents() -> io::Result<()> {
+    let tmp = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
+    let source = tmp.path().join("元");
+    let target = tmp.path().join("先");
+    fs::create_dir_all(source.join("子"))?;
+    fs::create_dir_all(target.join("子"))?;
+    let mut layout = Layout::default();
+    assert!(layout.expand(&source, &target).unwrap().is_empty());
+    layout.validate(Mode::Move).map_err(io::Error::other)?;
+    layout.progress.cancel();
+    let mut completed = Completed::default();
+    assert!(layout.finish_move(Mode::Move, &mut completed).is_err());
+    assert!(source.join("子").is_dir() && target.join("子").is_dir());
+    assert!(completed.removed.is_empty() && completed.tag_paths.is_empty());
+    Ok(())
+}
+
+#[test]
 fn empty_tree_rechecks_ancestors_even_without_a_shell_batch() -> io::Result<()> {
     for swap_destination in [false, true] {
         let tmp = tempfile::tempdir()?;

@@ -8,6 +8,51 @@ use std::{
 };
 use windows::core::{HRESULT, PCWSTR, Ref, Result, implement};
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum TransferStage {
+    #[default]
+    Preparing,
+    Shell(Option<u32>),
+    Recording {
+        done: usize,
+        total: usize,
+    },
+}
+
+// 進捗通知は画面の描画より多いので、最後の値だけを共有する。
+#[derive(Default)]
+pub struct TransferProgress {
+    stage: Mutex<TransferStage>,
+    stop: std::sync::atomic::AtomicBool,
+}
+
+impl TransferProgress {
+    pub fn stage(&self) -> TransferStage {
+        *self.stage.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn report(&self, stage: TransferStage) {
+        *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = stage;
+    }
+
+    pub fn cancel(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.cancelled() {
+            return Err(windows::Win32::Foundation::ERROR_CANCELLED
+                .to_hresult()
+                .into());
+        }
+        Ok(())
+    }
+}
+
 pub type SourceCheck = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 // 進捗画面が閉じた後も、Windows が通知した範囲だけを
@@ -64,6 +109,7 @@ impl TransferIssues {
 /// コピー先の選択には名前だけ、タグの移動にはShellが通知した移動元と移動先の組を使う。
 #[derive(Default)]
 pub struct Receipt {
+    pub progress: Option<Arc<TransferProgress>>,
     pub check_source: Option<SourceCheck>,
     pub submitted: usize,
     pub issues: TransferIssues,
@@ -82,6 +128,8 @@ pub(super) struct RecycleCheck {
 
 #[implement(IFileOperationProgressSink)]
 pub(super) struct Completed {
+    // Advise した全体通知では進捗と中止だけを扱う。結果は項目別の通知で一度だけ記録する。
+    pub(super) progress_only: Option<Arc<TransferProgress>>,
     pub(super) destination: Arc<Path>,
     pub(super) receipt: Arc<Mutex<Receipt>>,
     pub(super) original: Option<PathBuf>,
@@ -91,6 +139,9 @@ pub(super) struct Completed {
 
 impl Completed_Impl {
     fn verify_source(&self) -> Result<()> {
+        if let Some(progress) = &self.progress_only {
+            return progress.check();
+        }
         // Shellが前の項目を処理している間にも、次の転送元は差し替わり得る。
         // 再帰通知でも照合する対象は、この操作に登録した最上位の項目。
         if let Some(check) = &self.check_source
@@ -108,6 +159,9 @@ impl Completed_Impl {
         created: Ref<'_, IShellItem>,
         copying: bool,
     ) {
+        if self.progress_only.is_some() {
+            return;
+        }
         if result.is_err() || result == windows::Win32::UI::Shell::COPYENGINE_S_USER_IGNORED {
             // 子の失敗を親の失敗として重ねて数えない。パス不明の場合は未確認とする。
             // 余計な Shell 問い合わせは失敗・スキップ時だけに限定する。
@@ -292,7 +346,15 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
     ) -> Result<()> {
         Ok(())
     }
-    fn UpdateProgress(&self, _iworktotal: u32, _iworksofar: u32) -> Result<()> {
+    fn UpdateProgress(&self, total: u32, done: u32) -> Result<()> {
+        if let Some(progress) = &self.progress_only {
+            // Windows が通知する作業量はバイト数や件数ではなく、現在のバッチの概算。
+            let percent = (u64::from(done.min(total)) * 100)
+                .checked_div(u64::from(total))
+                .map(|n| n as u32);
+            progress.report(TransferStage::Shell(percent));
+            progress.check()?;
+        }
         Ok(())
     }
     fn ResetTimer(&self) -> Result<()> {
@@ -303,6 +365,37 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
     }
     fn ResumeTimer(&self) -> Result<()> {
         Ok(())
+    }
+}
+
+#[test]
+fn progress_limits_estimates_and_returns_cancellation_to_shell() {
+    let progress = Arc::new(TransferProgress::default());
+    let sink: IFileOperationProgressSink = Completed {
+        progress_only: Some(progress.clone()),
+        destination: Arc::from(Path::new("")),
+        receipt: Arc::default(),
+        original: None,
+        check_delete: None,
+        check_source: None,
+    }
+    .into();
+    assert_eq!(progress.stage(), TransferStage::Preparing);
+    // 自前の進捗通知先に、総量未定・最大値・見積もり超過を順に通知する。
+    unsafe {
+        for (total, done, expected) in [
+            (0, 10, None),
+            (u32::MAX, 1 << 31, Some(50)),
+            (3, 4, Some(100)),
+        ] {
+            sink.UpdateProgress(total, done).unwrap();
+            assert_eq!(progress.stage(), TransferStage::Shell(expected));
+        }
+        progress.cancel();
+        assert_eq!(
+            sink.UpdateProgress(5, 4).unwrap_err().code(),
+            windows::Win32::Foundation::ERROR_CANCELLED.to_hresult()
+        );
     }
 }
 

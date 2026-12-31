@@ -577,6 +577,7 @@ pub struct Explorer {
     edit_id: u64,
     pending_row_menu: Option<recycle::PendingMenu>,
     pub busy: bool,
+    pub transfer_progress: Option<Arc<shell::TransferProgress>>,
     transfer_target: Option<(u64, Generation)>,
     journal: crate::journal::History,
     pub note: String,
@@ -1844,6 +1845,7 @@ impl Explorer {
             edit_id: 0,
             pending_row_menu: None,
             busy: false,
+            transfer_progress: None,
             transfer_target: None,
             journal: Default::default(),
             note: String::new(),
@@ -3460,10 +3462,12 @@ impl Explorer {
                     })
                     .map(|_| (tab.id, tab.request));
                 let failed = Outcome::failed(transfer.destination.clone());
+                let progress = Arc::default();
+                self.transfer_progress = Some(Arc::clone(&progress));
                 let track_moves = !self.tags.empty();
                 let language = crate::language::current();
                 _ = context.submit(
-                    move |_| language.with_active(|| transfer.run(track_moves)),
+                    move |_| language.with_active(|| transfer.run_tracked(track_moves, progress)),
                     Message::DropDone(Arc::new(failed)),
                 );
             }
@@ -3532,11 +3536,13 @@ impl Explorer {
                         review.submit(context);
                     } else {
                         self.transfer_target = None;
+                        self.transfer_progress = None;
                         self.note = crate::language::tr("転送をキャンセルしました").into();
                     }
                 }
             }
             Message::DropDone(outcome) => {
+                self.transfer_progress = None;
                 self.busy = false;
                 if !outcome.history.is_empty() {
                     self.journal.record(outcome.history.clone());

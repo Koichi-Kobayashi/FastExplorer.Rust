@@ -62,10 +62,10 @@ pub(super) struct Routing {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Source {
+pub(crate) enum Source {
     Explicit,
     Cut(u32),
-    Drop,
+    Drop(usize),
 }
 
 impl Routing {
@@ -105,7 +105,11 @@ impl Routing {
         };
         Self {
             mode,
-            skipped: count - paths.len(),
+            skipped: count - paths.len()
+                + match source {
+                    Source::Drop(skipped) => skipped,
+                    _ => 0,
+                },
             sources: sources.into_iter().collect(),
             cut: match source {
                 Source::Cut(seq) if !originals.is_empty() => Some((seq, originals)),
@@ -208,7 +212,7 @@ mod tests {
             vec![local.clone(), remote.clone()],
             vec![remote.clone(), local.clone()],
         ] {
-            let route = Routing::new(&mut paths, target, true, Source::Drop);
+            let route = Routing::new(&mut paths, target, true, Source::Drop(0));
             assert_eq!(route.mode, Mode::Mixed);
             assert_eq!(route.sources, [PathBuf::from(r"C:\元")]);
             assert!(!route.needs_receipts());
@@ -220,7 +224,7 @@ mod tests {
             assert_eq!(moves, std::slice::from_ref(&local));
         }
         let mut all = vec![local, remote];
-        let copy = Routing::new(&mut all, target, false, Source::Drop);
+        let copy = Routing::new(&mut all, target, false, Source::Drop(0));
         assert_eq!(copy.mode, Mode::Copy);
         assert!(copy.sources.is_empty() && !copy.needs_receipts());
     }

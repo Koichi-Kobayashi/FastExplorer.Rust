@@ -69,7 +69,7 @@ pub(super) fn capture(
 ) -> io::Result<Streams> {
     capture_with(path, file, locks, |stream, version| {
         budget.charge(version)?;
-        digest(stream, version)
+        digest_checked(stream, version, &|| budget.check())
     })
 }
 

@@ -559,6 +559,9 @@ pub fn draw(
                 .collect();
             section(ui, p, tr("最近使用したファイル"), files, false, out);
         });
+    if super::transfer_status(ui, app, p, status) {
+        return;
+    }
     let text = if tab.loading {
         tr("読み込み中…")
     } else if app.busy {

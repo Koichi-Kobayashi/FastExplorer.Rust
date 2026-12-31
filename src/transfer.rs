@@ -16,8 +16,9 @@ use crate::{
     journal::{ParentCache, TransferSource, Version},
 };
 use eframe::egui::{self, Ui};
-pub(crate) use paste::same_root;
-use paste::{Mode, Routing, Source};
+use fast_explorer::shell::TransferProgress;
+use paste::{Mode, Routing};
+pub(crate) use paste::{Source, same_root};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -95,12 +96,15 @@ struct Originals {
 }
 
 impl Originals {
-    fn selected(paths: &[PathBuf]) -> Self {
+    fn selected(paths: &[PathBuf], progress: &TransferProgress) -> Self {
         let mut originals = Self::default();
         if paths.len() > 1 {
             originals.entries.reserve(paths.len());
             let mut parents = ParentCache::default();
             for source in paths {
+                if progress.cancelled() {
+                    break;
+                }
                 originals.capture(source, &mut parents);
             }
         }
@@ -140,27 +144,26 @@ pub struct Plan {
 }
 
 impl Plan {
-    pub fn new(
-        mut paths: Vec<PathBuf>,
-        destination: PathBuf,
-        moving: bool,
-        cut: Option<u32>,
-    ) -> Self {
+    #[cfg(test)]
+    pub fn new(paths: Vec<PathBuf>, destination: PathBuf, moving: bool, cut: Option<u32>) -> Self {
         let source = cut.map_or(Source::Explicit, Source::Cut);
-        let routing = Routing::new(&mut paths, &destination, moving, source);
-        Self::prepare(paths, destination, routing)
+        Self::prepare(paths, destination, moving, source, Arc::default())
     }
 
+    #[cfg(test)]
     pub(crate) fn for_drop(
-        mut paths: Vec<PathBuf>,
+        paths: Vec<PathBuf>,
         destination: PathBuf,
         moving: bool,
         skipped: usize,
     ) -> Self {
-        // 先頭の項目のカーソル表示にかかわらず、各ドライブの実際の操作を決める。
-        let mut routing = Routing::new(&mut paths, &destination, moving, Source::Drop);
-        routing.skipped += skipped;
-        Self::prepare(paths, destination, routing)
+        Self::prepare(
+            paths,
+            destination,
+            moving,
+            Source::Drop(skipped),
+            Arc::default(),
+        )
     }
 
     pub(crate) fn checked_tab(mut self, location: crate::journal::DropLocation) -> Self {
@@ -168,10 +171,17 @@ impl Plan {
         self
     }
 
-    fn prepare(paths: Vec<PathBuf>, destination: PathBuf, routing: Routing) -> Self {
+    pub(crate) fn prepare(
+        mut paths: Vec<PathBuf>,
+        destination: PathBuf,
+        moving: bool,
+        source: Source,
+        progress: Arc<TransferProgress>,
+    ) -> Self {
+        let routing = Routing::new(&mut paths, &destination, moving, source);
         // 低速な転送先の照会やフォルダーの結合探索を始める前に、選択項目を固定する。
-        let originals = Originals::selected(&paths);
-        Self::discover(paths, destination, routing, originals)
+        let originals = Originals::selected(&paths, &progress);
+        Self::discover(paths, destination, routing, originals, progress)
     }
 
     fn discover(
@@ -179,6 +189,7 @@ impl Plan {
         destination: PathBuf,
         routing: Routing,
         mut originals: Originals,
+        progress: Arc<TransferProgress>,
     ) -> Self {
         let mut plan = Self {
             drop_location: None,
@@ -188,11 +199,14 @@ impl Plan {
             destination,
             track_moves: false,
             conflicts: Vec::new(),
-            layout: merge::Layout::default(),
+            layout: merge::Layout::new(progress),
             empty_move: false,
             estimate: notice::Estimate::default(),
         };
         for source in paths {
+            if plan.layout.progress.cancelled() {
+                break;
+            }
             let Some(name) = source.file_name() else {
                 plan.paths.push(source);
                 continue;
@@ -233,6 +247,9 @@ impl Plan {
                     plan.empty_move |= moving && files.is_empty();
                     originals.merged.push(source);
                     for file in files {
+                        if plan.layout.progress.cancelled() {
+                            break;
+                        }
                         // 結合した親はコピーしない。比較時に取得済みの子のサイズを使う。
                         if !moving {
                             plan.estimate.add(&file.source, file.size);
@@ -268,8 +285,17 @@ impl Plan {
         });
     }
 
+    fn check_cancel(&self) -> Result<(), String> {
+        self.layout.check_cancel()
+    }
+
     pub fn start(mut self, track_moves: bool) -> Message {
         self.track_moves = track_moves;
+        if let Err(error) = self.check_cancel() {
+            let mut outcome = Outcome::failed(self.destination.clone());
+            outcome.result = Err(error);
+            return Message::DropDone(Arc::new(outcome));
+        }
         if let Some(error) = &self.layout.blocked {
             let mut outcome = Outcome::failed(self.destination.clone());
             outcome.result = Err(error.clone());
@@ -301,10 +327,12 @@ impl Plan {
         let mut parents = ParentCache::default();
         if let Some(originals) = &self.originals {
             for folder in &originals.merged {
+                self.check_cancel()?;
                 originals.check(folder, &mut parents)?;
             }
         }
         for (i, path) in self.paths.iter().enumerate() {
+            self.check_cancel()?;
             let conflict = conflicts.next_if(|(c, _)| c.index == i);
             if matches!(conflict, Some((_, Choice::Skip))) {
                 continue;
@@ -356,6 +384,7 @@ impl Plan {
         };
         let skipped = self.routing.skipped + choices.iter().filter(|&&c| c == Choice::Skip).count();
         let result = (|| {
+            self.check_cancel()?;
             let _leases = self
                 .drop_location
                 .as_ref()
@@ -376,12 +405,14 @@ impl Plan {
             // 既存の空の木どうしの結合には、Shell に送る子がない。
             let mut moved = self.empty_move;
             for item in replacements {
+                self.check_cancel()?;
                 moved |= item.moving;
-                completed.replace(item, &self.destination)?;
+                completed.replace(item, &self.destination, &self.layout.progress)?;
             }
             for (keep_both, batch) in [(false, normal), (true, both)] {
                 for (moving, items) in mode.split(batch, &self.destination) {
                     if !items.is_empty() {
+                        self.check_cancel()?;
                         self.layout.transfer(
                             &items,
                             &self.destination,
@@ -393,6 +424,7 @@ impl Plan {
                     }
                 }
             }
+            self.check_cancel()?;
             if moved {
                 self.layout.finish_move(mode, &mut completed)?;
             }
@@ -674,6 +706,32 @@ impl Conflict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_before_dispatch_preserves_source_and_destination() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("移動先");
+        let source = dir.path().join("資料");
+        std::fs::create_dir(&target)?;
+        std::fs::write(&source, b"original")?;
+        let progress = Arc::new(fast_explorer::shell::TransferProgress::default());
+        let plan = Plan::prepare(
+            vec![source.clone()],
+            target.clone(),
+            true,
+            Source::Explicit,
+            progress.clone(),
+        );
+        progress.cancel();
+        let Message::DropDone(outcome) = plan.start(true) else {
+            panic!("中止した転送は確認画面を開かない");
+        };
+        assert!(outcome.result.is_err());
+        assert!(outcome.history.is_empty());
+        assert_eq!(std::fs::read(source)?, b"original");
+        assert_eq!(std::fs::read_dir(target)?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn conflict_review_keeps_names_and_localizes_counts_at_minimum_size() -> std::io::Result<()> {

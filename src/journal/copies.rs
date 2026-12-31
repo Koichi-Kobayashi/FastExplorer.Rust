@@ -14,6 +14,7 @@ pub(crate) const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Budget {
+    progress: Option<Arc<shell::TransferProgress>>,
     items: usize,
     bytes: u64,
     pub recorded: usize,
@@ -22,6 +23,13 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
+    fn check(&self) -> io::Result<()> {
+        if self.progress.as_ref().is_some_and(|p| p.cancelled()) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        Ok(())
+    }
+
     pub(crate) fn omit(&mut self, parent: &Path, name: &std::ffi::OsStr) {
         self.unrecorded += 1;
         if self.examples.len() < 3 {
@@ -30,6 +38,7 @@ impl Budget {
     }
 
     fn charge(&mut self, version: Version) -> io::Result<()> {
+        self.check()?;
         self.items += 1;
         let bytes = self.bytes.saturating_add(version.size);
         if self.items > MAX_ITEMS || bytes > MAX_BYTES {
@@ -97,6 +106,7 @@ impl Snapshot {
         let mut entries = BTreeMap::new();
         let mut pending = vec![root.to_owned()];
         while let Some(path) = pending.pop() {
+            budget.check()?;
             let mut file = open(&path, false)?;
             let version = Version::inspect(&file)?;
             budget.charge(version)?;
@@ -107,6 +117,7 @@ impl Snapshot {
             let hash = if version.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
                 directory_streams(&file)?;
                 for child in fs::read_dir(&path)? {
+                    budget.check()?;
                     if pending.len() + budget.items >= MAX_ITEMS {
                         return Err(io::Error::other("コピー履歴の上限を超えています"));
                     }
@@ -115,7 +126,7 @@ impl Snapshot {
                 None
             } else {
                 named = streams::capture(&path, &file, budget, &mut Vec::new())?;
-                Some(digest(&mut file, version)?)
+                Some(digest_checked(&mut file, version, &|| budget.check())?)
             };
             let relative = path.strip_prefix(root).map_err(|_| changed())?;
             entries.insert(
@@ -357,6 +368,7 @@ pub(crate) fn copy_new(
     }
     let stage = Stage::create(parent).map_err(|e| e.to_string())?;
     let mut receipt = shell::Receipt {
+        progress: published.progress.clone(),
         check_source: published.check_source.clone(),
         ..Default::default()
     };
@@ -365,7 +377,14 @@ pub(crate) fn copy_new(
     published.submitted += receipt.submitted;
     published.issues.append(receipt.issues);
     let mut parents = ParentCache::default();
-    for (source, path) in receipt.copies {
+    let total = receipt.copies.len();
+    budget.progress = published.progress.clone();
+    for (done, (source, path)) in receipt.copies.into_iter().enumerate() {
+        if let Some(progress) = &budget.progress {
+            progress.report(shell::TransferStage::Recording { done, total });
+        }
+        // Shell が既に完了した分は中止後も公開する。履歴のハッシュ計算だけを
+        // 打ち切り、未検証のコピーは「元に戻す」の対象外として報告する。
         let mut publish = || -> io::Result<_> {
             let name = requested.or_else(|| path.file_name()).ok_or_else(changed)?;
             let snapshot = Snapshot::capture(&path, budget).ok();
@@ -426,6 +445,9 @@ pub(crate) fn copy_new(
             Err(error) => format!("{}  {pending}", crate::language::tr(&error)),
         });
     }
+    if result.is_ok() && budget.progress.as_ref().is_some_and(|p| p.cancelled()) {
+        return Err("ファイル操作が中断されました。一覧を更新しました".into());
+    }
     result
 }
 
@@ -445,6 +467,31 @@ mod tests {
         .map_err(io::Error::other)?;
         assert_eq!(history.len(), 1);
         Ok(history)
+    }
+
+    #[test]
+    fn cancelling_during_recording_never_authorizes_removal() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("転送済み");
+        fs::write(&path, vec![1; 128 * 1024])?;
+        let mut file = open(&path, false)?;
+        let version = Version::inspect(&file)?;
+        let progress = Arc::new(shell::TransferProgress::default());
+        let mut budget = Budget {
+            progress: Some(progress.clone()),
+            ..Default::default()
+        };
+        let started = std::cell::Cell::new(false);
+        let result = digest_checked(&mut file, version, &|| {
+            if started.replace(true) {
+                progress.cancel();
+            }
+            budget.check()
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(Snapshot::capture(&path, &mut budget).is_err());
+        assert_eq!(fs::metadata(path)?.len(), version.size);
+        Ok(())
     }
 
     #[test]

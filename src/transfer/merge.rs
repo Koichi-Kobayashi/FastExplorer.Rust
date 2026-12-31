@@ -40,6 +40,7 @@ fn fixed_drive(path: &Path) -> bool {
 
 #[derive(Default)]
 pub(super) struct Layout {
+    pub(super) progress: std::sync::Arc<shell::TransferProgress>,
     targets: BTreeMap<PathBuf, PathBuf>,
     directories: BTreeMap<PathBuf, Version>,
     folders: Vec<Folder>,
@@ -102,6 +103,21 @@ pub(super) fn collision_link<'a>(
 }
 
 impl Layout {
+    pub(super) fn new(progress: std::sync::Arc<shell::TransferProgress>) -> Self {
+        Self {
+            progress,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn check_cancel(&self) -> Result<(), String> {
+        if self.progress.cancelled() {
+            Err("ファイル操作が中断されました。一覧を更新しました".into())
+        } else {
+            Ok(())
+        }
+    }
+
     pub(super) fn delegated(&self) -> impl ExactSizeIterator<Item = &Path> {
         self.delegated.keys().map(PathBuf::as_path)
     }
@@ -129,6 +145,9 @@ impl Layout {
         let start = *self.started.get_or_insert_with(Instant::now);
         let mut local = None;
         let mut exhausted = |visits: usize| {
+            if self.progress.cancelled() {
+                return true;
+            }
             let elapsed = start.elapsed();
             if visits < ENTRY_LIMIT && elapsed < TIME_LIMIT {
                 return false;
@@ -220,6 +239,7 @@ impl Layout {
             return Err(error.clone());
         }
         for folder in self.folders.iter().chain(self.delegated.values()) {
+            self.check_cancel()?;
             for (path, expected) in [(&folder.source, folder.from), (&folder.target, folder.to)] {
                 safety::ancestors(path)?;
                 if Version::read(path).ok() != Some(expected) {
@@ -237,10 +257,10 @@ impl Layout {
         }
         for folder in self.delegated.values() {
             let moving = mode.moves(&folder.source, &folder.target);
-            safety::tree(&folder.source, &folder.target, moving)?;
+            safety::tree(self, &folder.source, &folder.target, moving)?;
         }
         for (source, target) in &self.unchecked {
-            safety::tree(source, target, mode.moves(source, target))?;
+            safety::tree(self, source, target, mode.moves(source, target))?;
         }
         Ok(())
     }
@@ -253,9 +273,9 @@ impl Layout {
         }
         for path in paths {
             if let Some(folder) = self.delegated.get(path) {
-                safety::tree(path, &folder.target, moving)?;
+                safety::tree(self, path, &folder.target, moving)?;
             } else if let Some(target) = self.unchecked.get(path) {
-                safety::tree(path, target, moving)?;
+                safety::tree(self, path, target, moving)?;
             }
         }
         Ok(())
@@ -271,6 +291,7 @@ impl Layout {
             if !mode.moves(&folder.source, &folder.target) {
                 continue;
             }
+            self.check_cancel()?;
             // スキップしたファイル、転送中に追加されたファイルがある階層はそのまま残す。
             let source = &folder.source;
             // 中身のない木は batch を通らない。子を移した場合も、整理の直前に
@@ -373,14 +394,23 @@ impl Layout {
 }
 
 impl Completed {
-    pub(super) fn replace(&mut self, item: super::Replacement, root: &Path) -> Result<(), String> {
+    pub(super) fn replace(
+        &mut self,
+        item: super::Replacement,
+        root: &Path,
+        progress: &std::sync::Arc<shell::TransferProgress>,
+    ) -> Result<(), String> {
         let target = item.to.clone();
         let folder = target.parent().ok_or("置換先を確認できません")?;
         let name = target.file_name().ok_or("置換先を確認できません")?;
         let moved = (item.moving && self.track_moves).then(|| item.from.clone());
         self.submitted += 1;
-        let backup = item.publish().map_err(|e| {
-            self.issues.failed += 1;
+        let backup = item.publish(progress).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                self.issues.interrupted += 1;
+            } else {
+                self.issues.failed += 1;
+            }
             format!("{}（{e}）", target.display())
         })?;
         // 退避の片付けだけが失敗しても、完了済みの移動や選択先は失わない。
@@ -425,6 +455,7 @@ impl Completed {
         if paths.is_empty() {
             return Ok(());
         }
+        layout.check_cancel()?;
         // 先のグループの転送・確認中に別の結合先が差し替わることがある。
         // 子を調べる前から送出完了まで保持し、空になった元の整理前には解放する。
         let _directories = layout.guard_batch(folder, paths)?;
@@ -436,6 +467,7 @@ impl Completed {
         } else {
             let mut fresh = Vec::new();
             for path in paths {
+                layout.check_cancel()?;
                 let name = path.file_name().ok_or("保存する名前を指定してください")?;
                 if layout.fresh(path, &folder.join(name), keep_both)? {
                     fresh.push(path.clone());
@@ -447,6 +479,7 @@ impl Completed {
                 layout.recheck_trees(&fresh, false)?;
             }
             let mut published = shell::Receipt {
+                progress: Some(layout.progress.clone()),
                 check_source: self.check_source.clone(),
                 ..Default::default()
             };
@@ -469,6 +502,7 @@ impl Completed {
         let mut parents = crate::journal::ParentCache::default();
         if moving {
             for path in paths {
+                layout.check_cancel()?;
                 let Some(name) = path.file_name() else {
                     continue;
                 };
@@ -482,6 +516,7 @@ impl Completed {
             }
         }
         let mut receipt = shell::Receipt {
+            progress: Some(layout.progress.clone()),
             track_moves: self.track_moves,
             check_source: self.check_source.clone(),
             ..Default::default()

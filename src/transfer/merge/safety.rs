@@ -178,9 +178,15 @@ fn target_chain(path: &Path) -> Result<bool, String> {
 
 // 探索上限は比較画面だけに適用。実行前は転送元と、対応する転送先だけを確認する。
 // ディレクトリを開く直前にも属性を確認し、列挙中は親を移動できないようにする。
-pub(super) fn tree(source: &Path, target: &Path, moving: bool) -> Result<(), String> {
+pub(super) fn tree(
+    layout: &Layout,
+    source: &Path,
+    target: &Path,
+    moving: bool,
+) -> Result<(), String> {
     let mut stack = vec![(source.to_owned(), target.to_owned())];
     while let Some((from, to)) = stack.pop() {
+        layout.check_cancel()?;
         ancestors(&from)?;
         let version = Version::read(&from).map_err(|e| failure(&from, e))?;
         let _source =
@@ -199,6 +205,7 @@ pub(super) fn tree(source: &Path, target: &Path, moving: bool) -> Result<(), Str
             None
         };
         for item in fs::read_dir(&from).map_err(|e| failure(&from, e))? {
+            layout.check_cancel()?;
             let item = item.map_err(|e| failure(&from, e))?;
             let path = item.path();
             let flags = item

@@ -18,7 +18,7 @@ use std::{
     os::windows::ffi::OsStringExt,
     path::{Component, Path, PathBuf},
 };
-pub use transferred::{Receipt, SourceCheck, TransferIssues};
+pub use transferred::{Receipt, SourceCheck, TransferIssues, TransferProgress, TransferStage};
 use windows::{
     Win32::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
@@ -725,13 +725,14 @@ fn transfer_items(
         track_moves: receipt.track_moves,
         ..Default::default()
     }));
-    let mut result = with_file_operation(flags, |operation| unsafe {
+    let mut result = with_observer(flags, |operation| unsafe {
         let target = item(destination)?;
         let destination: std::sync::Arc<Path> = item_path(&target)
             .unwrap_or_else(|| destination.into())
             .into();
         let observer = |original| -> IFileOperationProgressSink {
             transferred::Completed {
+                progress_only: None,
                 destination: destination.clone(),
                 receipt: created.clone(),
                 original,
@@ -747,6 +748,11 @@ fn transfer_items(
             .as_ref()
             .map_or(PCWSTR::null(), |name| PCWSTR(name.as_ptr()));
         for path in paths {
+            if receipt.progress.as_ref().is_some_and(|p| p.cancelled()) {
+                return Err(windows::Win32::Foundation::ERROR_CANCELLED
+                    .to_hresult()
+                    .into());
+            }
             let source = item(path)?;
             if cut {
                 let specific = (receipt.track_moves || receipt.check_source.is_some())
@@ -768,9 +774,24 @@ fn transfer_items(
                 )?;
             }
         }
+        let cookie = if let Some(progress) = &receipt.progress {
+            progress.report(TransferStage::Shell(None));
+            let sink: IFileOperationProgressSink = transferred::Completed {
+                progress_only: Some(progress.clone()),
+                destination: destination.clone(),
+                receipt: created.clone(),
+                original: None,
+                check_delete: None,
+                check_source: None,
+            }
+            .into();
+            Some(operation.Advise(&sink)?)
+        } else {
+            None
+        };
         // キュー作成中の失敗なら PerformOperations は呼ばれず、全件が未着手。
         receipt.submitted += paths.len();
-        Ok(())
+        Ok(cookie)
     });
     if let Ok(mut finished) = created.lock() {
         // Shell全体の戻り値が成功でも、個々の中断・失敗は次のバッチに持ち越さない。
@@ -815,6 +836,7 @@ pub fn recycle_recorded(
         |operation| unsafe {
             for path in paths {
                 let observer: IFileOperationProgressSink = transferred::Completed {
+                    progress_only: None,
                     destination: Arc::from(Path::new("")),
                     receipt: result.clone(),
                     original: Some(path.clone()),
@@ -850,6 +872,13 @@ fn with_file_operation(
     flags: FILEOPERATION_FLAGS,
     queue: impl FnOnce(&IFileOperation) -> Result<()>,
 ) -> std::result::Result<(), String> {
+    with_observer(flags, |operation| queue(operation).map(|()| None))
+}
+
+fn with_observer(
+    flags: FILEOPERATION_FLAGS,
+    queue: impl FnOnce(&IFileOperation) -> Result<Option<u32>>,
+) -> std::result::Result<(), String> {
     let _apartment = ComApartment::initialize().map_err(|e| e.to_string())?;
     // ファイル操作のオブジェクトは、このスレッドのCOM環境で作成・使用・解放する。
     let outcome = unsafe {
@@ -857,8 +886,11 @@ fn with_file_operation(
             let operation: IFileOperation =
                 CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
             operation.SetOperationFlags(flags)?;
-            queue(&operation)?;
+            let cookie = queue(&operation)?;
             let performed = operation.PerformOperations();
+            if let Some(cookie) = cookie {
+                let _ = operation.Unadvise(cookie);
+            }
             let aborted = operation.GetAnyOperationsAborted();
             performed?;
             aborted
