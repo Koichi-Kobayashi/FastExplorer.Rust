@@ -47,6 +47,8 @@ pub(super) struct Layout {
     delegated: BTreeMap<PathBuf, Folder>,
     unchecked: BTreeMap<PathBuf, PathBuf>,
     pub(super) blocked: Option<String>,
+    pub(super) extended: bool,
+    timed_out: bool,
     started: Option<Instant>,
     visited: usize,
 }
@@ -122,6 +124,47 @@ impl Layout {
         self.delegated.keys().map(PathBuf::as_path)
     }
 
+    pub(super) fn can_extend(&self) -> bool {
+        self.timed_out && !self.extended && !self.delegated.is_empty()
+    }
+
+    pub(super) fn extend(&mut self) {
+        self.extended = true;
+        self.started = None;
+        self.visited = 0;
+    }
+
+    // 最初の確認中はロックを保持していない。再探索する木だけ、元と先の
+    // 祖先を固定し、最初に見た両方のフォルダーと照合してから開く。
+    pub(super) fn retry(
+        &mut self,
+        source: &Path,
+        parent: &Path,
+    ) -> Result<Option<Vec<Item>>, String> {
+        let Some(root) = self.delegated.get(source) else {
+            return Ok(None);
+        };
+        let _guards = self.guard_batch(parent, std::slice::from_ref(&root.source))?;
+        for (path, expected) in [(&root.source, root.from), (&root.target, root.to)] {
+            if Version::read(path).ok() != Some(expected) {
+                return Err(format!(
+                    "確認中にフォルダーが変更されました。{}",
+                    path.display()
+                ));
+            }
+        }
+        let target = root.target.clone();
+        let files = self.preview(source, &target);
+        self.check_cancel()?;
+        if let Some(error) = &self.blocked {
+            return Err(error.clone());
+        }
+        if files.is_some() {
+            self.delegated.remove(source);
+        }
+        Ok(files)
+    }
+
     pub(super) fn reject_link(&mut self, path: &Path) {
         self.blocked = Some(safety::link_error(path));
     }
@@ -149,12 +192,18 @@ impl Layout {
                 return true;
             }
             let elapsed = start.elapsed();
-            if visits < ENTRY_LIMIT && elapsed < TIME_LIMIT {
-                return false;
-            }
-            visits >= LOCAL_LIMIT
-                || elapsed >= LOCAL_TIME
-                || !*local.get_or_insert_with(|| fixed_drive(source) && fixed_drive(target))
+            let stop = if self.extended {
+                // 利用者が追加比較を選んだときだけ、低速な場所にも時間を割く。
+                visits >= LOCAL_LIMIT * 4 || elapsed >= Duration::from_secs(30)
+            } else {
+                (visits >= ENTRY_LIMIT || elapsed >= TIME_LIMIT)
+                    && (visits >= LOCAL_LIMIT
+                        || elapsed >= LOCAL_TIME
+                        || !*local
+                            .get_or_insert_with(|| fixed_drive(source) && fixed_drive(target)))
+            };
+            self.timed_out |= stop;
+            stop
         };
         let mut stack = vec![(source.to_owned(), target.to_owned())];
         let mut folders = Vec::new();

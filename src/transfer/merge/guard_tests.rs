@@ -4,6 +4,87 @@ use crate::transfer::Mode;
 use std::io;
 
 #[test]
+fn extended_review_reindexes_conflicts_and_never_starts_the_transfer() -> io::Result<()> {
+    use crate::transfer::{Choice, Message, ParentCache, Plan, Review};
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("元/資料");
+    let destination = tmp.path().join("先");
+    let target = destination.join("資料");
+    fs::create_dir_all(&source)?;
+    fs::create_dir_all(&target)?;
+    fs::write(source.join("同名"), b"new")?;
+    fs::write(source.join("追加"), b"add")?;
+    fs::write(target.join("同名"), b"keep")?;
+    let last = tmp.path().join("後続");
+    fs::write(&last, b"last")?;
+    fs::write(destination.join("後続"), b"keep")?;
+
+    // 経過時間やディスクの速度に依存せず、最初の結合だけが上限に達した状態を作る。
+    let mut plan = Plan::new(vec![last.clone()], destination.clone(), false, None);
+    plan.layout.visited = LOCAL_LIMIT;
+    assert!(plan.layout.expand(&source, &target).is_none());
+    std::sync::Arc::get_mut(plan.originals.as_mut().unwrap())
+        .unwrap()
+        .capture(&source, &mut ParentCache::default());
+    plan.paths.insert(0, source.clone());
+    plan.conflicts[0].index = 1;
+    let workers = crate::worker::Workers::new(Default::default());
+    let mut review = Review::new(std::sync::Arc::new(plan), workers.ctx());
+    assert!(review.plan.layout.can_extend());
+    review.retry = true;
+    review.submit(&workers);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let result = loop {
+        if let Some(message) = workers.next() {
+            break message;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let Message::ReviewTransfer(plan) = result else {
+        panic!("転送前の再確認が必要")
+    };
+    assert!(plan.has_notice() && !plan.layout.can_extend());
+    assert_eq!(plan.layout.delegated().len(), 0);
+    assert_eq!(plan.conflicts.len(), 2);
+    assert_eq!(plan.paths[plan.conflicts[0].index], source.join("同名"));
+    assert_eq!(plan.paths[plan.conflicts[1].index], last);
+    let batch = plan
+        .batches(&[Choice::Skip, Choice::Skip])
+        .map_err(io::Error::other)?;
+    assert_eq!(batch.normal, [source.join("追加")]);
+    assert_eq!(fs::read(target.join("同名"))?, b"keep");
+    assert!(!target.join("追加").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn extended_review_rejects_replaced_roots_and_cancelled_scans() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("元");
+    let target = tmp.path().join("先");
+    fs::create_dir(&source)?;
+    fs::create_dir(&target)?;
+    for cancel in [true, false] {
+        let mut layout = Layout {
+            visited: LOCAL_LIMIT,
+            ..Layout::default()
+        };
+        assert!(layout.expand(&source, &target).is_none());
+        layout.extend();
+        if cancel {
+            layout.progress.cancel();
+        } else {
+            fs::rename(&source, tmp.path().join("旧"))?;
+            fs::create_dir(&source)?;
+        }
+        assert!(layout.retry(&source, tmp.path()).is_err());
+        assert!(layout.targets.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn empty_tree_merge_keeps_the_destination_and_replays_only_the_source() -> io::Result<()> {
     // 履歴に戻せる継承権限を持つ親の下でのみ、空の木の整理を試す。
     let tmp = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;

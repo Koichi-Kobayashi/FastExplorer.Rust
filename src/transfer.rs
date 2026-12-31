@@ -244,22 +244,7 @@ impl Plan {
                         plan.paths.push(source);
                         continue;
                     };
-                    plan.empty_move |= moving && files.is_empty();
-                    originals.merged.push(source);
-                    for file in files {
-                        if plan.layout.progress.cancelled() {
-                            break;
-                        }
-                        // 結合した親はコピーしない。比較時に取得済みの子のサイズを使う。
-                        if !moving {
-                            plan.estimate.add(&file.source, file.size);
-                        }
-                        originals.capture(&file.source, &mut parents);
-                        if let Some(dest) = file.conflict {
-                            plan.conflict(dest);
-                        }
-                        plan.paths.push(file.source);
-                    }
+                    plan.add_merge(source, files, moving, &mut originals, &mut parents);
                     continue;
                 }
             }
@@ -275,6 +260,62 @@ impl Plan {
             plan.originals = Some(Arc::new(originals));
         }
         plan
+    }
+
+    fn add_merge(
+        &mut self,
+        source: PathBuf,
+        files: Vec<merge::Item>,
+        moving: bool,
+        originals: &mut Originals,
+        parents: &mut ParentCache,
+    ) {
+        self.empty_move |= moving && files.is_empty();
+        originals.merged.push(source);
+        for file in files {
+            if self.layout.progress.cancelled() {
+                break;
+            }
+            // 結合した親はコピーしない。比較時に取得済みの子のサイズを使う。
+            if !moving {
+                self.estimate.add(&file.source, file.size);
+            }
+            originals.capture(&file.source, parents);
+            if let Some(dest) = file.conflict {
+                self.conflict(dest);
+            }
+            self.paths.push(file.source);
+        }
+    }
+
+    // 確認画面から一度だけ要求できる。登録済みの項目とその順序は維持し、
+    // Windows に渡す予定だった木を、最後まで比較できた場合だけ子に置き換える。
+    fn extend_comparison(&mut self) -> Result<(), String> {
+        let invalid = "比較情報または選択が不足しています";
+        if !self.layout.can_extend() {
+            return Err(invalid.into());
+        }
+        let mut originals = self.originals.take().ok_or(invalid)?;
+        let selected = Arc::get_mut(&mut originals).ok_or(invalid)?;
+        let mut parents = ParentCache::default();
+        self.layout.extend();
+        let mut conflicts = std::mem::take(&mut self.conflicts).into_iter().peekable();
+        for (i, source) in std::mem::take(&mut self.paths).into_iter().enumerate() {
+            self.check_cancel()?;
+            if let Some(files) = self.layout.retry(&source, &self.destination)? {
+                selected.check(&source, &mut parents)?;
+                let moving = self.routing.mode.moves(&source, &self.destination);
+                self.add_merge(source, files, moving, selected, &mut parents);
+                continue;
+            }
+            if let Some(mut conflict) = conflicts.next_if(|c| c.index == i) {
+                conflict.index = self.paths.len();
+                self.conflicts.push(conflict);
+            }
+            self.paths.push(source);
+        }
+        self.originals = Some(originals);
+        self.check_cancel()
     }
 
     fn conflict(&mut self, target: PathBuf) {
@@ -464,6 +505,7 @@ impl Plan {
 
 pub struct Review {
     extended: bool,
+    retry: bool,
     plan: Arc<Plan>,
     acknowledged: bool,
     choices: Vec<Choice>,
@@ -480,17 +522,27 @@ impl Review {
     pub fn new(plan: Arc<Plan>, ctx: egui::Context) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let review = Self {
-            extended: false,
+            extended: plan.estimate.extend_history,
+            retry: false,
             choices: vec![Choice::Pending; plan.conflicts.len()],
             pending: plan.conflicts.len(),
             acknowledged: false,
-            plan: plan.clone(),
-            cancel: cancel.clone(),
+            plan,
+            cancel,
         };
-        if plan.conflicts.is_empty() {
-            return review;
+        // 追加探索の選択中は比較用ワーカーに計画を共有しない。
+        if !review.plan.layout.can_extend() {
+            review.lookup(ctx);
         }
-        let stop = cancel.clone();
+        review
+    }
+
+    fn lookup(&self, ctx: egui::Context) {
+        let plan = &self.plan;
+        if plan.conflicts.is_empty() {
+            return;
+        }
+        let stop = self.cancel.clone();
         let lookup = plan.clone();
         let worker = std::thread::Builder::new()
             .name("transfer-details".into())
@@ -515,7 +567,6 @@ impl Review {
                 let _ = conflict.details.set(Err(e.to_string()));
             }
         }
-        review
     }
     pub fn submit(mut self, ctx: &crate::worker::Workers) {
         let failed = Outcome::failed(self.plan.destination.clone());
@@ -524,9 +575,27 @@ impl Review {
         let language = crate::language::current();
         let acknowledged = self.acknowledged;
         let extended = self.extended && plan.estimate.exceeded();
+        let retry = self.retry;
+        drop(self);
         _ = ctx.submit(
             move |_| {
                 language.with_active(|| {
+                    if retry {
+                        let mut plan = plan;
+                        let result = Arc::get_mut(&mut plan)
+                            .ok_or_else(|| "比較情報または選択が不足しています".to_owned())
+                            .and_then(|plan| {
+                                plan.estimate.extend_history = extended;
+                                plan.extend_comparison()
+                            });
+                        if let Err(error) = result {
+                            let mut outcome = Outcome::failed(plan.destination.clone());
+                            outcome.result = Err(error);
+                            return Message::DropDone(Arc::new(outcome));
+                        }
+                        // 再探索だけで転送を開始しない。結果を表示して改めて同意を得る。
+                        return Message::ReviewTransfer(plan);
+                    }
                     if plan.has_notice() && !acknowledged {
                         return Message::DropDone(Arc::new(Outcome::failed(
                             plan.destination.clone(),
@@ -759,6 +828,7 @@ mod tests {
         conflict.details.set(Ok(Details(a, b, proof))).unwrap();
         let mut review = Review {
             extended: false,
+            retry: false,
             plan: Arc::new(plan),
             acknowledged: false,
             choices: vec![Choice::Pending],

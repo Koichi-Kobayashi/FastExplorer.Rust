@@ -7,6 +7,7 @@ pub(super) struct Estimate {
     items: usize,
     bytes: u64,
     first: Option<PathBuf>,
+    pub(super) extend_history: bool,
 }
 
 impl Estimate {
@@ -26,7 +27,7 @@ impl Estimate {
 
 impl Plan {
     pub(super) fn has_notice(&self) -> bool {
-        self.estimate.exceeded() || self.layout.delegated().len() != 0
+        self.estimate.exceeded() || self.layout.delegated().len() != 0 || self.layout.extended
     }
 }
 
@@ -48,6 +49,7 @@ impl Review {
     pub(super) fn show_notice(&mut self, ui: &Ui, out: &mut Vec<Message>) {
         let mut cancel = false;
         let mut accept = false;
+        let mut retry = false;
         let response = egui::Modal::new(egui::Id::unique("transfer-summary")).show(ui.ctx(), |ui| {
             let size = ui.ctx().content_rect().size();
             ui.set_width((size.x - 74.).clamp(240., 700.));
@@ -60,6 +62,9 @@ impl Review {
                 .max_height((size.y - 185.).clamp(70., 420.))
                 .show(ui, |ui| {
                     let count = self.plan.layout.delegated().len();
+                    if self.plan.layout.extended {
+                        ui.strong(fill("同じ名前のファイルが {0} 件あります", self.plan.conflicts.len()));
+                    }
                     if count > 0 {
                         ui.strong(fill("Windows で結合するフォルダー {0} 件", count));
                         ui.label(tr("競合は Windows が処理します。結合した内容はこのアプリでは元に戻せません。"));
@@ -68,6 +73,9 @@ impl Review {
                         }
                         if count > 3 {
                             ui.label("…");
+                        }
+                        if self.plan.layout.can_extend() {
+                            retry = ui.button(tr("結合する内容を追加で比較する（最大16,384件・30秒）")).clicked();
                         }
                     }
                     if let Some(path) = &self.plan.estimate.first {
@@ -86,11 +94,17 @@ impl Review {
         if response.should_close() || cancel {
             out.clear();
             out.push(Message::ResolveTransfer(false));
+        } else if retry {
+            self.retry = true;
+            out.push(Message::ResolveTransfer(true));
         } else if accept {
             self.acknowledged = true;
             if self.choices.is_empty() {
                 out.push(Message::ResolveTransfer(true));
             } else {
+                if self.plan.layout.can_extend() {
+                    self.lookup(ui.ctx().clone());
+                }
                 ui.ctx().request_repaint();
             }
         }
