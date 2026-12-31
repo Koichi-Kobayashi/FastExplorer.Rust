@@ -3655,6 +3655,7 @@ impl Explorer {
     }
 
     fn remove_tab(&mut self, index: usize) {
+        let next = self.after_close(index);
         let id = self.tabs[index].id;
         self.cancel_redirect(id);
         self.closed
@@ -3662,11 +3663,6 @@ impl Explorer {
             .record(self.tabs.remove(index), index, self.right_pane);
         self.ensure_home_if_empty();
         self.prune_groups();
-        let next = if index < self.active {
-            self.active - 1
-        } else {
-            self.active.min(self.tabs.len() - 1)
-        };
         self.tab_history.close(id, self.tabs[next].id);
         self.switch(next);
     }
@@ -3838,10 +3834,8 @@ impl Explorer {
                 return;
             }
             Key::CloseTab => Message::CloseTab(self.current().id),
-            Key::NextTab => Message::Switch(Some((self.active + 1) % self.tabs.len())),
-            Key::PreviousTab => {
-                Message::Switch(Some((self.active + self.tabs.len() - 1) % self.tabs.len()))
-            }
+            Key::NextTab => Message::Switch(Some(self.cycle_tab(false))),
+            Key::PreviousTab => Message::Switch(Some(self.cycle_tab(true))),
             Key::Address => Message::EditAddress,
             Key::Filter => Message::Filter,
             Key::Preview => {

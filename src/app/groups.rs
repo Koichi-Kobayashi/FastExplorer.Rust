@@ -33,6 +33,35 @@ pub enum GroupAction {
 }
 
 impl Explorer {
+    /// キーでの巡回は見えているタブだけを使う。明示的な履歴復元は switch で展開できる。
+    pub(super) fn cycle_tab(&self, reverse: bool) -> usize {
+        let len = self.tabs.len();
+        (1..len)
+            .map(|step| (self.active + if reverse { len - step } else { step }) % len)
+            .find(|&i| {
+                self.tabs[i]
+                    .group
+                    .and_then(|id| self.groups.get(&id))
+                    .is_none_or(|g| g.expanded)
+            })
+            .unwrap_or(self.active)
+    }
+
+    /// グループの末尾を閉じても、同じグループの前のタブを優先する。
+    pub(super) fn after_close(&self, index: usize) -> usize {
+        if index != self.active {
+            return self.active - usize::from(index < self.active);
+        }
+        if let Some(group) = self.tabs[index].group
+            && self.tabs.get(index + 1).and_then(|t| t.group) != Some(group)
+            && index > 0
+            && self.tabs[index - 1].group == Some(group)
+        {
+            return index - 1;
+        }
+        index.min(self.tabs.len().saturating_sub(2))
+    }
+
     /// ＋の追加位置。縦タブの末尾設定だけはグループ外に作る。
     pub(super) fn new_tab_position(&self) -> (usize, Option<u64>) {
         if self.vertical && !self.preferences.after_selected {
@@ -327,6 +356,37 @@ mod tests {
         app.update(Message::OpenInTab(PathBuf::new()), &workers);
         assert_eq!(app.active, app.tabs.len() - 1);
         assert_eq!(app.tabs[app.active].group, None);
+    }
+
+    #[test]
+    fn cycling_skips_closed_groups_and_closing_last_member_prefers_its_neighbor() {
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(PathBuf::new());
+        for _ in 0..3 {
+            app.update(Message::AddTab, &workers);
+        }
+        app.groups.insert(
+            7,
+            Group {
+                expanded: false,
+                ..Default::default()
+            },
+        );
+        app.tabs[1].group = Some(7);
+        app.tabs[2].group = Some(7);
+        app.switch(0);
+        app.update(Message::Keyboard(Key::NextTab), &workers);
+        assert_eq!(app.active, 3);
+        app.update(Message::Keyboard(Key::PreviousTab), &workers);
+        assert_eq!(app.active, 0);
+        assert!(!app.groups[&7].expanded);
+        app.switch(2);
+        app.remove_tab(2);
+        assert_eq!(app.current().group, Some(7));
+        assert_eq!(app.active, 1);
+        app.remove_tab(0);
+        assert_eq!(app.active, 0);
     }
 
     #[test]
