@@ -217,11 +217,12 @@ impl Explorer {
             | Key::SelectAll
             | Key::ClearSelection
             | Key::Enter => {}
-            Key::Copy | Key::Cut | Key::Paste | Key::Recycle => {
+            Key::Copy | Key::Cut | Key::Paste | Key::Recycle | Key::Rename => {
                 let action = match key {
                     Key::Copy => Action::Copy,
                     Key::Cut => Action::Cut,
                     Key::Paste => Action::Paste,
+                    Key::Rename => Action::Rename,
                     _ => Action::Recycle,
                 };
                 return self.selected_tag_action(action, workers);
@@ -230,7 +231,6 @@ impl Explorer {
             Key::Group(_)
             | Key::Extract(_)
             | Key::PermanentDelete
-            | Key::Rename
             | Key::NewFolder
             | Key::NewTextFile => return true,
             _ => return false,

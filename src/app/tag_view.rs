@@ -14,6 +14,8 @@ mod batch;
 pub use batch::TaggedSelection;
 mod drag;
 mod menu;
+mod rename;
+pub(super) use rename::Rename;
 
 pub struct Item {
     pub path: Arc<Path>,
@@ -86,6 +88,7 @@ pub enum Action {
     DragCopy,
     Cut,
     Paste,
+    Rename,
     Recycle,
     Assign(u64, bool),
     Create,
@@ -103,6 +106,11 @@ impl Action {
             Self::OpenWith => single && !item.directory,
             Self::NewTab | Self::NewWindow | Self::Terminal | Self::Pin => single && item.directory,
             Self::Paste => single && item.directory && item.path.parent().is_some(),
+            Self::Rename => {
+                single
+                    && item.path.file_name().is_some_and(|n| n.to_str().is_some())
+                    && matches!(item.identity, Some(Identity::Item(_)))
+            }
             Self::Parent => single && item.path.parent().is_some(),
             Self::Open | Self::Edit | Self::Properties => single,
             Self::GroupProperties => !single,
@@ -385,6 +393,7 @@ impl Explorer {
                     self.update(Message::DropFiles(transfer), ctx);
                 }
             }
+            Action::Rename => self.start_tag_rename(pending.row),
             Action::Assign(other, add) if self.tags.definitions.contains_key(&other) => {
                 if let Some(selected) = pending.batch.clone() {
                     self.save_tags(crate::tags::Edit::Assign(
@@ -481,6 +490,12 @@ impl Explorer {
 
     pub fn sync_tag_view(&mut self, workers: &Workers) {
         self.sync_tag_sort(workers);
+        // 別窓からのタグ変更などで編集中の行が消えたら、見えない入力欄を残さない。
+        if let Some(super::RenameTarget::Tagged(target)) = &self.rename_hint
+            && !target.current(self)
+        {
+            self.cancel_edit();
+        }
         let tab = &self.tabs[self.active];
         let Some(key) = tab.history.location().and_then(tag_key) else {
             self.tag_view = None;

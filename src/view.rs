@@ -907,6 +907,9 @@ impl Screen {
                         view,
                         tags::Details {
                             delete_focus: &mut self.delete_focus,
+                            edit: app.edit.as_ref(),
+                            focus,
+                            rename_field: &self.rename_field,
                             tags: &app.tags,
                             settings: &app.columns,
                             drag: &mut self.column_drag,

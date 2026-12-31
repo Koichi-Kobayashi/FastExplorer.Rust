@@ -573,7 +573,7 @@ pub struct Explorer {
     address_retry: Option<(u64, Generation, String)>,
     pub(crate) rename_delay: rename_delay::Delay,
     rename_follow: rename_follow::Follow,
-    rename_hint: Option<crate::journal::rename::Hint>,
+    rename_hint: Option<RenameTarget>,
     edit_id: u64,
     pending_row_menu: Option<recycle::PendingMenu>,
     pub busy: bool,
@@ -670,6 +670,11 @@ impl Probe {
 pub struct TreeState {
     pub expanded: bool,
     pub children: Option<Arc<io::Result<Vec<OsString>>>>,
+}
+
+enum RenameTarget {
+    Folder(crate::journal::rename::Hint),
+    Tagged(tag_view::Rename),
 }
 
 pub enum EditKind {
@@ -4110,7 +4115,9 @@ impl Explorer {
         self.completion.clear();
         self.typing.reset();
         self.rename_hint = match &kind {
-            EditKind::Rename(path) => rename_paths::hint(&self.tabs[self.active], path),
+            EditKind::Rename(path) => {
+                rename_paths::hint(&self.tabs[self.active], path).map(RenameTarget::Folder)
+            }
             _ => None,
         };
         self.edit_id = self.edit_id.wrapping_add(1);
@@ -4200,7 +4207,13 @@ impl Explorer {
         }
         let tab = &self.tabs[self.active];
         // /ren は編集欄を経由しない。コマンドで確定した一覧の行を同様に照合する。
-        let Some(hint) = hint.or_else(|| rename_paths::hint(tab, &path)) else {
+        // タグ一覧が差し替わった場合、同じ名前の通常行へは操作を引き継がない。
+        let hint = match hint {
+            Some(RenameTarget::Tagged(target)) => target.hint(self, &path),
+            Some(RenameTarget::Folder(hint)) => Some(hint),
+            None => rename_paths::hint(tab, &path),
+        };
+        let Some(hint) = hint else {
             self.note = crate::language::tr("対象を確認できませんでした").into();
             return;
         };

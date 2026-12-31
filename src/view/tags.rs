@@ -24,6 +24,9 @@ pub(super) fn location_title<'a>(path: &'a Path, tags: &'a Tags) -> std::borrow:
 
 pub(super) struct Details<'a> {
     pub(super) delete_focus: &'a mut delete::Focus,
+    pub(super) edit: Option<&'a Edit>,
+    pub(super) focus: bool,
+    pub(super) rename_field: &'a std::cell::Cell<Option<(Id, Rect)>>,
     pub tags: &'a Tags,
     pub settings: &'a columns::Settings,
     pub drag: &'a mut Option<ColumnDrag>,
@@ -43,6 +46,9 @@ pub(super) fn tab(
     use crate::app::tag_view::Action;
     let Details {
         delete_focus,
+        edit,
+        focus,
+        rename_field,
         tags,
         settings,
         drag,
@@ -108,6 +114,11 @@ pub(super) fn tab(
         preferences.full_row,
     );
     view.interaction.path.insert(&mut cols);
+    let rename = edit.filter(|e| matches!(e.kind, EditKind::Rename(_)));
+    if focus && rename.is_some() {
+        // 列の並べ替え後も、横スクロールの先にある名前欄を表示する。
+        view.table.horizontal_offset = (cols.left[Column::Name as usize] - 6.).max(0.);
+    }
     view.poll_drag(ui);
     let enabled = ui.is_enabled() && !egui::Popup::is_any_open(ui.ctx());
     if can_resize && enabled {
@@ -168,7 +179,7 @@ pub(super) fn tab(
                 if item.directory && hover.is_some_and(|h| name.contains(h.pos)) {
                     landing = Some((item, name.intersect(body)));
                 }
-                if preview.is_none() && external.is_none() {
+                if rename.is_none() && preview.is_none() && external.is_none() {
                     if response.secondary_clicked() {
                         view.context_select(i);
                         if let Some(point) = context_menu::cursor_position() {
@@ -222,7 +233,22 @@ pub(super) fn tab(
                 };
                 glyph(ui, name.with_max_x(name.left() + 22.), icon, p.muted, 15.);
                 let text = name.with_min_x(name.left() + 26.);
-                label(ui, text, &entry.name.to_string_lossy(), p.text, size);
+                // 同じファイル名が複数の親にあるため、絶対パスで編集欄を決める。
+                if let Some(edit) =
+                    rename.filter(|e| matches!(&e.kind, EditKind::Rename(target) if target == path))
+                {
+                    rename_field.set(Some(editor(
+                        ui,
+                        text,
+                        edit,
+                        focus,
+                        rename_length(&edit.text, entry.directory),
+                        size,
+                        out,
+                    )));
+                } else {
+                    label(ui, text, &entry.name.to_string_lossy(), p.text, size);
+                }
                 let full_path = view.interaction.path.cell(&cols, r);
                 if ui.is_rect_visible(full_path) {
                     label(ui, full_path, &path.to_string_lossy(), p.muted, size);
@@ -264,7 +290,7 @@ pub(super) fn tab(
                         _ => {}
                     }
                 }
-                if preview.is_some() || external.is_some() {
+                if rename.is_some() || preview.is_some() || external.is_some() {
                     continue;
                 }
                 if response.double_clicked() && !modifiers.ctrl && !modifiers.shift {

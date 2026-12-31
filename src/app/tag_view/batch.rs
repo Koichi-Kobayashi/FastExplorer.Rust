@@ -25,6 +25,7 @@ impl Action {
                 | Self::DragCopy
                 | Self::Cut
                 | Self::Paste
+                | Self::Rename
                 | Self::Recycle
                 | Self::Assign(..)
                 | Self::Edit

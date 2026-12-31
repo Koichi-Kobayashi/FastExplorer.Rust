@@ -3,6 +3,8 @@ use super::*;
 use fast_explorer::{entries::Entry, shell};
 
 pub(crate) struct Hint {
+    // タグ結果では列挙時に取得した親の経路と項目の ID も照合できる。
+    source: Option<TransferSource>,
     directory: bool,
     hidden: bool,
     created: u64,
@@ -13,6 +15,7 @@ pub(crate) struct Hint {
 impl From<&Entry> for Hint {
     fn from(entry: &Entry) -> Self {
         Self {
+            source: None,
             directory: entry.directory,
             hidden: entry.hidden,
             created: entry.created,
@@ -23,6 +26,13 @@ impl From<&Entry> for Hint {
 }
 
 impl Hint {
+    pub(crate) fn tagged(entry: &Entry, source: &TransferSource) -> Self {
+        Self {
+            source: Some(source.clone()),
+            ..entry.into()
+        }
+    }
+
     fn matches(&self, version: Version) -> bool {
         self.directory == (version.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0)
             && self.hidden == (version.attrs & FILE_ATTRIBUTE_HIDDEN.0 != 0)
@@ -59,6 +69,12 @@ impl Pending {
         let step = ParentCache::default()
             .prepare(path, &path.with_file_name(name), version)
             .ok_or_else(|| io::Error::other("親フォルダーの実体を確認できません"))?;
+        if hint
+            .source
+            .is_some_and(|source| !source.matches_step(&step))
+        {
+            return Err(replaced());
+        }
         Ok(Self(step))
     }
 

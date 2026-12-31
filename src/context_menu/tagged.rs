@@ -43,6 +43,7 @@ impl Menu {
             (Item::Copy, A::Copy),
             (Item::Paste, A::Paste),
             (Item::CopyPath, A::CopyPath),
+            (Item::Rename, A::Rename),
             (Item::Tag, A::Edit),
             (Item::Delete, A::Recycle),
             (Item::Properties, A::Properties),

@@ -86,6 +86,7 @@ impl Fixture {
             .as_ref()
             .is_some_and(|v| v.loading() || v.pending.is_some())
             || self.app.tabs[self.app.active].loading
+            || self.app.busy
         {
             assert!(Instant::now() < limit);
             if let Some(message) = self.workers.next() {
@@ -102,6 +103,111 @@ impl Fixture {
         let message = view.action(row, action);
         self.app.update(message, &self.workers);
     }
+}
+
+#[test]
+fn tag_rename_edits_one_absolute_path_inline_and_moves_only_its_tags() -> io::Result<()> {
+    use crate::{app::EditKind, keyboard::Key, settings::Store};
+    let mut f = Fixture::new()?;
+    let id = f.app.tags.id_for_key("確認").unwrap();
+    let view = f.app.tag_view.as_mut().unwrap();
+    view.select(1);
+    view.table.horizontal_offset = 200.;
+    f.app.update(Message::Keyboard(Key::Rename), &f.workers);
+    f.wait();
+    let edit = f.app.edit.as_ref().unwrap();
+    assert!(matches!(&edit.kind, EditKind::Rename(p) if p == &f.second));
+    assert_eq!(edit.text, "資料.txt");
+    let ctx = f.workers.ctx();
+    view::install_fonts(&ctx);
+    let mut screen = view::Screen::default();
+    // 名前部分だけが選択され、同名のもう一方の行や拡張子に入力が及ばない。
+    for events in [vec![], vec![Event::Text("更新😀".into())]] {
+        let mut out = vec![];
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100., 640.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| out = screen.draw(ui, &mut f.app),
+        );
+        frame.textures_delta.clear();
+        for msg in out {
+            f.app.update(msg, &f.workers);
+        }
+    }
+    assert_eq!(f.app.edit.as_ref().unwrap().text, "更新😀.txt");
+    let new = f.second.with_file_name("更新😀.txt");
+    let root = f.root.path();
+    f.app.store = Some(std::rc::Rc::new(Store::start_in(
+        f.workers.for_pane(),
+        false,
+        root.into(),
+        root.into(),
+    )?));
+    f.app.update(Message::Submit, &f.workers);
+    f.wait();
+    assert!(
+        f.first.exists() && !f.second.exists() && new.exists(),
+        "{}",
+        f.app.note
+    );
+    let limit = Instant::now() + Duration::from_secs(10);
+    while !f.app.tags.has(&new, id) {
+        assert!(Instant::now() < limit, "{}", f.app.note);
+        f.app.poll_settings(&f.workers);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(f.app.tags.has(&f.first, id) && !f.app.tags.has(&f.second, id));
+    assert!(f.app.journal.job(false).is_some());
+    f.app.sync_tag_view(&f.workers);
+    f.wait();
+    let rows = f.app.active_tag_view().unwrap().items.as_ref().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|i| i.path.as_ref() == new));
+    f.app.store = None;
+    Ok(())
+}
+
+#[test]
+fn tag_rename_rejects_changed_selection_and_replaced_parents() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    f.request(0, Action::Rename);
+    f.wait();
+    assert!(f.app.edit.is_some());
+    f.app
+        .update(Message::EditText("未確定.txt".into()), &f.workers);
+    f.app.update(Message::Cancel, &f.workers);
+    assert!(f.app.edit.is_none() && !f.app.busy && f.first.exists());
+    f.request(0, Action::Rename);
+    f.wait();
+    f.app
+        .update(Message::EditText("変更しない.txt".into()), &f.workers);
+    f.app.tag_view.as_mut().unwrap().select(1);
+    f.app.update(Message::Submit, &f.workers);
+    assert!(!f.app.busy && f.first.exists() && f.second.exists());
+
+    // 元ファイルを丸ごと新しい親へ戻す。名前・サイズ・日時・ファイル ID は全て同じ。
+    f.request(0, Action::Rename);
+    f.wait();
+    let folder = f.first.parent().unwrap();
+    let saved = f.root.path().join("元の親");
+    fs::rename(folder, &saved)?;
+    fs::create_dir(folder)?;
+    fs::rename(saved.join(f.first.file_name().unwrap()), &f.first)?;
+    f.app
+        .update(Message::EditText("変更しない.txt".into()), &f.workers);
+    f.app.update(Message::Submit, &f.workers);
+    assert!(f.app.busy);
+    f.wait();
+    assert!(f.first.exists() && f.second.exists());
+    assert!(!f.first.with_file_name("変更しない.txt").exists());
+    assert!(f.app.journal.job(false).is_none());
+    Ok(())
 }
 
 #[test]
@@ -485,6 +591,7 @@ fn tag_open_commands_reject_wrong_kinds_and_multiple_selection_before_launch() -
         Action::NewTab,
         Action::NewWindow,
         Action::Paste,
+        Action::Rename,
         Action::Parent,
     ] {
         assert!(
