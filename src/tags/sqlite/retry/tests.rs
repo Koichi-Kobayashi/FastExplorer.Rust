@@ -46,8 +46,8 @@ impl Fixture {
         let step = ParentCache::default()
             .prepare(&from, &to, Version::read(&from)?)
             .unwrap();
-        fs::rename(&from, &to)?;
         peer.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
+        fs::rename(&from, &to)?;
         Ok(Self {
             writer,
             peer,
@@ -76,6 +76,154 @@ impl Fixture {
         assert_eq!(count, 1);
         Ok(())
     }
+}
+
+#[test]
+fn extended_wait_rechecks_assignments_and_children_against_the_original_move() -> io::Result<()> {
+    let child = Path::new(r"子\資料📁.txt");
+    for change in ["none", "tag", "file"] {
+        let mut f = Fixture::prepare(Some(child))?;
+        let edit = f.edit();
+        let source = f.step.from.join(child);
+        let dest = f.step.to.join(child);
+        let mut waits = 0;
+        let result = f
+            .writer
+            .save_with_status(f.tmp.path(), &f.before, edit, |wait| {
+                assert!(!wait.is_zero());
+                waits += 1;
+                if waits == 1 {
+                    return true;
+                }
+                assert_eq!(waits, 2);
+                match change {
+                    "tag" => f
+                        .peer
+                        .execute_batch("UPDATE tag_assignments SET assigned_utc='2002'")
+                        .unwrap(),
+                    "file" => {
+                        // 待機中にハンドルを残さず、同じ名前・内容の別ファイルも検出する。
+                        fs::rename(&dest, f.tmp.path().join("元の子")).unwrap();
+                        fs::write(&dest, "移動").unwrap();
+                    }
+                    _ => {}
+                }
+                f.peer.execute_batch("COMMIT").unwrap();
+                true
+            });
+        assert_eq!(waits, 2);
+        if change == "none" {
+            assert!(result?.1);
+            f.check(&dest, "2001")?;
+        } else {
+            assert!(result.is_err());
+            f.check(&source, if change == "tag" { "2002" } else { "2001" })?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn extended_wait_stops_without_a_deferred_write_when_another_save_arrives() -> io::Result<()> {
+    let mut f = Fixture::moved()?;
+    let edit = f.edit();
+    let mut waits = 0;
+    let result = f
+        .writer
+        .save_with_status(f.tmp.path(), &f.before, edit, |_| {
+            waits += 1;
+            waits == 1
+        });
+    assert_eq!(waits, 2);
+    assert!(result.is_err());
+    f.peer.execute_batch("COMMIT").map_err(db)?;
+    let _ = f.writer.read(f.tmp.path(), &f.tmp.path().join("unused"))?;
+    f.check(&f.step.from, "2001")
+}
+
+#[test]
+fn closing_store_drains_following_sessions_in_order_while_the_tag_writer_is_locked()
+-> io::Result<()> {
+    use crate::{
+        session::Session,
+        settings::{ResultMessage, Save, Store},
+        worker::Workers,
+    };
+    use std::sync::mpsc;
+
+    let f = Fixture::moved()?;
+    let root = f.tmp.path();
+    let store = Store::start_in(Workers::prepare(), true, root.into(), root.into())?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let tags = loop {
+        if let Some(ResultMessage::Tags(result)) = store.poll() {
+            break Arc::new(result?);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "タグの初回読み込みが完了しません"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let (sent, received) = mpsc::channel();
+    let started = Instant::now();
+    assert!(store.save(Save::Tags(tags, f.edit())));
+    // 延長待ちで受け取る1件目を捨てたり、2件目より後に書いたりしないこと。
+    for name in ["最初", "最後"] {
+        let folder = root.join(name);
+        fs::create_dir(&folder)?;
+        let session = Session::parse(&format!(
+            "0 false true\n-\n0\tfalse\t13\t{}\t\n",
+            folder.display()
+        ))?;
+        assert!(store.save(Save::FinishSession(session, sent.clone())));
+    }
+    // 書き込みを待たずにウィンドウを閉じる。通常の約4秒の競合待ちは許容するが、
+    // 終了時まで延長の30秒を使ってはならない。試験中は別接続のロックを解かない。
+    drop(store);
+    assert!(started.elapsed() < Duration::from_secs(20));
+    received.try_recv().unwrap()?;
+    received.try_recv().unwrap()?;
+    let last = Session::read(&root.join("session-v1.txt"))?.unwrap();
+    assert_eq!(last.tabs[0].path, root.join("最後"));
+    f.peer.execute_batch("COMMIT").map_err(db)?;
+    f.check(&f.step.from, "2001")
+}
+
+#[test]
+fn real_lock_beyond_four_seconds_retains_the_moved_assignment() -> io::Result<()> {
+    let mut f = Fixture::moved()?;
+    f.writer
+        .0
+        .as_ref()
+        .unwrap()
+        .busy_timeout(Duration::from_secs(2))
+        .map_err(db)?;
+    let edit = f.edit();
+    let started = Instant::now();
+    let mut released = false;
+    let (_, retried) = f
+        .writer
+        .save_with_status(f.tmp.path(), &f.before, edit, |interval| {
+            if started.elapsed() < Duration::from_millis(4100) {
+                std::thread::sleep(interval);
+            } else {
+                assert!(!released);
+                f.peer.execute_batch("COMMIT").unwrap();
+                released = true;
+            }
+            true
+        })?;
+    assert!(released && retried);
+    let timeout: i64 = f
+        .writer
+        .0
+        .as_ref()
+        .unwrap()
+        .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+        .map_err(db)?;
+    assert_eq!(timeout, 2000);
+    f.check(&f.step.to, "2001")
 }
 
 #[test]

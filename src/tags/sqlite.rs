@@ -518,7 +518,7 @@ impl Database {
 
     #[cfg(test)]
     pub fn save(&mut self, root: &Path, before: &Tags, edit: Edit) -> io::Result<Tags> {
-        self.save_with_status(root, before, edit)
+        self.save_with_status(root, before, edit, |_| false)
             .map(|(tags, _)| tags)
     }
 
@@ -527,18 +527,35 @@ impl Database {
         root: &Path,
         before: &Tags,
         edit: Edit,
+        wait_if_idle: impl FnMut(Duration) -> bool,
     ) -> io::Result<(Tags, bool)> {
-        self.save_with_pause(root, before, edit, || {
-            std::thread::sleep(Duration::from_millis(25))
-        })
+        self.save_with_retry(
+            root,
+            before,
+            edit,
+            || std::thread::sleep(Duration::from_millis(25)),
+            wait_if_idle,
+        )
     }
 
+    #[cfg(test)]
     fn save_with_pause(
         &mut self,
         root: &Path,
         before: &Tags,
         edit: Edit,
         pause: impl FnOnce(),
+    ) -> io::Result<(Tags, bool)> {
+        self.save_with_retry(root, before, edit, pause, |_| false)
+    }
+
+    fn save_with_retry(
+        &mut self,
+        root: &Path,
+        before: &Tags,
+        edit: Edit,
+        pause: impl FnOnce(),
+        wait_if_idle: impl FnMut(Duration) -> bool,
     ) -> io::Result<(Tags, bool)> {
         // ダイアログの入力中や書き込み待ちに同名の別ファイルへ変わっていれば、
         // 1件でも違えば一括更新全体を中止する。ディスク照合は書き込みロックの前。
@@ -551,7 +568,7 @@ impl Database {
             return Err(io::Error::other("選択内容を確認してください"));
         }
         let c = self.connection(&root.join("data.db"))?;
-        let (tx, guards) = retry::begin(c, before, &edit, pause)?;
+        let (tx, guards) = retry::begin(c, before, &edit, pause, wait_if_idle)?;
         if !version(&tx)? {
             return Err(invalid());
         }

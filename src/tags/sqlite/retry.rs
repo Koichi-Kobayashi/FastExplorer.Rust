@@ -1,5 +1,5 @@
-//! ファイル操作は完了済み。タグの書き込みを開始できなかった場合だけ、
-//! 同じ設定スレッド上で次の操作に進む前に一度だけ再試行する。
+//! ファイル操作は完了済み。確認済みの移動でタグの書き込みを開始できなかった
+//! 場合だけ、同じ設定スレッドで、最初の照合情報を維持したまま再試行する。
 use super::*;
 use crate::journal::{Guards, Step, Version};
 use rusqlite::Transaction;
@@ -8,6 +8,7 @@ use std::{
     fs::{File, OpenOptions},
     os::windows::fs::OpenOptionsExt,
     path::Component,
+    time::Instant,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
@@ -82,6 +83,7 @@ pub(super) fn begin<'a>(
     before: &Tags,
     edit: &Edit,
     pause: impl FnOnce(),
+    mut wait_if_idle: impl FnMut(Duration) -> bool,
 ) -> io::Result<(Transaction<'a>, Option<Vec<File>>)> {
     let (steps, forward) = match edit {
         Edit::Moved(steps, forward) => (steps, *forward),
@@ -129,6 +131,7 @@ pub(super) fn begin<'a>(
         c.busy_timeout(timeout)?;
         tx
     };
+    let started = Instant::now();
     let first = match attempt(Duration::ZERO) {
         Ok(tx) => return Ok((tx, None)),
         Err(e) if busy(&e) => e,
@@ -200,8 +203,25 @@ pub(super) fn begin<'a>(
     };
     let versions = inspect()?.0;
     pause();
-    let wait = (timeout * 2).min(Duration::from_millis(i32::MAX as u64));
-    let tx = attempt(wait).map_err(db)?;
+    // WPF のタグ用接続と同じ30秒を上限にする。従来の待機時間を使い切ったら、
+    // 次の保存要求・終了通知が届くまでの空き時間だけを使う。待機中には
+    // トランザクションもファイルハンドルも保持せず、移動そのものは繰り返さない。
+    const BUDGET: Duration = Duration::from_secs(30);
+    let remaining = || BUDGET.saturating_sub(started.elapsed());
+    let mut wait = timeout.saturating_mul(2).min(remaining());
+    let tx = loop {
+        match attempt(wait) {
+            Ok(tx) => break tx,
+            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                let interval = remaining().min(Duration::from_millis(125));
+                if interval.is_zero() || !wait_if_idle(interval) {
+                    return Err(db(e));
+                }
+                wait = Duration::ZERO;
+            }
+            Err(e) => return Err(db(e)),
+        }
+    };
     if snapshot(&tx, before, &moves, &affected)? != original {
         return Err(conflict());
     }

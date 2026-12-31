@@ -198,11 +198,12 @@ impl Store {
                 )));
                 ctx.request_repaint();
                 let mut initial: Option<Pending> = None;
+                let mut queued = None;
                 loop {
-                    let edit = match &mut initial {
+                    let edit = queued.take().or_else(|| match &mut initial {
                         Some(pending) => pending.next_edit(&edits),
                         None => edits.recv().ok(),
-                    };
+                    });
                     // ドライブ確認中も通常の設定変更は処理する。お気に入りの編集・再起動・
                     // 終了は待たせず、確認済みの分を同じ保存スレッドで先に確定する。
                     if matches!(
@@ -318,7 +319,19 @@ impl Store {
                                     | crate::tags::Edit::Moved(..)
                                     | crate::tags::Edit::Transferred(..)
                             );
-                            let result = tag_db.save_with_status(&shared.root, &before, edit);
+                            // ロックの長い場合だけ待機を延長する。保存や終了が来たら
+                            // 即座に延長を中止し、受信した依頼を次のループの先頭で扱う。
+                            let result =
+                                tag_db.save_with_status(&shared.root, &before, edit, |wait| {
+                                    match edits.recv_timeout(wait) {
+                                        Ok(next) => {
+                                            queued = Some(next);
+                                            false
+                                        }
+                                        Err(mpsc::RecvTimeoutError::Timeout) => true,
+                                        Err(mpsc::RecvTimeoutError::Disconnected) => false,
+                                    }
+                                });
                             if result.is_err() {
                                 // 競合した操作を再実行せず、最新の一覧と失敗理由を順に返す。
                                 if let Ok(current) = tag_db.read(&shared.root, &tags) {
