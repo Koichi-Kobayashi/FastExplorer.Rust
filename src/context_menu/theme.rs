@@ -1,7 +1,12 @@
 //! アプリの右クリックメニューをテーマ色で描画する。
-//! Windowsにキー操作、画面端の配置、サブメニューの開閉を任せ、Shell拡張の項目は変更しない。
+//! Windowsにキー操作と位置調整を任せ、Shellの通常項目は開いている間だけ描画を借りる。
 use eframe::egui::Color32;
-use std::cell::{Cell, RefCell};
+#[cfg(test)]
+mod tests;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM},
@@ -19,7 +24,7 @@ use windows::{
 };
 
 const HOOK: usize = 0x46454D4E;
-// Shell拡張から届く通知と区別する。Windowsへ渡すのは配列の番号だけ。
+// Shell拡張から届く描画通知と区別する。Windowsへ渡すのはポインターではなく通し番号。
 const FIRST: usize = 0x4645000000000000;
 
 #[derive(Clone, Copy)]
@@ -63,9 +68,12 @@ pub(crate) fn hint() -> Option<COLORREF> {
 }
 
 struct Item {
+    menu: HMENU,
+    original_data: usize,
     name: Vec<u16>,
     key: Vec<u16>,
     bitmap: HBITMAP,
+    source: Option<(i32, i32, bool)>,
     separator: bool,
     width: u32,
 }
@@ -77,8 +85,12 @@ struct Renderer {
     line: HBRUSH,
     font: HFONT,
     icons: HFONT,
-    rows: RefCell<Vec<Item>>,
+    rows: RefCell<HashMap<usize, Item>>,
+    next: Cell<usize>,
     apps: Option<HMENU>,
+    shell: Option<HMENU>,
+    // 開いている拡張メニューと元の背景ブラシ。外部が所有するブラシは解放しない。
+    opened: RefCell<Vec<(HMENU, HBRUSH)>>,
 }
 
 impl Drop for Renderer {
@@ -104,6 +116,11 @@ pub struct Skin {
 }
 impl Drop for Skin {
     fn drop(&mut self) {
+        // 終了通知が来ない経路でも、InvokeCommandの前に拡張側のデータへ戻す。
+        let opened = self.renderer.opened.take();
+        for (menu, brush) in opened.into_iter().rev() {
+            self.renderer.restore(menu, brush);
+        }
         unsafe {
             let _ = RemoveWindowSubclass(self.hwnd, Some(notify), HOOK);
         }
@@ -142,12 +159,15 @@ impl Skin {
         let renderer = Box::new(Renderer {
             colors,
             apps,
+            shell,
+            opened: RefCell::new(Vec::new()),
             font: font(w!("Yu Gothic UI"), 14),
             icons: font(w!("Segoe Fluent Icons"), 14),
             brush: unsafe { CreateSolidBrush(colors.fill) },
             hover: unsafe { CreateSolidBrush(colors.selected) },
             line: unsafe { CreateSolidBrush(colors.stroke) },
-            rows: RefCell::new(Vec::new()),
+            rows: RefCell::new(HashMap::new()),
+            next: Cell::new(FIRST),
         });
         if renderer.font.is_invalid()
             || renderer.icons.is_invalid()
@@ -162,51 +182,139 @@ impl Skin {
             return None;
         }
         let skin = Self { hwnd, renderer };
-        skin.renderer.prepare(root, shell);
+        skin.renderer.prepare(root, false);
         Some(skin)
     }
 }
 
 impl Renderer {
-    fn prepare(&self, menu: HMENU, skip: Option<HMENU>) {
-        if Some(menu) == skip {
+    // 展開中の親の直下だけを調べる。拡張が作る未展開の枝を再帰的に読まない。
+    fn is_shell(&self, menu: HMENU) -> bool {
+        self.shell == Some(menu)
+            || self.opened.borrow().iter().any(|&(parent, _)| unsafe {
+                (0..GetMenuItemCount(Some(parent))).any(|i| GetSubMenu(parent, i) == menu)
+            })
+    }
+
+    fn close(&self, menu: HMENU) {
+        let mut opened = self.opened.borrow_mut();
+        if let Some(pos) = opened.iter().position(|&(m, _)| m == menu) {
+            let (_, brush) = opened.remove(pos);
+            drop(opened);
+            self.restore(menu, brush);
+        }
+    }
+
+    fn restore(&self, menu: HMENU, brush: HBRUSH) {
+        unsafe {
+            for i in 0..GetMenuItemCount(Some(menu)) {
+                let mut info = MENUITEMINFOW {
+                    cbSize: size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_FTYPE | MIIM_DATA | MIIM_BITMAP,
+                    ..Default::default()
+                };
+                // 開いた後に項目を追加・削除する拡張もある。位置やコマンドIDだけで戻さない。
+                if GetMenuItemInfoW(menu, i as u32, true, &mut info).is_err() {
+                    continue;
+                }
+                let rows = self.rows.borrow();
+                let Some(row) = rows.get(&info.dwItemData).filter(|r| r.menu == menu) else {
+                    continue;
+                };
+                info.dwItemData = row.original_data;
+                info.fType &= !MFT_OWNERDRAW;
+                if info.hbmpItem.0.is_null() {
+                    info.hbmpItem = row.bitmap;
+                }
+                drop(rows);
+                let _ = SetMenuItemInfoW(menu, i as u32, true, &info);
+            }
+            let _ = SetMenuInfo(
+                menu,
+                &MENUINFO {
+                    cbSize: size_of::<MENUINFO>() as u32,
+                    fMask: MIM_BACKGROUND,
+                    hbrBack: brush,
+                    ..Default::default()
+                },
+            );
+        }
+        self.rows.borrow_mut().retain(|_, row| row.menu != menu);
+    }
+
+    fn prepare(&self, menu: HMENU, shell: bool) {
+        if !shell && self.shell == Some(menu) {
             return;
         }
         unsafe {
             let count = GetMenuItemCount(Some(menu));
+            let mut background = MENUINFO {
+                cbSize: size_of::<MENUINFO>() as u32,
+                fMask: MIM_BACKGROUND,
+                ..Default::default()
+            };
+            if count <= 0 || (shell && GetMenuInfo(menu, &mut background).is_err()) {
+                return;
+            }
             let dc = GetDC(None);
             if dc.is_invalid() {
                 return;
             }
             let old = SelectObject(dc, self.font.into());
-            let background = MENUINFO {
-                cbSize: size_of::<MENUINFO>() as u32,
-                fMask: MIM_BACKGROUND,
-                hbrBack: self.brush,
-                ..Default::default()
-            };
+            if shell {
+                self.opened.borrow_mut().push((menu, background.hbrBack));
+            }
+            background.hbrBack = self.brush;
             let _ = SetMenuInfo(menu, &background);
             for i in 0..count {
                 let mut info = MENUITEMINFOW {
                     cbSize: size_of::<MENUITEMINFOW>() as u32,
-                    fMask: MIIM_FTYPE | MIIM_BITMAP | MIIM_SUBMENU,
+                    fMask: MIIM_FTYPE | MIIM_DATA | MIIM_BITMAP | MIIM_SUBMENU,
                     ..Default::default()
                 };
                 if GetMenuItemInfoW(menu, i as u32, true, &mut info).is_err()
                     || info.fType.contains(MFT_OWNERDRAW)
+                    || info.fType.contains(MFT_BITMAP)
                 {
                     continue;
                 }
-                if !info.hSubMenu.is_invalid() {
-                    self.prepare(info.hSubMenu, skip);
+                if !shell && !info.hSubMenu.is_invalid() {
+                    self.prepare(info.hSubMenu, false);
                 }
+                // HBMMENU_CALLBACKやシステムの疑似ハンドルを実ビットマップとして扱わない。
+                let source = if info.hbmpItem.0.is_null() {
+                    None
+                } else if shell {
+                    let mut bitmap = BITMAP::default();
+                    if info.hbmpItem == HBMMENU_CALLBACK
+                        || info.hbmpItem.0 as usize <= HBMMENU_POPUP_MINIMIZE.0 as usize
+                        || GetObjectW(
+                            info.hbmpItem.into(),
+                            size_of::<BITMAP>() as i32,
+                            Some(std::ptr::from_mut(&mut bitmap).cast()),
+                        ) == 0
+                        || bitmap.bmWidth <= 0
+                        || bitmap.bmHeight <= 0
+                    {
+                        continue;
+                    }
+                    Some((bitmap.bmWidth, bitmap.bmHeight, bitmap.bmBitsPixel == 32))
+                } else {
+                    let side = GetSystemMetrics(SM_CXSMICON).clamp(16, 64);
+                    Some((side, side, true))
+                };
                 let separator = info.fType.contains(MFT_SEPARATOR);
                 let mut text = [0u16; 1024];
                 let n = GetMenuStringW(menu, i as u32, Some(&mut text), MF_BYPOSITION);
                 if n <= 0 && !separator {
                     continue;
                 }
-                let text = String::from_utf16_lossy(&text[..n.max(0) as usize]).replace("&&", "&");
+                let text = String::from_utf16_lossy(&text[..n.max(0) as usize]);
+                let text = if shell {
+                    shell_label(&text)
+                } else {
+                    text.replace("&&", "&")
+                };
                 let (title, shortcut) = text.split_once('\t').unwrap_or((&text, ""));
                 let name: Vec<_> = title.encode_utf16().collect();
                 let key: Vec<_> = shortcut.encode_utf16().collect();
@@ -221,21 +329,25 @@ impl Renderer {
                     + px(scale, if key.is_empty() { 64 } else { 84 }))
                 .clamp(px(scale, 176), px(scale, 700)) as u32;
                 let item = Item {
+                    menu,
+                    original_data: info.dwItemData,
+                    source,
                     name,
                     key,
                     width,
                     separator,
                     bitmap: info.hbmpItem,
                 };
-                let mut rows = self.rows.borrow_mut();
-                info.dwItemData = FIRST + rows.len();
-                rows.push(item);
-                drop(rows);
-                // ビットマップはPopupMenuが保持。Windows側と二重に描かないよう表示を外す。
+                info.dwItemData = self.next.get();
+                self.next.set(info.dwItemData + 1);
+                self.rows.borrow_mut().insert(info.dwItemData, item);
+                // 画像は元のメニューの所有物。Windows側と二重に描かないよう表示を外す。
                 info.fMask = MIIM_FTYPE | MIIM_DATA | MIIM_BITMAP;
                 info.hbmpItem = HBITMAP::default();
                 info.fType |= MFT_OWNERDRAW;
-                let _ = SetMenuItemInfoW(menu, i as u32, true, &info);
+                if SetMenuItemInfoW(menu, i as u32, true, &info).is_err() {
+                    self.rows.borrow_mut().remove(&info.dwItemData);
+                }
             }
             let _ = SelectObject(dc, old);
             let _ = ReleaseDC(None, dc);
@@ -313,17 +425,16 @@ impl Renderer {
                         ..r
                     };
                     DrawTextW(dc, &mut [0xe73e], &mut icon, flags | DT_CENTER);
-                } else if !row.bitmap.is_invalid() {
+                } else if let Some((width, height, alpha)) = row.source {
                     let src = CreateCompatibleDC(Some(dc));
                     if !src.is_invalid() {
                         let old = SelectObject(src, row.bitmap.into());
-                        let size = GetSystemMetrics(SM_CXSMICON).clamp(16, 64);
                         let side = px(16);
                         let blend = BLENDFUNCTION {
                             BlendOp: AC_SRC_OVER as u8,
                             BlendFlags: 0,
                             SourceConstantAlpha: if disabled { 100 } else { 255 },
-                            AlphaFormat: AC_SRC_ALPHA as u8,
+                            AlphaFormat: if alpha { AC_SRC_ALPHA as u8 } else { 0 },
                         };
                         let _ = AlphaBlend(
                             dc,
@@ -334,8 +445,8 @@ impl Renderer {
                             src,
                             0,
                             0,
-                            size,
-                            size,
+                            width,
+                            height,
                             blend,
                         );
                         SelectObject(src, old);
@@ -348,6 +459,18 @@ impl Renderer {
     }
 }
 
+// Shellの「開く(&O)」は「開く(O)」、エスケープされた「&&」は1文字の「&」。
+fn shell_label(label: &str) -> String {
+    let mut chars = label.chars().peekable();
+    let mut out = String::with_capacity(label.len());
+    while let Some(c) = chars.next() {
+        if c != '&' || chars.next_if_eq(&'&').is_some() {
+            out.push(c);
+        }
+    }
+    out
+}
+
 unsafe extern "system" fn notify(
     hwnd: HWND,
     msg: u32,
@@ -358,17 +481,23 @@ unsafe extern "system" fn notify(
 ) -> LRESULT {
     // TrackPopupMenuExは同期呼び出し。通知の有効期間はSkinの生存中に限られる。
     let renderer = unsafe { &*(data as *const Renderer) };
-    if msg == WM_INITMENUPOPUP && renderer.apps.is_some_and(|m| m.0 as usize == w.0) {
-        // Windowsの関連付け候補を追加してから、その項目もテーマ色に合わせる。
-        let result = unsafe { DefSubclassProc(hwnd, msg, w, l) };
-        renderer.prepare(HMENU(w.0 as _), None);
-        return result;
+    if msg == WM_INITMENUPOPUP {
+        let menu = HMENU(w.0 as _);
+        let shell = renderer.is_shell(menu);
+        if shell || renderer.apps == Some(menu) {
+            renderer.close(menu);
+            // Shellや関連付け候補が項目を追加し終わってから、開く階層に配色を反映する。
+            let result = unsafe { DefSubclassProc(hwnd, msg, w, l) };
+            renderer.prepare(menu, shell);
+            return result;
+        }
+    } else if msg == WM_UNINITMENUPOPUP {
+        renderer.close(HMENU(w.0 as _));
     }
     if msg == WM_MEASUREITEM && l.0 != 0 {
         let d = unsafe { &mut *(l.0 as *mut MEASUREITEMSTRUCT) };
         if d.CtlType == ODT_MENU
-            && let Some(i) = d.itemData.checked_sub(FIRST)
-            && let Some(row) = renderer.rows.borrow().get(i)
+            && let Some(row) = renderer.rows.borrow().get(&d.itemData)
         {
             d.itemWidth = row.width;
             d.itemHeight = px(renderer.colors.scale, if row.separator { 9 } else { 32 }) as u32;
@@ -378,8 +507,8 @@ unsafe extern "system" fn notify(
     if msg == WM_DRAWITEM && l.0 != 0 {
         let d = unsafe { &*(l.0 as *const DRAWITEMSTRUCT) };
         if d.CtlType == ODT_MENU
-            && let Some(i) = d.itemData.checked_sub(FIRST)
-            && let Some(row) = renderer.rows.borrow().get(i)
+            && let Some(row) = renderer.rows.borrow().get(&d.itemData)
+            && row.menu.0 == d.hwndItem.0
         {
             renderer.paint(d, row);
             return LRESULT(1);
