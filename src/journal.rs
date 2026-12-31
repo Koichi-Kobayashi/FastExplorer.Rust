@@ -55,6 +55,13 @@ fn pair(hi: u32, lo: u32) -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
 }
 impl Version {
+    // NTFSで直前に消えた名前を再使用すると、移動先で以前の作成日時だけを
+    // 引き継ぐことがある。コピー・移動の完了直後だけに使う比較キー。
+    // 操作開始時や取り消し前の照合には作成日時を含む Version 全体を使う。
+    fn publication_key(self) -> Self {
+        Self { created: 0, ..self }
+    }
+
     pub(crate) fn same_directory(self, expected: Self) -> bool {
         self.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0
             && self.attrs == expected.attrs
@@ -265,19 +272,20 @@ impl Step {
         for name in created {
             let path = folder.join(name);
             if let Ok(version) = Version::read(&path) {
-                targets.insert(version, path);
+                targets.insert(version.publication_key(), (path, version.created));
             }
         }
         before
             .into_iter()
             .filter_map(|mut step| {
-                let to = targets.remove(&step.version)?;
+                let (to, created) = targets.remove(&step.version.publication_key())?;
                 if step.to.parent() != Some(folder)
                     || !matches!(step.from.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
                 {
                     return None;
                 }
                 step.to = to;
+                step.version.created = created;
                 Some(step)
             })
             .collect()
@@ -289,6 +297,18 @@ impl Step {
         } else {
             (&self.to, &self.from)
         }
+    }
+
+    // ハンドルによる改名はUndo/Redoのたびに、元と先のどちらでも発生する。
+    // 改名済みの実体を同じハンドルで調べ、他の変更を履歴に取り込まない。
+    fn after_rename(&self, file: &File) -> Self {
+        let mut next = self.clone();
+        if let Ok(current) = Version::inspect(file)
+            && current.publication_key() == self.version.publication_key()
+        {
+            next.version = current;
+        }
+        next
     }
 
     fn execute(&self, redo: bool, guards: &mut Guards) -> io::Result<Self> {
@@ -314,9 +334,9 @@ impl Step {
             if Version::inspect(&file)? != self.version {
                 return Err(io::Error::other("操作後に項目が変更されました"));
             }
-            rename_handle(&file, dest)
-        })?;
-        Ok(self.clone())
+            rename_handle(&file, dest)?;
+            Ok(self.after_rename(&file))
+        })
     }
 }
 

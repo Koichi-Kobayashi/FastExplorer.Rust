@@ -230,6 +230,93 @@ fn shell_sender_roundtrips_unicode_paths_without_deleting_sources_on_rejection_o
 }
 
 #[test]
+#[ignore = "別の固定ドライブにテスト専用の一時ディレクトリを作成する"]
+fn mixed_volume_shell_drop_does_not_ask_the_sender_to_delete_either_file() -> Result<()> {
+    use fast_explorer::shell::menu::Prepared;
+    use std::fs;
+
+    let _ole = Apartment::enter()?;
+    let (local, remote) = crate::transfer::source_tests::test_volumes()?;
+    let folder = local.path().join("受け取り先");
+    fs::create_dir(&folder)?;
+    let first = remote.path().join("別ドライブ📄.txt");
+    let second = local.path().join("同じドライブ.txt");
+    fs::write(&first, b"copy")?;
+    fs::write(&second, b"move")?;
+    let paths = [first, second];
+    for keys in [MK_CONTROL, MK_SHIFT] {
+        let source = Prepared::new(&paths)?.drag_data()?;
+        let state = Rc::new(RefCell::new(State::default()));
+        let receiver: IDropTarget = Receiver {
+            state: state.clone(),
+            ctx: Context::default(),
+        }
+        .into();
+        let point = POINTL::default();
+        let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        let mut effect = allowed;
+        unsafe { receiver.DragEnter(&source, keys, point, &mut effect)? };
+        let mut hover = Hover {
+            pos: Pos2::ZERO,
+            drag: state.borrow().current.clone().expect("ShellのCF_HDROP"),
+            released: false,
+        };
+        // 先頭の表示はコピーでも、後続の同一ドライブだけが移動になる。
+        assert_eq!(hover.confirm(&folder, false), Some(Effect::Copy));
+        effect = allowed;
+        unsafe { receiver.Drop(&source, keys, point, &mut effect)? };
+        let mixed = keys == MK_SHIFT;
+        assert_eq!(
+            effect,
+            if mixed {
+                DROPEFFECT_NONE
+            } else {
+                DROPEFFECT_COPY
+            }
+        );
+        drop(source);
+        hover.drag = state.borrow_mut().dropped.take().expect("ドロップ受理");
+        hover.released = true;
+        assert_eq!(hover.confirm(&folder, false), Some(Effect::Copy));
+        assert_eq!(hover.drag.files.paths().collect::<Vec<_>>(), paths);
+        assert_eq!(fs::read(&paths[0])?, b"copy");
+        assert_eq!(fs::read(&paths[1])?, b"move");
+        let transfer = hover.transfer(folder.clone(), false, Effect::Copy).unwrap();
+        let crate::app::Message::DropDone(done) = transfer.run(true) else {
+            panic!("転送結果がありません");
+        };
+        assert!(done.result.is_ok(), "{:?}", done.result);
+        assert_eq!(done.mixed, mixed);
+        assert_eq!(
+            done.history.len(),
+            2,
+            "mixed={mixed} 記録済コピー={} 対象外={:?} 記録済={:?}",
+            done.recorded_copies,
+            done.unrecorded_paths,
+            done.history.iter().map(|step| &step.to).collect::<Vec<_>>()
+        );
+        assert_eq!(done.tag_paths.len(), usize::from(mixed));
+        assert_eq!(fs::read(&paths[0])?, b"copy");
+        assert_eq!(paths[1].try_exists()?, !mixed);
+        for (path, bytes) in paths.iter().zip([b"copy", b"move"]) {
+            assert_eq!(fs::read(folder.join(path.file_name().unwrap()))?, bytes);
+        }
+        let undo = crate::journal::replay(&done.history, false);
+        assert_eq!(undo.done.len(), 2, "{}", undo.note());
+        assert_eq!(fs::read_dir(&folder)?.count(), 0);
+        assert_eq!(fs::read(&paths[1])?, b"move");
+        if mixed {
+            let redo = crate::journal::replay(&undo.done, true);
+            assert_eq!(redo.done.len(), 2, "{}", redo.note());
+            assert_eq!(fs::read(&paths[0])?, b"copy");
+            assert!(!paths[1].try_exists()?);
+            assert_eq!(fs::read_dir(&folder)?.count(), 2);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn tagged_drop_uses_final_ctrl_state_after_the_last_preview() -> Result<()> {
     use crate::{
         app::Message,

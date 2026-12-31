@@ -334,11 +334,7 @@ impl Step {
     // ルートの作成日時だけを確定する。本文やストリームは公開前の記録を維持する。
     fn confirm_publication(mut self) -> io::Result<Self> {
         let current = Version::read(&self.to)?;
-        let expected = Version {
-            created: current.created,
-            ..self.version
-        };
-        if current != expected {
+        if current.publication_key() != self.version.publication_key() {
             return Err(changed());
         }
         if current != self.version {

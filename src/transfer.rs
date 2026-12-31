@@ -8,7 +8,7 @@ mod paste;
 #[cfg(test)]
 mod replacement_tests;
 #[cfg(test)]
-mod source_tests;
+pub(crate) mod source_tests;
 use crate::{
     app::Message,
     file_drop::Outcome,

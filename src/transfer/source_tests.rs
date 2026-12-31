@@ -1,11 +1,7 @@
 use super::*;
 use std::{fs, io};
 
-// 別ドライブのコピーを先に確定し、同じドライブからの2件目の移動で
-// 中止する。実際のShell通知、画面に渡す結果、Undo/Redoの対象を照合する。
-#[test]
-#[ignore = "別の固定ドライブにテスト専用の一時ディレクトリを作成する"]
-fn mixed_volume_cancel_keeps_only_the_published_copy_and_first_move() -> io::Result<()> {
+pub(crate) fn test_volumes() -> io::Result<(tempfile::TempDir, tempfile::TempDir)> {
     let here = std::env::current_dir()?.join("target");
     let there = std::env::var_os("FAST_EXPLORER_TEST_OTHER_VOLUME")
         .map(PathBuf::from)
@@ -14,8 +10,15 @@ fn mixed_volume_cancel_keeps_only_the_published_copy_and_first_move() -> io::Res
     assert!(merge::local_folder(&here) && merge::local_folder(&there));
     let mut builder = tempfile::Builder::new();
     builder.prefix("fe-mixed-");
-    let local = builder.tempdir_in(here)?;
-    let remote = builder.tempdir_in(there)?;
+    Ok((builder.tempdir_in(here)?, builder.tempdir_in(there)?))
+}
+
+// 別ドライブのコピーを先に確定し、同じドライブからの2件目の移動で
+// 中止する。実際のShell通知、画面に渡す結果、Undo/Redoの対象を照合する。
+#[test]
+#[ignore = "別の固定ドライブにテスト専用の一時ディレクトリを作成する"]
+fn mixed_volume_cancel_keeps_only_the_published_copy_and_first_move() -> io::Result<()> {
+    let (local, remote) = test_volumes()?;
     let target = local.path().join("転送先");
     fs::create_dir(&target)?;
     let other = remote.path().join("コピー.txt");

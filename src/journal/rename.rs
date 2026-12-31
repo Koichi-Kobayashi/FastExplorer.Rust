@@ -133,8 +133,9 @@ impl Pending {
         }
         rename_handle(&file, &step.to)?;
         // 親を保護したまま移動先を照合する。元々履歴対象外のリンク類は記録しない。
-        Ok(if step.confirmed() {
-            Arc::new(vec![step.clone()])
+        let next = step.after_rename(&file);
+        Ok(if next.confirmed() {
+            Arc::new(vec![next])
         } else {
             Group::default()
         })

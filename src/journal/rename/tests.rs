@@ -85,6 +85,39 @@ fn rename_keeps_case_only_unicode_names_and_undo_on_long_paths() -> io::Result<(
 }
 
 #[test]
+fn reused_destination_keeps_rename_history_but_later_changes_are_rejected() -> io::Result<()> {
+    use std::os::windows::fs::FileTimesExt;
+    use std::time::{Duration, SystemTime};
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("元.txt");
+    let target = root.path().join("再利用.txt");
+    fs::write(&source, b"original")?;
+    fs::write(&target, b"previous")?;
+    let set_created = |path: &Path, day: u64| {
+        let date = SystemTime::UNIX_EPOCH + Duration::from_secs(day * 86400);
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_times(fs::FileTimes::new().set_created(date))
+    };
+    // NTFSの名前再利用が有効な場合にも、無効なボリュームでも実際の結果を使う。
+    set_created(&target, 15000)?;
+    fs::remove_file(&target)?;
+    let record = prepare(&source, "再利用.txt")?.execute()?;
+    assert_eq!(record.len(), 1);
+    assert_eq!(record[0].version, Version::read(&target)?);
+    let undo = record[0].execute(false, &mut Guards::default())?;
+    assert_eq!(undo.version, Version::read(&source)?);
+    let redo = undo.execute(true, &mut Guards::default())?;
+    assert_eq!(redo.version, Version::read(&target)?);
+    set_created(&target, 16000)?;
+    assert!(redo.execute(false, &mut Guards::default()).is_err());
+    assert_eq!(fs::read(target)?, b"original");
+    assert!(!source.try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn rename_moves_only_the_named_link_without_recording_it() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     let target = root.path().join("target.txt");
