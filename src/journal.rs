@@ -4,7 +4,7 @@ pub(crate) mod copies;
 mod created;
 use created::changed;
 mod merged;
-pub(crate) use merged::create_directory;
+pub(crate) use merged::{check_shell_merge_source, create_directory};
 mod parents;
 pub(crate) mod permanent;
 pub(crate) mod publication;

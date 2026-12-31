@@ -1,7 +1,7 @@
 //! 結合後に空になった親の取り消し。個別のアクセス権が必要な親はそのまま残す。
 //! 再作成時には権限を書き換えず、元と同じ権限を継承した場合だけ子を戻す。
 use super::*;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use windows::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
@@ -11,13 +11,19 @@ use windows::{
         },
     },
     Win32::{
-        Foundation::{FILETIME, OBJ_CASE_INSENSITIVE, UNICODE_STRING},
+        Foundation::{ERROR_NO_TOKEN, FILETIME, OBJ_CASE_INSENSITIVE, UNICODE_STRING},
         Security::{
-            ACE_HEADER, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetAce,
+            ACE_HEADER, DACL_SECURITY_INFORMATION, EqualSid, GROUP_SECURITY_INFORMATION, GetAce,
             GetKernelObjectSecurity, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
-            INHERITED_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+            GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, GetTokenInformation,
+            INHERITED_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+            SE_DACL_PROTECTED, TOKEN_OWNER, TOKEN_PRIMARY_GROUP, TOKEN_QUERY, TokenOwner,
+            TokenPrimaryGroup,
         },
         System::IO::IO_STATUS_BLOCK,
+        System::Threading::{
+            GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+        },
     },
     core::PWSTR,
 };
@@ -78,6 +84,48 @@ pub(crate) fn create_directory(path: &Path) -> io::Result<File> {
 #[derive(PartialEq, Eq)]
 pub(super) struct Access(Vec<u32>);
 
+// 所有者とグループは DACL の継承だけでは再現できない。元の親を取り除く前に
+// 新規作成時の既定値と比べる。実際に復元するときもセキュリティ記述子全体を照合する。
+// 呼び出し元が Windows から取得した有効な SID を、呼び出し中は保持すること。
+unsafe fn matches_creator(owner: PSID, group: PSID) -> windows::core::Result<bool> {
+    if owner.0.is_null() || group.0.is_null() {
+        return Ok(false);
+    }
+    unsafe {
+        let mut token = HANDLE::default();
+        match OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) {
+            Ok(()) => {}
+            Err(e) if e.code() == ERROR_NO_TOKEN.to_hresult() => {
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+            }
+            Err(e) => return Err(e),
+        }
+        let _token = OwnedHandle::from_raw_handle(token.0);
+        // 構造体と SID をポインター境界の同じバッファで受け取る。次の取得前に比較する。
+        let mut buf = [0usize; 32];
+        let mut len = 0;
+        let mut query = |kind, buf: &mut [usize; 32]| {
+            GetTokenInformation(
+                token,
+                kind,
+                Some(buf.as_mut_ptr().cast()),
+                size_of_val(buf) as u32,
+                &mut len,
+            )
+        };
+        query(TokenOwner, &mut buf)?;
+        if EqualSid(owner, (*buf.as_ptr().cast::<TOKEN_OWNER>()).Owner).is_err() {
+            return Ok(false);
+        }
+        query(TokenPrimaryGroup, &mut buf)?;
+        Ok(EqualSid(
+            group,
+            (*buf.as_ptr().cast::<TOKEN_PRIMARY_GROUP>()).PrimaryGroup,
+        )
+        .is_ok())
+    }
+}
+
 impl Access {
     fn read(file: &File) -> io::Result<Option<Self>> {
         let flags =
@@ -112,6 +160,13 @@ impl Access {
                     return Ok(None);
                 }
             }
+            let mut owner = PSID::default();
+            let mut group = PSID::default();
+            GetSecurityDescriptorOwner(sd, &mut owner, &mut Default::default())?;
+            GetSecurityDescriptorGroup(sd, &mut group, &mut Default::default())?;
+            if !matches_creator(owner, group).unwrap_or(false) {
+                return Ok(None);
+            }
             Ok(Some(Self(data)))
         }
     }
@@ -122,6 +177,26 @@ impl Access {
         }
         Ok(())
     }
+}
+
+// Shell に結合を任せると、子だけ移動して元の親を残すようには指定できない。
+// その場合は送出する前に、消えては困る親を含む操作全体を止める。
+pub(crate) fn check_shell_merge_source(path: &Path, expected: Version) -> io::Result<()> {
+    let directory = OpenOptions::new()
+        .access_mode((FILE_READ_ATTRIBUTES | READ_CONTROL).0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .open(path)?;
+    if !Version::inspect(&directory)?.same_directory(expected) {
+        return Err(changed());
+    }
+    directory_streams(&directory)?;
+    if Access::read(&directory)?.is_none() {
+        return Err(io::Error::other(
+            "結合元のアクセス権を復元できないため、Windows での結合を中止しました",
+        ));
+    }
+    Ok(())
 }
 
 fn open_source(path: &Path, expected: Version) -> io::Result<File> {
@@ -199,6 +274,33 @@ impl Step {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn inherited_permissions_are_not_enough_when_owner_or_group_differs() -> io::Result<()> {
+        use windows::Win32::Security::{CreateWellKnownSid, WinNullSid};
+        let root = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
+        let original = root.path().join("結合元");
+        fs::create_dir(&original)?;
+        let version = Version::read(&original)?;
+        let mut access = Access::read(&open_source(&original, version)?)?.ok_or_else(changed)?;
+        // 実ファイルの権限は一切変えず、比較する SID だけをメモリ上で入れ替える。
+        let sd = PSECURITY_DESCRIPTOR(access.0.as_mut_ptr().cast());
+        let mut null_sid = [0u32; 20];
+        let other = PSID(null_sid.as_mut_ptr().cast());
+        unsafe {
+            let mut owner = PSID::default();
+            let mut group = PSID::default();
+            GetSecurityDescriptorOwner(sd, &mut owner, &mut Default::default())?;
+            GetSecurityDescriptorGroup(sd, &mut group, &mut Default::default())?;
+            let mut len = size_of_val(&null_sid) as u32;
+            CreateWellKnownSid(WinNullSid, None, Some(other), &mut len)?;
+            assert!(matches_creator(owner, group)?);
+            assert!(!matches_creator(other, group)?);
+            assert!(!matches_creator(owner, other)?);
+        }
+        assert_eq!(Version::read(&original)?, version);
+        Ok(())
+    }
 
     #[test]
     fn temp_folder_cleanup_requires_restorable_inheritance() -> io::Result<()> {
@@ -300,6 +402,14 @@ mod tests {
                 .ok_or_else(|| io::Error::other("専用の継承元が必要です"))?,
         )?;
         let b = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
+        // 検証スクリプトが個別の権限を設定した親は Shell での結合対象にできない。
+        // その下にできた継承だけの子は、同じハンドル共有条件で検査を通る。
+        let special = a.path().parent().unwrap();
+        assert!(check_shell_merge_source(special, Version::read(special)?).is_err());
+        let version = Version::read(a.path())?;
+        let _guard = guard_directory(a.path(), version)?;
+        check_shell_merge_source(a.path(), version)?;
+        drop(_guard);
         let paths = [a.path().join("結合元"), b.path().join("結合元")];
         let mut steps = Vec::new();
         for (index, path) in paths.iter().enumerate() {

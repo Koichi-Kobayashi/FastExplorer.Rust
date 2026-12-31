@@ -198,7 +198,8 @@ pub(super) fn tree(
                 return Err(fill("{0} を確認できません。", to.display()));
             }
             if moving {
-                inspect_merge_folder(&from, version, false).map_err(|e| failure(&from, e))?;
+                crate::journal::check_shell_merge_source(&from, version)
+                    .map_err(|e| failure(&from, e))?;
             }
             Some(crate::journal::guard_directory(&to, expected).map_err(|e| failure(&to, e))?)
         } else {
