@@ -65,6 +65,22 @@ pub enum Save {
     RepairSession(mpsc::Sender<io::Result<PathBuf>>),
     ExportSession(crate::session::Session, mpsc::Sender<io::Result<PathBuf>>),
 }
+
+impl Save {
+    // 終了時の保存と応答待ちの依頼は、タグの通常待機中でも先に進める。
+    fn interrupts_tag_wait(&self) -> bool {
+        matches!(
+            self,
+            Self::Session(..)
+                | Self::FinishSession(..)
+                | Self::RepairSession(..)
+                | Self::ExportSession(..)
+                | Self::Language(..)
+                | Self::Restart { .. }
+        )
+    }
+}
+
 pub enum ResultMessage {
     RestoreWarning(String),
     Preferences(io::Result<(crate::preferences::Preferences, crate::background::Design)>),
@@ -198,9 +214,9 @@ impl Store {
                 )));
                 ctx.request_repaint();
                 let mut initial: Option<Pending> = None;
-                let mut queued = None;
+                let mut queued = std::collections::VecDeque::new();
                 loop {
-                    let edit = queued.take().or_else(|| match &mut initial {
+                    let edit = queued.pop_front().or_else(|| match &mut initial {
                         Some(pending) => pending.next_edit(&edits),
                         None => edits.recv().ok(),
                     });
@@ -319,19 +335,43 @@ impl Store {
                                     | crate::tags::Edit::Moved(..)
                                     | crate::tags::Edit::Transferred(..)
                             );
-                            // ロックの長い場合だけ待機を延長する。保存や終了が来たら
-                            // 即座に延長を中止し、受信した依頼を次のループの先頭で扱う。
-                            let result =
-                                tag_db.save_with_status(&shared.root, &before, edit, |wait| {
+                            let root = shared.root.clone();
+                            let result = tag_db.save_with_status(
+                                &root,
+                                &before,
+                                edit,
+                                |wait, initial_wait| {
+                                    if !queued.is_empty()
+                                        && (!initial_wait
+                                            || queued.back().is_some_and(Save::interrupts_tag_wait))
+                                    {
+                                        return false;
+                                    }
                                     match edits.recv_timeout(wait) {
+                                        // 保存結果（失敗時は再読み込み）で最新のタグを返す。
+                                        Ok(Save::RefreshTags) if queued.is_empty() => true,
+                                        // タグと独立した移動・起動履歴だけは、DB ロックを
+                                        // 持たない待機中に処理する。先行する保存は追い越さない。
+                                        Ok(Save::Library(
+                                            edit @ (Edit::Folder(_) | Edit::File(_)),
+                                        )) if queued.is_empty() => {
+                                            let _ = tx.send(ResultMessage::Library(
+                                                shared.save_library(&library, edit),
+                                            ));
+                                            ctx.request_repaint();
+                                            true
+                                        }
                                         Ok(next) => {
-                                            queued = Some(next);
-                                            false
+                                            let keep_waiting =
+                                                initial_wait && !next.interrupts_tag_wait();
+                                            queued.push_back(next);
+                                            keep_waiting
                                         }
                                         Err(mpsc::RecvTimeoutError::Timeout) => true,
                                         Err(mpsc::RecvTimeoutError::Disconnected) => false,
                                     }
-                                });
+                                },
+                            );
                             if result.is_err() {
                                 // 競合した操作を再実行せず、最新の一覧と失敗理由を順に返す。
                                 if let Ok(current) = tag_db.read(&shared.root, &tags) {

@@ -162,7 +162,7 @@ pub(super) fn begin<'a>(
     before: &Tags,
     edit: &Edit,
     pause: impl FnOnce(),
-    mut wait_if_idle: impl FnMut(Duration) -> bool,
+    mut wait_if_idle: impl FnMut(Duration, bool) -> bool,
 ) -> io::Result<(Transaction<'a>, Option<Vec<File>>)> {
     let movement = match edit {
         Edit::Moved(steps, forward) => Some((steps, *forward)),
@@ -187,46 +187,40 @@ pub(super) fn begin<'a>(
                         .is_some_and(|(path, _)| path.starts_with(&old))
             })
     });
-    if !retryable {
-        return Ok((
-            c.transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(db)?,
-            None,
-        ));
-    }
     let timeout: u32 = c
         .pragma_query_value(None, "busy_timeout", |row| row.get(0))
         .map_err(db)?;
     let timeout = Duration::from_millis(timeout.into());
     // 失敗した接続を再利用するため共有参照で開始する。呼び出し元では接続を
     // 排他借用し、BEGIN に成功した後のエラーや COMMIT は再実行しない。
-    let attempt = |wait| {
-        c.busy_timeout(wait)?;
+    let attempt = || {
+        c.busy_timeout(Duration::ZERO)?;
         let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate);
         c.busy_timeout(timeout)?;
         tx
     };
     let started = Instant::now();
-    let first = match attempt(Duration::ZERO) {
+    let first = match attempt() {
         Ok(tx) => return Ok((tx, None)),
-        Err(e) if busy(&e) => e,
+        Err(e) if retryable && busy(&e) => e,
         Err(e) => return Err(db(e)),
     };
-    // WPF のタグ用接続と同じ30秒を上限にする。通常待機の後は、保存依頼が
-    // 届いたり設定スレッドが終了したりした時点で延長を中断する。
+    // WPF と同じ30秒を上限にする。SQLite 内で数秒ブロックすると終了要求に
+    // 応じられないため、通常の待機中も延長中も保存スレッド側で短く待つ。
     let resume = |initial: Duration| {
         pause();
         let remaining = || Duration::from_secs(30).saturating_sub(started.elapsed());
-        let mut wait = initial.min(remaining());
         loop {
-            match attempt(wait) {
+            match attempt() {
                 Ok(tx) => return Ok(tx),
                 Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
                     let interval = remaining().min(Duration::from_millis(125));
-                    if interval.is_zero() || !wait_if_idle(interval) {
+                    if interval.is_zero()
+                        || !wait_if_idle(interval, started.elapsed() < initial)
+                        || remaining().is_zero()
+                    {
                         return Err(db(e));
                     }
-                    wait = Duration::ZERO;
                 }
                 Err(e) => return Err(db(e)),
             }

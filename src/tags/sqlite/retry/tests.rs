@@ -1,6 +1,8 @@
 use super::*;
 use crate::journal::{ParentCache, Version};
+use crate::settings::{ResultMessage, Save, Store};
 use crate::tags::Targets;
+use crate::worker::Workers;
 use std::{fs, sync::Arc};
 
 // 実際のロックと二つの接続を使い、再試行の境界でロックを解く。
@@ -25,7 +27,7 @@ fn delayed_edit_accepts_other_tags_and_private_assignments_without_a_move_notice
         f.tmp.path(),
         &f.before,
         Edit::Set(item.clone(), BTreeMap::from([(work, true)])),
-        |interval| {
+        |interval, _| {
             assert!(!interval.is_zero());
             waits += 1;
             if waits == 1 {
@@ -111,7 +113,7 @@ fn delayed_definition_rechecks_the_key_and_can_resume_after_an_interruption() ->
     let mut interrupted = false;
     assert!(
         f.writer
-            .save_with_status(f.tmp.path(), &f.before, new(), |_| {
+            .save_with_status(f.tmp.path(), &f.before, new(), |_, _| {
                 interrupted = true;
                 false
             })
@@ -123,7 +125,7 @@ fn delayed_definition_rechecks_the_key_and_can_resume_after_an_interruption() ->
     f.peer.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
     let (before, notice) = f
         .writer
-        .save_with_status(f.tmp.path(), &f.before, new(), |_| {
+        .save_with_status(f.tmp.path(), &f.before, new(), |_, _| {
             f.peer.execute_batch("COMMIT").unwrap();
             true
         })?;
@@ -279,7 +281,7 @@ fn extended_wait_rechecks_assignments_and_children_against_the_original_move() -
         let mut waits = 0;
         let result = f
             .writer
-            .save_with_status(f.tmp.path(), &f.before, edit, |wait| {
+            .save_with_status(f.tmp.path(), &f.before, edit, |wait, _| {
                 assert!(!wait.is_zero());
                 waits += 1;
                 if waits == 1 {
@@ -320,7 +322,7 @@ fn extended_wait_stops_without_a_deferred_write_when_another_save_arrives() -> i
     let mut waits = 0;
     let result = f
         .writer
-        .save_with_status(f.tmp.path(), &f.before, edit, |_| {
+        .save_with_status(f.tmp.path(), &f.before, edit, |_, _| {
             waits += 1;
             waits == 1
         });
@@ -331,18 +333,7 @@ fn extended_wait_stops_without_a_deferred_write_when_another_save_arrives() -> i
     f.check(&f.step.from, "2001")
 }
 
-#[test]
-fn closing_store_drains_following_sessions_in_order_while_the_tag_writer_is_locked()
--> io::Result<()> {
-    use crate::{
-        session::Session,
-        settings::{ResultMessage, Save, Store},
-        worker::Workers,
-    };
-    use std::sync::mpsc;
-
-    let f = Fixture::moved()?;
-    let root = f.tmp.path();
+fn start_store(root: &Path) -> io::Result<(Store, Arc<Tags>)> {
     let store = Store::start_in(Workers::prepare(), true, root.into(), root.into())?;
     let deadline = Instant::now() + Duration::from_secs(10);
     let tags = loop {
@@ -355,6 +346,54 @@ fn closing_store_drains_following_sessions_in_order_while_the_tag_writer_is_lock
         );
         std::thread::sleep(Duration::from_millis(2));
     };
+    Ok((store, tags))
+}
+
+#[test]
+fn tag_retry_survives_focus_refresh_and_navigation_history() -> io::Result<()> {
+    let f = Fixture::moved()?;
+    let root = f.tmp.path();
+    let (store, tags) = start_store(root)?;
+    assert!(store.save(Save::Tags(tags, f.edit())));
+    assert!(store.save(Save::RefreshTags));
+    assert!(store.save(Save::Library(crate::library::Edit::Folder(root.into()))));
+    assert!(store.save(Save::Library(crate::library::Edit::File(f.step.to.clone()))));
+    // DB を解放する前に両方の履歴が書かれ、解放後にタグが一度だけ追従する。
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut released = false;
+    loop {
+        match store.poll() {
+            Some(ResultMessage::Library(result)) => {
+                let history = result?;
+                assert!(history.folders.contains(&root.to_owned()));
+                if history.files.contains(&f.step.to) {
+                    assert!(!released);
+                    f.peer.execute_batch("COMMIT").map_err(db)?;
+                    released = true;
+                }
+            }
+            Some(ResultMessage::TagMove(result)) => {
+                let saved = result?;
+                assert!(released && saved.has(&f.step.to, f.before.id_for_key("home").unwrap()));
+                break;
+            }
+            _ => std::thread::sleep(Duration::from_millis(2)),
+        }
+        assert!(Instant::now() < deadline, "履歴とタグの保存が完了しません");
+    }
+    drop(store);
+    f.check(&f.step.to, "2001")
+}
+
+#[test]
+fn closing_store_drains_following_sessions_in_order_while_the_tag_writer_is_locked()
+-> io::Result<()> {
+    use crate::session::Session;
+    use std::sync::mpsc;
+
+    let f = Fixture::moved()?;
+    let root = f.tmp.path();
+    let (store, tags) = start_store(root)?;
     let (sent, received) = mpsc::channel();
     let started = Instant::now();
     assert!(store.save(Save::Tags(tags, f.edit())));
@@ -368,10 +407,9 @@ fn closing_store_drains_following_sessions_in_order_while_the_tag_writer_is_lock
         ))?;
         assert!(store.save(Save::FinishSession(session, sent.clone())));
     }
-    // 書き込みを待たずにウィンドウを閉じる。通常の約4秒の競合待ちは許容するが、
-    // 終了時まで延長の30秒を使ってはならない。試験中は別接続のロックを解かない。
+    // 通常の約4秒の待機中でも、終了時にはロック待ちを中断する。
     drop(store);
-    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(started.elapsed() < Duration::from_secs(3));
     received.try_recv().unwrap()?;
     received.try_recv().unwrap()?;
     let last = Session::read(&root.join("session-v1.txt"))?.unwrap();
@@ -392,19 +430,23 @@ fn real_lock_beyond_four_seconds_retains_the_moved_assignment() -> io::Result<()
     let edit = f.edit();
     let started = Instant::now();
     let mut released = false;
-    let (_, retried) = f
-        .writer
-        .save_with_status(f.tmp.path(), &f.before, edit, |interval| {
-            if started.elapsed() < Duration::from_millis(4100) {
-                std::thread::sleep(interval);
-            } else {
-                assert!(!released);
-                f.peer.execute_batch("COMMIT").unwrap();
-                released = true;
-            }
-            true
-        })?;
-    assert!(released && retried);
+    let mut waited_initial = false;
+    let mut waited_extended = false;
+    let (_, retried) =
+        f.writer
+            .save_with_status(f.tmp.path(), &f.before, edit, |interval, initial| {
+                waited_initial |= initial;
+                waited_extended |= !initial;
+                if started.elapsed() < Duration::from_millis(4100) {
+                    std::thread::sleep(interval);
+                } else {
+                    assert!(!released);
+                    f.peer.execute_batch("COMMIT").unwrap();
+                    released = true;
+                }
+                true
+            })?;
+    assert!(released && retried && waited_initial && waited_extended);
     let timeout: i64 = f
         .writer
         .0
@@ -621,6 +663,15 @@ fn repeated_busy_has_no_deferred_write_and_unconfirmed_paths_are_not_retried() -
             .is_err()
     );
     assert_eq!(attempts, 1);
+    // 実運用と同じく接続側の待機を有効にしても、裏付けのない通知を
+    // SQLite 内で遅延実行しない。
+    f.writer
+        .0
+        .as_ref()
+        .unwrap()
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(db)?;
+    let started = Instant::now();
     for edit in [
         Edit::Rename(f.step.from.clone(), f.step.to.clone()),
         Edit::Transferred(
@@ -635,6 +686,7 @@ fn repeated_busy_has_no_deferred_write_and_unconfirmed_paths_are_not_retried() -
                 .is_err()
         );
     }
+    assert!(started.elapsed() < Duration::from_secs(3));
     f.peer.execute_batch("ROLLBACK").map_err(db)?;
     let _ = f.writer.read(f.tmp.path(), &f.tmp.path().join("unused"))?;
     f.check(&f.step.from, "2001")

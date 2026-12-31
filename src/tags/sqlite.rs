@@ -532,7 +532,7 @@ impl Database {
 
     #[cfg(test)]
     pub fn save(&mut self, root: &Path, before: &Tags, edit: Edit) -> io::Result<Tags> {
-        self.save_with_status(root, before, edit, |_| false)
+        self.save_with_status(root, before, edit, |_, _| false)
             .map(|(tags, _)| tags)
     }
 
@@ -541,7 +541,7 @@ impl Database {
         root: &Path,
         before: &Tags,
         edit: Edit,
-        wait_if_idle: impl FnMut(Duration) -> bool,
+        wait_if_idle: impl FnMut(Duration, bool) -> bool,
     ) -> io::Result<(Tags, bool)> {
         self.save_with_retry(
             root,
@@ -560,7 +560,7 @@ impl Database {
         edit: Edit,
         pause: impl FnOnce(),
     ) -> io::Result<(Tags, bool)> {
-        self.save_with_retry(root, before, edit, pause, |_| false)
+        self.save_with_retry(root, before, edit, pause, |_, _| false)
     }
 
     fn save_with_retry(
@@ -569,7 +569,7 @@ impl Database {
         before: &Tags,
         edit: Edit,
         pause: impl FnOnce(),
-        wait_if_idle: impl FnMut(Duration) -> bool,
+        wait_if_idle: impl FnMut(Duration, bool) -> bool,
     ) -> io::Result<(Tags, bool)> {
         check_selection(&edit)?;
         let c = self.connection(&root.join("data.db"))?;
