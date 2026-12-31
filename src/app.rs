@@ -5336,7 +5336,8 @@ mod tests {
         let hover = egui::Event::PointerMoved(egui::pos2(520.0, 20.0));
         let start = screen.draw(&mut app, vec![pointer(270., 191., true, false), hover]);
         assert!(start.is_empty());
-        std::thread::sleep(Duration::from_millis(625));
+        // WPF のホバー期限700msを越えた次の描画でだけ切り替える。
+        std::thread::sleep(Duration::from_millis(725));
         let messages = screen.draw(&mut app, vec![]);
         assert!(matches!(messages.as_slice(), [Message::Switch(Some(1))]));
         app.update(Message::Switch(Some(1)), &workers);

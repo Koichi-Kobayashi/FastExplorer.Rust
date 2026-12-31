@@ -4,7 +4,7 @@ use crate::{
     app::{Explorer, Message, Tab},
     file_drop::{DragPolicy, Effect, Transfer, ole::Hover, same_folder},
 };
-use eframe::egui::{self, Event, PointerButton, Pos2, Rect, Ui, vec2};
+use eframe::egui::{self, Event, PointerButton, Pos2, Rect, Ui, Vec2, vec2};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -53,7 +53,53 @@ struct Press {
     revision: u64,
     index: usize,
     origin: Pos2,
+    threshold: Vec2,
     moved: bool,
+}
+
+impl Press {
+    fn moved_by(delta: Vec2, threshold: Vec2) -> bool {
+        delta.x.abs() >= threshold.x || delta.y.abs() >= threshold.y
+    }
+}
+
+// 押下時だけOSの縦横別の設定を読む。ドラッグ途中の倍率切替で開始判定を変えない。
+fn drag_threshold(scale: f32) -> Vec2 {
+    use windows::Win32::UI::{
+        HiDpi::GetSystemMetricsForDpi,
+        WindowsAndMessaging::{SM_CXDRAG, SM_CYDRAG},
+    };
+    let dpi = (scale * 96.).round() as u32;
+    let metric = |axis| unsafe { GetSystemMetricsForDpi(axis, dpi) }.max(1) as f32 / scale;
+    vec2(metric(SM_CXDRAG), metric(SM_CYDRAG))
+}
+
+fn hover_remaining(elapsed: Duration) -> Duration {
+    Duration::from_millis(700).saturating_sub(elapsed)
+}
+
+#[test]
+fn tab_hover_does_not_switch_before_the_wpf_deadline() {
+    assert_eq!(
+        hover_remaining(Duration::from_millis(625)),
+        Duration::from_millis(75)
+    );
+    assert_eq!(
+        hover_remaining(Duration::from_millis(699)),
+        Duration::from_millis(1)
+    );
+    assert_eq!(hover_remaining(Duration::from_millis(700)), Duration::ZERO);
+}
+
+#[test]
+fn drag_starts_on_either_os_axis_with_an_independent_threshold() {
+    let threshold = vec2(6., 4.);
+    assert!(!Press::moved_by(vec2(5., -3.), threshold));
+    assert!(Press::moved_by(vec2(-6., 0.), threshold));
+    assert!(Press::moved_by(vec2(0., 4.), threshold));
+    for scale in [1., 1.25, 1.5, 2.] {
+        assert!(drag_threshold(scale).min_elem() > 0.);
+    }
 }
 
 pub(super) struct Areas<'a> {
@@ -187,6 +233,7 @@ impl FileDrag {
         tab: &Tab,
         areas: &Areas<'_>,
     ) -> Option<(Press, Pos2, egui::Modifiers, bool)> {
+        let scale = ui.pixels_per_point();
         let (pos, modifiers, released) = ui.input(|i| {
             let mut release = None;
             for event in &i.events {
@@ -204,6 +251,7 @@ impl FileDrag {
                                 revision: tab.order_revision,
                                 index,
                                 origin: pos,
+                                threshold: drag_threshold(scale),
                                 moved: false,
                             }),
                             _ => None,
@@ -211,7 +259,7 @@ impl FileDrag {
                     }
                     Event::PointerMoved(pos) => {
                         if let Some(press) = &mut self.press {
-                            press.moved |= (pos - press.origin).abs().max_elem() >= 4.0;
+                            press.moved |= Press::moved_by(pos - press.origin, press.threshold);
                         }
                     }
                     Event::PointerButton {
@@ -239,7 +287,7 @@ impl FileDrag {
         });
         let mut press = self.press.take()?;
         let pos = pos.or_else(|| crate::file_drop::captured_pointer(ui))?;
-        press.moved |= (pos - press.origin).abs().max_elem() >= 4.0;
+        press.moved |= Press::moved_by(pos - press.origin, press.threshold);
         if !released {
             self.press = Some(press);
         }
@@ -392,13 +440,12 @@ impl Feedback {
                 .hover
                 .filter(|(i, _)| *i == id)
                 .map_or_else(Instant::now, |(_, t)| t);
-            let delay = Duration::from_millis(600);
-            if since.elapsed() >= delay {
+            let remaining = hover_remaining(since.elapsed());
+            if remaining.is_zero() {
                 out.push(Message::Switch(Some(idx)));
             } else {
                 self.hover = Some((id, since));
-                ui.ctx()
-                    .request_repaint_after(delay.saturating_sub(since.elapsed()));
+                ui.ctx().request_repaint_after(remaining);
             }
         }
 
