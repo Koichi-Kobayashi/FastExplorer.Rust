@@ -651,6 +651,20 @@ impl Dialog {
                     }
                 });
                 self.offset = result.state.clamped_offset().y;
+                // 表示中の行やスクロールバーと重ならない余白にだけ更新を出す。
+                let body = result.inner_rect.intersect(area);
+                let bottom = body.top() + self.data.rows.len() as f32 * step - self.offset;
+                if idle && bottom < body.bottom() {
+                    let empty =
+                        Rect::from_min_max(pos2(body.left(), bottom.max(body.top())), body.max);
+                    ui.interact(empty, ui.scope_id().with("bin-empty-menu"), Sense::click())
+                        .context_menu(|ui| {
+                            if ui.button(tr("更新")).clicked() {
+                                out.push(Message::BinRead(false));
+                                ui.close();
+                            }
+                        });
+                }
                 ((result.inner_rect.height() / step).floor() as isize - 1).max(1)
             })
             .inner;

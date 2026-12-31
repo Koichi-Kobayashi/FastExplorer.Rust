@@ -100,7 +100,11 @@ fn tag_menu<T>(
 // 実行可能な操作を一度だけ組み立て、「よく使う操作」と通常の項目で共有する。
 fn entries(directory: bool, single: bool) -> Vec<(Item, RowCommand)> {
     use RowCommand::{Action as Act, Shell};
-    let mut items = vec![(Item::Open, Act(Action::Open))];
+    let mut items = Vec::new();
+    // 複数選択で右クリックした1件だけが起動しないよう、頻用欄も同じ条件にする。
+    if single {
+        items.push((Item::Open, Act(Action::Open)));
+    }
     if directory && single {
         items.push((Item::OpenInNewTab, RowCommand::OpenInNewTab));
         items.push((Item::OpenInNewWindow, RowCommand::NewWindow));
@@ -935,11 +939,35 @@ mod tests {
     }
 
     #[test]
+    fn frequent_open_never_launches_a_single_item_in_a_multi_selection() -> Result<()> {
+        let mut prefs = Preferences::default();
+        prefs.menu.add(Item::Open);
+        for directory in [true, false] {
+            let mut menu = PopupMenu::new()?;
+            frequent(
+                &mut menu,
+                prefs,
+                &entries(directory, false),
+                &[],
+                |_, _| unreachable!(),
+            )?;
+            assert!(
+                !menu
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c, RowCommand::Action(Action::Open)))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn menu_only_offers_valid_actions_for_the_selection() {
         for directory in [true, false] {
             for single in [true, false] {
                 let items = entries(directory, single);
                 let has = |item| items.iter().any(|(key, _)| *key == item);
+                assert_eq!(has(Item::Open), single);
                 assert_eq!(has(Item::Rename), single);
                 assert_eq!(has(Item::PinToStart), single);
                 assert_eq!(has(Item::OpenWith), single && !directory);
