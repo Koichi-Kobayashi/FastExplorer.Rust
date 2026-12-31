@@ -8,6 +8,7 @@ pub(crate) struct Interaction {
     pub path: PathColumn,
     pub(super) marquee: marquee::Marquee,
     pub(super) drop_probe: Option<crate::file_drop::TabProbe>,
+    pub(super) local_drag: Option<local_drag::Drag>,
 }
 
 #[derive(Clone, Copy)]
@@ -176,7 +177,7 @@ pub(super) fn selection(
     let count = table.order.visible.len();
     let height = table.row_height();
     let origin = body.min.to_vec2() - vec2(table.horizontal_offset, table.offset);
-    // 名前列は外部へのドラッグ、それ以外の列や下の空白からは矩形選択を行う。
+    // 名前列はファイルのドラッグ、それ以外の列や下の空白からは矩形選択を行う。
     let drag = view.interaction.marquee.track(
         ui,
         body,

@@ -86,6 +86,7 @@ pub enum Items {
     Command(PathBuf),
     Sort(PathBuf, bool),
     Selection(SelectedPaths),
+    Tagged(crate::app::tag_view::TaggedSelection),
     Paths(Vec<PathBuf>),
     External {
         files: fast_explorer::shell::drop_data::Files,
@@ -170,7 +171,7 @@ impl Transfer {
         let paste = matches!(&self.items, Items::Clipboard(_));
         let drag = matches!(
             &self.items,
-            Items::Selection(_) | Items::Paths(_) | Items::External { .. }
+            Items::Selection(_) | Items::Tagged(_) | Items::Paths(_) | Items::External { .. }
         );
         let mut moving = self.effect == Effect::Move;
         let mut skipped = 0;
@@ -182,6 +183,14 @@ impl Transfer {
             }
             Items::Command(path) | Items::Sort(path, _) => vec![path],
             Items::Selection(selection) => selection.collect(),
+            Items::Tagged(selected) => {
+                if moving || self.tab_probe.is_none() || !selected.can_copy(|| progress.cancelled())
+                {
+                    failed.result = Err("選択内容を確認してください".into());
+                    return Message::DropDone(Arc::new(failed));
+                }
+                selected.paths()
+            }
             Items::Paths(paths) => paths,
             Items::External { files, policy, tab } => {
                 // 先頭が別ドライブでも、後続に同じドライブの項目が含まれる場合がある。

@@ -4,6 +4,7 @@ use crate::tags::{Edit as TagEdit, Tag, Tags, Targets};
 use std::sync::{Arc, Weak};
 
 mod interaction;
+mod local_drag;
 pub(crate) use interaction::Interaction;
 
 pub(super) fn color(tag: &Tag) -> Color {
@@ -141,8 +142,21 @@ pub(super) fn tab(
             && body.intersect(ui.clip_rect()).contains(h.pos)
             && out.is_empty()
     });
-    if let Some(h) = hover.filter(|h| !h.released) {
-        scroll_at_edge(ui, &mut view.table, body, h.pos.y);
+    let local = local_drag::Drag::track(
+        ui,
+        view,
+        body,
+        &cols,
+        enabled && can_resize && drag.is_none() && external.is_none() && out.is_empty(),
+    );
+    let target_pos = hover
+        .map(|h| h.pos)
+        .or_else(|| local.map(|d| d.pos))
+        .filter(|pos| body.intersect(ui.clip_rect()).contains(*pos));
+    if let Some(pos) = target_pos
+        && (hover.is_some_and(|h| !h.released) || local.is_some_and(|d| !d.released))
+    {
+        scroll_at_edge(ui, &mut view.table, body, pos.y);
     }
     let mut landing = None;
     let preview = interaction::selection(
@@ -176,10 +190,10 @@ pub(super) fn tab(
                 let modifiers = accessibility::selection_modifiers(&response);
                 let name = cols.cell(r, Column::Name);
                 // WPFの詳細表示と同じく、フルパス列・通常ファイル・余白は宛先にしない。
-                if item.directory && hover.is_some_and(|h| name.contains(h.pos)) {
-                    landing = Some((item, name.intersect(body)));
+                if item.directory && target_pos.is_some_and(|pos| name.contains(pos)) {
+                    landing = Some((i, name.intersect(body)));
                 }
-                if rename.is_none() && preview.is_none() && external.is_none() {
+                if rename.is_none() && preview.is_none() && external.is_none() && local.is_none() {
                     if response.secondary_clicked() {
                         view.context_select(i);
                         if let Some(point) = context_menu::cursor_position() {
@@ -189,20 +203,6 @@ pub(super) fn tab(
                         view.select(i);
                     } else if response.clicked() {
                         view.click(i, modifiers.ctrl, modifiers.shift);
-                    } else if enabled
-                        && can_resize
-                        && !view.loading()
-                        && response.drag_started_by(egui::PointerButton::Primary)
-                        && ui.input(|i| {
-                            !i.modifiers.alt
-                                && !i.modifiers.shift
-                                && i.pointer
-                                    .press_origin()
-                                    .is_some_and(|pos| name.intersect(body).contains(pos))
-                        })
-                    {
-                        view.context_select(i);
-                        out.push(view.action(i, Action::DragCopy));
                     }
                 }
                 let previous = view.table.selection.contains(i);
@@ -290,7 +290,7 @@ pub(super) fn tab(
                         _ => {}
                     }
                 }
-                if rename.is_some() || preview.is_some() || external.is_some() {
+                if rename.is_some() || preview.is_some() || external.is_some() || local.is_some() {
                     continue;
                 }
                 if response.double_clicked() && !modifiers.ctrl && !modifiers.shift {
@@ -305,16 +305,26 @@ pub(super) fn tab(
     let offset = scroll.state.clamped_offset();
     view.table.offset = offset.y;
     view.table.horizontal_offset = offset.x;
+    if let Some(pointer) = local {
+        local_drag::Drag::update(ui, view, pointer, landing, p, out);
+    }
     if let Some(hover) = hover
-        && let Some((item, outline)) = landing
-        && let Some((mut transfer, probe)) = item.offer_drop(hover, previous, ui.ctx())
+        && let Some((row, outline)) = landing
+        && let Some((mut transfer, probe)) = items[row].offer_drop(hover, previous, ui.ctx())
     {
         if hover.released {
             transfer.tab_probe = Some(probe);
             out.push(Message::DropFiles(transfer));
         } else {
             if probe.ready() {
-                file_drag::paint_target(ui, p, outline, &item.path, hover.pos, transfer.effect);
+                file_drag::paint_target(
+                    ui,
+                    p,
+                    outline,
+                    &items[row].path,
+                    hover.pos,
+                    transfer.effect,
+                );
             } else if probe.rejected() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
             }

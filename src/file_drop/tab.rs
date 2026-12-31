@@ -18,6 +18,16 @@ impl Check {
         let paths = match &self.items {
             Items::Paths(paths) => paths.clone(),
             Items::Selection(selected) => selected.clone().collect(),
+            // タグは複数の親にまたがる。パスの展開と実体確認はワーカーで行い、
+            // 1件でも同じ親や自分の配下へのコピーならまとめて拒否する。
+            Items::Tagged(selected) => {
+                let paths = selected.paths();
+                if paths.iter().any(|p| blocked(p, &self.folder)) || !selected.can_copy(&cancelled)
+                {
+                    return Err("選択内容を確認してください".into());
+                }
+                paths
+            }
             Items::External { files, policy, tab } => {
                 let mut paths = files.paths().collect();
                 policy.filter(&mut paths, &self.folder, *tab);
@@ -93,6 +103,7 @@ impl TabProbe {
             && match (&self.0.items, &transfer.items) {
                 (Items::Paths(a), Items::Paths(b)) => a == b,
                 (Items::Selection(a), Items::Selection(b)) => a.same_selection(b),
+                (Items::Tagged(a), Items::Tagged(b)) => a.same_drag(b),
                 (_, Items::External { files, policy, tab }) => {
                     self.matches_external(files, *policy, *tab)
                 }

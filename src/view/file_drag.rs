@@ -64,7 +64,7 @@ impl Press {
 }
 
 // 押下時だけOSの縦横別の設定を読む。ドラッグ途中の倍率切替で開始判定を変えない。
-fn drag_threshold(scale: f32) -> Vec2 {
+pub(super) fn drag_threshold(scale: f32) -> Vec2 {
     use windows::Win32::UI::{
         HiDpi::GetSystemMetricsForDpi,
         WindowsAndMessaging::{SM_CXDRAG, SM_CYDRAG},

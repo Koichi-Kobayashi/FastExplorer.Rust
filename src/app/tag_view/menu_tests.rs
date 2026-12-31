@@ -457,14 +457,12 @@ fn tag_full_path_sort_and_marquee_respect_same_name_in_two_locations() -> io::Re
     Ok(())
 }
 
-#[test]
-fn tag_marquee_and_file_drag_start_on_distinct_cells_and_released_drag_is_ignored() -> io::Result<()>
-{
-    let mut f = Fixture::new()?;
-    let ctx = f.workers.ctx();
-    view::install_fonts(&ctx);
+fn drag_screen(
+    ctx: &egui::Context,
+) -> impl FnMut(&mut Explorer, Vec<Event>) -> (egui::FullOutput, Vec<Message>) + '_ {
+    view::install_fonts(ctx);
     let mut screen = view::Screen::default();
-    let mut draw = |app: &mut Explorer, events| {
+    move |app: &mut Explorer, events| {
         let mut out = vec![];
         let mut frame = ctx.run_ui(
             egui::RawInput {
@@ -479,27 +477,38 @@ fn tag_marquee_and_file_drag_start_on_distinct_cells_and_released_drag_is_ignore
         );
         frame.textures_delta.clear();
         (frame, out)
-    };
-    draw(&mut f.app, vec![]);
-    let (frame, _) = draw(&mut f.app, vec![]);
-    let locate = |label: &str| {
-        frame
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(t) if t.galley.text() == label => {
-                    Some(t.pos + egui::vec2(5., 6.))
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{label}"))
-    };
-    let button = |pos, pressed| Event::PointerButton {
+    }
+}
+
+fn locate_text(frame: &egui::FullOutput, label: &str) -> egui::Pos2 {
+    frame
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + egui::vec2(5., 6.)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{label}"))
+}
+
+fn button(pos: egui::Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
         pos,
         pressed,
         button: PointerButton::Primary,
         modifiers: Default::default(),
-    };
+    }
+}
+
+#[test]
+fn tag_marquee_and_file_drag_start_on_distinct_cells_and_released_drag_is_ignored() -> io::Result<()>
+{
+    let mut f = Fixture::new()?;
+    let ctx = f.workers.ctx();
+    let mut draw = drag_screen(&ctx);
+    draw(&mut f.app, vec![]);
+    let (frame, _) = draw(&mut f.app, vec![]);
+    let locate = |label: &str| locate_text(&frame, label);
     let first = locate(f.first.to_str().unwrap());
     let second = locate(f.second.to_str().unwrap()) + egui::vec2(40., 0.);
     let name = locate("資料.txt");
@@ -537,14 +546,126 @@ fn tag_marquee_and_file_drag_start_on_distinct_cells_and_released_drag_is_ignore
         vec![Event::PointerMoved(name), button(name, true)],
     );
     let (_, out) = draw(&mut f.app, vec![Event::PointerMoved(end)]);
+    assert!(!out.iter().any(|m| matches!(m, Message::TagSelection(..))));
+    let outside = egui::pos2(1810., name.y);
+    let (_, out) = draw(&mut f.app, vec![Event::PointerMoved(outside)]);
     let drag = out
         .into_iter()
         .find(|m| matches!(m, Message::TagSelection(_, _, 0, Action::DragCopy)))
         .unwrap();
     assert_eq!(f.app.active_tag_view().unwrap().table.selection.count(2), 2);
-    draw(&mut f.app, vec![button(end, false)]);
+    let (_, again) = draw(&mut f.app, vec![Event::PointerMoved(outside)]);
+    assert!(!again.iter().any(|m| matches!(m, Message::TagSelection(..))));
+    draw(&mut f.app, vec![button(outside, false)]);
     f.app.update(drag, &f.workers);
     assert!(f.app.active_tag_view().unwrap().pending.is_none());
+    Ok(())
+}
+
+#[test]
+fn tag_local_drag_copies_only_to_a_folder_name_and_respects_cancellation() -> io::Result<()> {
+    use crate::file_drop::{Effect, Items};
+    let mut f = Fixture::pair("B", "コピー元.txt")?;
+    let folder = f.root.path().join("転送先");
+    fs::create_dir(&folder)?;
+    let id = f.app.tags.id_for_key("確認").unwrap();
+    f.app.tags = Arc::new(sqlite::save(
+        f.root.path(),
+        Edit::Assign(id, Targets::Single(folder.clone()), true),
+    )?);
+    f.app.sync_tag_view(&f.workers);
+    f.wait();
+    let ctx = f.workers.ctx();
+    let mut draw = drag_screen(&ctx);
+    draw(&mut f.app, vec![]);
+    let (frame, _) = draw(&mut f.app, vec![]);
+    let start = locate_text(&frame, "コピー元.txt");
+    let target = locate_text(&frame, "転送先");
+    let full = locate_text(&frame, folder.to_str().unwrap());
+    let file = locate_text(&frame, "資料.txt");
+    let blank = file + egui::vec2(0., 160.);
+    let mut gesture = |app: &mut Explorer, pos, cancel: Option<Event>| {
+        draw(app, vec![Event::PointerMoved(start), button(start, true)]);
+        let (_, first) = draw(app, vec![Event::PointerMoved(pos)]);
+        assert!(
+            !first
+                .iter()
+                .any(|m| matches!(m, Message::TagSelection(..) | Message::DropFiles(_)))
+        );
+        if let Some(event) = cancel {
+            draw(app, vec![event]);
+        }
+        let (_, mut messages) = draw(app, vec![button(pos, false)]);
+        messages.retain(|m| matches!(m, Message::TagSelection(..) | Message::DropFiles(_)));
+        messages
+    };
+    for pos in [file, blank, full] {
+        assert!(gesture(&mut f.app, pos, None).is_empty());
+    }
+    assert!(gesture(&mut f.app, target, Some(Event::WindowFocused(false))).is_empty());
+    assert!(
+        gesture(
+            &mut f.app,
+            target,
+            Some(Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            })
+        )
+        .is_empty()
+    );
+    let messages = gesture(&mut f.app, target, None);
+    assert!(
+        matches!(messages.as_slice(), [Message::DropFiles(t)] if t.destination == folder
+        && matches!(&t.items, Items::Tagged(_)) && t.effect == Effect::Copy && t.tab_probe.is_some())
+    );
+    // 別フレームの Esc は次の操作を妨げない。Windows では押下と移動が
+    // 一緒に届き、解放だけ別になったり、3イベントとも同時に届いたりする。
+    for combined in [false, true] {
+        draw(
+            &mut f.app,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        draw(
+            &mut f.app,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        let mut events = vec![button(start, true), Event::PointerMoved(target)];
+        if combined {
+            events.push(button(target, false));
+        }
+        let (_, mut out) = draw(&mut f.app, events);
+        if !combined {
+            assert!(!out.iter().any(|m| matches!(m, Message::DropFiles(_))));
+            out = draw(&mut f.app, vec![button(target, false)]).1;
+        }
+        assert!(
+            matches!(out.as_slice(), [Message::DropFiles(t)] if t.destination == folder
+            && matches!(&t.items, Items::Tagged(_)) && t.effect == Effect::Copy && t.tab_probe.is_some())
+        );
+    }
+    for message in messages {
+        f.app.update(message, &f.workers);
+    }
+    f.wait();
+    assert_eq!(fs::read(folder.join("コピー元.txt"))?, b"test");
+    assert_eq!(fs::read_dir(folder)?.count(), 1);
+    assert!(f.first.exists() && f.second.exists());
     Ok(())
 }
 
@@ -1232,5 +1353,64 @@ fn tag_result_keyboard_and_range_use_visible_order_without_selecting_real_tab_ro
     assert_eq!(f.app.active_tag_view().unwrap().selected(), None);
     assert!(f.app.tabs[0].cursor.is_none());
     assert!(f.app.tabs[0].single_path().is_none());
+    Ok(())
+}
+
+#[test]
+fn local_tag_drag_rechecks_source_and_folder_after_hover() -> io::Result<()> {
+    for replace_source in [true, false] {
+        let mut f = Fixture::new()?;
+        let folder = f.root.path().join("宛先");
+        fs::create_dir(&folder)?;
+        let id = f.app.tags.id_for_key("確認").unwrap();
+        f.app.tags = Arc::new(sqlite::save(
+            f.root.path(),
+            Edit::Assign(id, Targets::Single(folder.clone()), true),
+        )?);
+        f.app.sync_tag_view(&f.workers);
+        f.wait();
+        let ctx = f.workers.ctx();
+        let view = f.app.tag_view.as_mut().unwrap();
+        let locate = |path: &Path| {
+            view.items
+                .as_ref()
+                .unwrap()
+                .iter()
+                .position(|i| i.path.as_ref() == path)
+                .unwrap()
+        };
+        let (from, to, other) = (locate(&f.first), locate(&folder), locate(&f.second));
+        let selected = view.begin_local_drag(from).unwrap();
+        assert!(view.offer_local_copy(&selected, from, None, &ctx).is_none());
+        assert!(
+            view.offer_local_copy(&selected, other, None, &ctx)
+                .is_none()
+        );
+        let (mut transfer, probe) = view.offer_local_copy(&selected, to, None, &ctx).unwrap();
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !probe.ready() {
+            assert!(!probe.rejected() && Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // プレビューで許可した後でも同じパスの別実体をコピーしない。
+        let old = f.root.path().join("退避");
+        if replace_source {
+            fs::rename(&f.first, old)?;
+            fs::write(&f.first, "別の実体")?;
+        } else {
+            fs::rename(&folder, old)?;
+            fs::create_dir(&folder)?;
+        }
+        transfer.tab_probe = Some(probe);
+        let Message::DropDone(done) = transfer.run(false) else {
+            panic!("確認前に拒否")
+        };
+        assert!(done.result.is_err());
+        assert_eq!(fs::read_dir(folder)?.count(), 0);
+        assert!(f.first.exists() && f.second.exists());
+        view.select(other);
+        assert!(!view.holds_drag(&selected));
+        assert!(view.offer_local_copy(&selected, to, None, &ctx).is_none());
+    }
     Ok(())
 }

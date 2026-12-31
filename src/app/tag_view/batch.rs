@@ -137,11 +137,15 @@ impl TaggedSelection {
     }
 
     pub(super) fn validate(&self, task: &Task, action: Action) -> bool {
+        self.validate_until(action, || task.is_cancelled())
+    }
+
+    pub(super) fn validate_until(&self, action: Action, cancelled: impl Fn() -> bool) -> bool {
         let mut parents = ParentCache::default();
         let mut count = 0;
         for i in self.indices() {
             let item = &self.rows[i];
-            if task.is_cancelled()
+            if cancelled()
                 || item.identity.is_none()
                 // リンク自体の ID が変わらなくても、参照先が消えたり種別が変わる場合がある。
                 || (matches!(action, Action::Menu(..) | Action::OpenWith | Action::CopyPath | Action::GroupProperties)
