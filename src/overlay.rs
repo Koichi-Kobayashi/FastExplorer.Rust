@@ -334,6 +334,18 @@ type Cached = (
 );
 // Shell の共有・同期状態は、ファイルの属性が変わらずに更新される場合がある。
 const CLOUD_REFRESH: Duration = Duration::from_secs(15);
+const BATCH_SIZE: usize = 24;
+
+fn cloud_refresh(status: Status) -> Duration {
+    // 共有フラグを除いて WPF 版と同じく同期・待機中は短く、不明時も早めに再確認。
+    // Shell 通知に依存しない通常の確認間隔は従来どおりにする。
+    match status.0 & 127 {
+        4..=6 | 10 => Duration::from_secs(2),
+        0 | 126 | 127 => Duration::from_secs(5),
+        _ => CLOUD_REFRESH,
+    }
+}
+
 pub type Pictures = Vec<(usize, Decoded)>;
 
 fn read_icon(input: &mut impl Read) -> io::Result<egui::ColorImage> {
@@ -519,14 +531,16 @@ impl Cache {
         let Some(visible) = tab.order.visible.get(rows) else {
             return;
         };
-        let now = Instant::now();
         let mut next = None;
-        let paths = visible
-            .iter()
-            .filter(|idx| self.needs_fetch(**idx, cloud, now, &mut next))
-            .take(24)
-            .map(|&idx| (idx, parent.join(&tab.entries[idx].name)))
-            .collect::<Vec<_>>();
+        let file = |idx: usize| (idx, parent.join(&tab.entries[idx].name));
+        let paths: Vec<_> = if cloud {
+            self.cloud_rows(visible, Instant::now(), &mut next)
+                .into_iter()
+                .map(file)
+                .collect()
+        } else {
+            self.uncached_rows(visible).map(file).collect()
+        };
         if paths.is_empty() {
             if let Some(delay) = next {
                 workers.ctx().request_repaint_after(delay);
@@ -567,25 +581,41 @@ impl Cache {
         ));
     }
 
-    fn needs_fetch(
+    fn uncached_rows<'a>(&'a self, visible: &'a [usize]) -> impl Iterator<Item = usize> + 'a {
+        visible
+            .iter()
+            .copied()
+            .filter(|idx| !self.items.contains_key(idx))
+            .take(BATCH_SIZE)
+    }
+
+    fn cloud_rows(
         &self,
-        index: usize,
-        cloud: bool,
+        visible: &[usize],
         now: Instant,
         next: &mut Option<Duration>,
-    ) -> bool {
-        let Some(item) = self.items.get(&index) else {
-            return true;
-        };
-        if !cloud {
-            return false;
+    ) -> Vec<usize> {
+        let mut rows = Vec::new();
+        let mut has_expired = false;
+        for &idx in visible {
+            if let Some(item) = self.items.get(&idx) {
+                let delay =
+                    cloud_refresh(item.1).saturating_sub(now.saturating_duration_since(item.3));
+                if !delay.is_zero() {
+                    *next = Some(next.map_or(delay, |old| old.min(delay)));
+                    continue;
+                }
+                has_expired = true;
+            }
+            rows.push(idx);
         }
-        let delay = CLOUD_REFRESH.saturating_sub(now.saturating_duration_since(item.3));
-        if delay.is_zero() {
-            return true;
+        if has_expired && rows.len() > 1 {
+            // 先頭の同期中の行が次の取得中に再び期限切れになっても、一覧の下側を
+            // 待たせ続けない。未取得、次に取得時刻の古い順。同時刻なら表示順を保つ。
+            rows.sort_by_key(|idx| self.items.get(idx).map(|item| item.3));
         }
-        *next = Some(next.map_or(delay, |old| old.min(delay)));
-        false
+        rows.truncate(BATCH_SIZE);
+        rows
     }
 
     pub fn receive(&mut self, ticket: u64, pictures: &Pictures, ok: bool, ctx: &egui::Context) {
@@ -788,14 +818,82 @@ mod tests {
         cache.receive(0, &vec![(7, (None, Status(3), None, None))], true, &ctx);
         let at = cache.items[&7].3;
         let mut next = None;
-        assert!(!cache.needs_fetch(7, false, at + CLOUD_REFRESH, &mut next));
+        assert_eq!(cache.uncached_rows(&[7]).next(), None);
         assert_eq!(next, None);
-        assert!(!cache.needs_fetch(7, true, at, &mut next));
+        assert!(cache.cloud_rows(&[7], at, &mut next).is_empty());
         assert_eq!(next, Some(CLOUD_REFRESH));
-        assert!(cache.needs_fetch(7, true, at + CLOUD_REFRESH, &mut next));
+        assert_eq!(cache.cloud_rows(&[7], at + CLOUD_REFRESH, &mut next), [7]);
         assert_eq!(cache.items[&7].1.0, 3);
         cache.receive(0, &vec![(7, (None, Status(1), None, None))], true, &ctx);
         assert_eq!(cache.items[&7].1.0, 1);
+    }
+
+    #[test]
+    fn cloud_refresh_follows_pending_and_shared_status_without_a_file_change() {
+        let mut cache = Cache::default();
+        let ctx = egui::Context::default();
+        let codes = [1u8, 2, 3, 4, 5, 6, 10, 7, 8, 9, 0, 126, 127];
+        let visible: Vec<_> = (0..codes.len()).collect();
+        for shared in [0u8, 128] {
+            let batch = codes
+                .iter()
+                .enumerate()
+                .map(|(idx, &state)| (idx, (None, Status(state | shared), None, None)))
+                .collect();
+            cache.receive(0, &batch, true, &ctx);
+            let at = cache.items[&0].3;
+            let mut next = None;
+            assert!(cache.cloud_rows(&visible, at, &mut next).is_empty());
+            assert_eq!(next, Some(Duration::from_secs(2)));
+            let mut next = None;
+            assert_eq!(
+                cache.cloud_rows(&visible, at + Duration::from_secs(2), &mut next),
+                [3, 4, 5, 6]
+            );
+            assert_eq!(next, Some(Duration::from_secs(3)));
+            assert_eq!(
+                cache.cloud_rows(&visible, at + Duration::from_secs(5), &mut None),
+                [3, 4, 5, 6, 10, 11, 12]
+            );
+            // 同じ一覧・同じ行で同期が完了した場合には、再び通常の間隔に戻る。
+            cache.receive(
+                0,
+                &vec![(5, (None, Status(2 | shared), None, None))],
+                true,
+                &ctx,
+            );
+            let mut next = None;
+            assert!(
+                cache
+                    .cloud_rows(&[5], cache.items[&5].3, &mut next)
+                    .is_empty()
+            );
+            assert_eq!(next, Some(CLOUD_REFRESH));
+        }
+    }
+
+    #[test]
+    fn slow_cloud_refresh_prioritizes_unseen_then_oldest_visible_rows() {
+        let mut cache = Cache::default();
+        let ctx = egui::Context::default();
+        let visible: Vec<_> = (0..BATCH_SIZE * 2 + 1).collect();
+        let batch = (0..BATCH_SIZE * 2)
+            .map(|idx| (idx, (None, Status(6), None, None)))
+            .collect();
+        cache.receive(0, &batch, true, &ctx);
+        let at = cache.items[&0].3;
+        // 先頭の24件を更新した間に2秒以上経過し、後続も期限切れになった状態。
+        for idx in 0..BATCH_SIZE {
+            cache.items.get_mut(&idx).unwrap().3 = at + Duration::from_secs(3);
+        }
+        let rows = cache.cloud_rows(&visible, at + Duration::from_secs(6), &mut None);
+        assert_eq!(rows.len(), BATCH_SIZE);
+        assert_eq!(rows[0], BATCH_SIZE * 2);
+        assert_eq!(&rows[1..], &visible[BATCH_SIZE..BATCH_SIZE * 2 - 1]);
+        assert_eq!(
+            cache.uncached_rows(&visible).collect::<Vec<_>>(),
+            [BATCH_SIZE * 2]
+        );
     }
 
     #[test]
