@@ -18,6 +18,9 @@ impl Action {
         matches!(
             self,
             Self::Copy
+                | Self::CopyPath
+                | Self::GroupProperties
+                | Self::OpenWith
                 | Self::DragCopy
                 | Self::Cut
                 | Self::Paste
@@ -97,6 +100,28 @@ impl TaggedSelection {
         self.validate(&Task::default(), Action::Create)
     }
 
+    // 表示順の絶対パスを使う。Shell へ渡す直前にも全項目の親と実体を照合し、
+    // 1件でも差し替わっていればクリップボードや外部アプリには何も渡さない。
+    pub(super) fn run_shell(&self, action: Action) -> Result<(), String> {
+        use fast_explorer::shell::{Operation, menu::Command};
+        let invalid = "選択内容を確認してください";
+        if !self.validate(&Task::default(), action) {
+            return Err(invalid.into());
+        }
+        let command = match action {
+            Action::Copy | Action::Cut => {
+                return Operation::Clipboard(self.paths(), action == Action::Cut).run();
+            }
+            Action::CopyPath => Command::CopyPaths,
+            Action::GroupProperties if self.selection.count(self.rows.len()) > 1 => {
+                Command::Properties
+            }
+            Action::OpenWith if self.selection.count(self.rows.len()) == 1 => Command::OpenWith,
+            _ => return Err(invalid.into()),
+        };
+        command.run(&self.paths()).map_err(|e| e.to_string())
+    }
+
     pub(super) fn validate(&self, task: &Task, action: Action) -> bool {
         let mut parents = ParentCache::default();
         let mut count = 0;
@@ -104,6 +129,9 @@ impl TaggedSelection {
             let item = &self.rows[i];
             if task.is_cancelled()
                 || item.identity.is_none()
+                // リンク自体の ID が変わらなくても、参照先が消えたり種別が変わる場合がある。
+                || (matches!(action, Action::OpenWith | Action::CopyPath | Action::GroupProperties)
+                    && !item.path.metadata().is_ok_and(|m| m.is_dir() == item.directory))
                 || (matches!(
                     action,
                     Action::Cut | Action::Copy | Action::Paste | Action::DragCopy

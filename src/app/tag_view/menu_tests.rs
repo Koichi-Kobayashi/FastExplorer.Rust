@@ -419,8 +419,101 @@ fn tag_clipboard_shortcuts_capture_the_selection_before_work_starts() -> io::Res
 }
 
 #[test]
+fn tag_shell_actions_keep_display_order_and_skip_changed_parents() -> io::Result<()> {
+    use crate::keyboard::Key;
+    let mut f = Fixture::new()?;
+    for _ in 0..2 {
+        let sort = f.app.active_tag_view().unwrap().sort_request(FULL_PATH);
+        f.app.update(sort, &f.workers);
+        f.wait();
+    }
+    for action in [Action::CopyPath, Action::GroupProperties] {
+        f.selected_all();
+        let view = f.app.tag_view.as_mut().unwrap();
+        view.context_select(1);
+        let message = if action == Action::GroupProperties {
+            assert!(matches!(
+                view.action(1, Action::Properties),
+                Message::TagSelection(_, _, 1, Action::GroupProperties)
+            ));
+            Message::Keyboard(Key::Properties)
+        } else {
+            view.action(1, action)
+        };
+        f.app.update(message, &f.workers);
+        let view = f.app.tag_view.as_mut().unwrap();
+        let pending = view.pending.as_ref().unwrap();
+        assert_eq!(pending.action, action);
+        let selected = pending.batch.as_ref().unwrap();
+        assert_eq!(selected.paths(), [f.second.clone(), f.first.clone()]);
+        assert!(selected.validate(&Task::default(), action));
+        // 同じ行を残して選択件数だけ変えた場合も、古い操作を実行しない。
+        let token = pending.token.clone();
+        view.select(1);
+        f.app.update(Message::TagRowReady(token, true), &f.workers);
+        assert!(!f.app.busy && f.app.properties.is_none());
+    }
+    let selected = f.selected_all();
+    let original = f.first.parent().unwrap();
+    let moved = f.root.path().join("別の親");
+    fs::rename(original, &moved)?;
+    fs::create_dir(original)?;
+    fs::rename(moved.join("資料.txt"), &f.first)?;
+    for action in [Action::GroupProperties, Action::CopyPath] {
+        assert!(!selected.validate(&Task::default(), action));
+    }
+    Ok(())
+}
+
+#[test]
+fn tag_open_commands_reject_wrong_kinds_and_multiple_selection_before_launch() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let folder = f.first.parent().unwrap();
+    let id = f.app.tags.id_for_key("確認").unwrap();
+    f.app.tags = Arc::new(sqlite::save(
+        f.root.path(),
+        Edit::Assign(id, Targets::Single(folder.into()), true),
+    )?);
+    f.app.sync_tag_view(&f.workers);
+    f.wait();
+    let rows = f.app.active_tag_view().unwrap().items.clone().unwrap();
+    let dir = rows.iter().position(|i| i.directory).unwrap();
+    let file = rows.iter().position(|i| !i.directory).unwrap();
+    for action in [
+        Action::NewWindow,
+        Action::Terminal,
+        Action::Pin,
+        Action::OpenWith,
+    ] {
+        let (valid, invalid) = if action == Action::OpenWith {
+            (file, dir)
+        } else {
+            (dir, file)
+        };
+        f.request(invalid, action);
+        assert!(f.app.active_tag_view().unwrap().pending.is_none());
+        f.selected_all();
+        let view = f.app.tag_view.as_mut().unwrap();
+        view.context_select(valid);
+        let message = view.action(valid, action);
+        f.app.update(message, &f.workers);
+        assert!(f.app.active_tag_view().unwrap().pending.is_none());
+        f.request(valid, action);
+        let view = f.app.tag_view.as_mut().unwrap();
+        assert_eq!(view.pending.as_ref().unwrap().action, action);
+        // 外部アプリや利用者の設定には渡さず、検証待ちで取り消す。
+        view.clear();
+    }
+    Ok(())
+}
+
+#[test]
 fn right_click_uses_the_clicked_tag_result_even_when_names_are_identical() -> io::Result<()> {
     let mut f = Fixture::new()?;
+    f.app
+        .preferences
+        .menu
+        .add(crate::preferences::menu::Item::OpenWith);
     f.app.tag_view.as_mut().unwrap().select(0);
     let ctx = f.workers.ctx();
     view::install_fonts(&ctx);
@@ -475,7 +568,13 @@ fn right_click_uses_the_clicked_tag_result_even_when_names_are_identical() -> io
     draw(click(row, PointerButton::Secondary));
     draw(vec![]);
     let (menu, _) = draw(vec![]);
-    for label in ["上位フォルダー", "パスをコピー", "タグの割り当てを編集"] {
+    for label in [
+        "★ よく使う操作",
+        "アプリを指定して開く",
+        "上位フォルダー",
+        "パスをコピー",
+        "タグの割り当てを編集",
+    ] {
         locate(&menu, tr(label));
     }
     locate(&menu, &format!("{} (確認)", tr("選択項目から外す")));

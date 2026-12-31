@@ -73,7 +73,11 @@ impl Item {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Open,
+    OpenWith,
     NewTab,
+    NewWindow,
+    Terminal,
+    Pin,
     Parent,
     CopyPath,
     Copy,
@@ -86,6 +90,23 @@ pub enum Action {
     Edit,
     Unassign,
     Properties,
+    GroupProperties,
+}
+
+impl Action {
+    // 通常欄と「よく使う操作」は同じ条件で作り、遅れて届いた要求も再確認する。
+    // 異なる親にまたがるタグ一覧では、通常タブの親フォルダーを前提とする操作は出さない。
+    pub fn available(self, item: &Item, single: bool) -> bool {
+        match self {
+            Self::OpenWith => single && !item.directory,
+            Self::NewTab | Self::NewWindow | Self::Terminal | Self::Pin => single && item.directory,
+            Self::Paste => single && item.directory && item.path.parent().is_some(),
+            Self::Parent => single && item.path.parent().is_some(),
+            Self::Open | Self::Edit | Self::Properties => single,
+            Self::GroupProperties => !single,
+            _ => true,
+        }
+    }
 }
 
 struct Pending {
@@ -124,6 +145,11 @@ impl Results {
     }
 
     pub fn action(&self, row: usize, action: Action) -> Message {
+        let action = if action == Action::Properties && self.table.single_index().is_none() {
+            Action::GroupProperties
+        } else {
+            action
+        };
         if action.batch() {
             return Message::TagSelection(
                 self.ticket.clone(),
@@ -174,7 +200,8 @@ impl Explorer {
             && let Some(row) = view.selected()
             && !eframe::egui::Popup::is_any_open(&context.ctx())
         {
-            self.request_tag_action(view.ticket.clone(), row, action, context);
+            // キーボードのプロパティも右クリックと同じ選択範囲を固定する。
+            self.update(view.action(row, action), context);
         }
         true
     }
@@ -207,10 +234,13 @@ impl Explorer {
         if self.busy || self.edit.is_some() || self.modal_open() {
             return;
         }
-        let Some((view, _, _)) = self.tag_row(row) else {
+        let Some((view, item, _)) = self.tag_row(row) else {
             return;
         };
-        if !Arc::ptr_eq(&ticket, &view.ticket) || view.loading() {
+        if !Arc::ptr_eq(&ticket, &view.ticket)
+            || view.loading()
+            || !action.available(item, view.table.single_index().is_some())
+        {
             return;
         }
         let Some(items) = view.items.clone() else {
@@ -294,7 +324,11 @@ impl Explorer {
         let Some((view, item, id)) = self.tag_row(pending.row) else {
             return;
         };
-        if pending.batch.as_ref().is_some_and(|b| !b.matches(view)) {
+        if pending.batch.as_ref().is_some_and(|b| !b.matches(view))
+            || !pending
+                .action
+                .available(item, view.table.single_index().is_some())
+        {
             return;
         }
         if pending.drag.as_ref().is_some_and(|d| !d.held(&ctx.ctx())) {
@@ -318,26 +352,19 @@ impl Explorer {
                     );
                 }
             }
-            Action::Copy | Action::Cut => {
-                let cut = pending.action == Action::Cut;
-                let selected = pending.batch.clone();
-                if let Some(selected) = selected {
-                    self.run_background(
-                        move || {
-                            if !selected.validate(
-                                &Task::default(),
-                                if cut { Action::Cut } else { Action::Copy },
-                            ) {
-                                return Err("選択内容を確認してください".into());
-                            }
-                            fast_explorer::shell::Operation::Clipboard(selected.paths(), cut)
-                                .run()
-                                .map(|()| None)
-                        },
-                        false,
-                        ctx,
-                    );
-                }
+            action @ (Action::Copy
+            | Action::Cut
+            | Action::CopyPath
+            | Action::OpenWith
+            | Action::GroupProperties) => {
+                let Some(selected) = pending.batch.clone() else {
+                    return;
+                };
+                self.run_background(
+                    move || selected.run_shell(action).map(|()| None),
+                    action == Action::GroupProperties,
+                    ctx,
+                );
             }
             Action::Paste => {
                 if let Some(sequence) = pending.sequence
@@ -363,19 +390,20 @@ impl Explorer {
             }
             Action::Open if directory => self.navigate(path.into(), ctx),
             Action::Open => self.update(Message::OpenRecent(path.into()), ctx),
-            Action::NewTab if directory => self.add_tab(Some(path.into()), ctx),
-            Action::NewTab => {}
+            Action::NewTab => self.add_tab(Some(path.into()), ctx),
+            Action::NewWindow => self.launch_tab(None, path.into(), false, None, ctx),
+            Action::Terminal => self.run(
+                fast_explorer::shell::Operation::Terminal(path.into()),
+                false,
+                ctx,
+            ),
+            Action::Pin => self.pin_folder(path.into(), ctx),
             Action::Parent if !directory => self.navigate_to(path.into(), true, ctx),
             Action::Parent => {
                 if let Some(parent) = path.parent() {
                     self.navigate(parent.into(), ctx);
                 }
             }
-            Action::CopyPath => self.run(
-                fast_explorer::shell::Operation::CopyPath(path.into()),
-                false,
-                ctx,
-            ),
             Action::Edit => {
                 if let Some(selected) = pending.batch.clone()
                     && view.table.single_index().is_some()
