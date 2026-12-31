@@ -1,4 +1,5 @@
 //! ウィンドウが左右のペインにイベントを振り分ける。通常起動では右側を作らない。
+mod command_keys;
 pub(crate) mod identity;
 mod interaction;
 mod launch;
@@ -640,6 +641,7 @@ impl eframe::App for Desktop {
                 }
             }
         }
+        self.command_keys(ctx, input);
         self.active().input(ctx, input);
     }
 
@@ -946,6 +948,7 @@ impl eframe::App for Desktop {
 #[cfg(test)]
 mod tests {
     mod closed_tabs;
+    mod command_keys;
     mod navigation;
     mod permanent;
     mod rename;

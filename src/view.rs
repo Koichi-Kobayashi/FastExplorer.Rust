@@ -341,7 +341,7 @@ pub struct Screen {
     focused_command: Option<u64>,
     published: Option<(u64, u64)>,
     first_layout_logged: bool,
-    composing: bool,
+    pub(crate) composing: bool,
     preedit: String,
     shortcuts: Vec<Message>,
     page: isize,
