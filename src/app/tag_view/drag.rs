@@ -1,8 +1,37 @@
 //! 実パスの解決中に選択・押下が変わった場合、Shell に古いドラッグを渡さない。
 use super::*;
+use crate::file_drop::{TabProbe, Transfer, ole::Hover};
 use eframe::egui;
 use fast_explorer::shell::menu::Prepared;
 use std::sync::OnceLock;
+
+impl Item {
+    // タグの仮想パスは宛先にしない。一覧を作った時点の実フォルダーを固定する。
+    pub(crate) fn offer_drop(
+        &self,
+        hover: &Hover,
+        previous: Option<TabProbe>,
+        ctx: &egui::Context,
+    ) -> Option<(Transfer, TabProbe)> {
+        let Identity::Item(source) = self.identity.as_ref()? else {
+            return None;
+        };
+        if !self.directory {
+            return None;
+        }
+        let effect = hover.confirm(&self.path, false)?;
+        let transfer = hover.transfer(self.path.to_path_buf(), false, effect)?;
+        let probe = match previous {
+            Some(old) if old.matches(&transfer) => old,
+            // 離した瞬間の行入れ替わりや、直前のホバーがないドロップは受け付けない。
+            _ if hover.released => return None,
+            _ => TabProbe::start_checked(&transfer, ctx, Some(source.clone())),
+        };
+        hover.set_probe(probe.clone());
+        // 拒否済みの検証結果もホバー中は保持し、毎フレームの再照会を避ける。
+        (!hover.released || !probe.rejected()).then_some((transfer, probe))
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Drag {

@@ -28,6 +28,7 @@ pub(super) struct Details<'a> {
     pub settings: &'a columns::Settings,
     pub drag: &'a mut Option<ColumnDrag>,
     pub preferences: crate::preferences::Preferences,
+    pub external: Option<&'a crate::file_drop::ole::Hover>,
     pub can_resize: bool,
 }
 
@@ -46,8 +47,10 @@ pub(super) fn tab(
         settings,
         drag,
         preferences,
+        external,
         can_resize,
     } = details;
+    let previous = view.interaction.drop_probe.take();
     let tag = view.id.and_then(|id| tags.definitions.get(&id));
     let data = view.items.clone();
     let items = data.as_deref();
@@ -119,12 +122,24 @@ pub(super) fn tab(
     if let Some(pos) = view.table.reveal_position.take() {
         view.table.offset = reveal_offset(view.table.offset, body.height(), pos, row);
     }
+    let hover = external.filter(|h| {
+        enabled
+            && can_resize
+            && drag.is_none()
+            && !view.loading()
+            && body.intersect(ui.clip_rect()).contains(h.pos)
+            && out.is_empty()
+    });
+    if let Some(h) = hover.filter(|h| !h.released) {
+        scroll_at_edge(ui, &mut view.table, body, h.pos.y);
+    }
+    let mut landing = None;
     let preview = interaction::selection(
         ui,
         view,
         body,
         &cols,
-        enabled && can_resize && drag.is_none(),
+        enabled && can_resize && drag.is_none() && external.is_none(),
     );
     let scroll = ScrollArea::both()
         .id_salt(("tag-items", key))
@@ -149,7 +164,11 @@ pub(super) fn tab(
                 );
                 let modifiers = accessibility::selection_modifiers(&response);
                 let name = cols.cell(r, Column::Name);
-                if preview.is_none() {
+                // WPFの詳細表示と同じく、フルパス列・通常ファイル・余白は宛先にしない。
+                if item.directory && hover.is_some_and(|h| name.contains(h.pos)) {
+                    landing = Some((item, name.intersect(body)));
+                }
+                if preview.is_none() && external.is_none() {
                     if response.secondary_clicked() {
                         view.context_select(i);
                         if let Some(point) = context_menu::cursor_position() {
@@ -245,7 +264,7 @@ pub(super) fn tab(
                         _ => {}
                     }
                 }
-                if preview.is_some() {
+                if preview.is_some() || external.is_some() {
                     continue;
                 }
                 if response.double_clicked() && !modifiers.ctrl && !modifiers.shift {
@@ -260,6 +279,22 @@ pub(super) fn tab(
     let offset = scroll.state.clamped_offset();
     view.table.offset = offset.y;
     view.table.horizontal_offset = offset.x;
+    if let Some(hover) = hover
+        && let Some((item, outline)) = landing
+        && let Some((mut transfer, probe)) = item.offer_drop(hover, previous, ui.ctx())
+    {
+        if hover.released {
+            transfer.tab_probe = Some(probe);
+            out.push(Message::DropFiles(transfer));
+        } else {
+            if probe.ready() {
+                file_drag::paint_target(ui, p, outline, &item.path, hover.pos, transfer.effect);
+            } else if probe.rejected() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+            }
+            view.interaction.drop_probe = Some(probe);
+        }
+    }
     let y = body.top() + items.len() as f32 * row - offset.y;
     if let Some(preview) = &preview {
         preview.paint(ui, body, p);

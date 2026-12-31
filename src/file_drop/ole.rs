@@ -247,7 +247,13 @@ impl IDropTarget_Impl for Receiver_Impl {
         drag.intent.keys = keys;
         drag.point = *point;
         let action = drag.landing.borrow().as_ref().and_then(|target| {
-            if target.tab && target.check.as_ref().is_none_or(super::TabProbe::rejected) {
+            // タブだけでなく、タグ結果の実フォルダーも検証の対象。
+            // 拒否済みなのにコピー成功や移動の引き受けを送信元へ通知しない。
+            if target
+                .check
+                .as_ref()
+                .map_or(target.tab, super::TabProbe::rejected)
+            {
                 return None;
             }
             let action = drag
@@ -332,6 +338,17 @@ impl Drop for Listener {
 
 #[cfg(test)]
 pub fn test_drop(pos: Pos2, file: &PathBuf, folder: &Path, moving: bool) -> Hover {
+    simulate_drop(pos, file, folder, moving, None).unwrap()
+}
+
+#[cfg(test)]
+fn simulate_drop(
+    pos: Pos2,
+    file: &PathBuf,
+    folder: &Path,
+    moving: bool,
+    rejected: Option<super::TabProbe>,
+) -> Option<Hover> {
     use fast_explorer::shell::menu::Prepared;
     unsafe { OleInitialize(None).unwrap() };
     struct Apartment;
@@ -367,6 +384,18 @@ pub fn test_drop(pos: Pos2, file: &PathBuf, folder: &Path, moving: bool) -> Hove
             drag: state.borrow().current.clone().unwrap(),
         };
         assert!(over.confirm(folder, false).is_some());
+        if let Some(probe) = rejected {
+            assert!(probe.rejected());
+            over.set_probe(probe);
+            effect = allowed;
+            receiver.DragOver(keys, point, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_NONE);
+            effect = allowed;
+            receiver.Drop(&data, keys, point, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_NONE);
+            assert!(state.borrow().dropped.is_none());
+            return None;
+        }
         effect = allowed;
         receiver.DragOver(keys, point, &mut effect).unwrap();
         assert_eq!(
@@ -390,11 +419,47 @@ pub fn test_drop(pos: Pos2, file: &PathBuf, folder: &Path, moving: bool) -> Hove
     );
     assert_eq!(std::fs::read(file).unwrap(), b"original");
     let drag = state.borrow_mut().dropped.take().unwrap();
-    Hover {
+    Some(Hover {
         pos,
         released: true,
         drag,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn rejected_tag_destination_reports_no_effect_to_the_ole_sender() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("元.txt");
+    std::fs::write(&file, b"original")?;
+    let folder = dir.path().join("消失した宛先");
+    let probe = super::TabProbe::start(
+        &Transfer {
+            destination: folder.clone(),
+            items: Items::Paths(vec![file.clone()]),
+            effect: Effect::Copy,
+            tab_probe: None,
+        },
+        &Context::default(),
+    );
+    // 転送前の検査で失敗を確定させてから OLE の DragOver と Drop に渡す。
+    assert!(
+        probe
+            .plan(
+                vec![file.clone()],
+                folder.clone(),
+                false,
+                super::Source::Drop(0),
+                Default::default()
+            )
+            .is_err()
+    );
+    for moving in [false, true] {
+        assert!(simulate_drop(Pos2::ZERO, &file, &folder, moving, Some(probe.clone())).is_none());
     }
+    assert_eq!(std::fs::read(file)?, b"original");
+    assert!(!folder.exists());
+    Ok(())
 }
 
 #[cfg(test)]

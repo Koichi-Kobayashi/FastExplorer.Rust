@@ -911,6 +911,10 @@ impl Screen {
                             settings: &app.columns,
                             drag: &mut self.column_drag,
                             preferences: app.preferences,
+                            external: self
+                                .external
+                                .as_ref()
+                                .filter(|_| !app.busy && !tab.loading && !self.trail.menu_open),
                             can_resize: !app.columns_loading && app.edit.is_none(),
                         },
                         &mut out,

@@ -7,6 +7,7 @@ use crate::app::tag_view::{FULL_PATH, Results};
 pub(crate) struct Interaction {
     pub path: PathColumn,
     pub(super) marquee: marquee::Marquee,
+    pub(super) drop_probe: Option<crate::file_drop::TabProbe>,
 }
 
 #[derive(Clone, Copy)]

@@ -516,38 +516,45 @@ impl Feedback {
                 return;
             }
         }
-        {
-            let p = colors;
-            ui.painter()
-                .rect_stroke(target.outline, 3, (2.0, p.accent), egui::StrokeKind::Inside);
-            let (verb, cursor) = match effect {
-                Effect::Copy => ("コピー", egui::CursorIcon::Copy),
-                Effect::Move => ("移動", egui::CursorIcon::Move),
-            };
-            ui.ctx().set_cursor_icon(cursor);
-            let name = target
-                .folder
-                .file_name()
-                .unwrap_or(target.folder.as_os_str())
-                .to_string_lossy();
-            let text = format!("{} → {name}", super::tr(verb));
-            let width = (ui
-                .painter()
-                .layout_no_wrap(text.clone(), egui::FontId::proportional(13.0), p.text)
-                .size()
-                .x
-                + 20.0)
-                .min(ui.max_rect().width() - 4.0);
-            let tip = rect(
-                (pos.x + 16.0).min(ui.max_rect().right() - width - 2.0),
-                (pos.y + 17.0).min(ui.max_rect().bottom() - 30.0),
-                width,
-                28.0,
-            );
-            ui.painter().rect_filled(tip, 5, p.bar);
-            ui.painter()
-                .rect_stroke(tip, 5, (1.0, p.accent), egui::StrokeKind::Inside);
-            label(ui, tip.shrink2(vec2(10.0, 0.0)), &text, p.text, 13.0);
-        }
+        paint_target(ui, colors, target.outline, &target.folder, pos, effect);
     }
+}
+
+pub(super) fn paint_target(
+    ui: &Ui,
+    p: Palette,
+    outline: Rect,
+    folder: &std::path::Path,
+    pos: Pos2,
+    effect: Effect,
+) {
+    ui.painter()
+        .rect_stroke(outline, 3, (2.0, p.accent), egui::StrokeKind::Inside);
+    let (verb, cursor) = match effect {
+        Effect::Copy => ("コピー", egui::CursorIcon::Copy),
+        Effect::Move => ("移動", egui::CursorIcon::Move),
+    };
+    ui.ctx().set_cursor_icon(cursor);
+    let name = folder
+        .file_name()
+        .unwrap_or(folder.as_os_str())
+        .to_string_lossy();
+    let text = format!("{} → {name}", super::tr(verb));
+    let width = (ui
+        .painter()
+        .layout_no_wrap(text.clone(), egui::FontId::proportional(13.0), p.text)
+        .size()
+        .x
+        + 20.0)
+        .min(ui.max_rect().width() - 4.0);
+    let tip = rect(
+        (pos.x + 16.0).min(ui.max_rect().right() - width - 2.0),
+        (pos.y + 17.0).min(ui.max_rect().bottom() - 30.0),
+        width,
+        28.0,
+    );
+    ui.painter().rect_filled(tip, 5, p.bar);
+    ui.painter()
+        .rect_stroke(tip, 5, (1.0, p.accent), egui::StrokeKind::Inside);
+    label(ui, tip.shrink2(vec2(10.0, 0.0)), &text, p.text, 13.0);
 }

@@ -528,6 +528,89 @@ fn tag_open_commands_reject_wrong_kinds_and_multiple_selection_before_launch() -
 }
 
 #[test]
+fn external_tag_drop_requires_a_preview_on_the_folder_name_cell() -> io::Result<()> {
+    use crate::file_drop::{Effect, ole::test_drop};
+    let mut f = Fixture::new()?;
+    let folder = f.root.path().join("転送先");
+    let source = f.root.path().join("外部.txt");
+    fs::create_dir(&folder)?;
+    fs::write(&source, b"original")?;
+    let id = f.app.tags.id_for_key("確認").unwrap();
+    f.app.tags = Arc::new(sqlite::save(
+        f.root.path(),
+        Edit::Assign(id, Targets::Single(folder.clone()), true),
+    )?);
+    f.app.sync_tag_view(&f.workers);
+    f.wait();
+    let ctx = f.workers.ctx();
+    view::install_fonts(&ctx);
+    let mut screen = view::Screen::default();
+    let mut draw = |external| {
+        screen.external = external;
+        let mut out = vec![];
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1250., 680.),
+                )),
+                ..Default::default()
+            },
+            |ui| out = screen.draw(ui, &mut f.app),
+        );
+        frame.textures_delta.clear();
+        out.retain(|m| matches!(m, Message::DropFiles(_)));
+        (frame, out)
+    };
+    draw(None);
+    let (frame, _) = draw(None);
+    let locate = |label: &str| {
+        frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + egui::vec2(4., 6.))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{label}"))
+    };
+    let target = locate("転送先");
+    let file = locate("資料.txt");
+    let path = locate(folder.to_str().unwrap());
+    let blank = file + egui::vec2(0., 150.);
+    for (start, end) in [
+        (file, file),
+        (path, path),
+        (blank, blank),
+        (file, target),
+        (target, file),
+    ] {
+        let mut drag = test_drop(start, &source, &folder, false);
+        drag.released = false;
+        assert!(draw(Some(drag.clone())).1.is_empty());
+        drag.pos = end;
+        drag.released = true;
+        assert!(draw(Some(drag)).1.is_empty());
+    }
+    for effect in [Effect::Copy, Effect::Move] {
+        let mut drag = test_drop(target, &source, &folder, effect == Effect::Move);
+        drag.released = false;
+        assert!(draw(Some(drag.clone())).1.is_empty());
+        drag.released = true;
+        let (_, messages) = draw(Some(drag.clone()));
+        assert!(matches!(messages.as_slice(), [Message::DropFiles(t)]
+            if t.destination == folder && t.effect == effect && t.tab_probe.is_some()));
+        assert!(draw(Some(drag)).1.is_empty());
+    }
+    // メッセージの発行まで検証し、実際のシェル転送は行わない。
+    assert_eq!(fs::read(source)?, b"original");
+    assert_eq!(fs::read_dir(folder)?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn right_click_uses_the_clicked_tag_result_even_when_names_are_identical() -> io::Result<()> {
     use crate::context_menu::tagged::{Choice, Menu};
     let mut f = Fixture::new()?;

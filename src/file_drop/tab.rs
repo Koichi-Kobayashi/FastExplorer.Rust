@@ -18,18 +18,24 @@ impl Check {
         let paths = match &self.items {
             Items::Paths(paths) => paths.clone(),
             Items::Selection(selected) => selected.clone().collect(),
-            Items::External {
-                files,
-                policy,
-                tab: true,
-            } => {
+            Items::External { files, policy, tab } => {
                 let mut paths = files.paths().collect();
-                policy.filter(&mut paths, &self.folder, true);
+                policy.filter(&mut paths, &self.folder, *tab);
                 paths
             }
             _ => return Err("転送するファイルがありません".into()),
         };
-        DropLocation::capture(&self.folder, &paths, cancelled).map_err(|e| self.error(e))
+        let location =
+            DropLocation::capture(&self.folder, &paths, cancelled).map_err(|e| self.error(e))?;
+        // タグ一覧は表示後に別のフォルダーに置き換わっている可能性がある。
+        if self
+            .tagged
+            .as_ref()
+            .is_some_and(|source| !source.matches_destination(&location))
+        {
+            return Err(fill("{0} を確認できません。", self.folder.display()));
+        }
+        Ok(location)
     }
 
     fn error(&self, error: std::io::Error) -> String {
@@ -55,10 +61,18 @@ impl TabProbe {
     }
 
     pub fn start(transfer: &Transfer, ctx: &egui::Context) -> Self {
+        Self::start_checked(transfer, ctx, None)
+    }
+
+    pub(crate) fn start_checked(
+        transfer: &Transfer,
+        ctx: &egui::Context,
+        tagged: Option<crate::journal::TransferSource>,
+    ) -> Self {
         let check = Arc::new(Check {
             folder: transfer.destination.clone(),
             items: transfer.items.clone(),
-            tagged: None,
+            tagged,
             result: OnceLock::new(),
         });
         let weak = Arc::downgrade(&check);
@@ -83,14 +97,14 @@ impl TabProbe {
                     Items::External {
                         files: a,
                         policy: x,
-                        ..
+                        tab: source_tab,
                     },
                     Items::External {
                         files: b,
                         policy: y,
-                        ..
+                        tab: target_tab,
                     },
-                ) => x == y && a.same_payload(b),
+                ) => source_tab == target_tab && x == y && a.same_payload(b),
                 _ => false,
             }
     }
@@ -117,7 +131,9 @@ impl TabProbe {
         }
         // tag: 自体は貼り付け先にならない。選択した実フォルダーだけを受け付け、
         // 確認画面の間も通常のタブ転送と同じ宛先検査を使う。
-        if let Some(expected) = &check.tagged {
+        if let Some(expected) = &check.tagged
+            && matches!(&check.items, Items::Clipboard(_))
+        {
             let current = DropLocation::capture(&folder, &paths, || progress.cancelled())
                 .map_err(|e| check.error(e))?;
             if !expected.matches_destination(&current) {
@@ -178,6 +194,44 @@ mod tests {
                 )
                 .is_err()
         );
+        assert_eq!(fs::read(&file)?, b"test");
+        assert_eq!(fs::read_dir(folder)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn tagged_drop_rejects_a_folder_replaced_before_or_after_hover() -> io::Result<()> {
+        use crate::journal::{ParentCache, TransferSource};
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("先");
+        let file = dir.path().join("資料.txt");
+        fs::create_dir(&folder)?;
+        fs::write(&file, "test")?;
+        let expected = TransferSource::capture(&folder, &mut ParentCache::default()).unwrap();
+        let transfer = Transfer {
+            destination: folder.clone(),
+            effect: Effect::Copy,
+            items: Items::Paths(vec![file.clone()]),
+            tab_probe: None,
+        };
+        let start = || {
+            TabProbe::start_checked(&transfer, &egui::Context::default(), Some(expected.clone()))
+        };
+        let plan = |probe: &TabProbe| {
+            probe.plan(
+                vec![file.clone()],
+                folder.clone(),
+                false,
+                Source::Drop(0),
+                Arc::default(),
+            )
+        };
+        let before = start();
+        assert!(plan(&before).is_ok());
+        fs::rename(&folder, dir.path().join("旧"))?;
+        fs::create_dir(&folder)?;
+        assert!(plan(&before).is_err());
+        assert!(plan(&start()).is_err());
         assert_eq!(fs::read(&file)?, b"test");
         assert_eq!(fs::read_dir(folder)?.count(), 0);
         Ok(())
