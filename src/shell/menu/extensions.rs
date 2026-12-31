@@ -123,7 +123,13 @@ fn keep_extension(
     }
     // 子メニューは開いた時点で初めて項目を用意する場合がある。独自描画や
     // ビットマップだけの項目も GetMenuStringW が空になるため、文字数だけで消さない。
-    if info.hSubMenu.is_invalid() && (!ids.contains(&info.wID) || duplicate(info.wID - ids.start)) {
+    // 「プログラムから開く」などは見出しにも動詞が付く。同じ操作を二重に
+    // 出さない一方、番号を持たない遅延サブメニューにも照会をかけてはいけない。
+    if ids.contains(&info.wID) {
+        if duplicate(info.wID - ids.start) {
+            return false;
+        }
+    } else if info.hSubMenu.is_invalid() {
         return false;
     }
     info.fType.contains(MFT_OWNERDRAW)
@@ -283,6 +289,75 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "端末のShell拡張を列挙する。メニューの表示・コマンドの実行は行わない"]
+    fn windows_item_selection_and_background_populate_after_timeout() -> Result<()> {
+        let _com = ComApartment::initialize()?;
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("選択 📂.txt");
+        let dir = temp.path().join("背景 📂");
+        let b = temp.path().join("選択 2.txt");
+        fs::create_dir(&dir).unwrap();
+        for path in [&a, &b] {
+            fs::write(path, b"test").unwrap();
+        }
+        for (kind, prepared) in [
+            ("ファイル", Prepared::new(std::slice::from_ref(&a))?),
+            ("同じ親の複数選択", Prepared::new(&[a.clone(), b.clone()])?),
+            ("余白", Prepared::background(dir.clone())?),
+        ] {
+            let menu = Menu(unsafe { CreatePopupMenu()? });
+            unsafe { AppendMenuW(menu.0, MF_GRAYED, 0, w!("読み込み中"))? };
+            let (sender, ready) = mpsc::channel();
+            let session = Session {
+                apps: None,
+                child: menu.0,
+                parent: HWND::default(),
+                prepare: Cell::new(None),
+                ready: Cell::new(Some(ready)),
+                context: OnceCell::new(),
+                loading: Cell::new(false),
+            };
+            // 初回の待機を確実にタイムアウトさせる。次の表示でだけ本物の
+            // QueryContextMenu を呼び、再度開いても既存のコマンドを使用する。
+            session.open();
+            assert!(session.context.get().is_none());
+            assert_eq!(unsafe { GetMenuItemCount(Some(menu.0)) }, 1);
+            assert!(!has_command(menu.0, 0));
+            sender.send(Ok(prepared)).unwrap();
+            session.open();
+            let commands = session.context.get().expect(kind);
+            let count = unsafe { GetMenuItemCount(Some(menu.0)) };
+            assert!(count > 0);
+            session.open();
+            assert_eq!(unsafe { GetMenuItemCount(Some(menu.0)) }, count);
+            let mut submenus = 0;
+            for pos in 0..count {
+                let mut info = MENUITEMINFOW {
+                    cbSize: size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_ID | MIIM_STATE | MIIM_SUBMENU,
+                    ..Default::default()
+                };
+                unsafe { GetMenuItemInfoW(menu.0, pos as u32, true, &mut info)? };
+                if !info.hSubMenu.is_invalid() {
+                    submenus += 1;
+                } else if info.fState.0 & MFS_DISABLED.0 == 0 {
+                    assert!(commands.ids.contains(&info.wID));
+                }
+                if commands.ids.contains(&info.wID)
+                    && let Some(name) = verb(&commands.context, info.wID - FIRST)
+                {
+                    assert!(!built_in(&name), "{kind}: {name}");
+                }
+            }
+            eprintln!("{kind} 項目 {count}、サブメニュー {submenus}");
+            drop(menu);
+        }
+        assert_eq!(fs::read(&a).unwrap(), b"test");
+        assert_eq!(fs::read(&b).unwrap(), b"test");
+        Ok(())
+    }
+
+    #[test]
     fn slow_prepare_can_be_collected_once_after_the_submenu_reopens() {
         let (sender, ready) = mpsc::channel();
         let session = Session {
@@ -331,6 +406,17 @@ mod tests {
         }
         assert!(has_command(menu.0, 1));
         assert!(has_command(menu.0, associations::FIRST_APP));
+        // Shellの「プログラムから開く」は通常の操作と異なり、親見出しの
+        // コマンド番号を GetMenuItemID では取得できない。MIIM_ID で照合する。
+        let header = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_ID,
+            wID: FIRST + 1,
+            ..Default::default()
+        };
+        unsafe { SetMenuItemInfoW(menu.0, 1, true, &header)? };
+        assert!(!keep_extension(menu.0, 1, &ids, |id| id == 1));
+        assert!(keep_extension(menu.0, 1, &ids, |_| false));
         Ok(())
     }
 

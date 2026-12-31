@@ -324,7 +324,8 @@ fn has_command(menu: HMENU, id: u32) -> bool {
     unsafe { GetMenuItemInfoW(menu, id, false, &mut info) }.is_ok()
         && info.hSubMenu.is_invalid()
         && !info.fType.contains(MFT_SEPARATOR)
-        && !info.fState.contains(MFS_DISABLED)
+        // MF_GRAYED と MF_DISABLED は片方だけ立つ場合もある。どちらも選択不可。
+        && info.fState.0 & MFS_DISABLED.0 == 0
 }
 
 struct Commands {
@@ -441,6 +442,16 @@ fn classic(prepared: &Prepared, point: POINT, parent: HWND) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grayed_and_disabled_commands_are_never_selectable() -> Result<()> {
+        let menu = Menu(unsafe { CreatePopupMenu()? });
+        for (id, flag) in [(1, MF_GRAYED), (2, MF_DISABLED), (3, MF_ENABLED)] {
+            unsafe { AppendMenuW(menu.0, flag, id as usize, w!("項目"))? };
+            assert_eq!(has_command(menu.0, id), id == 3);
+        }
+        Ok(())
+    }
 
     #[test]
     fn provider_ids_are_relative_and_do_not_overlap_adjacent_menus() -> Result<()> {
