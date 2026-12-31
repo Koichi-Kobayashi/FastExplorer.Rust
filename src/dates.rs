@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::{
     Win32::{
         Foundation::SYSTEMTIME,
-        Globalization::{GetTimeFormatEx, TIME_NOSECONDS},
+        Globalization::{DATE_SHORTDATE, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS},
     },
     core::PCWSTR,
 };
@@ -29,6 +29,24 @@ pub struct Clock {
 
 pub fn today() -> String {
     let d = Clock::new(Format::App).today;
+    // 仕分け先を作る前に、カスタム日付書式にパス文字が紛れていないか確認する。
+    let mut buffer = [0u16; 100];
+    let n = unsafe {
+        GetDateFormatEx(
+            PCWSTR::null(),
+            DATE_SHORTDATE,
+            Some(&d),
+            PCWSTR::null(),
+            Some(&mut buffer),
+            PCWSTR::null(),
+        )
+    };
+    if n > 1 {
+        let date = String::from_utf16_lossy(&buffer[..n as usize - 1]).replace('/', "-");
+        if fast_explorer::shell::validate_name(&date).is_ok() && !date.contains(['\\', ':']) {
+            return date;
+        }
+    }
     format!("{:04}-{:02}-{:02}", d.wYear, d.wMonth, d.wDay)
 }
 
@@ -43,6 +61,16 @@ impl Clock {
             format,
             now,
             today: local_time(now).unwrap_or_default(),
+        }
+    }
+
+    pub fn example(&self) -> String {
+        // 「今日」なら時刻しか出ないため、昨日以前の時刻で日付も見せる。
+        let date = self.text(self.now - 48 * 3600 * SECOND);
+        if self.format == Format::App {
+            format!("{}  /  {date}", self.text(self.now - 4 * SECOND))
+        } else {
+            date
         }
     }
 
@@ -82,7 +110,7 @@ impl Clock {
                 } else {
                     let date = match crate::language::current().code() {
                         "en-US" => format!("{m:02}/{d:02}/{y:04}"),
-                        "ko-KR" => format!("{y:04}. {m:02}. {d:02}."),
+                        "ko-KR" => format!("{y:04}년{m:02}월{d:02}일"),
                         "de-DE" => format!("{d:02}.{m:02}.{y:04}"),
                         "es-ES" | "fr-FR" | "hi-IN" => format!("{d:02}/{m:02}/{y:04}"),
                         _ => format!("{y:04}年{m:02}月{d:02}日"),
@@ -132,6 +160,26 @@ fn short_time(dt: &SYSTEMTIME) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn setting_examples_use_the_actual_formatter_in_every_language() {
+        use crate::language::Language;
+        for lang in Language::all() {
+            lang.with_active(|| {
+                let clock = Clock::new(Format::App);
+                assert!(
+                    clock
+                        .example()
+                        .contains(&crate::language::fill("{0}秒前", 4))
+                );
+                if lang.code() == "ko-KR" {
+                    assert!(clock.example().contains("년"));
+                }
+                assert_eq!(Clock::new(Format::Universal).example().len(), 19);
+                assert_eq!(Clock::new(Format::System).example().len(), 16);
+            });
+        }
+        assert!(fast_explorer::shell::validate_name(&today()).is_ok());
+    }
     #[test]
     fn english_uses_singular_counts_and_translates_relative_times() {
         use crate::language::{Language, item_count, selected_count};

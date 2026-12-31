@@ -100,7 +100,8 @@ impl Desktop {
                 .and_then(|hwnd| native::Hook::install(hwnd, ui.ctx().clone()));
             if self.swipe.hook.is_none() {
                 self.active().explorer.note =
-                    "高精度タッチパッドの履歴移動を有効にできませんでした".into();
+                    crate::language::tr("高精度タッチパッドの履歴移動を有効にできませんでした")
+                        .into();
             }
         }
         let Some(hook) = &self.swipe.hook else {

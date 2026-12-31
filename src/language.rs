@@ -27,9 +27,39 @@ impl Language {
     }
 
     pub fn parse(code: &str) -> Self {
-        Self::all()
-            .find(|lang| lang.code().eq_ignore_ascii_case(code))
-            .unwrap_or_default()
+        // WPF版は短縮コードも保存する。旧Rust専用設定の未知値は従来どおり日本語に戻す。
+        Self::supported(code).unwrap_or_default()
+    }
+
+    fn supported(code: &str) -> Option<Self> {
+        let code = code.trim();
+        Self::all().find(|lang| {
+            lang.code().eq_ignore_ascii_case(code) || lang.code()[..2].eq_ignore_ascii_case(code)
+        })
+    }
+
+    pub fn shared(code: &str) -> Self {
+        Self::supported(code).unwrap_or(Self(1))
+    }
+
+    pub fn system() -> Self {
+        // Windows の表示言語の主言語を使う。日付・数値の地域設定とは別の値。
+        let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
+        Self::from_ui_language(id)
+    }
+
+    fn from_ui_language(id: u16) -> Self {
+        // MAKELANGID の下位10ビットが PRIMARYLANGID。未対応言語はWPFと同じ英語。
+        Self::shared(match id & 0x03ff {
+            0x11 => "ja",
+            0x04 => "zh",
+            0x0a => "es",
+            0x07 => "de",
+            0x0c => "fr",
+            0x12 => "ko",
+            0x39 => "hi",
+            _ => "en",
+        })
     }
 
     pub fn code(self) -> &'static str {
@@ -140,6 +170,62 @@ pub fn fill(label: &str, value: impl std::fmt::Display) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_wpf_codes_and_display_languages_match() {
+        for (lang, id) in
+            Language::all().zip([0x411, 0x809, 0x404, 0x80a, 0x807, 0xc0c, 0x412, 0x439])
+        {
+            assert_eq!(Language::from_ui_language(id), lang);
+            assert_eq!(
+                Language::shared(&lang.code()[..2].to_ascii_uppercase()),
+                lang
+            );
+            assert_eq!(Language::parse(lang.code()), lang);
+        }
+        assert_eq!(Language::from_ui_language(0x410).code(), "en-US");
+        assert_eq!(Language::shared("other").code(), "en-US");
+        assert_eq!(Language::parse("other").code(), "ja-JP");
+    }
+
+    #[test]
+    fn status_size_uses_the_display_language_without_changing_units() {
+        for lang in Language::all() {
+            let expected = match lang.code() {
+                "de-DE" | "fr-FR" | "es-ES" => "6,03 KB",
+                _ => "6.03 KB",
+            };
+            lang.with_active(|| assert_eq!(crate::view::status_size(6170), expected));
+        }
+    }
+
+    #[test]
+    fn localized_new_items_are_numbered_without_overwriting_any_files() -> std::io::Result<()> {
+        use fast_explorer::shell::NewItem;
+        for language in Language::all() {
+            let root = tempfile::tempdir()?;
+            for (kind, extension) in [(NewItem::Folder, ""), (NewItem::TextFile, ".txt")] {
+                let stem = language.with_active(|| tr(kind.default_stem()));
+                if language.code() != "ja-JP" {
+                    assert_ne!(stem, kind.default_stem());
+                }
+                let (first, _) = kind.create_localized(root.path(), stem)?;
+                let (next, _) = kind.create_localized(root.path(), stem)?;
+                assert_eq!(
+                    first,
+                    std::ffi::OsString::from(format!("{stem}{extension}"))
+                );
+                assert_eq!(
+                    next,
+                    std::ffi::OsString::from(format!("{stem} (1){extension}"))
+                );
+                assert!(root.path().join(&first).try_exists()?);
+                assert!(root.path().join(&next).try_exists()?);
+                assert!(kind.create_localized(root.path(), r"..\unsafe").is_err());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn resources_are_unique_and_keep_format_parameters() {

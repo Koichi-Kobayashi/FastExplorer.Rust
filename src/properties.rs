@@ -106,13 +106,14 @@ impl Dialog {
         let token = Arc::new(());
         let current = token.clone();
         let source = path.clone();
+        let language = crate::language::current();
         _ = ctx.submit(
             move |_| {
-                let result =
-                    Info::read(&source).map_err(|e| format!("情報を取得できませんでした。{e}"));
+                let result = Info::read(&source)
+                    .map_err(|e| language.setting_error("情報を取得できませんでした。{0}", &e));
                 Message::PropertyReady(current, result)
             },
-            Message::PropertyReady(token.clone(), Err("情報を取得できませんでした".into())),
+            Message::PropertyReady(token.clone(), Err(tr("情報を取得できませんでした").into())),
         );
         Self {
             path,
@@ -136,17 +137,18 @@ impl Dialog {
         let token = self.token.clone();
         let path = self.path.clone();
         let flags = self.flags;
+        let language = crate::language::current();
         _ = ctx.submit(
             move |_| {
                 let result = info
                     .apply(&path, flags)
                     .map(|()| info)
-                    .map_err(|e| format!("属性を保存できませんでした。{e}"));
+                    .map_err(|e| language.setting_error("属性を保存できませんでした。{0}", &e));
                 Message::PropertyReady(token, result)
             },
             Message::PropertyReady(
                 self.token.clone(),
-                Err("属性の保存結果を確認できませんでした".into()),
+                Err(tr("属性の保存結果を確認できませんでした").into()),
             ),
         );
     }
@@ -207,12 +209,14 @@ impl Dialog {
                         line(ui, label, &clock.text(time).replace('-', "/"));
                     }
                     ui.separator();
-                    ui.weak("アクセス許可などの詳細は「Windows のプロパティ…」で確認できます。");
+                    ui.weak(tr(
+                        "アクセス許可などの詳細は「Windows のプロパティ…」で確認できます。",
+                    ));
                 } else {
                     let kind = if directory {
-                        "ファイル フォルダー".to_owned()
+                        tr("ファイル フォルダー").to_owned()
                     } else if let Some(ext) = self.path.extension() {
-                        format!("{} ファイル", ext.to_string_lossy().to_uppercase())
+                        crate::language::fill("{0} ファイル", ext.to_string_lossy().to_uppercase())
                     } else {
                         tr("ファイル").into()
                     };
@@ -220,11 +224,13 @@ impl Dialog {
                     let parent = self.path.parent().unwrap_or(&self.path).to_string_lossy();
                     line(ui, tr("場所"), &parent);
                     if !directory {
-                        let size = format!(
-                            "{}（{} バイト）",
-                            crate::view::status_size(data.size.into()),
-                            data.size
-                        );
+                        let bytes = if data.size == 1 {
+                            tr("1 バイト").to_owned()
+                        } else {
+                            format!("{} {}", data.size, tr("バイト"))
+                        };
+                        let size =
+                            format!("{} ({bytes})", crate::view::status_size(data.size.into()));
                         line(ui, tr("サイズ"), &size);
                     }
                 }
@@ -247,7 +253,7 @@ impl Dialog {
                         });
                     });
                     if !editable {
-                        ui.weak("対象を識別できないため、表示のみです。");
+                        ui.weak(tr("対象を識別できないため、表示のみです。"));
                     }
                 }
             } else if self.error.is_empty() {
@@ -260,7 +266,7 @@ impl Dialog {
             ui.separator();
             ui.add_enabled_ui(!self.saving, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("Windows のプロパティ…").clicked() {
+                    if ui.button(tr("Windows のプロパティ…")).clicked() {
                         action = Some(Action::Windows);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

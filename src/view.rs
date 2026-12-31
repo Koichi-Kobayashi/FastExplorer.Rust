@@ -1921,7 +1921,7 @@ impl Columns {
             label(ui, cell, title, p.text, 13.0);
             let extra = column == Column::Cloud;
             if extra && resp.hovered() {
-                resp.clone().on_hover_text("表示専用の列です");
+                resp.clone().on_hover_text(tr("表示専用の列です"));
             }
             if column == tab.sort.column {
                 glyph(
@@ -2522,7 +2522,17 @@ pub(crate) fn status_size(bytes: u128) -> String {
     } else {
         2
     };
-    format!("{size:.digits$} {unit}")
+    let mut text = format!("{size:.digits$} {unit}");
+    if digits != 0
+        && matches!(
+            crate::language::current().code(),
+            "de-DE" | "fr-FR" | "es-ES"
+        )
+        && let Some(pos) = text.find('.')
+    {
+        text.replace_range(pos..pos + 1, ",");
+    }
+    text
 }
 
 fn scaled_size(mut size: f64) -> (f64, &'static str) {

@@ -3359,7 +3359,12 @@ impl Explorer {
                 {
                     Ok(true) => tab.load(Destination::Refresh, context),
                     Ok(false) => {}
-                    Err(e) => self.note = format!("ドラッグを開始できませんでした。{e}"),
+                    Err(e) => {
+                        self.note = crate::language::fill(
+                            "ドラッグを開始できませんでした。{0}",
+                            crate::language::tr(&e.to_string()),
+                        )
+                    }
                 }
             }
             Message::DropFiles(transfer) => {
@@ -4119,7 +4124,7 @@ impl Explorer {
         let tab = &self.tabs[self.active];
         // /ren は編集欄を経由しない。コマンドで確定した一覧の行を同様に照合する。
         let Some(hint) = hint.or_else(|| rename_paths::hint(tab, &path)) else {
-            self.note = "対象を確認できませんでした".into();
+            self.note = crate::language::tr("対象を確認できませんでした").into();
             return;
         };
         self.busy = true;
@@ -4309,21 +4314,28 @@ impl Explorer {
                 }),
                 context,
             ),
-            Action::Create(kind) => self.run_background(
-                move || {
-                    kind.create_open(&parent)
-                        .map(|(name, file)| {
-                            Some(ItemChange::Created {
-                                record: crate::journal::Step::created(&parent.join(&name), file),
-                                name,
-                                rename: true,
+            Action::Create(kind) => {
+                // ワーカーではUIスレッドの表示言語を参照できないため、依頼時に名前を決める。
+                let stem = crate::language::tr(kind.default_stem());
+                self.run_background(
+                    move || {
+                        kind.create_localized(&parent, stem)
+                            .map(|(name, file)| {
+                                Some(ItemChange::Created {
+                                    record: crate::journal::Step::created(
+                                        &parent.join(&name),
+                                        file,
+                                    ),
+                                    name,
+                                    rename: true,
+                                })
                             })
-                        })
-                        .map_err(|e| e.to_string())
-                },
-                true,
-                context,
-            ),
+                            .map_err(|e| e.to_string())
+                    },
+                    true,
+                    context,
+                )
+            }
             Action::Open => {
                 if let Some(i) = tab
                     .order

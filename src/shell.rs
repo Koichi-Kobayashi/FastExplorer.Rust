@@ -172,9 +172,27 @@ impl NewItem {
     }
 
     pub fn create_open(self, parent: &Path) -> io::Result<(OsString, Option<fs::File>)> {
-        let (stem, extension) = match self {
-            Self::Folder => ("新しいフォルダー", ""),
-            Self::TextFile => ("新しいテキスト ドキュメント", ".txt"),
+        self.create_localized(parent, self.default_stem())
+    }
+
+    pub fn default_stem(self) -> &'static str {
+        match self {
+            Self::Folder => "新しいフォルダー",
+            Self::TextFile => "新しいテキスト ドキュメント",
+        }
+    }
+
+    /// 翻訳されるのは名前だけ。拡張子と連番は共通で、作成前に名前を検証する。
+    pub fn create_localized(
+        self,
+        parent: &Path,
+        stem: &str,
+    ) -> io::Result<(OsString, Option<fs::File>)> {
+        validate_name(stem)?;
+        let extension = if matches!(self, Self::Folder) {
+            ""
+        } else {
+            ".txt"
         };
         for number in 0..=u32::MAX {
             let name = if number == 0 {

@@ -83,7 +83,9 @@ impl Explorer {
         }
         // ワーカーでも、実際にクリップボードを開いて取得した番号を照合する。
         if current != pending.sequence {
-            self.note = "クリップボードが変更されたため、貼り付けを中止しました".into();
+            self.note =
+                crate::language::tr("クリップボードが変更されたため、貼り付けを中止しました")
+                    .into();
             return None;
         }
         Some(Transfer {

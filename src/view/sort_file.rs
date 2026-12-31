@@ -49,10 +49,13 @@ impl Dialog {
         let favorites = app.library.clone();
         let places = app.places.clone();
         let fallback = dialog.choices.clone();
+        let language = crate::language::current();
         dialog.pending = Some(workers.submit(
             move |task| {
-                let choices = Self::collect(&source, &favorites, &places.0, |p| {
-                    !task.is_cancelled() && p.is_dir()
+                let choices = language.with_active(|| {
+                    Self::collect(&source, &favorites, &places.0, |p| {
+                        !task.is_cancelled() && p.is_dir()
+                    })
                 });
                 Message::SortFolders(token, Arc::new(choices))
             },
@@ -119,14 +122,14 @@ impl Dialog {
         let find = |name: &str| places.iter().find(|p| !p.cloud && p.label == name);
         if let Some(place) = find("ドキュメント") {
             add(
-                place.label.clone(),
+                tr(&place.label).to_owned(),
                 place.path.clone(),
                 tr("システムフォルダー"),
                 false,
             );
         }
         if let Some(place) = find("デスクトップ") {
-            let name = format!("今日だけ ({})", crate::dates::today());
+            let name = format!("{} ({})", tr("今日だけ"), crate::dates::today());
             let path = place.path.join(&name);
             add(name, path, tr("今日だけ"), true);
         }
