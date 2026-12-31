@@ -2,6 +2,7 @@
 use super::*;
 use crate::app::{TabUnit, groups::GroupAction};
 
+mod drag;
 #[cfg(test)]
 mod local_detach;
 mod titles;
@@ -21,6 +22,9 @@ pub struct Strip {
     reveal_focus: bool,
     headers: Vec<(usize, Rect)>,
     zone: Option<Rect>,
+    append: Option<Rect>,
+    max_scroll: f32,
+    show_tail: Option<u64>,
     drag: Option<(TabUnit, egui::Pos2)>,
     last_click: Option<(u64, egui::Pos2, Instant)>,
     outside: Option<(TabUnit, egui::Pos2, bool)>,
@@ -33,6 +37,12 @@ impl Screen {
     }
 
     pub(crate) fn tab_slot(&self, app: &Explorer, pos: egui::Pos2) -> Option<crate::app::TabSlot> {
+        if self.tabs.append.is_some_and(|area| area.contains(pos)) {
+            return Some(crate::app::TabSlot {
+                index: app.tabs.len(),
+                group: None,
+            });
+        }
         self.tabs.zone.filter(|zone| zone.contains(pos))?;
         let axis = |p: egui::Pos2| if app.vertical { p.y } else { p.x };
         // WPFのPaneTabDropと同じく、余白では一番近い見出しを基準にする。
@@ -71,14 +81,26 @@ impl Screen {
         from: &mut Explorer,
         target: &Screen,
         to: &mut Explorer,
+        divider: Rect,
     ) -> bool {
         let Some((unit, pos, released)) = self.tabs.outside else {
             return false;
         };
         let strip = &target.tabs;
-        let Some(zone) = strip.zone.filter(|r| r.contains(pos)) else {
+        if divider.contains(pos) {
+            // 横タブだけが分割線を移動先として使える。ファイルやグループは対象外。
+            return drag::splitter(ui, from, to, unit, divider, released);
+        }
+        let append = strip.append.is_some_and(|area| area.contains(pos));
+        let Some(zone) = strip.zone.filter(|r| append || r.contains(pos)) else {
             return false;
         };
+        if append && matches!(unit, TabUnit::Group(_)) {
+            return false;
+        }
+        if !released {
+            strip.edge_scroll(ui, to, pos);
+        }
         let hit = strip.target(pos);
         let anchor = if let Some((idx, area)) = hit {
             let Some(tab) = to.tabs.get(idx) else {
@@ -96,7 +118,9 @@ impl Screen {
             }
             Some((tab.id, after))
         } else {
-            if !released {
+            if !released && append {
+                indicator(ui, zone, true, true, ui.visuals().selection.stroke.color);
+            } else if !released {
                 ui.painter().rect_stroke(
                     zone.shrink(1.0),
                     4,
@@ -245,6 +269,8 @@ impl Strip {
         self.headers.clear();
         self.rows.clear();
         self.outside = None;
+        self.append = None;
+        self.max_scroll = 0.;
         self.zone = Some(
             side.map_or_else(
                 || bar.with_max_x(bar.right() - 44.0),
@@ -281,15 +307,16 @@ impl Strip {
                 .with_min_x(side.left() + 6.);
             // 横バーをタブの外に置き、タブ間の移動・別ペインへのドロップからも除く。
             let area = self.titles.reserve(ui, area);
-            self.zone = self
-                .zone
-                .map(|zone| zone.with_max_y(zone.bottom().min(area.bottom())));
+            // WPFのSideTabStripと同じく、追加ボタンと末尾用の余白は一覧の外に固定する。
+            // 短い一覧ではコンテンツの直後まで詰め、ドラッグの有無で位置を変えない。
+            let footer = (area.height() * 0.5).clamp(0., 63.);
             let mut sub = child(ui, area, "vertical-tabs");
             accessibility::tabs(&sub, true);
             let restore = app.tab_scroll > 0.0 && reveal && !self.was_vertical;
             self.was_vertical = true;
             let scroll = ScrollArea::vertical()
                 .id_salt("tab-column")
+                .max_height((area.height() - footer).max(0.))
                 .vertical_scroll_offset(app.tab_scroll)
                 .animated(false)
                 .show(&mut sub, |ui| {
@@ -302,35 +329,65 @@ impl Strip {
                         let (_, r) = ui.allocate_space(vec2(width, 34.0));
                         self.item(ui, app, p, idx, (r, reveal && !restore), out);
                     }
-                    ui.add_space(12.);
-                    let (_, bounds) = ui.allocate_space(vec2(width, 35.0));
-                    let add = hit(
-                        ui,
-                        bounds,
-                        ui.scope_id().with("add-vertical"),
-                        tr("新しいタブ"),
-                    );
-                    if add.hovered() {
-                        ui.painter().rect_filled(bounds.shrink(2.0), 6, p.hover);
-                    }
-                    glyph(
-                        ui,
-                        rect(bounds.left() + 6.0, bounds.top(), 24.0, bounds.height()),
-                        '\u{e710}',
-                        p.text,
-                        14.0,
-                    );
-                    label(
-                        ui,
-                        bounds.with_min_x(bounds.left() + 35.0),
-                        tr("新しいタブ"),
-                        p.text,
-                        14.0,
-                    );
-                    add_button(add.on_hover_text(tr("新しいタブ（Ctrl+T）")), out);
                 });
+            // eguiのinner_rectはauto_shrink適用前の領域。短い一覧では実際の
+            // コンテンツの下端を用いないと、追加ボタンがペインの最下部へ離れてしまう。
+            let bottom = (scroll.inner_rect.top() + scroll.content_size.y)
+                .min(scroll.inner_rect.bottom())
+                .min(area.bottom());
+            let bounds = rect(area.left(), bottom + 12., area.width(), 35.).intersect(area);
+            self.append = self.zone.map(|r| {
+                r.with_min_y(bounds.bottom())
+                    .with_max_y(area.bottom().min(r.bottom()))
+            });
+            self.zone = self.zone.map(|r| r.with_max_y(bottom.min(r.bottom())));
+            if bounds.is_positive() {
+                let ui = &mut sub;
+                let add = hit(
+                    ui,
+                    bounds,
+                    ui.scope_id().with("add-vertical"),
+                    tr("新しいタブ"),
+                );
+                if add.hovered() {
+                    ui.painter().rect_filled(bounds.shrink(2.0), 6, p.hover);
+                }
+                glyph(
+                    ui,
+                    rect(bounds.left() + 6.0, bounds.top(), 24.0, bounds.height()),
+                    '\u{e710}',
+                    p.text,
+                    14.0,
+                );
+                label(
+                    ui,
+                    bounds.with_min_x(bounds.left() + 35.0),
+                    tr("新しいタブ"),
+                    p.text,
+                    14.0,
+                );
+                add_button(add.on_hover_text(tr("新しいタブ（Ctrl+T）")), out);
+            }
             if !self.titles.finish(ui) || !restore {
                 app.tab_scroll = scroll.state.clamped_offset().y;
+            }
+            self.max_scroll = (scroll.content_size.y - scroll.inner_rect.height()).max(0.);
+            if self
+                .show_tail
+                .take()
+                .is_some_and(|id| app.tabs.last().is_some_and(|tab| tab.id == id))
+            {
+                app.tab_scroll = self.max_scroll;
+                ui.ctx().request_repaint();
+            }
+            if let Some(blank) = self.append.filter(Rect::is_positive)
+                && ui.is_enabled()
+                && app.edit.is_none()
+                && ui
+                    .interact(blank, ui.scope_id().with("tab-strip-blank"), Sense::click())
+                    .secondary_clicked()
+            {
+                out.push(Message::TabStripMenu);
             }
             scroll
         } else {
@@ -395,6 +452,11 @@ impl Strip {
         }
         self.reveal_focus = false;
         self.reorder(ui, app, p, out);
+        if self.drag.is_some()
+            && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+        {
+            self.edge_scroll(ui, app, pos);
+        }
     }
 
     // 押した位置がタブのときだけ並べ替えを開始し、ファイルのドロップとは区別する。
@@ -457,6 +519,24 @@ impl Strip {
                     && let Some(point) = drop_point(i, pos)
                 {
                     out.push(Message::DetachTab(id, point));
+                }
+                return;
+            }
+            if app.vertical && self.append.is_some_and(|r| r.contains(pos)) {
+                if let TabUnit::Single(id) = unit
+                    && !app.busy
+                    && let Some(last) = app.tabs.last()
+                    && app
+                        .tabs
+                        .iter()
+                        .any(|t| t.id == id && !t.locked && (id != last.id || t.group.is_some()))
+                {
+                    if release.is_some() {
+                        out.push(Message::AppendTab(id, last.id));
+                        self.show_tail = Some(id);
+                    } else {
+                        guide = self.zone.map(|zone| (zone, true));
+                    }
                 }
                 return;
             }
@@ -641,7 +721,13 @@ impl Strip {
         }
         let hover = resp.hovered() || ui.rect_contains_pointer(close);
         if let Some(path) = location.filter(|p| !p.as_os_str().is_empty()) {
-            resp.on_hover_text(path.to_string_lossy());
+            // ホバー中だけ名前を集める。見出し上のバッジ個数によらず全タグを提示する。
+            resp.on_hover_ui(|ui| {
+                ui.label(drag::tooltip(
+                    path,
+                    app.tags.badges(path).map(|tag| tag.name.as_str()),
+                ));
+            });
         }
         if t.locked {
             glyph(ui, close, '\u{e72e}', p.muted, 12.0);

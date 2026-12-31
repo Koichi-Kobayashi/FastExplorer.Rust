@@ -485,7 +485,7 @@ impl Desktop {
         }
         if from
             .view
-            .transfer_tabs(ui, &mut from.explorer, &to.view, &mut to.explorer)
+            .transfer_tabs(ui, &mut from.explorer, &to.view, &mut to.explorer, bar)
         {
             self.right_active = !self.right_active;
             ui.ctx().request_repaint();

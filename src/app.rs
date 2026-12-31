@@ -202,6 +202,8 @@ pub enum Message {
     Preferences(Preferences, crate::background::Design),
     TabMenu(u64, POINT),
     MoveTab(u64, u64),
+    AppendTab(u64, u64),
+    TabStripMenu,
     DetachTab(u64, POINT),
     Group(groups::GroupAction),
     GroupMenu(u64, POINT),
@@ -2519,6 +2521,36 @@ impl Explorer {
                 Err(e) => self.note = e.to_string(),
             },
             Message::DetachTab(id, point) => self.detach_tab(id, point, context),
+            Message::TabStripMenu => {
+                if self.vertical
+                    && !self.modal_open()
+                    && self.edit.is_none()
+                    && let Some(point) = context_menu::cursor_position()
+                {
+                    match context_menu::tab_strip(point, self.can_restore()) {
+                        Ok(Some(action)) => self.tab_command(self.active, action, context),
+                        Ok(None) => {}
+                        Err(e) => self.note = e.to_string(),
+                    }
+                }
+            }
+            Message::AppendTab(id, last) => {
+                // 空白へのドロップは末尾のグループに入れない。ドラッグ中に末尾・
+                // ロック・編集状態が変わった場合は古い移動要求を適用しない。
+                if self.vertical
+                    && !self.busy
+                    && !self.modal_open()
+                    && self.edit.is_none()
+                    && let Some(index) =
+                        self.tabs.iter().position(|tab| tab.id == id && !tab.locked)
+                    && self.tabs.last().is_some_and(|tab| tab.id == last)
+                {
+                    self.tabs[index].group = None;
+                    self.move_tab(index, self.tabs.len() - 1);
+                    self.normalize_tabs();
+                    self.prune_groups();
+                }
+            }
             Message::MoveTab(id, target) => {
                 if let Some(index) = self.tabs.iter().position(|t| t.id == id)
                     && let Some(to) = self.tabs.iter().position(|t| t.id == target)

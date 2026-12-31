@@ -308,6 +308,23 @@ pub fn group(point: POINT, id: u64) -> Result<Option<crate::app::groups::GroupAc
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
+pub fn tab_strip(point: POINT, restore: bool) -> Result<Option<TabCommand>> {
+    use TabCommand::*;
+    let mut menu = PopupMenu::new()?;
+    menu.option(
+        tr("閉じたタブを開き直す\tCtrl+Shift+T"),
+        Restore,
+        restore,
+        false,
+    )?;
+    menu.separator()?;
+    menu.submenu(tr("タブ表示方式"), |child| {
+        child.option(tr("横タブ"), Vertical(false), true, false)?;
+        child.option(tr("縦タブ"), Vertical(true), true, true)
+    })?;
+    Ok(menu.show(point, TPM_LEFTALIGN))
+}
+
 pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Option<TabCommand>> {
     let tab = &app.tabs[index];
     let (locked, count, vertical, restore) =
