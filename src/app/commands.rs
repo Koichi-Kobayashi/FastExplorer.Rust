@@ -1,6 +1,6 @@
 //! アドレスバーと「/」コマンドの補完。編集中の文字列はOSのシェルに渡さない。
 use super::*;
-use crate::language::tr;
+use crate::language::{current, tr};
 mod files;
 #[cfg(test)]
 mod path_tests;
@@ -34,6 +34,49 @@ const COMMANDS: &[(&str, &str)] = &[
     ("settings", "設定"),
     ("help", "コマンド一覧"),
 ];
+
+// WPFのCommandBarServiceと合わせる。mv は同じ親での改名で、move とは異なる。
+// open は引数の有無で処理が変わるため command_parts で扱う。
+const ALIASES: &[(&str, &[&str])] = &[
+    ("cd", &["chdir", "goto"]),
+    ("..", &["up", "parent"]),
+    ("~", &["home"]),
+    ("mkdir", &["md", "newfolder"]),
+    ("touch", &["new", "newfile"]),
+    ("del", &["rm", "delete", "remove"]),
+    ("ren", &["rename", "mv"]),
+    ("copy", &["cp"]),
+    ("find", &["search"]),
+    ("filter", &["f"]),
+    ("hidden", &["showhidden"]),
+    ("powershell", &["ps"]),
+    ("terminal", &["wt"]),
+    ("code", &["vscode"]),
+    ("select", &["sel"]),
+    ("newtab", &["nt"]),
+    ("refresh", &["r", "reload"]),
+    ("help", &["?"]),
+    ("settings", &["config", "preferences"]),
+];
+
+fn canonical(name: &str) -> &str {
+    ALIASES
+        .iter()
+        .find_map(|&(key, aliases)| {
+            aliases
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(name))
+                .then_some(key)
+        })
+        .unwrap_or(name)
+}
+
+fn aliases(name: &str) -> &'static [&'static str] {
+    ALIASES
+        .iter()
+        .find_map(|&(key, list)| (key == name.trim()).then_some(list))
+        .unwrap_or_default()
+}
 
 #[derive(Clone)]
 pub struct Choice {
@@ -112,7 +155,7 @@ fn direct_path(text: &str, completing: bool) -> Option<&str> {
         return None;
     }
     if let Some(root) = value.strip_prefix('/') {
-        let first = root.split(char::is_whitespace).next()?;
+        let first = canonical(root.split(char::is_whitespace).next()?);
         if !quoted
             && (first.is_empty()
                 || first.eq_ignore_ascii_case("L")
@@ -139,7 +182,7 @@ fn command_parts(text: &str) -> (&str, &str) {
     if name.eq_ignore_ascii_case("open") && args.is_empty() {
         ("explorer", "")
     } else {
-        (name, args)
+        (canonical(name), args)
     }
 }
 
@@ -218,9 +261,7 @@ fn paths(base: Option<&Path>, text: &str, prefix: &str, task: &Task) -> Vec<Choi
     let part = part.to_lowercase();
     let mut found = Vec::<((bool, String), Choice)>::new();
     let directories_only = matches!(
-        prefix
-            .trim()
-            .trim_start_matches('/')
+        canonical(prefix.trim().trim_start_matches('/'))
             .to_ascii_lowercase()
             .as_str(),
         "cd" | "newtab"
@@ -278,6 +319,10 @@ fn paths(base: Option<&Path>, text: &str, prefix: &str, task: &Task) -> Vec<Choi
 // /R cd 資料、/cd /R 資料、/cd 資料 /R の3形式。引用符の中はパスの一部。
 // 複数の指定は実行先を決められないので、先勝ちにせずエラーにする。
 fn pane_option(input: &str) -> Result<Option<(bool, String)>, &'static str> {
+    // /r 単独は更新。別のコマンドを伴う /R は従来どおり右ペイン指定。
+    if input.eq_ignore_ascii_case("/r") || input.eq_ignore_ascii_case("r") {
+        return Ok(None);
+    }
     let mut quote = None;
     let mut start = 0;
     let mut option = None;
@@ -344,7 +389,9 @@ fn command_options(text: &str) -> Vec<Choice> {
     }
     COMMANDS
         .iter()
-        .filter(|(name, _)| name.starts_with(&key))
+        .filter(|(name, _)| {
+            name.starts_with(&key) || aliases(name).iter().any(|s| s.starts_with(&key))
+        })
         .map(|(name, desc)| Choice {
             text: format!("/{name}"),
             description: (*desc).into(),
@@ -371,7 +418,7 @@ impl Completion {
             let command = text
                 .trim_start_matches('/')
                 .split_once(' ')
-                .map(|(c, _)| c.to_ascii_lowercase());
+                .map(|(c, _)| canonical(c).to_ascii_lowercase());
             if !matches!(
                 command.as_deref(),
                 Some("cd" | "newtab" | "open" | "code" | "explorer")
@@ -481,7 +528,7 @@ impl Explorer {
                 self.address_retry = Some((target.id, target.request, text.to_owned()));
             }
         } else {
-            self.note = "有効なパスを入力してください".into();
+            self.note = tr("有効なパスを入力してください").into();
             self.begin_edit(EditKind::Address, text.to_owned());
         }
     }
@@ -508,7 +555,7 @@ impl Explorer {
 
     pub(super) fn go(&mut self, text: &str, new_tab: bool, ctx: &Workers) {
         let Some(path) = resolve(self.current().history.current(), text) else {
-            self.note = "有効なパスを入力してください".into();
+            self.note = tr("有効なパスを入力してください").into();
             return;
         };
         if new_tab {
@@ -524,13 +571,13 @@ impl Explorer {
                 self.pane_action = Some(PaneAction::Command { right, input })
             }
             Ok(None) => self.execute_here(text, ctx),
-            Err(message) => self.note = message.into(),
+            Err(message) => self.note = tr(message).into(),
         }
     }
 
     pub(crate) fn execute_here(&mut self, text: &str, ctx: &Workers) {
         if self.busy || self.modal_open() || self.edit.is_some() {
-            self.note = "操作が終わってから実行してください".into();
+            self.note = tr("操作が終わってから実行してください").into();
             return;
         }
         let (name, args) = command_parts(text);
@@ -540,7 +587,7 @@ impl Explorer {
             "mkdir" | "touch" | "del" | "ren" | "copy" | "move" | "hidden" | "select"
         ) {
             if let Err(error) = self.file_command(&name, args.trim(), ctx) {
-                self.note = error;
+                self.note = tr(&error).to_owned();
             }
             return;
         }
@@ -548,7 +595,7 @@ impl Explorer {
         let message = match name.as_str() {
             "open" => {
                 let Some(path) = resolve(self.current().history.current(), args) else {
-                    self.note = "開くファイルを指定してください".into();
+                    self.note = tr("開くファイルを指定してください").into();
                     return;
                 };
                 Message::OpenRecent(path)
@@ -588,14 +635,15 @@ impl Explorer {
                     None
                 };
                 let Some(path) = path else {
-                    self.note = "作業フォルダーと引数を確認してください".into();
+                    self.note = tr("作業フォルダーと引数を確認してください").into();
                     return;
                 };
+                let language = current();
                 self.run_background(
                     move || {
-                        open_with(program, &path)
-                            .map(|_| None)
-                            .map_err(|e| format!("アプリを起動できませんでした（{e}）"))
+                        open_with(program, &path).map(|_| None).map_err(|e| {
+                            language.setting_error("アプリを起動できませんでした（{0}）", &e)
+                        })
                     },
                     false,
                     ctx,
@@ -623,7 +671,7 @@ impl Explorer {
                     "content" => Mode::Content,
                     "details" | "" => Mode::Details,
                     _ => {
-                        self.note = "表示形式を確認してください（/help）".into();
+                        self.note = tr("表示形式を確認してください（/help）").into();
                         return;
                     }
                 })
@@ -635,7 +683,8 @@ impl Explorer {
                     "size" => Column::Size,
                     "type" => Column::Kind,
                     _ => {
-                        self.note = "sort に name / date / size / type を指定してください".into();
+                        self.note =
+                            tr("sort に name / date / size / type を指定してください").into();
                         return;
                     }
                 };
@@ -649,7 +698,7 @@ impl Explorer {
                 return;
             }
             _ => {
-                self.note = "コマンドを確認してください（/help で一覧）".into();
+                self.note = tr("コマンドを確認してください（/help で一覧）").into();
                 return;
             }
         };
@@ -668,6 +717,9 @@ pub fn guide(ui: &mut egui::Ui) {
                 |ui| {
                     ui.set_min_width(108.);
                     ui.label(format!("/{}", name.trim_end()));
+                    if !aliases(name).is_empty() {
+                        ui.small(aliases(name).join(", "));
+                    }
                 },
             );
             ui.add(egui::Label::new(tr(description)).wrap());
@@ -694,6 +746,50 @@ pub fn guide(ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn aliases_reuse_command_parsing_without_changing_quoted_paths_or_pane_flags() {
+        for &(canonical, aliases) in ALIASES {
+            for alias in aliases {
+                let line = format!(r#"/{} "資料 1""#, alias.to_ascii_uppercase());
+                assert_eq!(command_parts(&line), (canonical, r#""資料 1""#));
+                assert!(
+                    command_options(alias)
+                        .iter()
+                        .any(|c| c.text.trim() == format!("/{canonical}"))
+                );
+            }
+        }
+        assert_eq!(command_parts("/r"), ("refresh", ""));
+        assert_eq!(pane_option("/r"), Ok(None));
+        assert_eq!(pane_option("/R reload"), Ok(Some((true, "reload".into()))));
+        assert_eq!(command_parts(r#""/rm""#), ("cd", "/rm"));
+    }
+
+    #[test]
+    fn translated_command_errors_reach_the_status_for_each_language() {
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        for language in crate::language::Language::all() {
+            language.with_active(|| {
+                for (command, key) in [
+                    (r#"/open "nonexistent_probe"#, "引用符を閉じてください"),
+                    ("/L cd /R", "操作するペインは1つだけ指定してください"),
+                    (
+                        "/sort unknown",
+                        "sort に name / date / size / type を指定してください",
+                    ),
+                    ("/view unknown", "表示形式を確認してください（/help）"),
+                ] {
+                    app.execute(command, &workers);
+                    assert_eq!(app.note, tr(key));
+                    if language.code() != "ja-JP" {
+                        assert_ne!(app.note, key);
+                    }
+                }
+            });
+        }
+    }
+
     #[test]
     fn translates_command_descriptions_but_preserves_names_and_arguments() {
         use crate::language::Language;

@@ -91,6 +91,7 @@ impl Explorer {
                 let path = parent.join(leaf);
                 let file_name = OsString::from(leaf);
                 let folder = name == "mkdir";
+                let language = current();
                 self.run_background(
                     move || {
                         create(&path, folder)
@@ -101,7 +102,9 @@ impl Explorer {
                                     record,
                                 })
                             })
-                            .map_err(|e| format!("新規作成できませんでした（{e}）"))
+                            .map_err(|e| {
+                                language.setting_error("新規作成できませんでした（{0}）", &e)
+                            })
                     },
                     true,
                     ctx,
@@ -111,11 +114,11 @@ impl Explorer {
             ("hidden", []) => {
                 tab.grouping.hide_hidden = !tab.grouping.hide_hidden;
                 tab.request_order(ctx);
-                self.note = if tab.grouping.hide_hidden {
+                self.note = tr(if tab.grouping.hide_hidden {
                     "隠しファイルを非表示にしました"
                 } else {
                     "隠しファイルを表示します"
-                }
+                })
                 .into();
                 return Ok(());
             }
@@ -198,7 +201,7 @@ impl Explorer {
     pub(in crate::app) fn command_rows(&mut self, rows: Option<Arc<Rows>>, ctx: &Workers) {
         self.busy = false;
         let Some(rows) = rows else {
-            self.note = "対象を確認できませんでした".into();
+            self.note = tr("対象を確認できませんでした").into();
             return;
         };
         if self.modal_open() || self.edit.is_some() {
@@ -220,12 +223,12 @@ impl Explorer {
             tab.reveal_position = rows.first.map(|(pos, _)| pos);
             tab.last_click = None;
             if rows.first.is_none() {
-                self.note = "一致する項目はありません".into();
+                self.note = tr("一致する項目はありません").into();
             }
             return;
         }
         let Some((pos, i)) = rows.first else {
-            self.note = "表示中の項目名と一致しません".into();
+            self.note = tr("表示中の項目名と一致しません").into();
             return;
         };
         let Some(path) = tab.path(i) else {
