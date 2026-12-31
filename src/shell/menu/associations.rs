@@ -1,7 +1,12 @@
 //! 「アプリを指定して開く」の候補。同名でも異なるハンドラーがあるため、
 //! 列挙した STA に選択番号だけを返し、同じオブジェクトで実行する。
 use super::*;
-use std::{cell::OnceCell, collections::HashSet, ffi::OsStr, sync::mpsc};
+use std::{
+    cell::OnceCell,
+    collections::{HashMap, HashSet},
+    ffi::OsStr,
+    sync::mpsc,
+};
 use windows::{
     Win32::Graphics::Gdi::*,
     core::{HSTRING, IUnknown, PWSTR},
@@ -171,6 +176,48 @@ struct Program {
     title: String,
     image: Option<Bitmap>,
 }
+
+// 同じ階層で表示名が重複したときだけ追加の Shell 情報を問い合わせる。
+// 実行ファイル名でも識別できなければ列挙順に番号を付ける。表示名だけを
+// 変更し、実行先のハンドラーとコマンド番号はそのまま保持する。
+fn distinguish(apps: &mut [Program], executable: impl Fn(usize) -> OsString) {
+    let mut grouped = HashMap::<_, Vec<usize>>::new();
+    for (i, app) in apps.iter().enumerate() {
+        grouped
+            .entry((app.recommended, app.title.to_lowercase()))
+            .or_default()
+            .push(i);
+    }
+    for group in grouped.into_values().filter(|group| group.len() > 1) {
+        let mut by_file = HashMap::<_, Vec<usize>>::new();
+        for i in group {
+            let path = executable(i);
+            let path = Path::new(&path);
+            // パッケージの内部IDや個人のフォルダー名は表示しない。
+            let file = path
+                .file_name()
+                .filter(|_| {
+                    path.extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                })
+                .map(|n| n.to_string_lossy().replace('&', "&&"));
+            by_file.entry(file).or_default().push(i);
+        }
+        let different = by_file.len() > 1;
+        for (file, indices) in by_file {
+            for (n, &i) in indices.iter().enumerate() {
+                let title = &mut apps[i].title;
+                if different && let Some(file) = &file {
+                    title.push_str(&format!(" ({file})"));
+                }
+                if indices.len() > 1 {
+                    title.push_str(&format!(" #{}", n + 1));
+                }
+            }
+        }
+    }
+}
+
 fn serve(
     extension: &OsStr,
     send: mpsc::Sender<Vec<Program>>,
@@ -178,7 +225,7 @@ fn serve(
 ) -> Result<()> {
     let _com = ComApartment::initialize()?;
     let apps = handlers(extension)?;
-    let candidates = apps
+    let mut candidates: Vec<_> = apps
         .iter()
         .enumerate()
         .map(|(i, (app, title, recommended))| Program {
@@ -187,6 +234,9 @@ fn serve(
             image: (i < ICON_LIMIT).then(|| icon(app)).flatten(),
         })
         .collect();
+    distinguish(&mut candidates, |i| {
+        unsafe { apps[i].0.GetName() }.map(name).unwrap_or_default()
+    });
     // メニューを閉じると送信側が破棄され、選択しなかった場合も同じ STA で解放される。
     if send.send(candidates).is_ok()
         && let Ok(request) = requests.recv()
@@ -321,6 +371,100 @@ impl List {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguish_only_same_level_names_without_disclosing_paths() {
+        let mut programs =
+            ["Editor", "Editor", "Editor", "A", "A", "Reader", "Reader"].map(|title| Program {
+                title: title.into(),
+                recommended: true,
+                image: None,
+            });
+        programs[2].recommended = false;
+        distinguish(&mut programs, |i| match i {
+            0 => r"C:\文書\r&w.exe".into(),
+            1 => r"C:\フォルダー\editor.exe".into(),
+            2 => panic!("別の階層の単独候補は照会しない"),
+            3 | 4 => r"C:\製品\same.exe".into(),
+            _ => "Package!Application".into(),
+        });
+        assert_eq!(
+            programs.map(|p| p.title),
+            [
+                "Editor (r&&w.exe)",
+                "Editor (editor.exe)",
+                "Editor",
+                "A #1",
+                "A #2",
+                "Reader #1",
+                "Reader #2",
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "Windowsに登録されたアプリ候補を実際に列挙する。アプリは起動しない"]
+    fn windows_candidates_keep_their_groups_and_release_the_sta_on_cancel() -> Result<()> {
+        use std::time::{Duration, Instant};
+
+        for extension in ["txt", "jpg"] {
+            let menu = Menu(unsafe { CreatePopupMenu()? });
+            unsafe { AppendMenuW(menu.0, MF_STRING, 1, w!("別のアプリを選択…"))? };
+            let (tx, pending) = mpsc::channel();
+            let (invoke, requests) = mpsc::channel();
+            let worker = std::thread::spawn(move || serve(OsStr::new(extension), tx, requests));
+            let list = List {
+                menu: menu.0,
+                others: "その他のプログラム",
+                invoke,
+                pending,
+                loaded: OnceCell::new(),
+            };
+            let start = Instant::now();
+            while list.loaded.get().is_none() {
+                list.populate();
+                assert!(start.elapsed() < Duration::from_secs(20) && !worker.is_finished());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let apps = list.loaded.get().unwrap();
+            let top = apps.iter().take_while(|a| a.recommended).count();
+            let nested = apps.len() - top;
+            eprintln!(".{extension} 推奨 {top}、その他 {nested}");
+            assert!(!apps.is_empty());
+            let mut labels = HashSet::new();
+            assert!(
+                apps.iter()
+                    .all(|a| labels.insert((a.recommended, &a.title)))
+            );
+            // 再度開いても「別のアプリを選択」と各アプリは1回だけ。階層が
+            // 違ってもコマンド番号は列挙した元のハンドラーと一致する。
+            list.populate();
+            let count = unsafe { GetMenuItemCount(Some(menu.0)) };
+            assert_eq!(count, top as i32 + i32::from(nested != 0) + 2);
+            assert_eq!(unsafe { GetMenuItemID(menu.0, count - 1) }, 1);
+            for (i, program) in apps.iter().enumerate() {
+                let id = unsafe {
+                    if program.recommended {
+                        GetMenuItemID(menu.0, i as i32)
+                    } else {
+                        let child = GetSubMenu(menu.0, top as i32);
+                        assert_eq!(GetMenuItemCount(Some(child)), nested as i32);
+                        GetMenuItemID(child, (i - top) as i32)
+                    }
+                };
+                assert_eq!(list.key(id).unwrap().index, i);
+            }
+            // メニュー破棄後も候補を保持している間はワーカーが生きている。
+            // 呼び出し要求を送らず最後の参照を解放すると、待機中のSTAが終了する。
+            let selection = list.key(FIRST_APP).unwrap();
+            drop(menu);
+            drop(list);
+            assert!(!worker.is_finished());
+            drop(selection);
+            worker.join().unwrap()?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn same_named_handlers_keep_their_own_ids_inside_other_programs() -> Result<()> {
