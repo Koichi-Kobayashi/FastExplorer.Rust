@@ -1,16 +1,21 @@
 //! 圧縮元の列挙と読み込み。ZIP と 7z は同じ検査を通したハンドルだけを読む。
 use super::*;
 use crate::journal::Version;
-use std::os::windows::fs::OpenOptionsExt;
-use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_FLAG_SEQUENTIAL_SCAN, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+use windows::Win32::{
+    Foundation::{ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE},
+    Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FileBasicInfo, GetFileInformationByHandleEx,
+    },
 };
 
 pub(super) struct Input {
     path: PathBuf,
     pub(super) name: String,
     pub(super) version: Version,
+    change_time: i64,
 }
 
 impl Input {
@@ -19,12 +24,50 @@ impl Input {
     }
 }
 
-fn inspect(path: &Path) -> io::Result<Version> {
+// NTFS では、同じ長さに書き換えて更新日時を戻しても変更日時は進む。
+// 読み取りで変わり得る最終アクセス日時は比較に含めない。
+fn change_time(file: &File) -> io::Result<i64> {
+    let mut info = FILE_BASIC_INFO::default();
+    // この呼び出しの間は file が有効で、出力領域は FILE_BASIC_INFO ちょうどの大きさ。
+    let result = unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileBasicInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    match result {
+        Ok(()) => Ok(info.ChangeTime),
+        // 情報クラスに対応しないファイルシステムでは、従来の Version の照合を維持する。
+        Err(e)
+            if [
+                ERROR_NOT_SUPPORTED,
+                ERROR_INVALID_FUNCTION,
+                ERROR_INVALID_PARAMETER,
+            ]
+            .iter()
+            .any(|code| e.code() == code.to_hresult()) =>
+        {
+            Ok(0)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn inspect(path: &Path) -> io::Result<(Version, i64)> {
     let file = File::options()
         .access_mode(FILE_READ_ATTRIBUTES.0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)?;
-    Version::inspect_entry(&file, true)
+    let version = Version::inspect_entry(&file, true)?;
+    let changed =
+        if version.attrs & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+            change_time(&file)?
+        } else {
+            0
+        };
+    Ok((version, changed))
 }
 
 // 列挙と圧縮は同じ深さ優先順。選択したフォルダーから現在の親までを開いたままにし、
@@ -60,7 +103,9 @@ impl Folders {
             .open(&input.path)?;
         // 列挙時の通常項目と ID、種別・属性、作成日時、サイズ、最終更新日時を比較する。
         // 検査後にパスで開き直すと、確認したファイルとは別の内容を読んでしまう。
-        if Version::inspect_entry(&file, true)? != input.version {
+        if Version::inspect_entry(&file, true)? != input.version
+            || (input.change_time != 0 && change_time(&file)? != input.change_time)
+        {
             return Err(io::Error::other("圧縮する項目が変更されました"));
         }
         if directory {
@@ -80,7 +125,7 @@ impl Job {
         while let Some(path) = queue.pop() {
             self.check()?;
             folders.leave_completed(&path);
-            let version = inspect(&path)?;
+            let (version, change_time) = inspect(&path)?;
             // WPF と同じく、初めから存在したリンクはたどらず、その項目だけ除外する。
             // 列挙後に通常項目がリンクへ変わった場合は上の open で操作全体を中止する。
             if version.attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
@@ -96,6 +141,7 @@ impl Job {
                 path,
                 name,
                 version,
+                change_time,
             };
             if input.size().is_none() {
                 folders.open(&input)?;
@@ -182,6 +228,30 @@ mod tests {
         })?;
         fs::write(&path, b"")?;
         rejects_change(&path, || fs::write(&path, b"changed"))
+    }
+
+    #[test]
+    fn zip_and_seven_reject_same_file_edits_even_with_restored_write_time() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("更新日時を維持.txt");
+        fs::write(&path, b"abc")?;
+        let modified = path.metadata()?.modified()?;
+        let (before, changed) = inspect(&path)?;
+        assert_ne!(changed, 0, "変更日時を記録する NTFS 上で検証してください");
+
+        rejects_change(&path, || {
+            // 短時間の連続書き込みが同じ時計の刻みに含まれないようにする。
+            std::thread::sleep(Duration::from_millis(40));
+            fs::write(&path, b"xyz")?;
+            File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(modified)?;
+            let (after, next) = inspect(&path)?;
+            assert_eq!(before, after, "実体・属性・長さ・作成日時・更新日時は同じ");
+            assert_ne!(changed, next);
+            Ok(())
+        })
     }
 
     fn junction(path: &Path, target: &Path) -> io::Result<()> {
