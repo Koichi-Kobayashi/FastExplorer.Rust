@@ -33,7 +33,7 @@ fn rename_refuses_a_replaced_source_and_a_replaced_parent_with_the_same_file() -
     fs::rename(&parent, &old)?;
     fs::create_dir(&parent)?;
     fs::rename(old.join("source.txt"), &source)?;
-    assert_eq!(entry(&source)?, pending.0.version);
+    assert_eq!(entry(&source)?, pending.step.version);
     assert!(pending.execute().is_err());
     assert!(!pending.still_current());
     assert!(!target.try_exists()?);

@@ -745,18 +745,21 @@ pub fn guide(ui: &mut egui::Ui) {
     ui.label(r#"/open "file name.txt""#);
     ui.label("/select    *.txt    /select    file?.txt");
     ui.label(tr("空白入りの名前は二重引用符で囲みます。"));
-    ui.label(r#"/ren "old name.txt" "new name.txt""#);
     ui.label(tr(
-        "移動・改名・削除の対象は、表示中の名前と完全に一致する項目に限ります。",
+        "移動・削除の対象は、表示中の名前と完全に一致する項目に限ります。",
     ));
+    ui.label(tr(
+        "名前を変更するときは、元と同じフォルダーを指定してください。",
+    ));
+    ui.label(r#"/ren "old name.txt" "new name.txt"    /ren sub\old.txt new.txt"#);
     ui.label(tr(
         "別のフォルダーのファイルをコピーするときは、実行前に両方のパスを確認します。",
     ));
     ui.label(r#"/copy "sub\file name.txt" "new name.txt""#);
     ui.label(tr(
-        "別の既存フォルダーに作成するときは、実行前にパスを確認します。",
+        "/mkdir は不足している親フォルダーも作成します。/touch は既存のフォルダーを指定してください。",
     ));
-    ui.label(r#"/mkdir sub\new    /touch ..\file.txt    /touch "%TEMP%\file.txt""#);
+    ui.label(r#"/mkdir sub\new\folder    /touch ..\file.txt    /touch "%TEMP%\file.txt""#);
 }
 
 #[cfg(test)]

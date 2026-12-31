@@ -57,9 +57,39 @@ fn replaced() -> io::Error {
     io::Error::other("名前変更の対象が変更されたため中止しました。一覧を確認してください。")
 }
 
-pub(crate) struct Pending(Step);
+#[derive(Clone)]
+pub(crate) struct Pending {
+    step: Step,
+    allow_links: bool,
+}
 
 impl Pending {
+    // 一覧外には編集開始時の行がない。両方のパスを提示する前に、リンクを
+    // 含まない実体と親を記録する。承認後は通常の改名と同じ execute で再照合する。
+    pub(crate) fn capture_command(visible: &Path, path: &Path, name: &str) -> Option<Self> {
+        shell::validate_name(name).ok()?;
+        let mut parents = ParentCache::default();
+        let version = Version::read(path).ok()?;
+        let step = parents.prepare(path, &path.with_file_name(name), version)?;
+        let current = parents.capture(visible)?;
+        if !current.allows_external_rename(&step.source, version)
+            || !step
+                .to
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            return None;
+        }
+        Some(Self {
+            step,
+            allow_links: false,
+        })
+    }
+
+    pub(crate) fn paths(&self) -> (&Path, &Path) {
+        self.step.paths(true)
+    }
+
     pub(crate) fn capture(path: &Path, name: &str, hint: Hint) -> io::Result<Self> {
         shell::validate_name(name)?;
         let version = entry(path)?;
@@ -75,25 +105,30 @@ impl Pending {
         {
             return Err(replaced());
         }
-        Ok(Self(step))
+        Ok(Self {
+            step,
+            allow_links: true,
+        })
     }
 
     pub(crate) fn directory(&self) -> bool {
-        self.0.moves_directory()
+        self.step.moves_directory()
     }
 
     // 同名衝突や使用中なら入力内容を維持する。対象の入れ替わり後は再編集させない。
     pub(crate) fn still_current(&self) -> bool {
         let mut guards = Guards::default();
-        guards.check(&self.0).is_ok() && entry(&self.0.from).ok() == Some(self.0.version)
+        guards.check(&self.step).is_ok() && entry(&self.step.from).ok() == Some(self.step.version)
     }
 
     pub(crate) fn execute(&self) -> io::Result<Group> {
-        let step = &self.0;
+        let step = &self.step;
         let mut guards = Guards::default();
         guards.check(step)?;
         let file = shell::rename::open(&step.from)?;
-        if Version::inspect_entry(&file, true)? != step.version {
+        // 確認待ちにハードリンクが増えても、通常は ID や更新日時が変わらない。
+        // 一覧外から指定した場合は、同じハンドルでリンク数も改めて検査する。
+        if Version::inspect_entry(&file, self.allow_links)? != step.version {
             return Err(replaced());
         }
         rename_handle(&file, &step.to)?;

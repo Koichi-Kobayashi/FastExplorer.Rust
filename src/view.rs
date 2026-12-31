@@ -625,10 +625,11 @@ impl Screen {
                 let (title, icon, action) = match prompt.creation() {
                     Some(NewItem::Folder) => ("新しいフォルダー", '\u{e8f4}', "作成"),
                     Some(NewItem::TextFile) => ("空のファイルを新規作成", '\u{e7c3}', "作成"),
+                    None if prompt.renaming() => ("名前の変更", '\u{e8ac}', "名前の変更"),
                     None => ("コピー", '\u{e8c8}', "コピー"),
                 };
                 delete::heading(ui, tr(title), p, icon, 540.);
-                if prompt.source().is_some() {
+                if prompt.source().is_some() && !prompt.renaming() {
                     ui.label(tr("別のフォルダーのファイルをコピーするときは、実行前に両方のパスを確認します。"));
                 } else if !prompt.missing_parents().is_empty() {
                     ui.strong(crate::language::item_count(prompt.missing_parents().len() + 1));
@@ -637,7 +638,7 @@ impl Screen {
                     if let Some(path) = prompt.source() {
                         ui.strong(tr("元の場所"));
                         ui.add(egui::Label::new(path.to_string_lossy()).wrap().selectable(true));
-                        ui.strong(tr("転送先"));
+                        ui.strong(tr(if prompt.renaming() { "変更後のパス" } else { "転送先" }));
                     }
                     for parent in prompt.missing_parents() {
                         ui.add(egui::Label::new(parent.to_string_lossy()).wrap().selectable(true));
