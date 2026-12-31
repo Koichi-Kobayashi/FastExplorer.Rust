@@ -18,6 +18,7 @@ pub struct Dialog {
     text_area: Option<Rect>,
     pending_selection: Vec<egui::Event>,
     restart: Option<restart::State>,
+    resume_focus: Option<Id>,
 }
 
 /// 親ウィンドウの中央からのずれと幅・高さをDPI非依存の単位で記録する。
@@ -208,6 +209,12 @@ impl Dialog {
             // Esc と背景クリックは一番手前の確認だけに渡す。
             self.show_restart(ui, app, bounds, p, dark);
             return false;
+        }
+        // egui は Esc や背面の無効化でフォーカスを解除する。子画面を閉じた
+        // フレームではまだ設定が無効なので、親を再描画してから操作元に戻す。
+        if let Some(id) = self.resume_focus.take() {
+            ui.memory_mut(|m| m.request_focus(id));
+            ui.ctx().request_repaint();
         }
         // 明示的な「閉じる」・×・Alt+F4 だけで全ページを保存する。
         // Esc と画面外クリックは下書きを破棄する。保存済みの言語やタグには触れない。
@@ -411,15 +418,16 @@ impl Dialog {
             .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
         let y = footer.top() + 12.;
         let button = |x, w| rect(x, y, w, 34.);
-        if ui
-            .place(
-                button(body.left(), 125.),
-                egui::Button::new(egui::RichText::new(tr("既定値に戻す")).color(p.text))
-                    .fill(p.bar),
-            )
-            .clicked()
-        {
-            self.draft = Preferences::default();
+        let reset = ui.place(
+            button(body.left(), 125.),
+            egui::Button::new(egui::RichText::new(tr("既定値に戻す")).color(p.text)).fill(p.bar),
+        );
+        if reset.clicked() {
+            let defaults = Preferences::default();
+            if self.draft.language != defaults.language {
+                self.resume_focus = Some(reset.id);
+            }
+            self.draft = defaults;
             self.design = Default::default();
             self.vertical = Some(false);
         }
@@ -454,18 +462,29 @@ impl Dialog {
         match self.section {
             0 => {
                 heading(ui, tr("言語"));
-                egui::ComboBox::from_id_salt("settings-language")
+                let language = egui::ComboBox::from_id_salt("settings-language")
                     .width(220.)
                     .selected_text(self.draft.language.name())
                     .show_ui(ui, |ui| {
+                        let mut chosen = false;
                         for language in crate::language::Language::all() {
-                            ui.selectable_value(
-                                &mut self.draft.language,
-                                language,
-                                language.name(),
-                            );
+                            chosen |= ui
+                                .selectable_value(
+                                    &mut self.draft.language,
+                                    language,
+                                    language.name(),
+                                )
+                                .clicked();
                         }
+                        if chosen {
+                            // キーボードで選択した場合も、確認画面の背後に一覧を残さない。
+                            ui.close();
+                        }
+                        chosen || ui.input(|i| i.key_pressed(egui::Key::Escape))
                     });
+                if language.inner == Some(true) {
+                    self.resume_focus = Some(language.response.id);
+                }
                 rule(ui);
                 heading(ui, tr("高速な再起動"));
                 toggle(

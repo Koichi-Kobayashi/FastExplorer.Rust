@@ -347,6 +347,86 @@ fn tab_focus_in_inactive_pane_dialog_returns_keys_to_the_original_pane() {
 }
 
 #[test]
+fn tab_focus_returns_to_the_settings_control_after_nested_escape() {
+    for right in [false, true] {
+        let mut d = split_desktop();
+        d.right_active = right;
+        let ctx = d.left.workers.ctx();
+        let language = crate::language::Language::parse("fr-FR");
+        let pane = d.active();
+        pane.explorer.display_language = language;
+        pane.explorer.preferences.language = language;
+        pane.explorer.update(Message::Settings, &pane.workers);
+        draw(&mut d, vec![]);
+        draw(&mut d, vec![]);
+        let settings = ctx.memory(|m| m.top_modal_layer()).unwrap();
+        // 言語コンボと「既定値に戻す」のどちらからも言語の保存が始まる。
+        let origin = (0..64)
+            .find_map(|_| {
+                let target = tab_step(&mut d, Modifiers::NONE)?;
+                assert_eq!(target.layer_id, settings);
+                let width = if right { 125. } else { 220. };
+                ((target.rect.width() - width).abs() < 1.).then_some(target.id)
+            })
+            .expect("設定に操作元がありません");
+        let next = tab_step(&mut d, Modifiers::NONE).unwrap().id;
+        assert_eq!(tab_step(&mut d, Modifiers::SHIFT).unwrap().id, origin);
+        draw(&mut d, press_release(Key::Enter, Modifiers::NONE));
+        if !right {
+            draw(&mut d, vec![]);
+            assert!(egui::ComboBox::is_open(&ctx, origin));
+            draw(&mut d, press_release(Key::Escape, Modifiers::NONE));
+            draw(&mut d, vec![]);
+            assert!(!egui::ComboBox::is_open(&ctx, origin));
+            assert_eq!(ctx.memory(|m| m.focused()), Some(origin));
+            draw(&mut d, press_release(Key::Enter, Modifiers::NONE));
+            draw(&mut d, vec![]);
+            draw(&mut d, press_release(Key::ArrowDown, Modifiers::NONE));
+            draw(&mut d, vec![]);
+            draw(&mut d, press_release(Key::Enter, Modifiers::NONE));
+            assert!(!egui::ComboBox::is_open(&ctx, origin));
+            d.active()
+                .explorer
+                .options
+                .as_mut()
+                .unwrap()
+                .language_saved_for_test();
+        }
+        // 左は再起動確認、右は保存スレッドを持たないため保存エラー。
+        draw(&mut d, vec![]);
+        draw(&mut d, vec![]);
+        let child = ctx.memory(|m| m.top_modal_layer()).unwrap();
+        assert_ne!(child, settings);
+        assert_eq!(d.active().explorer.preferences.language == language, right);
+        for direction in [Modifiers::NONE, Modifiers::SHIFT] {
+            for _ in 0..4 {
+                let target = tab_step(&mut d, direction).expect("子画面のフォーカス");
+                assert_eq!(target.layer_id, child);
+                assert_eq!(d.right_active, right);
+            }
+        }
+        draw(&mut d, press_release(Key::F, Modifiers::CTRL));
+        assert!(d.active().explorer.edit.is_none());
+        draw(&mut d, press_release(Key::Escape, Modifiers::NONE));
+        draw(&mut d, vec![]);
+        draw(&mut d, vec![]);
+        assert_eq!(ctx.memory(|m| m.top_modal_layer()), Some(settings));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(origin));
+        assert_eq!(tab_step(&mut d, Modifiers::NONE).unwrap().id, next);
+        draw(&mut d, press_release(Key::Escape, Modifiers::NONE));
+        draw(&mut d, vec![]);
+        assert_eq!(d.modal_owner(), None);
+        assert_eq!(d.right_active, right);
+        draw(&mut d, press_release(Key::F, Modifiers::CTRL));
+        assert!(matches!(
+            d.active().explorer.edit.as_ref().map(|e| &e.kind),
+            Some(EditKind::Filter)
+        ));
+        assert!(d.pane(!right).explorer.edit.is_none());
+    }
+}
+
+#[test]
 fn tab_focus_cycles_inside_inactive_pane_modals_and_returns_after_escape() {
     use crate::archive::{Mode, Options};
 

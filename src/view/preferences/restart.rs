@@ -38,6 +38,17 @@ impl Dialog {
         self.restart = Some(State::Saving(rx));
     }
 
+    #[cfg(test)]
+    pub(crate) fn language_saved_for_test(&mut self) {
+        // 設定をディスクに書かず、実際の選択操作で発行した依頼への応答だけを差し替える。
+        let Some(State::Saving(reply)) = &mut self.restart else {
+            panic!("言語の保存を待っていません");
+        };
+        let (tx, rx) = mpsc::channel();
+        *reply = rx;
+        tx.send(Ok(())).unwrap();
+    }
+
     pub(crate) fn restart(
         &mut self,
         app: &Explorer,
