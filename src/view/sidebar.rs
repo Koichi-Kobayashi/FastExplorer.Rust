@@ -210,6 +210,9 @@ pub(super) fn draw(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut V
     let toggle = rect(r.left() + 4., r.top(), ROW, ROW);
     let name = tr("ナビゲーションペイン");
     let response = button(ui, p, toggle, Id::unique("nav-toggle"), name, false);
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        node.set_author_id("NavigationToggleButton");
+    });
     glyph(ui, toggle, '\u{e700}', p.text, 13.);
     if response.on_hover_text(name).clicked() {
         out.push(Message::Pane(!app.pane));
@@ -252,6 +255,11 @@ pub(super) fn draw(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut V
         return;
     }
     let mut sub = child(ui, middle, "navigation");
+    sub.ctx().accesskit_node_builder(sub.unique_id(), |node| {
+        node.set_role(egui::accesskit::Role::Navigation);
+        node.set_author_id("RootNavigation");
+        node.set_label(name);
+    });
     // 展開時のスクロール量をアイコンだけの表示に持ち込まない。
     ScrollArea::vertical()
         .id_salt(("sidebar", app.pane))
@@ -357,14 +365,15 @@ fn group_row(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Ve
     }
     // 初期状態は展開。子の表示状態だけを覚え、切り替えてもツリーの読み込み結果は捨てない。
     // clicked() も egui の状態を読む。書き込みロックを取る前に入力を確認する。
-    let clicked = response.clicked();
-    let collapsed = ui.data_mut(|data| {
-        let collapsed = data.get_temp_mut_or_default::<bool>(id.with("collapsed"));
-        if clicked {
-            *collapsed = !*collapsed;
-        }
-        *collapsed
-    });
+    let state = id.with("collapsed");
+    let mut collapsed = ui.data(|data| data.get_temp::<bool>(state).unwrap_or(false));
+    if accessibility::toggle(&response, !collapsed, || {
+        format!("NavigationGroup/{group:?}")
+    }) {
+        collapsed = !collapsed;
+        ui.data_mut(|data| data.insert_temp(state, collapsed));
+        ui.ctx().request_repaint();
+    }
     if collapsed || response.hovered() {
         glyph(
             ui,
@@ -522,14 +531,15 @@ fn tree(
     if ui.is_rect_visible(line) {
         let left = line.left() + 30. + (depth as f32 * 14.).min(92.);
         let arrow = rect(left, line.top(), 25., ROW);
-        if hit(
+        let toggle = hit(
             ui,
             arrow,
             ui.scope_id().with(("expand", path)),
-            "展開・折りたたみ",
-        )
-        .clicked()
-        {
+            &path.to_string_lossy(),
+        );
+        if accessibility::toggle(&toggle, open, || {
+            format!("NavigationTree/{}", path.display())
+        }) {
             out.push(Message::TreeExpand(path.to_owned(), !open));
         }
         glyph(

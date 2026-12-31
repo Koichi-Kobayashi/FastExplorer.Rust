@@ -83,6 +83,16 @@ impl Pane {
 
     fn draw_in(&mut self, ui: &mut Ui, bounds: Rect, name: &str, active: bool) {
         let mut sub = ui.new_child(egui::UiBuilder::new().id_salt(name).max_rect(bounds));
+        sub.ctx().accesskit_node_builder(sub.unique_id(), |node| {
+            // 両側に同じパスを開いた場合も、ペインの下で行を識別できる。
+            node.set_role(egui::accesskit::Role::TabPanel);
+            node.set_author_id(format!("FilePane/{name}"));
+            node.set_label(crate::language::tr(if name == "right" {
+                "右"
+            } else {
+                "左"
+            }));
+        });
         sub.set_clip_rect(bounds.intersect(ui.clip_rect()));
         self.view.split = true;
         self.view.inactive = !active;
@@ -1047,6 +1057,56 @@ mod tests {
             pressed: true,
             repeat: false,
             physical_key: None,
+        }
+    }
+
+    #[test]
+    fn accessibility_selects_same_name_in_requested_pane_and_moves_keyboard_focus() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        let mut desktop = split_desktop();
+        let ctx = desktop.left.workers.ctx();
+        ctx.enable_accesskit();
+        for name in ["right", "left"] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1340., 760.),
+                )),
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(input, |ui| desktop.draw_content(ui));
+            frame.textures_delta.clear();
+            let tree = frame.platform_output.accesskit_update.unwrap();
+            let pane_id = format!("FilePane/{name}");
+            let (_, pane) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.author_id() == Some(pane_id.as_str()))
+                .unwrap();
+            let mut children = pane.children().to_vec();
+            let mut target = None;
+            while let Some(id) = children.pop() {
+                let (_, node) = tree.nodes.iter().find(|(key, _)| *key == id).unwrap();
+                if node.label() == Some("1.txt") && node.is_selected().is_some() {
+                    target = Some(id);
+                    break;
+                }
+                children.extend(node.children());
+            }
+            draw(
+                &mut desktop,
+                vec![Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: target.unwrap(),
+                    data: None,
+                })],
+            );
+            assert_eq!(desktop.right_active, name == "right");
+            assert!(desktop.active().explorer.tabs[0].selection.contains(1));
+            if name == "right" {
+                assert!(!desktop.left.explorer.tabs[0].selection.contains(1));
+            }
         }
     }
 

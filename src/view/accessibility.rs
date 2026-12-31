@@ -16,6 +16,109 @@ fn bounds(r: Rect) -> accesskit::Rect {
     }
 }
 
+// フォーカスを移すだけの操作とクリックを区別する。UIA の選択でも egui に
+// 同じ行へフォーカスさせ、分割時の次のキーを反対側へ送らない。
+pub(super) fn focus_on_action(response: &Response) {
+    if response.enabled()
+        && response
+            .ctx
+            .input(|input| input.has_accesskit_action_request(response.id, Action::Click))
+    {
+        response.request_focus();
+    }
+}
+
+// 既に開いている項目への Expand は何もしない。マウスと UIA が同時に
+// 届いた場合も、1フレームで切り替えるのは1度だけ。
+pub(super) fn toggle(response: &Response, expanded: bool, key: impl FnOnce() -> String) -> bool {
+    let action = if expanded {
+        Action::Collapse
+    } else {
+        Action::Expand
+    };
+    let enabled = response.enabled();
+    let published = response.ctx.accesskit_node_builder(response.id, |node| {
+        node.set_author_id(key());
+        node.set_expanded(expanded);
+        if enabled {
+            node.add_action(action);
+        }
+    });
+    response.clicked()
+        || (enabled
+            && published.is_some()
+            && response
+                .ctx
+                .input(|input| input.has_accesskit_action_request(response.id, action)))
+}
+
+pub(super) fn tabs(ui: &Ui, vertical: bool) {
+    ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+        node.set_role(Role::TabList);
+        node.set_label(tr("タブ"));
+        node.set_author_id("FileTabs");
+        node.set_orientation(if vertical {
+            Orientation::Vertical
+        } else {
+            Orientation::Horizontal
+        });
+        node.set_required();
+    });
+}
+
+pub(super) fn tab(response: &Response, tab: &Tab, selected: bool, location: Option<&Path>) {
+    if response
+        .ctx
+        .accesskit_node_builder(response.id, |node| {
+            node.set_role(Role::Tab);
+            node.set_author_id(format!("tab/{}", tab.id));
+            node.set_selected(selected);
+            if let Some(path) = location.filter(|path| !path.as_os_str().is_empty()) {
+                node.set_placeholder(path.to_string_lossy().as_ref());
+            }
+        })
+        .is_some()
+    {
+        focus_on_action(response);
+    }
+}
+
+pub(super) fn editor(response: &Response, edit: &Edit) {
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        let (id, label, hint) = match edit.kind {
+            EditKind::Address => ("AddressEditor", "パスを編集", "フォルダーのパスを入力"),
+            EditKind::Command => ("CommandEditor", "コマンドを入力", "コマンドを入力"),
+            EditKind::Filter => ("FileListFilter", "この一覧を絞り込む", "絞り込み（Ctrl+F）"),
+            EditKind::Rename(_) => ("FastDataGridTrialRename", "名前の変更", "名前の変更"),
+            _ => return,
+        };
+        // TextEdit が持つ Value・文字選択範囲・変換中のテキストはそのまま使う。
+        node.set_author_id(id);
+        node.set_label(tr(label));
+        node.set_placeholder(tr(hint));
+    });
+}
+
+pub(super) fn status(ui: &mut Ui, area: Rect, text: impl FnOnce() -> String) {
+    if !ui.is_enabled() || !ui.ctx().has_accesskit_node(ui.unique_id()) {
+        return;
+    }
+    let id = ui.scope_id().with("status-text");
+    let _status = ui.new_child(
+        UiBuilder::new()
+            .scope_id(id)
+            .max_rect(area)
+            .accessibility_role(Role::Status)
+            .accessibility_label(text()),
+    );
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_author_id("StatusSelectionText");
+        node.set_bounds(bounds(area));
+        node.set_live(accesskit::Live::Polite);
+        node.set_live_atomic();
+    });
+}
+
 fn columns(layout: Layout) -> impl Iterator<Item = Column> {
     layout.order.into_iter().filter(move |&c| layout.visible(c))
 }
@@ -35,8 +138,10 @@ fn column_key(column: Column) -> &'static str {
 // FastDataGrid の RowAutomationIdSelector と Uri.EscapeDataString に合わせる。
 fn row_key(path: &Path) -> String {
     const HEX: &[u8] = b"0123456789ABCDEF";
-    let mut id = String::from("row-key/");
-    for byte in path.to_string_lossy().bytes() {
+    let path = path.to_string_lossy();
+    let mut id = String::with_capacity("row-key/".len() + path.len());
+    id.push_str("row-key/");
+    for byte in path.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'~') {
             id.push(byte as char);
         } else {
@@ -136,12 +241,18 @@ impl ListView<'_> {
             Column::Modified if entry.modified != 0 => self.clock.text(entry.modified),
             Column::Created if entry.created != 0 => self.clock.text(entry.created),
             Column::Modified | Column::Created => String::new(),
-            Column::Tags => self
-                .tags
-                .badges(path)
-                .map(|t| t.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", "),
+            // 未割り当てならパスを大文字に変換する必要はない。空のセルも列位置は公開する。
+            Column::Tags if self.tags.empty() => String::new(),
+            Column::Tags => {
+                let mut text = String::new();
+                for tag in self.tags.badges(path) {
+                    if !text.is_empty() {
+                        text.push_str(", ");
+                    }
+                    text.push_str(&tag.name);
+                }
+                text
+            }
             Column::Cloud => {
                 let (status, _, badges) = icons.overlays.status(tab, index);
                 [
@@ -175,6 +286,9 @@ impl ListView<'_> {
         let index = tab.order.visible[position];
         let Some(path) = tab.path(index) else { return };
         let key = row_key(&path);
+        if self.edit.is_none() {
+            focus_on_action(response);
+        }
         ui.ctx().accesskit_node_builder(response.id, |node| {
             // accesskit_windows は ListItem に SelectionItem を提供する。
             // WidgetInfo::selected の既定値は Toggle なので、実際の行選択に置き換える。
@@ -206,7 +320,10 @@ impl ListView<'_> {
                 node.set_row_index(position);
                 node.set_column_index(number);
                 node.set_label(value.as_str());
-                node.set_description(columns::title(column));
+                let title = columns::title(column);
+                node.set_description(title);
+                // accesskit_windows の HelpText は placeholder を参照する。
+                node.set_placeholder(title);
                 node.set_value(value);
                 node.set_read_only();
             });

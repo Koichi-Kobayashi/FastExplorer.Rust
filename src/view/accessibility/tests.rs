@@ -45,10 +45,17 @@ impl List {
         });
         output.textures_delta.clear();
         for message in messages {
-            if let Message::Row(_, _, _, control, shift, click) = &message {
-                assert!(*control && !*shift && !click.name_cell);
-                self.app.update(message, &self.workers);
+            match &message {
+                Message::Row(_, _, _, control, shift, click) => {
+                    assert!(*control && !*shift && !click.name_cell);
+                }
+                Message::Pane(_)
+                | Message::Switch(_)
+                | Message::Group(_)
+                | Message::EditText(_) => {}
+                _ => continue,
             }
+            self.app.update(message, &self.workers);
         }
         output.platform_output.accesskit_update.unwrap()
     }
@@ -103,6 +110,9 @@ fn details_exposes_stable_path_keys_headers_and_cell_values() {
     assert_eq!(cell.row_index(), Some(1));
     assert_eq!(cell.value(), Some("2 KB"));
     assert_eq!(cell.label(), cell.value());
+    let (_, tags) = by_id(&tree, &format!("{key}/column-key/tags"));
+    assert_eq!(tags.value(), Some(""));
+    assert_eq!(tags.placeholder(), Some(columns::title(Column::Tags)));
     let (_, modified) = by_id(&tree, &format!("{key}/column-key/modified"));
     assert!(!modified.value().unwrap().is_empty());
     Arc::get_mut(&mut list.app.tabs[0].order).unwrap().visible = Arc::new(vec![2, 1, 0]);
@@ -129,6 +139,39 @@ fn selection_item_click_adds_and_removes_without_opening_or_renaming() {
 }
 
 #[test]
+fn multiselect_outlines_only_the_cursor_name_even_with_full_row_selection() {
+    let mut list = List::new(3);
+    list.app.preferences.full_row = true;
+    let tree = list.draw(vec![]);
+    list.act(row(&tree, 0).0, Action::Click, None);
+    let selected = list.act(row(&tree, 1).0, Action::Click, None);
+    let first = row(&selected, 0).1.bounds().unwrap();
+    let second = row(&selected, 1).1.bounds().unwrap();
+    let mut frame = list.ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(rect(0., 0., 1320., 660.)),
+            ..Default::default()
+        },
+        |ui| {
+            list.screen.draw(ui, &mut list.app);
+        },
+    );
+    frame.textures_delta.clear();
+    let outline = |area: accesskit::Rect| {
+        frame.shapes.iter().any(|shape| {
+            matches!(&shape.shape,egui::Shape::Rect(r) if
+            r.stroke.width==1. &&
+            (r.rect.top()-area.y0 as f32).abs()<1. &&
+            (r.rect.bottom()-area.y1 as f32).abs()<1. &&
+            r.rect.width()>32. && r.rect.width()<(area.x1-area.x0) as f32 &&
+            (r.rect.left()-area.x0 as f32).abs()<12.)
+        })
+    };
+    assert!(!outline(first));
+    assert!(outline(second));
+}
+
+#[test]
 fn accessible_scroll_reaches_last_and_first_rows_without_building_all_nodes() {
     let mut list = List::new(10_000);
     list.draw(vec![]);
@@ -143,4 +186,100 @@ fn accessible_scroll_reaches_last_and_first_rows_without_building_all_nodes() {
     assert_eq!(row(&bottom, 9_999).1.position_in_set(), Some(9_999));
     let again = list.act(*bar, Action::SetValue, Some(ActionData::NumericValue(0.)));
     assert_eq!(row(&again, 0).1.row_index(), Some(0));
+}
+
+#[test]
+fn accessible_tab_selection_and_group_actions_work_in_both_orientations() {
+    for vertical in [false, true] {
+        let mut list = List::new(3);
+        list.app.vertical = vertical;
+        list.app.update(Message::AddTab, &list.workers);
+        list.app.active = 0;
+        list.app
+            .groups
+            .insert(7, crate::app::groups::Group::default());
+        list.app.tabs[1].group = Some(7);
+        let tree = list.draw(vec![]);
+        let (_, tabs) = by_id(&tree, "FileTabs");
+        assert_eq!(tabs.role(), Role::TabList);
+        assert_eq!(
+            tabs.orientation(),
+            Some(if vertical {
+                Orientation::Vertical
+            } else {
+                Orientation::Horizontal
+            })
+        );
+        assert_eq!(by_id(&tree, "tab/0").1.is_selected(), Some(true));
+        let (group, heading) = by_id(&tree, "TabGroup/7");
+        assert!(heading.supports_action(Action::Collapse));
+        let collapsed = list.act(*group, Action::Collapse, None);
+        assert_eq!(by_id(&collapsed, "TabGroup/7").1.is_expanded(), Some(false));
+        assert!(
+            !collapsed
+                .nodes
+                .iter()
+                .any(|(_, node)| node.author_id() == Some("tab/1"))
+        );
+        list.act(*group, Action::Collapse, None);
+        assert!(!list.app.groups[&7].expanded);
+        let expanded = list.act(*group, Action::Expand, None);
+        let (tab, item) = by_id(&expanded, "tab/1");
+        assert_eq!(item.role(), Role::Tab);
+        let selected = list.act(*tab, Action::Click, None);
+        assert_eq!(list.app.active, 1);
+        assert_eq!(by_id(&selected, "tab/1").1.is_selected(), Some(true));
+        assert_eq!(by_id(&selected, "tab/0").1.is_selected(), Some(false));
+    }
+}
+
+#[test]
+fn sidebar_and_visible_selection_report_their_current_state() {
+    let mut list = List::new(2);
+    list.app.pane = false;
+    let tree = list.draw(vec![]);
+    let (toggle, button) = by_id(&tree, "NavigationToggleButton");
+    assert!(button.supports_action(Action::Click));
+    let opened = list.act(*toggle, Action::Click, None);
+    let (group, _) = by_id(&opened, "NavigationGroup/Pinned");
+    let closed = list.act(*group, Action::Collapse, None);
+    assert_eq!(
+        by_id(&closed, "NavigationGroup/Pinned").1.is_expanded(),
+        Some(false)
+    );
+    let target = row(&closed, 0).0;
+    let selected = list.act(target, Action::Click, None);
+    assert_eq!(selected.focus, target);
+    let (_, status) = by_id(&selected, "StatusSelectionText");
+    assert_eq!(status.live(), Some(accesskit::Live::Polite));
+    assert!(
+        status
+            .label()
+            .unwrap()
+            .contains(&crate::language::selected_count(1))
+    );
+}
+
+#[test]
+fn rename_value_uses_wpf_identifier_and_accepts_unicode_without_committing() {
+    let mut list = List::new(1);
+    list.app.edit = Some(Edit {
+        id: 1,
+        kind: EditKind::Rename(list.app.tabs[0].path(0).unwrap()),
+        text: "A0.txt".into(),
+    });
+    let tree = list.draw(vec![]);
+    let (edit, field) = by_id(&tree, "FastDataGridTrialRename");
+    assert_eq!(field.label(), Some(tr("名前の変更")));
+    assert_eq!(tree.focus, *edit);
+    assert!(field.supports_action(Action::SetValue));
+    let new_value = "見積書😀.txt";
+    list.act(
+        *edit,
+        Action::SetValue,
+        Some(ActionData::Value(new_value.into())),
+    );
+    assert_eq!(list.app.edit.as_ref().unwrap().text, new_value);
+    assert_eq!(list.app.tabs[0].entries[0].name, "A0.txt");
+    assert!(!list.app.busy);
 }

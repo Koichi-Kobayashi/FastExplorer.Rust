@@ -158,7 +158,7 @@ pub(super) fn header(
         Color::from_rgb(red, green, blue),
     );
     label(ui, r.with_min_x(r.left() + 40.0), &g.name, p.text, 13.0);
-    if response.clicked() {
+    if accessibility::toggle(&response, g.expanded, || format!("TabGroup/{id}")) {
         out.push(Message::Group(GroupAction::Toggle(id)));
     }
     if response.secondary_clicked()

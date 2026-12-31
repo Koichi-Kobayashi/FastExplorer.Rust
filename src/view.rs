@@ -1141,6 +1141,7 @@ fn editor(
                 .desired_width(r.width()),
         )
     };
+    accessibility::editor(&response, edit);
     if response.changed() {
         if filter {
             out.push(Message::FilterText(edit.id, value));
@@ -1589,10 +1590,12 @@ fn command_bar(
             &t.filter
         };
         label(ui, text, value, p.muted, FILTER_FONT_SIZE);
-        if hit(ui, text, ui.scope_id().with("filter"), value)
-            .on_hover_text(tr("絞り込み（Ctrl+F）"))
-            .clicked()
-        {
+        let button = hit(ui, text, ui.scope_id().with("filter"), value);
+        ui.ctx().accesskit_node_builder(button.id, |node| {
+            node.set_author_id("FileListFilter");
+            node.set_placeholder(tr("絞り込み（Ctrl+F）"));
+        });
+        if button.on_hover_text(tr("絞り込み（Ctrl+F）")).clicked() {
             out.push(Message::Filter);
         }
     }
@@ -2259,7 +2262,7 @@ impl ListView<'_> {
             p.accent,
             tab.font_size,
         );
-        if fold.clicked() {
+        if accessibility::toggle(&fold, !item.folded, || format!("ListGroup/{}", item.label)) {
             out.push(Message::Section(tab.id, tab.order_revision, index, false));
         }
         if fold.secondary_clicked()
@@ -2353,10 +2356,17 @@ impl ListView<'_> {
                     p.accent,
                 );
             }
-            if details && tab.row_focus && tab.cursor == Some(index) {
+            // 複数選択時は次の Shift+矢印の起点を、全行選択の背景と別に示す。
+            // Ctrl+矢印で現在行だけを移した場合も、枠は名前の列にとどめる。
+            if details
+                && self.preview.is_none()
+                && tab.section_focus.is_none()
+                && tab.cursor == Some(index)
+                && (tab.row_focus || tab.selection.count(tab.order.visible.len()) > 1)
+            {
                 ui.painter().rect_stroke(
-                    self.columns.selection_rect(line),
-                    3.,
+                    first.expand2(vec2(2., 0.)),
+                    1.,
                     (1., p.accent),
                     egui::StrokeKind::Inside,
                 );
@@ -2570,6 +2580,10 @@ fn restore_warning(ui: &Ui, app: &mut Explorer, p: Palette, mut area: Rect) -> R
         let response = ui
             .interact(icon, ui.scope_id().with("restore-warning"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, warning));
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_author_id("SessionWarning");
+        });
         egui::Popup::from_toggle_button_response(&response)
             .align(egui::RectAlign::TOP_START)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -2602,7 +2616,7 @@ fn restore_warning(ui: &Ui, app: &mut Explorer, p: Palette, mut area: Rect) -> R
     area
 }
 
-fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {
+fn status_bar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Message>) {
     let t = &app.tabs[app.active];
     let mut area = r.shrink2(vec2(12.0, 0.0));
     let status = if let Some(error) = &t.error {
@@ -2628,6 +2642,18 @@ fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messag
             )
         };
         let n = t.selection.count(t.order.visible.len());
+        accessibility::status(ui, r, || {
+            if n == 0 {
+                text.clone()
+            } else {
+                let mut selection = crate::language::selected_count(n);
+                if let Some(bytes) = t.selection.file_bytes() {
+                    selection.push_str("  ");
+                    selection.push_str(&status_size(bytes));
+                }
+                selection
+            }
+        });
         let font = FontId::proportional(13.0);
         let count = ui.painter().text(
             area.left_center(),
@@ -2679,8 +2705,10 @@ fn status_bar(ui: &Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Messag
         if n == 0 {
             return;
         }
-        crate::language::selected_count(n)
+        label(ui, area, &crate::language::selected_count(n), p.muted, 13.0);
+        return;
     };
+    accessibility::status(ui, r, || status.clone());
     label(ui, area, &status, p.muted, 13.0);
     if area.is_positive() && !app.note.is_empty() && status == app.note {
         ui.interact(area, ui.scope_id().with("status-note"), Sense::hover())

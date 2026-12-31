@@ -285,6 +285,7 @@ impl Strip {
                 .zone
                 .map(|zone| zone.with_max_y(zone.bottom().min(area.bottom())));
             let mut sub = child(ui, area, "vertical-tabs");
+            accessibility::tabs(&sub, true);
             let restore = app.tab_scroll > 0.0 && reveal && !self.was_vertical;
             self.was_vertical = true;
             let scroll = ScrollArea::vertical()
@@ -337,6 +338,7 @@ impl Strip {
             let width =
                 (available / (app.tabs.len() + app.groups.len()) as f32).clamp(110.0, 226.0);
             let mut sub = child(ui, rect(left, bar.top(), available, bar.height()), "tabs");
+            accessibility::tabs(&sub, false);
             let scroll = ScrollArea::horizontal()
                 .id_salt("tab-strip")
                 .animated(false)
@@ -563,6 +565,7 @@ impl Strip {
                 .unwrap_or_else(|| tr("ホーム").into()),
         };
         let resp = hit(ui, body, ui.scope_id().with(("tab", t.id)), &title);
+        accessibility::tab(&resp, t, idx == app.active, location);
         self.areas.push((idx, body.intersect(ui.clip_rect())));
         self.register_row(ui, TabUnit::Single(t.id), body, p);
         if idx == app.active {
