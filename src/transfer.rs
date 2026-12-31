@@ -872,7 +872,9 @@ mod tests {
     #[test]
     fn nested_move_keeps_skipped_source_and_numbers_collisions() -> std::io::Result<()> {
         use std::fs;
-        let temp = tempfile::tempdir()?;
+        // 子の移動と親2階層の削除をすべてUndoできることが前提。
+        // 継承のみの親を使う journal::merged と同じ場所で試験する。
+        let temp = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
         let root = temp.path().join("先");
         let source = temp.path().join("資料");
         let from = source.join("月別");

@@ -201,6 +201,29 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn temp_folder_cleanup_requires_restorable_inheritance() -> io::Result<()> {
+        // 既定の一時領域に個別のアクセス許可があっても、その削除を許可しない。
+        let base = tempfile::tempdir()?;
+        let parent = base.path().join("資料");
+        let child = parent.join("月別");
+        fs::create_dir_all(&child)?;
+        let version = Version::read(&child)?;
+        let access = Access::read(&open_source(&child, version)?)?;
+        let step = Step::remove_merged(&child, version)?;
+        eprintln!("一時領域の継承だけで権限を復元可能 {:?}", access.is_some());
+        assert_eq!(step.is_some(), access.is_some());
+        if let Some(step) = step {
+            assert!(!child.try_exists()?);
+            let result = replay(&[step], false);
+            assert_eq!(result.done.len(), 1, "{}", result.note());
+            assert!(child.is_dir());
+        } else {
+            assert_eq!(Version::read(&child)?, version);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn creating_a_child_while_holding_the_parent_never_opens_existing_paths() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let parent = dir.path().join("親📁");
