@@ -346,6 +346,93 @@ fn tab_focus_in_inactive_pane_dialog_returns_keys_to_the_original_pane() {
     }
 }
 
+#[test]
+fn tab_focus_cycles_inside_inactive_pane_modals_and_returns_after_escape() {
+    use crate::archive::{Mode, Options};
+
+    fn check(name: &str, open: impl Fn(&mut Explorer, &Workers)) {
+        for right in [false, true] {
+            let mut d = split_desktop();
+            d.right_active = right;
+            draw(&mut d, vec![]);
+            // 別ペインで操作している間に、処理元のペインから確認を求められた場面。
+            let owner = d.pane(!right);
+            open(&mut owner.explorer, &owner.workers);
+            draw(&mut d, vec![]);
+            draw(&mut d, vec![]);
+            let ctx = d.left.workers.ctx();
+            let layer = ctx.memory(|m| m.top_modal_layer()).expect(name);
+            let mut route = vec![];
+            loop {
+                let target = tab_step(&mut d, Modifiers::NONE).expect(name);
+                assert_eq!(target.layer_id, layer, "{name}");
+                assert_eq!(d.right_active, right, "{name}");
+                if route.first() == Some(&target.id) {
+                    break;
+                }
+                assert!(route.len() < 64 && !route.contains(&target.id), "{name}");
+                route.push(target.id);
+            }
+            assert!(route.len() >= 2, "{name}");
+            for expected in route.into_iter().rev() {
+                let target = tab_step(&mut d, Modifiers::SHIFT).expect(name);
+                assert_eq!((target.layer_id, target.id), (layer, expected), "{name}");
+                assert_eq!(d.right_active, right, "{name}");
+            }
+            draw(&mut d, press_release(Key::F, Modifiers::CTRL));
+            assert_eq!(d.modal_owner(), Some(!right), "{name}");
+            assert!(
+                d.left.explorer.edit.is_none() && d.right.as_ref().unwrap().explorer.edit.is_none(),
+                "{name}"
+            );
+            draw(&mut d, press_release(Key::Escape, Modifiers::NONE));
+            draw(&mut d, vec![]);
+            assert_eq!(d.modal_owner(), None, "{name}");
+            assert_eq!(d.right_active, right, "{name}");
+            draw(&mut d, press_release(Key::F, Modifiers::CTRL));
+            assert!(
+                matches!(
+                    d.pane(right).explorer.edit.as_ref().map(|e| &e.kind),
+                    Some(EditKind::Filter)
+                ),
+                "{name}"
+            );
+            assert!(d.pane(!right).explorer.edit.is_none(), "{name}");
+        }
+    }
+
+    // 架空の項目で確認画面だけを開く。ファイル操作やタグ保存は行わない。
+    check("同名ファイルの確認", open_review);
+    check("お気に入りの検索", |app, ctx| {
+        app.update(Message::Favorites(None), ctx)
+    });
+    check("タグ", |app, ctx| {
+        app.update(Message::ShowTags(None), ctx)
+    });
+    check("タブグループ", |app, _| {
+        app.group_editor = Some(view::groups::Editor::create(0));
+    });
+    check("仕分け", |app, _| {
+        // 候補がない場合のフォーカス先はキャンセルだけ。実在確認のないテスト用候補を用意する。
+        app.library = Arc::new(crate::library::Library {
+            favorites: vec![crate::library::Favorite::new(Path::new(r"C:\仕分け候補"))],
+            ..Default::default()
+        });
+        app.sort_dialog = Some(view::sort_file::Dialog::new(
+            app.tabs[0].path(0).unwrap(),
+            app,
+        ));
+    });
+    for mode in [Mode::Zip(6), Mode::Seven(5), Mode::Extract] {
+        check(mode.title(), |app, _| {
+            app.archive_options = Some(Options::new(mode, true));
+        });
+    }
+    check("ごみ箱から復元", |app, _| {
+        app.tabs[0].bin = Some(Box::new(view::recycle::Dialog::restore_prompt_for_test()));
+    });
+}
+
 fn check_delete_dialog(d: &mut Desktop, right: bool, name: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
