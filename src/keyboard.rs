@@ -10,6 +10,7 @@ pub enum Movement {
 
 #[derive(Clone, Copy)]
 pub enum Key {
+    Horizontal(i8),
     NewTab,
     EditTags,
     NewFolder,
@@ -129,6 +130,8 @@ pub fn command(event: &Event, page: isize, stride: isize) -> Option<Key> {
         (false, true, false, K::ArrowLeft) => Key::Back,
         (false, true, false, K::ArrowRight) => Key::Forward,
         (false, true, false, K::ArrowUp) => Key::Up,
+        (false, false, false, K::ArrowLeft) if stride == 0 => Key::Horizontal(-1),
+        (false, false, false, K::ArrowRight) if stride == 0 => Key::Horizontal(1),
         (_, _, _, K::Delete) if m.is_none() => Key::Recycle,
         (_, _, _, K::Delete) if m == egui::Modifiers::SHIFT => Key::PermanentDelete,
         (false, false, false, K::F2) => Key::Rename,
@@ -179,7 +182,7 @@ pub fn command(event: &Event, page: isize, stride: isize) -> Option<Key> {
     (!repeat
         || matches!(
             command,
-            Key::Move(..) | Key::FocusRow(_) | Key::Group(GroupKey::Step(_))
+            Key::Move(..) | Key::FocusRow(_) | Key::Horizontal(_) | Key::Group(GroupKey::Step(_))
         ))
     .then_some(command)
 }

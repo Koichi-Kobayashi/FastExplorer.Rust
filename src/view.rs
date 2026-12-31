@@ -687,7 +687,8 @@ impl Screen {
         let grid = grid::Grid::new(&app.tabs[app.active], list);
         self.stride = grid.map_or(0, |g| g.stride as isize);
         let row = grid.map_or_else(|| app.tabs[app.active].row_height(), |g| g.height);
-        self.page = ((list.height() / row).floor() as isize - 1).max(1) * self.stride.max(1);
+        let overlap = isize::from(grid.is_some());
+        self.page = ((list.height() / row).floor() as isize - overlap).max(1) * self.stride.max(1);
         let same_list = self.delete_focus.begin_frame(tab);
         if !self.shortcuts.is_empty() {
             self.shortcuts.retain(|msg| match msg {

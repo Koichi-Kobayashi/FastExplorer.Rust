@@ -997,6 +997,11 @@ impl SelectedPaths {
 }
 
 impl Tab {
+    fn scroll_columns(&mut self, direction: i8) {
+        // 明細は行選択を動かさず横へ。右端は描画時の ScrollArea が制限する。
+        self.horizontal_offset = (self.horizontal_offset + 40. * f32::from(direction)).max(0.);
+    }
+
     pub(crate) fn view_state(&self) -> crate::session::ViewState {
         let mut state = self
             .pending_view
@@ -3791,6 +3796,13 @@ impl Explorer {
             self.current().section_focus = None;
         }
         let message = match key {
+            Key::Horizontal(direction) => {
+                let tab = self.current();
+                if tab.mode == crate::view::grid::Mode::Details && tab.history.current().is_some() {
+                    tab.scroll_columns(direction);
+                }
+                return;
+            }
             Key::Group(action) => return self.current().group_key(action, context),
             Key::FocusRow(movement) => return self.current().focus_row(movement),
             Key::ToggleRow => return self.current().toggle_cursor(),
@@ -5322,6 +5334,22 @@ mod tests {
             let messages = screen.draw(&mut app, vec![pointer(tx, ty, false, false)]);
             assert!(matches!(messages.as_slice(), [Message::MoveTab(0, 7)]));
         }
+    }
+
+    #[test]
+    fn details_scroll_sideways_without_changing_the_active_row() {
+        let (mut app, screen) = list_screen(4);
+        let workers = Workers::new(screen.ctx.clone());
+        app.current().history.visit(PathBuf::from(r"C:\test"));
+        app.current().select(2, false, false);
+        app.update(Message::Keyboard(Key::Horizontal(1)), &workers);
+        assert!(app.current().horizontal_offset > 0.);
+        assert_eq!(app.current().cursor, Some(2));
+        for _ in 0..2 {
+            app.update(Message::Keyboard(Key::Horizontal(-1)), &workers);
+        }
+        assert_eq!(app.current().horizontal_offset, 0.);
+        assert!(app.current().selection.contains(2));
     }
 
     #[test]
