@@ -467,6 +467,7 @@ fn tag_shell_actions_keep_display_order_and_skip_changed_parents() -> io::Result
 
 #[test]
 fn tag_open_commands_reject_wrong_kinds_and_multiple_selection_before_launch() -> io::Result<()> {
+    use crate::context_menu::tagged::{Choice, Menu};
     let mut f = Fixture::new()?;
     let folder = f.first.parent().unwrap();
     let id = f.app.tags.id_for_key("確認").unwrap();
@@ -479,6 +480,25 @@ fn tag_open_commands_reject_wrong_kinds_and_multiple_selection_before_launch() -
     let rows = f.app.active_tag_view().unwrap().items.clone().unwrap();
     let dir = rows.iter().position(|i| i.directory).unwrap();
     let file = rows.iter().position(|i| !i.directory).unwrap();
+    let menu = Menu::build(&rows[dir], 1, f.app.preferences, &f.app.tags, id).unwrap();
+    for expected in [
+        Action::NewTab,
+        Action::NewWindow,
+        Action::Paste,
+        Action::Parent,
+    ] {
+        assert!(
+            menu.commands()
+                .iter()
+                .any(|c| matches!(c, Choice::Action(action) if *action == expected))
+        );
+    }
+    assert!(
+        !menu
+            .commands()
+            .iter()
+            .any(|c| matches!(c, Choice::Action(Action::OpenWith)))
+    );
     for action in [
         Action::NewWindow,
         Action::Terminal,
@@ -509,6 +529,7 @@ fn tag_open_commands_reject_wrong_kinds_and_multiple_selection_before_launch() -
 
 #[test]
 fn right_click_uses_the_clicked_tag_result_even_when_names_are_identical() -> io::Result<()> {
+    use crate::context_menu::tagged::{Choice, Menu};
     let mut f = Fixture::new()?;
     f.app
         .preferences
@@ -565,30 +586,83 @@ fn right_click_uses_the_clicked_tag_result_even_when_names_are_identical() -> io
     );
     assert!(!header.iter().any(|m| matches!(m, Message::Sort(_))));
     let row = locate(&frame, f.second.to_str().unwrap());
-    draw(click(row, PointerButton::Secondary));
-    draw(vec![]);
-    let (menu, _) = draw(vec![]);
-    for label in [
-        "★ よく使う操作",
-        "アプリを指定して開く",
-        "上位フォルダー",
-        "パスをコピー",
-        "タグの割り当てを編集",
+    let (_, messages) = draw(click(row, PointerButton::Secondary));
+    assert!(
+        messages
+            .iter()
+            .any(|m| matches!(m, Message::TagSelection(_, _, 1, Action::Menu(..))))
+    );
+    // ネイティブメニューの組み立てと実行要求を検査する。TrackPopupMenu は呼ばない。
+    let (view, item, id) = f.app.tag_row(1).unwrap();
+    let menu = Menu::build(item, 1, f.app.preferences, &f.app.tags, id).unwrap();
+    let actions: Vec<_> = menu
+        .commands()
+        .iter()
+        .filter_map(|c| match c {
+            Choice::Action(action) => Some(*action),
+            _ => None,
+        })
+        .collect();
+    for action in [
+        Action::Parent,
+        Action::CopyPath,
+        Action::Edit,
+        Action::Assign(id, false),
+        Action::Unassign,
+        Action::Properties,
     ] {
-        locate(&menu, tr(label));
+        assert!(actions.contains(&action));
     }
-    locate(&menu, &format!("{} (確認)", tr("選択項目から外す")));
-    let pos = locate(&menu, tr("プロパティ"));
-    let (_, messages) = draw(click(pos, PointerButton::Primary));
-    let request = messages
-        .into_iter()
-        .find(|m| matches!(m, Message::TagRow(_, 1, Action::Properties)))
-        .unwrap();
+    // 「よく使う操作」と通常欄の「別のアプリを選択」の両方が同じ操作へ届く。
+    assert_eq!(
+        actions.iter().filter(|&&a| a == Action::OpenWith).count(),
+        2
+    );
+    assert!(!actions.contains(&Action::Paste));
+    let request = view.action(1, Action::Properties);
     f.app.update(request, &f.workers);
     f.wait();
     assert_eq!(f.app.properties.as_ref().unwrap().path, f.second);
     assert_eq!(f.app.tag_view.as_ref().unwrap().selected(), Some(1));
     assert!(f.app.tabs[0].single_path().is_none());
+    Ok(())
+}
+
+#[test]
+fn tag_shell_menu_binds_mixed_parents_and_rechecks_identity() -> io::Result<()> {
+    use crate::context_menu::tagged::{Choice, Menu};
+    let mut f = Fixture::new()?;
+    let selected = f.selected_all();
+    f.app.tag_view.as_mut().unwrap().context_select(1);
+    let (view, item, id) = f.app.tag_row(1).unwrap();
+    let request = view.action(1, Action::Menu(0, 0));
+    for hide_legacy in [false, true] {
+        let mut prefs = f.app.preferences;
+        prefs.hide_legacy = hide_legacy;
+        let menu = Menu::build(item, 2, prefs, &f.app.tags, id).unwrap();
+        let commands = menu.commands();
+        assert_eq!(
+            commands.iter().any(|c| matches!(c, Choice::Classic)),
+            !hide_legacy
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|c| matches!(c, Choice::Action(Action::GroupProperties)))
+        );
+        assert!(!commands.iter().any(|c| matches!(
+            c,
+            Choice::Action(Action::Paste | Action::Properties | Action::OpenWith | Action::Open)
+        )));
+    }
+    assert!(selected.prepare_menu().is_ok());
+    fs::rename(&f.first, f.root.path().join("移動済み.txt"))?;
+    fs::write(&f.first, b"test")?;
+    assert!(selected.prepare_menu().is_err());
+    // メニュー要求の後に選択件数だけ変えた場合、同じ行が残っていても無効。
+    f.app.tag_view.as_mut().unwrap().select(1);
+    f.app.update(request, &f.workers);
+    assert!(f.app.tag_view.as_ref().unwrap().pending.is_none());
     Ok(())
 }
 

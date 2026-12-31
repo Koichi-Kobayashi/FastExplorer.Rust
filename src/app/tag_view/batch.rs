@@ -17,7 +17,8 @@ impl Action {
     pub(super) fn batch(self) -> bool {
         matches!(
             self,
-            Self::Copy
+            Self::Menu(..)
+                | Self::Copy
                 | Self::CopyPath
                 | Self::GroupProperties
                 | Self::OpenWith
@@ -130,7 +131,7 @@ impl TaggedSelection {
             if task.is_cancelled()
                 || item.identity.is_none()
                 // リンク自体の ID が変わらなくても、参照先が消えたり種別が変わる場合がある。
-                || (matches!(action, Action::OpenWith | Action::CopyPath | Action::GroupProperties)
+                || (matches!(action, Action::Menu(..) | Action::OpenWith | Action::CopyPath | Action::GroupProperties)
                     && !item.path.metadata().is_ok_and(|m| m.is_dir() == item.directory))
                 || (matches!(
                     action,

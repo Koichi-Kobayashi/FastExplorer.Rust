@@ -152,6 +152,9 @@ pub(super) fn tab(
                 if preview.is_none() {
                     if response.secondary_clicked() {
                         view.context_select(i);
+                        if let Some(point) = context_menu::cursor_position() {
+                            out.push(view.action(i, Action::Menu(point.x, point.y)));
+                        }
                     } else if response.middle_clicked() {
                         view.select(i);
                     } else if response.clicked() {
@@ -249,103 +252,6 @@ pub(super) fn tab(
                     out.push(view.action(i, Action::Open));
                 } else if response.middle_clicked() && item.directory {
                     out.push(view.action(i, Action::NewTab));
-                }
-                if let Some(current_id) = view.id {
-                    response.context_menu(|ui| {
-                        use crate::preferences::menu::Item as Command;
-                        let mut button = |ui: &mut Ui, text: &str, action| {
-                            if ui.button(text).clicked() {
-                                out.push(view.action(i, action));
-                                ui.close();
-                            }
-                        };
-                        let single = view.table.selection.count(items.len()) == 1;
-                        // 通常一覧と同じコマンド名・設定順を使い、タグ結果から実行できるものだけを出す。
-                        let command = |kind| {
-                            let action = match kind {
-                                Command::Open => Action::Open,
-                                Command::OpenWith => Action::OpenWith,
-                                Command::OpenInNewTab => Action::NewTab,
-                                Command::OpenInNewWindow => Action::NewWindow,
-                                Command::OpenTerminal => Action::Terminal,
-                                Command::PinToSidebar => Action::Pin,
-                                Command::CopyPath => Action::CopyPath,
-                                Command::Copy => Action::Copy,
-                                Command::Cut => Action::Cut,
-                                Command::Paste => Action::Paste,
-                                Command::Tag => Action::Edit,
-                                Command::Properties if !single => Action::GroupProperties,
-                                Command::Properties => Action::Properties,
-                                Command::Delete => Action::Recycle,
-                                _ => return None,
-                            };
-                            action
-                                .available(item, single)
-                                .then_some((kind.title(), action))
-                        };
-                        let mut favorites = preferences.menu.items().filter_map(command).peekable();
-                        if favorites.peek().is_some() {
-                            ui.menu_button(tr("★ よく使う操作"), |ui| {
-                                for (label, action) in favorites {
-                                    button(ui, label, action);
-                                }
-                            });
-                            ui.separator();
-                        }
-                        if single {
-                            for (label, action) in [
-                                Command::Open,
-                                Command::OpenWith,
-                                Command::OpenInNewTab,
-                                Command::OpenInNewWindow,
-                                Command::OpenTerminal,
-                                Command::PinToSidebar,
-                            ]
-                            .into_iter()
-                            .filter_map(command)
-                            {
-                                button(ui, label, action);
-                            }
-                            if path.parent().is_some() {
-                                button(ui, tr("上位フォルダー"), Action::Parent);
-                            }
-                        } else {
-                            ui.weak(crate::language::selected_count(
-                                view.table.selection.count(items.len()),
-                            ));
-                        }
-                        button(ui, tr("パスをコピー"), Action::CopyPath);
-                        ui.separator();
-                        button(ui, tr("切り取り（Ctrl+X）"), Action::Cut);
-                        button(ui, tr("コピー（Ctrl+C）"), Action::Copy);
-                        if single && item.directory && path.parent().is_some() {
-                            button(ui, tr("貼り付け（Ctrl+V）"), Action::Paste);
-                        }
-                        ui.separator();
-                        if single {
-                            button(ui, tr("タグの割り当てを編集"), Action::Edit);
-                        }
-                        for (label, add) in
-                            [("選択項目に付ける", true), ("選択項目から外す", false)]
-                        {
-                            ui.menu_button(tr(label), |ui| {
-                                ScrollArea::vertical().max_height(300.).show(ui, |ui| {
-                                    for (&id, _) in tags.ordered() {
-                                        button(ui, tags.label(id), Action::Assign(id, add));
-                                    }
-                                });
-                            });
-                        }
-                        button(ui, tr("新しいタグを作成…"), Action::Create);
-                        button(
-                            ui,
-                            &format!("{} ({})", tr("選択項目から外す"), tags.label(current_id)),
-                            Action::Unassign,
-                        );
-                        ui.separator();
-                        button(ui, tr("ごみ箱へ（Delete）"), Action::Recycle);
-                        button(ui, tr("プロパティ"), Action::Properties);
-                    });
                 }
                 response.on_hover_text(path.to_string_lossy());
             }

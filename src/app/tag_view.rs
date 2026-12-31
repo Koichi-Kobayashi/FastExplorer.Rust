@@ -13,6 +13,7 @@ pub use table::{FULL_PATH, Rows};
 mod batch;
 pub use batch::TaggedSelection;
 mod drag;
+mod menu;
 
 pub struct Item {
     pub path: Arc<Path>,
@@ -72,6 +73,7 @@ impl Item {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    Menu(i32, i32),
     Open,
     OpenWith,
     NewTab,
@@ -342,6 +344,16 @@ impl Explorer {
         let directory = item.directory;
         let path = item.path.as_ref();
         match pending.action {
+            Action::Menu(x, y) => {
+                if let Some(selected) = pending.batch.clone() {
+                    self.show_tag_menu(
+                        pending.row,
+                        windows::Win32::Foundation::POINT { x, y },
+                        selected,
+                        ctx,
+                    );
+                }
+            }
             Action::DragCopy => {
                 if let Some(drag) = &pending.drag
                     && let Err(error) = drag.start()

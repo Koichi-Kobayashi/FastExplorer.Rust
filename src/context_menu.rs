@@ -2,6 +2,7 @@
 
 use crate::language::tr;
 mod symbol;
+pub(crate) mod tagged;
 pub(crate) mod theme;
 use crate::app::Action;
 use crate::columns::{Change, Layout, title};
