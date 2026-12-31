@@ -3349,6 +3349,14 @@ impl Explorer {
                     self.note = crate::language::tr("操作が完了しました").into();
                 }
                 if refresh {
+                    // タグ一覧は保存完了時の新しいパスで再検索する。古いタグ情報で
+                    // 仮想タブを先に読み直すと、選択を引き継ぐ前に行が消えてしまう。
+                    if index == self.active
+                        && let Ok(Some(ItemChange::Renamed(old, name, _))) = result.as_ref()
+                        && self.follow_tag_rename(old, name)
+                    {
+                        return;
+                    }
                     let target = match result.as_ref() {
                         Ok(Some(change)) => Destination::Reveal(change.clone()),
                         _ => Destination::Refresh,

@@ -143,6 +143,7 @@ pub struct Results {
     ticket: Arc<()>,
     task: Option<Task>,
     pending: Option<Pending>,
+    after_rename: Option<rename::Focus>,
     pub id: Option<u64>,
     pub items: Option<Arc<Rows>>,
     // 選択・幅・表示順だけ通常一覧と共用する。実タブの一覧や履歴には項目を入れない。
@@ -180,9 +181,13 @@ impl Results {
         if self.task.is_some() && Arc::ptr_eq(&self.ticket, ticket) {
             self.task = None;
             if let Some(items) = items {
+                let initial = self.items.is_none();
                 self.table.entries = items.entries.clone();
                 self.table.set_order(&items.order);
                 self.items = Some(items);
+                if initial {
+                    self.restore_rename_focus();
+                }
             }
             self.table.sort = self.table.order.sort;
         }
@@ -524,9 +529,10 @@ impl Explorer {
         table.font_size = tab.font_size;
         table.explorer_order = tab.explorer_order;
         let mut interaction = crate::view::tags::Interaction::default();
+        let mut after_rename = None;
         // F5 や別窓のタグ変更で同じ一覧を再構築する場合だけ表示順と位置を継承する。
         // 通常フォルダーへ戻った際の並び順や、古い行の選択を上書きしない。
-        if let Some(old) = self.tag_view.as_ref()
+        if let Some(old) = self.tag_view.as_mut()
             && old.tab == tab.id
             && old.id == id
             && old.table.folder_key == table.folder_key
@@ -535,6 +541,9 @@ impl Explorer {
             table.offset = old.table.offset;
             table.horizontal_offset = old.table.horizontal_offset;
             interaction.path = old.interaction.path;
+            if old.request == tab.request {
+                after_rename = old.take_rename_focus(&table);
+            }
         }
         let (sort, explorer_order) = (table.sort, table.explorer_order);
         // 未登録キーは空のまま保持する。search(None, ...) は全件検索なので渡さない。
@@ -565,6 +574,7 @@ impl Explorer {
             ticket,
             task,
             pending: None,
+            after_rename,
             id,
             items: id.is_none().then(Arc::default),
             table,

@@ -155,6 +155,9 @@ fn tag_rename_edits_one_absolute_path_inline_and_moves_only_its_tags() -> io::Re
     )?));
     f.app.update(Message::Submit, &f.workers);
     f.wait();
+    // 通常は設定スレッドから改名後のタグ情報が届く前にも描画が入る。
+    f.app.sync_tag_view(&f.workers);
+    f.wait();
     assert!(
         f.first.exists() && !f.second.exists() && new.exists(),
         "{}",
@@ -173,7 +176,90 @@ fn tag_rename_edits_one_absolute_path_inline_and_moves_only_its_tags() -> io::Re
     let rows = f.app.active_tag_view().unwrap().items.as_ref().unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().any(|i| i.path.as_ref() == new));
+    assert_eq!(f.app.selected_tag_target().as_ref(), Some(&new));
+    let table = &f.app.active_tag_view().unwrap().table;
+    let selected = table.single_index().unwrap();
+    assert_eq!(table.cursor, Some(selected));
+    assert_eq!(
+        table.order.visible[table.reveal_position.unwrap()],
+        selected
+    );
     f.app.store = None;
+    Ok(())
+}
+
+#[test]
+fn tag_rename_respects_later_selection_tab_switch_and_replacement() -> io::Result<()> {
+    use crate::settings::Store;
+    enum Change {
+        SelectOther,
+        Clear,
+        Switch,
+        Replace,
+    }
+    for change in [
+        Change::SelectOther,
+        Change::Clear,
+        Change::Switch,
+        Change::Replace,
+    ] {
+        let mut f = Fixture::new()?;
+        let id = f.app.tags.id_for_key("確認").unwrap();
+        f.request(1, Action::Rename);
+        f.wait();
+        let new = f.second.with_file_name("変更.txt");
+        f.app
+            .update(Message::EditText("変更.txt".into()), &f.workers);
+        let root = f.root.path();
+        f.app.store = Some(std::rc::Rc::new(Store::start_in(
+            f.workers.for_pane(),
+            false,
+            root.into(),
+            root.into(),
+        )?));
+        f.app.update(Message::Submit, &f.workers);
+        f.wait();
+        assert!(new.exists() && !f.second.exists());
+        match change {
+            Change::SelectOther => f.app.tag_view.as_mut().unwrap().select(0),
+            Change::Clear => f.app.tag_view.as_mut().unwrap().clear(),
+            Change::Switch => {
+                let mut tab = Tab::new(2);
+                tab.history.visit("tag:確認".into());
+                f.app.tabs.push(tab);
+                f.app.update(Message::Switch(Some(1)), &f.workers);
+            }
+            Change::Replace => {}
+        }
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !f.app.tags.has(&new, id) {
+            assert!(Instant::now() < limit, "{}", f.app.note);
+            f.app.poll_settings(&f.workers);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if matches!(change, Change::Replace) {
+            fs::rename(&new, new.with_extension("bak"))?;
+            fs::write(&new, b"test")?;
+        }
+        f.app.sync_tag_view(&f.workers);
+        f.wait();
+        assert_eq!(
+            f.app
+                .active_tag_view()
+                .unwrap()
+                .items
+                .as_ref()
+                .unwrap()
+                .len(),
+            2
+        );
+        if matches!(change, Change::SelectOther) {
+            assert_eq!(f.app.selected_tag_target().as_ref(), Some(&f.first));
+        } else {
+            assert!(f.app.selected_tag_target().is_none());
+        }
+        f.app.store = None;
+    }
     Ok(())
 }
 

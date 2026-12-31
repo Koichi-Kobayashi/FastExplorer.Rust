@@ -5,11 +5,62 @@ use crate::{
     app::{EditKind, RenameTarget, Selection},
     journal::rename::Hint,
 };
+use std::ffi::OsStr;
 
 pub(in crate::app) struct Rename {
     ticket: Arc<()>,
     selection: Arc<Selection>,
     row: usize,
+}
+
+// 改名後はソート位置も行番号も変わり得る。別の親にある同名項目や
+// 同じパスに置き直された別の実体へ選択を移さないよう、両方を照合する。
+pub(super) struct Focus {
+    path: Arc<Path>,
+    source: TransferSource,
+    selection: Arc<Selection>,
+}
+
+impl Results {
+    fn selected_focus(&self) -> Option<Focus> {
+        let item = self.items.as_ref()?.get(self.table.single_index()?)?;
+        let Identity::Item(source) = item.identity.as_ref()? else {
+            return None;
+        };
+        Some(Focus {
+            path: item.path.clone(),
+            source: source.clone(),
+            selection: self.table.selection.clone(),
+        })
+    }
+
+    pub(super) fn take_rename_focus(&mut self, table: &Tab) -> Option<Focus> {
+        let mut focus = self.after_rename.take()?;
+        // 設定スレッドの保存待ちに別の行をクリックしたら、最後の選択を優先する。
+        if !Arc::ptr_eq(&focus.selection, &self.table.selection) {
+            focus = self.selected_focus()?;
+        }
+        focus.selection = table.selection.clone();
+        Some(focus)
+    }
+
+    pub(super) fn restore_rename_focus(&mut self) {
+        let Some(focus) = self.after_rename.take() else {
+            return;
+        };
+        if Arc::ptr_eq(&focus.selection, &self.table.selection)
+            && let Some(rows) = &self.items
+            && let Some((position, &row)) = self.table.order.visible.iter().enumerate().find(
+                |&(_, &i)| {
+                    rows[i].path == focus.path
+                        && matches!(&rows[i].identity, Some(Identity::Item(source)) if source == &focus.source)
+                },
+            )
+        {
+            self.select(row);
+            self.table.reveal_position = Some(position);
+        }
+    }
 }
 
 impl Rename {
@@ -34,6 +85,22 @@ impl Rename {
 }
 
 impl Explorer {
+    pub(in crate::app) fn follow_tag_rename(&mut self, old: &Path, name: &OsStr) -> bool {
+        if self.store.is_none() || self.active_tag_view().is_none() {
+            return false;
+        }
+        let Some(view) = &mut self.tag_view else {
+            return false;
+        };
+        view.after_rename = view.selected_focus().map(|mut focus| {
+            if focus.path.as_ref() == old {
+                focus.path = old.with_file_name(name).into();
+            }
+            focus
+        });
+        true
+    }
+
     pub(super) fn start_tag_rename(&mut self, row: usize) {
         let Some(view) = self.tag_view.as_mut() else {
             return;
