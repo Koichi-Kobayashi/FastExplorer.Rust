@@ -51,10 +51,8 @@ pub fn title(column: Column) -> &'static str {
 pub fn minimum(column: Column) -> u16 {
     match column {
         Column::Name => 120,
-        Column::Size => 76,
-        Column::Kind => 60,
-        Column::Cloud | Column::Tags => 64,
-        Column::Modified | Column::Created => 92,
+        // インライン改名が重なる名前列以外は WPF と同じ縮小幅を許す。
+        _ => 24,
     }
 }
 
@@ -100,7 +98,7 @@ impl Default for Layout {
     fn default() -> Self {
         Self {
             order: DEFAULT_ORDER,
-            visible: 0b01111,
+            visible: 0b01111 | (1 << Column::Tags as u8),
             one_drive: false,
         }
     }
@@ -166,12 +164,24 @@ impl Layout {
 #[derive(Clone, Default)]
 pub struct Settings {
     pub layout: Layout,
+    shared_widths: Widths,
     widths: HashMap<u64, (u64, Widths)>,
     sequence: u64,
 }
 
 impl Settings {
     pub fn widths(&self, key: u64) -> Widths {
+        let mut widths = self.local_widths(key);
+        for (w, default) in widths.iter_mut().zip(self.shared_widths) {
+            if *w == 0 {
+                *w = default;
+            }
+        }
+        widths
+    }
+
+    // 共有幅を場所別の値に混ぜると、WPFで後から変えた共有幅を反映できなくなる。
+    fn local_widths(&self, key: u64) -> Widths {
         self.widths.get(&key).map(|pair| pair.1).unwrap_or_default()
     }
 
@@ -214,7 +224,7 @@ impl Settings {
                 self.widths.remove(&key);
             }
             Change::Width(key, column, width) => {
-                let mut widths = self.widths(key);
+                let mut widths = self.local_widths(key);
                 widths[column as usize] = width.clamp(minimum(column), 10_000);
                 self.remember(key, widths);
             }
@@ -323,9 +333,38 @@ mod tests {
                 .filter(|&c| layout.visible(c))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(visible(true), [Name, Cloud, Size, Kind, Modified]);
-        assert_eq!(visible(false), [Name, Size, Kind, Modified]);
+        assert_eq!(visible(true), [Name, Cloud, Size, Kind, Modified, Tags]);
+        assert_eq!(visible(false), [Name, Size, Kind, Modified, Tags]);
         assert_eq!(visible(true)[1], Cloud);
+    }
+
+    #[test]
+    fn shared_widths_are_fallbacks_and_never_leak_into_folder_overrides() {
+        use serde_json::json;
+        let mut s = Settings::default();
+        s.apply_shared(&json!({"DetailsColumns":[
+            {"Id":"Name","Width":290}, {"Id":"Size","Width":"44.6"},
+            {"Id":"Size","Width":123}, {"Id":"CloudStatus","Width":56},
+            {"Id":"Extension","Width":-1}, {"Id":"TagsText","IsVisible":false}
+        ]}));
+        assert_eq!(s.widths(1)[Name as usize], 290);
+        assert_eq!(s.widths(1)[Size as usize], 45);
+        assert_eq!(s.widths(1)[Cloud as usize], 56);
+        assert_eq!(s.widths(1)[Kind as usize], 0);
+        assert!(!s.layout.visible(Tags));
+        s.apply(Change::Width(1, Kind, 25));
+        let mut db = Widths::default();
+        db[Name as usize] = 420;
+        s.import_widths(1, db);
+        s.apply_shared(
+            &json!({"DetailsColumns":[{"Id":"Name","Width":375},{"Id":"Size","Width":54}]}),
+        );
+        assert_eq!(s.widths(1)[Size as usize], 54);
+        assert_eq!(s.widths(1)[Kind as usize], 25);
+        assert_eq!(s.widths(1)[Name as usize], 420);
+        assert_eq!(s.widths(2)[Name as usize], 375);
+        s.apply(Change::ResetWidths(1));
+        assert_eq!(s.widths(1), s.widths(2));
     }
 
     #[test]

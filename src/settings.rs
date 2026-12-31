@@ -164,10 +164,15 @@ impl Store {
                     let _ = tx.send(ResultMessage::RestoreWarning(shared.warnings.join("\n")));
                     ctx.request_repaint();
                 }
-                if let Ok(widths) = crate::columns::shared::widths(&shared.root)
-                    && !widths.is_empty()
-                {
-                    let _ = tx.send(ResultMessage::Widths(widths));
+                match crate::columns::shared::widths(&shared.root) {
+                    Ok(widths) if !widths.is_empty() => {
+                        let _ = tx.send(ResultMessage::Widths(widths));
+                    }
+                    Err(e) => {
+                        // フォルダー固有の幅が読めない場合も、先に渡した共通設定を残す。
+                        let _ = tx.send(ResultMessage::Columns(Err(e)));
+                    }
+                    _ => {}
                 }
                 let mut tag_db = crate::tags::sqlite::Database::default();
                 let mut tag_stamp = Some(shared.stamp());

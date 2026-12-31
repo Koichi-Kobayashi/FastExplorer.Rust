@@ -41,16 +41,28 @@ impl Settings {
             }
             index(c).unwrap_or(u64::MAX).saturating_add(2)
         });
-        for row in rows {
-            if let Some(c) = row["Id"].as_str().and_then(column)
-                && let Some(show) = crate::interop::boolean(&row["IsVisible"])
+        for c in COLUMNS {
+            let Some(row) = rows
+                .iter()
+                .find(|r| r["Id"].as_str().and_then(column) == Some(c))
+            else {
+                continue;
+            };
+            if let Some(w) = row["Width"]
+                .as_f64()
+                .or_else(|| row["Width"].as_str()?.parse().ok())
+                && w.is_finite()
+                && w > 0.0
             {
+                self.shared_widths[c as usize] = (w.round() as u16).clamp(minimum(c), 10_000);
+            }
+            if let Some(show) = crate::interop::boolean(&row["IsVisible"]) {
                 self.apply(Change::Show(c, show));
             }
         }
     }
     pub fn import_widths(&mut self, key: u64, widths: Widths) {
-        let mut target = self.widths(key);
+        let mut target = self.local_widths(key);
         for (dest, w) in target.iter_mut().zip(widths) {
             if w != 0 {
                 *dest = w;
