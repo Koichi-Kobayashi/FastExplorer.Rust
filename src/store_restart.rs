@@ -4,7 +4,7 @@ use crate::{session::Session, window_transfer};
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::mpsc,
@@ -16,8 +16,9 @@ use windows::{
         Foundation::ERROR_SUCCESS,
         Storage::{
             FileSystem::{
-                FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE,
-                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+                DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+                FILE_SHARE_READ,
             },
             Packaging::Appx::GetCurrentPackageFamilyName,
         },
@@ -34,6 +35,7 @@ use windows::{
 
 const ARG: &str = "--rust-store-restart-v1";
 const FAMILY: &str = "FastExplorerStudio.FastExplorer_gzfcetpznq84y";
+const DIRECTORY: &str = "store-restart-v1";
 const LIFETIME: Duration = Duration::from_secs(7 * 24 * 3600);
 pub const INTERVAL: Duration = Duration::from_secs(15);
 
@@ -90,6 +92,14 @@ struct Snapshot {
     primary: bool,
 }
 
+impl Snapshot {
+    fn body(&self) -> io::Result<Vec<u8>> {
+        let mut body = format!("{}\n", self.primary).into_bytes();
+        self.session.write_to(&mut body)?;
+        Ok(body)
+    }
+}
+
 struct Ticket {
     id: String,
     path: PathBuf,
@@ -125,7 +135,7 @@ impl Ticket {
     }
 
     fn read(&self) -> io::Result<Snapshot> {
-        let mut file = File::options()
+        let file = File::options()
             .read(true)
             .share_mode(FILE_SHARE_READ.0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
@@ -137,10 +147,14 @@ impl Ticket {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        Self::decode(file, meta.len())
+    }
+
+    fn decode(mut file: impl Read, length: u64) -> io::Result<Snapshot> {
         // 短く切れたセッションも拒否する。後続のサイズ制限・タブ検証は言語再起動と共通。
         let mut header = [0u8; 9];
         file.read_exact(&mut header)?;
-        if header[0] > 1 || header[1..] != meta.len().to_le_bytes() {
+        if header[0] > 1 || header[1..] != length.to_le_bytes() {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let (session, primary) = window_transfer::decode_restart(file)?;
@@ -152,8 +166,7 @@ impl Ticket {
     }
 
     fn write(&self, state: &Snapshot) -> io::Result<()> {
-        let mut body = format!("{}\n", state.primary).into_bytes();
-        state.session.write_to(&mut body)?;
+        let body = state.body()?;
         window_transfer::decode_restart(&body[..])?;
         let mut file = tempfile::NamedTempFile::new_in(
             self.path.parent().ok_or(io::ErrorKind::InvalidInput)?,
@@ -163,6 +176,28 @@ impl Ticket {
         file.write_all(&body)?;
         file.as_file().sync_all()?;
         file.persist(&self.path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    // 7日を過ぎた未使用の券だけを回収する。ロック取得後、実際に検査・削除する
+    // ハンドルで期限を再確認。読み込み時に許している旧形式や表記違いも残す。
+    fn discard_expired(&self) -> io::Result<()> {
+        let mut file = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES.0 | FILE_READ_DATA.0 | DELETE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .share_mode(0)
+            .open(&self.path)?;
+        let version = crate::journal::Version::inspect(&file)?;
+        if !expired(&file.metadata()?) {
+            return Ok(());
+        }
+        let state = Self::decode(&file, version.size)?;
+        file.seek(SeekFrom::Start(9))?;
+        let mut saved = Vec::new();
+        file.read_to_end(&mut saved)?;
+        if saved == state.body()? {
+            crate::journal::dispose_single_stream(&file, version)?;
+        }
         Ok(())
     }
 
@@ -193,6 +228,54 @@ impl Ticket {
         }
         Ok(())
     }
+}
+
+fn expired(meta: &fs::Metadata) -> bool {
+    meta.is_file()
+        && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+        && meta
+            .modified()
+            .is_ok_and(|m| m.elapsed().is_ok_and(|age| age > LIFETIME))
+}
+
+fn collect_expired(dir: &Path) -> io::Result<()> {
+    if !dir.is_absolute()
+        || !dir.ends_with(Path::new("FastExplorer.Rust").join(DIRECTORY))
+        || dir
+            .components()
+            .any(|p| p == std::path::Component::ParentDir)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // 専用フォルダーと祖先をルート側から固定する。リンク経由や識別できない
+    // 場所では一覧の取得前に中止し、他のプロファイルや WPF の券には触れない。
+    let mut guards = Vec::new();
+    for folder in dir
+        .ancestors()
+        .filter(|p| p.parent().is_some())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        guards.push(crate::journal::guard_directory(
+            folder,
+            crate::journal::Version::read(folder)?,
+        )?);
+    }
+    for entry in fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name();
+        if let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".session"))
+            && valid_id(id)
+            // 読み込みより保守的に、回収対象は UUID v4 形式の発行名に絞る。
+            && id.as_bytes()[12] == b'4'
+            && matches!(id.as_bytes()[16], b'8' | b'9' | b'a' | b'b')
+            && entry.metadata().is_ok_and(|m| expired(&m))
+            && let Ok(ticket) = Ticket::lock(dir, id)
+        {
+            let _ = ticket.discard_expired();
+        }
+    }
+    Ok(())
 }
 
 pub struct Restart {
@@ -228,7 +311,7 @@ impl Restart {
             .filter(|p| p.is_absolute())
             .ok_or(io::ErrorKind::NotFound)?
             .join("FastExplorer.Rust")
-            .join("store-restart-v1");
+            .join(DIRECTORY);
         fs::create_dir_all(&dir)?;
         if fs::symlink_metadata(&dir)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
             return Err(io::ErrorKind::InvalidData.into());
@@ -241,6 +324,7 @@ impl Restart {
             .name("store-restart".into())
             .spawn(move || {
                 let mut last = None;
+                let mut collected = false;
                 // トレイに入ったままでも、稼働中の窓の券は期限切れにしない。
                 let renew = LIFETIME / 2;
                 let mut written = Instant::now();
@@ -262,6 +346,11 @@ impl Restart {
                     if ticket.publish(&state, &mut old, Ticket::register).is_ok() {
                         last = Some(state);
                         written = Instant::now();
+                        // 初回の保存・登録までを優先。通常起動やUIスレッドでは走査しない。
+                        if !collected {
+                            collected = true;
+                            let _ = collect_expired(&dir);
+                        }
                     }
                 }
                 ticket

@@ -139,6 +139,15 @@ fn directory_streams(directory: &File) -> io::Result<()> {
     Ok(())
 }
 
+// 自前の再開券の回収にも、履歴と同じ差し替え・リンク・追加データの検査を使う。
+pub(crate) fn dispose_single_stream(file: &File, expected: Version) -> io::Result<()> {
+    if Version::inspect(file)? != expected {
+        return Err(changed());
+    }
+    created::single_stream(file)?;
+    dispose(file)
+}
+
 // 検証に使ったハンドルだけを操作する。削除に失敗してもパスでやり直さない。
 fn dispose(file: &File) -> io::Result<()> {
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };

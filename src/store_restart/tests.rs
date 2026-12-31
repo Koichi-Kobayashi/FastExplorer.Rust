@@ -98,3 +98,123 @@ fn missing_expired_or_truncated_ticket_is_rejected() {
     fs::write(&ticket.path, bytes).unwrap();
     assert!(ticket.read().is_err());
 }
+
+#[test]
+fn collection_only_removes_expired_unused_rust_tickets() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("FastExplorer.Rust").join(DIRECTORY);
+    fs::create_dir_all(&dir)?;
+    let age = |path: &Path| {
+        File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(std::time::SystemTime::now() - LIFETIME - Duration::from_secs(60))
+    };
+    let issue = || -> io::Result<PathBuf> {
+        let ticket = Ticket::new(&dir)?;
+        ticket.write(&snapshot())?;
+        Ok(ticket.path)
+    };
+    let stale = issue()?;
+    age(&stale)?;
+    let fresh = issue()?;
+    let active = Ticket::new(&dir)?;
+    active.write(&snapshot())?;
+    age(&active.path)?;
+    let corrupt = issue()?;
+    fs::write(&corrupt, b"invalid")?;
+    age(&corrupt)?;
+    let outside = root.path().join(stale.file_name().unwrap());
+    let unrelated = dir.join("notes.session");
+    let zero = dir.join("00000000000000000000000000000000.session");
+    let wpf = stale.with_extension("json");
+    let bytes = fs::read(&stale)?;
+    for path in [&unrelated, &zero, &outside, &wpf] {
+        fs::write(path, &bytes)?;
+        age(path)?;
+    }
+    let linked = issue()?;
+    fs::hard_link(&linked, root.path().join("link"))?;
+    age(&linked)?;
+    let extra = issue()?;
+    let mut stream = extra.as_os_str().to_owned();
+    stream.push(":extra");
+    fs::write(&stream, "追加データ")?;
+    age(&extra)?;
+    assert!(collect_expired(root.path()).is_err());
+    collect_expired(&dir)?;
+    assert!(!stale.try_exists()?);
+    for path in [
+        &fresh,
+        &active.path,
+        &unrelated,
+        &zero,
+        &outside,
+        &wpf,
+        &linked,
+        &extra,
+    ] {
+        assert_eq!(fs::read(path)?, bytes);
+    }
+    assert_eq!(fs::read(&corrupt)?, b"invalid");
+    assert_eq!(fs::read_to_string(stream)?, "追加データ");
+    let released = active.path.clone();
+    drop(active);
+    collect_expired(&dir)?;
+    assert!(!released.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn native_restart_registration_is_patch_only_and_reversible() -> io::Result<()> {
+    use std::{os::windows::process::CommandExt, process::Command};
+    use windows::Win32::System::{
+        Recovery::GetApplicationRestartSettings,
+        Threading::{CREATE_NO_WINDOW, GetCurrentProcess},
+    };
+    // 再起動登録はプロセス単位。並行テストを登録しないよう、この試験だけを
+    // 専用の子プロセスで実行する。更新や再起動自体は要求しない。
+    const CHILD: &str = "FAST_EXPLORER_TEST_RESTART_REGISTRATION";
+    const PASSED: &str = "verified-patch-registration";
+    if std::env::var_os(CHILD).is_none() {
+        let child = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "store_restart::tests::native_restart_registration_is_patch_only_and_reversible",
+                "--nocapture",
+            ])
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .env(CHILD, "1")
+            .output()?;
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains(PASSED),
+            "{child:?}"
+        );
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let ticket = Ticket::new(dir.path())?;
+    ticket.register()?;
+    let mut buffer = [0u16; 1024];
+    let mut len = buffer.len() as u32;
+    let mut flags = 0;
+    let readback = unsafe {
+        GetApplicationRestartSettings(
+            GetCurrentProcess(),
+            Some(PWSTR(buffer.as_mut_ptr())),
+            &mut len,
+            Some(&mut flags),
+        )
+    };
+    // 読み戻しの検査に失敗しても、自分で追加した登録を先に解除する。
+    unsafe { UnregisterApplicationRestart() }.map_err(io::Error::other)?;
+    readback.map_err(io::Error::other)?;
+    let command = buffer.split(|&v| v == 0).next().unwrap();
+    assert_eq!(
+        String::from_utf16_lossy(command),
+        format!("{ARG} {}", ticket.id)
+    );
+    assert_eq!(flags, 0x0b);
+    println!("{PASSED}");
+    Ok(())
+}
