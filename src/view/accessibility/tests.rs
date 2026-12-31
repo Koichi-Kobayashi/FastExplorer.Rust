@@ -85,6 +85,25 @@ fn row(tree: &TreeUpdate, i: usize) -> &(NodeId, Node) {
     )
 }
 
+// accesskit_windows は位置を 1 始まりに直し、総数は accesskit_consumer の
+// size_of_set_from_container で親からたどる。egui が生成した実際の親子関係を検査する。
+fn position_and_total(tree: &TreeUpdate, (id, node): &(NodeId, Node)) -> (usize, usize) {
+    let mut child = *id;
+    while let Some((parent_id, parent)) = tree
+        .nodes
+        .iter()
+        .find(|(_, parent)| parent.children().contains(&child))
+    {
+        if !matches!(parent.role(), Role::GenericContainer | Role::TextRun)
+            && let Some(total) = parent.size_of_set()
+        {
+            return (node.position_in_set().unwrap() + 1, total);
+        }
+        child = *parent_id;
+    }
+    panic!("総数を持つ親がありません {:?}", node.author_id())
+}
+
 #[test]
 fn details_exposes_stable_path_keys_headers_and_cell_values() {
     let mut list = List::new(3);
@@ -126,6 +145,14 @@ fn accessible_indices_follow_sort_and_only_count_shown_columns() {
     let before = list.draw(vec![]);
     let (_, old_size) = by_id(&before, "column-key/size");
     assert_eq!(old_size.column_index_text(), Some("2"));
+    let count = by_id(&before, "FastDataGridTrial")
+        .1
+        .column_count()
+        .unwrap();
+    assert_eq!(
+        position_and_total(&before, by_id(&before, "column-key/size")),
+        (2, count)
+    );
     let reorder = list
         .app
         .current_layout()
@@ -139,11 +166,22 @@ fn accessible_indices_follow_sort_and_only_count_shown_columns() {
     let (_, item) = row(tree, 0);
     assert_eq!(item.row_index(), Some(2));
     assert_eq!(item.row_index_text(), Some("3"));
-    for (column, position) in [("name", "1"), ("tags", "2"), ("type", "3")] {
+    assert_eq!(position_and_total(tree, row(tree, 0)), (3, 3));
+    for (column, position) in [("name", 1), ("tags", 2), ("type", 3)] {
         let key = format!("column-key/{column}");
+        let cell_key = format!("{}/{key}", item.author_id().unwrap());
         let (_, header) = by_id(tree, &key);
-        let (_, cell) = by_id(tree, &format!("{}/{key}", item.author_id().unwrap()));
-        assert_eq!(header.column_index_text(), Some(position));
+        let (_, cell) = by_id(tree, &cell_key);
+        for name in [&key, &cell_key] {
+            assert_eq!(
+                position_and_total(tree, by_id(tree, name)),
+                (position, count - 1)
+            );
+        }
+        assert_eq!(
+            header.column_index_text(),
+            Some(position.to_string().as_str())
+        );
         assert_eq!(cell.column_index_text(), header.column_index_text());
         assert_eq!(cell.row_index_text(), item.row_index_text());
     }
@@ -159,6 +197,8 @@ fn cell_scroll_reveals_the_requested_column_without_moving_the_visible_row() {
     list.app.tabs[0].offset = list.app.tabs[0].row_height() * 4.;
     list.draw(vec![]);
     let tree = list.draw(vec![]);
+    let horizontal = &by_id(&tree, "horizontal-scroll").1;
+    assert_eq!(horizontal.numeric_value_step(), Some(1.));
     let y = list.app.tabs[0].offset;
     assert!(y > 0.);
     let (_, item) = row(&tree, 8);
@@ -246,6 +286,26 @@ fn accessible_scroll_reaches_last_and_first_rows_without_building_all_nodes() {
     let (bar, position) = by_id(&top, "vertical-scroll");
     let max = position.max_numeric_value().unwrap();
     assert!(max > 0.);
+    let step = position.numeric_value_step().unwrap();
+    assert_eq!(step, f64::from(list.app.tabs[0].row_height()));
+    // SmallChange と同じ単位で未生成の中間行へ移動し、そこから 1 行進める。
+    for index in [5_000, 5_001] {
+        let offset = step * index as f64;
+        let middle = list.act(
+            *bar,
+            Action::SetValue,
+            Some(ActionData::NumericValue(offset)),
+        );
+        assert!(middle.nodes.len() < 1000);
+        assert_eq!(
+            by_id(&middle, "vertical-scroll").1.numeric_value(),
+            Some(offset)
+        );
+        assert_eq!(
+            position_and_total(&middle, row(&middle, index)),
+            (index + 1, 10_000)
+        );
+    }
     let bottom = list.act(*bar, Action::SetValue, Some(ActionData::NumericValue(max)));
     assert!(bottom.nodes.len() < 1000);
     assert_eq!(row(&bottom, 9_999).1.position_in_set(), Some(9_999));

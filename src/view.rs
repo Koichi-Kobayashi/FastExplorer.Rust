@@ -1984,7 +1984,7 @@ impl Columns {
         let mut fit = None;
         let mut sub = child(ui, area, "column-headers");
         let ui = &mut sub;
-        let accessible = accessibility::headers(ui, area);
+        let accessible = accessibility::headers(ui, area, self.layout);
         let r = area.translate(vec2(-tab.horizontal_offset, 0.0));
         let resizing = drag.filter(|d| d.resize).map(|d| d.column);
         for column in self.layout.order {
@@ -2278,7 +2278,7 @@ impl ListView<'_> {
             });
         let mut offset = scroll.state.clamped_offset();
         if self.accessible {
-            accessibility::scrollbars(&mut sub, &scroll, &mut offset);
+            accessibility::scrollbars(&mut sub, &scroll, &mut offset, row);
         }
         tab.offset = offset.y;
         tab.horizontal_offset = offset.x;

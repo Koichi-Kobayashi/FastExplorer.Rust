@@ -181,12 +181,13 @@ pub(super) fn table(ui: &mut Ui, tab: &Tab, fields: &Columns, area: Rect) -> Opt
     Some(table)
 }
 
-pub(super) fn headers(ui: &Ui, area: Rect) -> bool {
+pub(super) fn headers(ui: &Ui, area: Rect, layout: Layout) -> bool {
     ui.ctx()
         .accesskit_node_builder(ui.unique_id(), |node| {
             node.set_role(Role::RowGroup);
             node.set_bounds(bounds(area));
             node.set_author_id("column-headers");
+            node.set_size_of_set(columns(layout).count());
         })
         .is_some()
 }
@@ -197,6 +198,7 @@ pub(super) fn header(response: &Response, sort: Sort, layout: Layout, column: Co
         node.set_author_id(column_key(column));
         if let Some(index) = columns(layout).position(|c| c == column) {
             node.set_column_index(index);
+            node.set_position_in_set(index);
             // Windows の AriaProperties には数値の index とは別に表示用の番号を渡す。
             node.set_column_index_text((index + 1).to_string());
         }
@@ -334,7 +336,11 @@ impl ListView<'_> {
             node.set_selected(tab.selection.contains(index));
             node.set_author_id(key.as_str());
             node.set_position_in_set(position);
-            node.set_size_of_set(tab.order.visible.len());
+            // Windows の SizeOfSet は親から取得する。行の総数は表が持ち、
+            // 各行と見出しグループには子のセル・見出しの総数を渡す。
+            if tab.mode == grid::Mode::Details {
+                node.set_size_of_set(columns(self.columns.layout).count());
+            }
             node.set_row_index(position);
             node.set_row_index_text(row_number.as_str());
             node.add_action(Action::ScrollIntoView);
@@ -360,6 +366,7 @@ impl ListView<'_> {
                 node.set_author_id(format!("{key}/{}", column_key(column)));
                 node.set_row_index(position);
                 node.set_column_index(number);
+                node.set_position_in_set(number);
                 node.set_row_index_text(row_number.as_str());
                 node.set_column_index_text((number + 1).to_string());
                 if enabled {
@@ -383,6 +390,7 @@ pub(super) fn scrollbars<R>(
     ui: &mut Ui,
     scroll: &egui::scroll_area::ScrollAreaOutput<R>,
     offset: &mut egui::Vec2,
+    row_height: f32,
 ) {
     for (axis, (name, orientation)) in [
         ("horizontal-scroll", Orientation::Horizontal),
@@ -429,7 +437,9 @@ pub(super) fn scrollbars<R>(
             node.set_min_numeric_value(0.);
             node.set_max_numeric_value(max.into());
             node.set_numeric_value(offset[axis].into());
-            node.set_numeric_value_step(1.);
+            // RangeValue の値は従来どおり DIP。縦方向は 1 行分ずつ送れるように
+            // SmallChange に実際の行高を公開し、画面外の行を事前に生成しない。
+            node.set_numeric_value_step(if axis == 1 { row_height.into() } else { 1. });
             node.set_numeric_value_jump(viewport.into());
             if ui.is_enabled() {
                 node.add_action(Action::SetValue);

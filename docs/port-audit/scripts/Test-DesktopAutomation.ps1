@@ -98,6 +98,25 @@ try {
     $app.Refresh()
     $metrics.IdleCpuOneCorePercent=[math]::Round(($app.TotalProcessorTime-$cpu).TotalSeconds/$idle.Elapsed.TotalSeconds*100,2)
     if(!$Observe) {
+        # 表の子の総数は全行数、見出し群と各行の子の総数は表示列数。
+        # 分割時は同じ AutomationId があるので同じ表の子だけで照合する。
+        $position=$ae::PositionInSetProperty
+        $total=$ae::SizeOfSetProperty
+        $metrics.RowPosition=$row.GetCurrentPropertyValue($position)
+        $metrics.RowTotal=$row.GetCurrentPropertyValue($total)
+        $columns=@($table.FindAll($desc,[Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { $_.Current.AutomationId -match '^column-key/[^/]+$' })
+        $cells=@($row.FindAll($desc,[Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { $_.Current.AutomationId.StartsWith("$targetId/column-key/") })
+        $metrics.Columns=$columns.Count
+        $metrics.ColumnPositions=$columns.Count -gt 0 -and $columns.Count -eq $cells.Count
+        for($i=0; $metrics.ColumnPositions -and $i -lt $columns.Count; $i++) {
+            $metrics.ColumnPositions=$cells[$i].Current.AutomationId -eq ($targetId+'/'+$columns[$i].Current.AutomationId) -and
+                $cells[$i].GetCurrentPropertyValue($position) -eq ($i+1) -and
+                $columns[$i].GetCurrentPropertyValue($position) -eq ($i+1) -and
+                $cells[$i].GetCurrentPropertyValue($total) -eq $columns.Count -and
+                $columns[$i].GetCurrentPropertyValue($total) -eq $columns.Count
+        }
         $sel=[Windows.Automation.SelectionItemPattern]::Pattern
         $uia=[Windows.Automation.Automation]
         $probe=[FastExplorerSelectionProbe]::new()
@@ -156,10 +175,17 @@ try {
             $metrics.ScrollPatterns=(&$patternNames $bars[0])
             $range=$bars[0].GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
             $sortedFirst=$newRows[0].Current.AutomationId
+            $metrics.SmallChange=$range.Current.SmallChange
+            $range.SetValue($range.Current.Minimum+$metrics.SmallChange)
+            Start-Sleep -Milliseconds 550
+            $stepped=@(Get-VisibleRows $table)
+            $metrics.OneRow=$stepped.Count -gt 0 -and $stepped[0].GetCurrentPropertyValue($position) -eq 2
             $range.SetValue($range.Current.Maximum)
             Start-Sleep -Milliseconds 550
             $endRows=@(Get-VisibleRows $table)
             $metrics.Range=$endRows.Count -gt 0 -and $sortedFirst -ne $endRows[0].Current.AutomationId -and
+                $endRows[-1].GetCurrentPropertyValue($position) -eq $Count -and
+                $endRows[-1].GetCurrentPropertyValue($total) -eq $Count -and
                 $endRows[-1].Current.AutomationId -eq ('row-key/'+[uri]::EscapeDataString((Join-Path $data 'Sample1.txt')))
         }
         $tabs=@(Find-CurrentNodes 'FileTabs')
@@ -203,6 +229,7 @@ try {
     $metrics.CloseMs=[math]::Round($close.Elapsed.TotalMilliseconds,1)
     [pscustomobject]$metrics | ConvertTo-Json -Compress
     if(!$Observe -and (!$metrics.GridNamed -or !$metrics.RowNamed -or $metrics.Filter -ne $tables.Count -or $metrics.Tabs -ne $tables.Count)){throw '名前またはペイン単位のIDを確認できません'}
+    if(!$Observe -and ($metrics.RowPosition -ne 2 -or $metrics.RowTotal -ne $Count -or !$metrics.ColumnPositions -or !$metrics.OneRow)){throw '行・列の位置と総数または1行分のスクロールを確認できません'}
     if(!$Observe -and (!$metrics.Selection -or !$metrics.Sort -or !$metrics.PathId -or !$metrics.Range -or !$metrics.TabSelect)){throw 'UIA操作の反映を確認できません'}
     if(!$Observe -and (!$metrics.MultiSelect -or !$metrics.RemoveSelection -or ($Split -and !$metrics.OtherUnchanged))){throw 'UIAによる複数選択・解除またはペイン間の分離を確認できません'}
     if(!$Observe -and (!$metrics.SelectedEvent -or !$metrics.AddedEvent -or !$metrics.DeselectedPropertyEvent)){throw '選択・追加・解除の通知を確認できません'}
