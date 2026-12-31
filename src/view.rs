@@ -2,6 +2,7 @@
 use crate::language::tr;
 mod accessibility;
 mod archive_progress;
+mod breadcrumbs;
 mod cloud_status;
 mod delete;
 mod divider;
@@ -1185,6 +1186,7 @@ fn suggestions(
 // 親子・兄弟間の移動では同じ階層の計測幅を引き継ぐ。
 #[derive(Default)]
 struct Trail {
+    layout: breadcrumbs::Layout,
     dpi: f32,
     parts: Vec<(fast_explorer::navigation::Breadcrumb, f32)>,
     menu_open: bool,
@@ -1214,72 +1216,7 @@ impl Trail {
             })
             .collect();
         self.dpi = dpi;
-    }
-
-    fn visible(&self, width: f32) -> usize {
-        let mut start = self.parts.len();
-        let mut used = 0.;
-        for (i, (_, w)) in self.parts.iter().enumerate().rev() {
-            let reserve = if i == 0 { 0. } else { 22. };
-            let next = used + w + if used == 0. { 0. } else { 16. };
-            if used > 0. && next + reserve > width {
-                break;
-            }
-            start = i;
-            used = next;
-        }
-        start
-    }
-
-    fn overflow(
-        &mut self,
-        ui: &Ui,
-        p: Palette,
-        b: Rect,
-        tab: u64,
-        start: usize,
-        out: &mut Vec<Message>,
-    ) {
-        let id = ui.scope_id().with(("ancestor", tab, start));
-        let response = hit(ui, b, id, tr("上位フォルダー"));
-        if response.hovered() || response.has_focus() {
-            ui.painter().rect_filled(b, 4, p.hover);
-        }
-        label(ui, address_text(b), "…", p.muted, 14.);
-        if !ui.is_enabled() {
-            return;
-        }
-        // 各ペイン、各タブで独立したメニュー。既存のパンくずを使うので列挙は不要。
-        let width = ui.ctx().content_rect().width().clamp(1., 300.);
-        let height = ui.ctx().content_rect().height() * 0.6;
-        let popup = egui::Popup::menu(&response).width(width).frame(
-            egui::Frame::popup(ui.style())
-                .fill(p.list)
-                .stroke((1., p.stroke)),
-        );
-        let popup_id = egui::Popup::default_response_id(&response);
-        popup.show(|ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-            ScrollArea::vertical()
-                .max_height(height)
-                .show_rows(ui, 30., start, |ui, rows| {
-                    for i in rows {
-                        let crumb = &self.parts[i].0;
-                        let (_, line) = ui.allocate_space(vec2(ui.available_width(), 30.));
-                        let item = hit(ui, line, id.with(i), &crumb.label);
-                        if item.hovered() || item.has_focus() {
-                            ui.painter().rect_filled(line.shrink(1.), 4, p.active_tab);
-                        }
-                        label(ui, line.shrink2(vec2(10., 0.)), &crumb.label, p.text, 14.);
-                        if item.on_hover_text(crumb.path.to_string_lossy()).clicked() {
-                            out.push(Message::AddressAncestor(tab, crumb.path.clone()));
-                            ui.close();
-                        }
-                    }
-                });
-        });
-        self.menu_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+        self.layout = breadcrumbs::Layout::default();
     }
 }
 
@@ -1379,59 +1316,7 @@ fn address_bar(
             .size()
             .x
     });
-    let start = trail.visible(field.width());
-    let mut x = field.left();
-    if start > 0 {
-        let b = rect(x, y, 22., 32.);
-        trail.overflow(ui, p, b, tab.id, start, out);
-        x += 22.;
-    }
-    for (i, (crumb, width)) in trail.parts[start..].iter().enumerate() {
-        if i > 0 {
-            glyph(ui, rect(x, y, 16., 32.), '\u{e76c}', p.muted, 10.);
-            x += 16.;
-        }
-        let w = width.min((field.right() - x).max(0.));
-        let b = rect(x, y, w, 32.);
-        let resp = hit(
-            ui,
-            b,
-            ui.scope_id().with(("crumb", start + i)),
-            &crumb.label,
-        );
-        if resp.hovered() {
-            ui.painter().rect_filled(b, 4, p.hover);
-        }
-        if resp.clicked() {
-            if start + i + 1 == trail.parts.len() {
-                out.push(Message::EditAddress);
-            } else {
-                out.push(Message::AddressAncestor(tab.id, crumb.path.clone()));
-            }
-        }
-        let text = address_text(b);
-        if w < *width {
-            resp.on_hover_text(crumb.path.to_string_lossy());
-            let mut job = egui::text::LayoutJob::simple(
-                crumb.label.clone(),
-                FontId::proportional(14.),
-                p.text,
-                text.width().max(1.),
-            );
-            job.wrap.max_rows = 1;
-            job.wrap.break_anywhere = true;
-            job.wrap.overflow_character = Some('…');
-            let galley = ui.painter().layout_job(job);
-            ui.painter_at(text).galley(
-                text.left_center() - vec2(0., galley.size().y / 2.),
-                galley,
-                p.text,
-            );
-        } else {
-            label(ui, text, &crumb.label, p.text, 14.);
-        }
-        x += w;
-    }
+    let x = trail.draw_crumbs(ui, p, field, tab.id, out);
     if x < field.right()
         && hit(
             ui,
@@ -2867,6 +2752,17 @@ mod tests {
         width: f32,
         click: Option<Id>,
     ) -> (Id, Vec<Message>) {
+        address_click(ctx, app, trail, width, click, egui::PointerButton::Primary)
+    }
+
+    fn address_click(
+        ctx: &egui::Context,
+        app: &Explorer,
+        trail: &mut Trail,
+        width: f32,
+        click: Option<Id>,
+        button: egui::PointerButton,
+    ) -> (Id, Vec<Message>) {
         let mut input = egui::RawInput {
             screen_rect: Some(rect(0., 0., 900., 560.)),
             ..Default::default()
@@ -2877,7 +2773,7 @@ mod tests {
             for pressed in [true, false] {
                 input.events.push(egui::Event::PointerButton {
                     pos,
-                    button: egui::PointerButton::Primary,
+                    button,
                     pressed,
                     modifiers: egui::Modifiers::NONE,
                 });
@@ -2933,6 +2829,34 @@ mod tests {
             );
             assert!(!trail.menu_open);
         }
+    }
+
+    #[test]
+    fn narrow_current_crumb_opens_hidden_ancestors_only_on_right_click() {
+        let ctx = egui::Context::default();
+        let mut app = Explorer::create(None);
+        app.tabs[0]
+            .history
+            .visit(r"C:\parent\child\deep-current-folder".into());
+        let mut trail = Trail::default();
+        let width = 140.;
+        let (scope, _) = address_frame(&ctx, &app, &mut trail, width, None);
+        let leaf = scope.with(("crumb", 3_usize));
+        let (_, opened) = address_click(
+            &ctx,
+            &app,
+            &mut trail,
+            width,
+            Some(leaf),
+            egui::PointerButton::Secondary,
+        );
+        assert!(opened.is_empty() && trail.menu_open);
+        address_frame(&ctx, &app, &mut trail, width, None);
+        let (_, chosen) = address_frame(&ctx, &app, &mut trail, width, Some(leaf.with(1_usize)));
+        assert!(
+            matches!(chosen.as_slice(), [Message::AddressAncestor(_, path)] if path == Path::new(r"C:\parent"))
+        );
+        assert!(!trail.menu_open);
     }
 
     #[test]
