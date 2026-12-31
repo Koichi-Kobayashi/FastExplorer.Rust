@@ -84,6 +84,21 @@ try {
         Start-Sleep -Milliseconds 450
         $again=@(Get-VisibleRows $table | Where-Object {$_.Current.AutomationId -eq $targetId})
         $metrics.Selection=$again.Count -eq 1 -and $again[0].GetCurrentPattern($sel).Current.IsSelected
+        # 分割した両ペインに同じパスがあっても操作した表の選択だけが変わること。
+        $selectionPattern=[Windows.Automation.SelectionPattern]::Pattern
+        $selection=$table.GetCurrentPattern($selectionPattern)
+        $other=@(Get-VisibleRows $table | Where-Object {$_.Current.AutomationId -eq $first})[0]
+        $other.GetCurrentPattern($sel).AddToSelection()
+        Start-Sleep -Milliseconds 400
+        $selected=@($selection.Current.GetSelection() | ForEach-Object { $_.Current.AutomationId })
+        $metrics.MultiSelect=$selected.Count -eq 2 -and $selected -contains $first -and $selected -contains $targetId
+        if($Split) {
+            $metrics.OtherUnchanged=$tables[1].GetCurrentPattern($selectionPattern).Current.GetSelection().Length -eq 0
+        }
+        $other.GetCurrentPattern($sel).RemoveFromSelection()
+        Start-Sleep -Milliseconds 400
+        $selected=@($selection.Current.GetSelection() | ForEach-Object { $_.Current.AutomationId })
+        $metrics.RemoveSelection=$selected.Count -eq 1 -and $selected[0] -eq $targetId
         $headers[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
         Start-Sleep -Milliseconds 800
         $newRows=@(Get-VisibleRows $table)
@@ -124,6 +139,7 @@ try {
     [pscustomobject]$metrics | ConvertTo-Json -Compress
     if(!$Observe -and (!$metrics.GridNamed -or !$metrics.RowNamed -or $metrics.Filter -ne $tables.Count -or $metrics.Tabs -ne $tables.Count)){throw '名前またはペイン単位のIDを確認できません'}
     if(!$Observe -and (!$metrics.Selection -or !$metrics.Sort -or !$metrics.PathId -or !$metrics.Range -or !$metrics.TabSelect)){throw 'UIA操作の反映を確認できません'}
+    if(!$Observe -and (!$metrics.MultiSelect -or !$metrics.RemoveSelection -or ($Split -and !$metrics.OtherUnchanged))){throw 'UIAによる複数選択・解除またはペイン間の分離を確認できません'}
 } finally {
     if ($app) {
         if (!$app.HasExited) {

@@ -121,6 +121,71 @@ fn details_exposes_stable_path_keys_headers_and_cell_values() {
 }
 
 #[test]
+fn accessible_indices_follow_sort_and_only_count_shown_columns() {
+    let mut list = List::new(3);
+    let before = list.draw(vec![]);
+    let (_, old_size) = by_id(&before, "column-key/size");
+    assert_eq!(old_size.column_index_text(), Some("2"));
+    let reorder = list
+        .app
+        .current_layout()
+        .move_request(Column::Tags, Column::Size);
+    list.app.columns.edit(reorder, None);
+    list.app
+        .columns
+        .edit(Change::Show(Column::Size, false), None);
+    Arc::get_mut(&mut list.app.tabs[0].order).unwrap().visible = Arc::new(vec![2, 1, 0]);
+    let tree = &list.draw(vec![]);
+    let (_, item) = row(tree, 0);
+    assert_eq!(item.row_index(), Some(2));
+    assert_eq!(item.row_index_text(), Some("3"));
+    for (column, position) in [("name", "1"), ("tags", "2"), ("type", "3")] {
+        let key = format!("column-key/{column}");
+        let (_, header) = by_id(tree, &key);
+        let (_, cell) = by_id(tree, &format!("{}/{key}", item.author_id().unwrap()));
+        assert_eq!(header.column_index_text(), Some(position));
+        assert_eq!(cell.column_index_text(), header.column_index_text());
+        assert_eq!(cell.row_index_text(), item.row_index_text());
+    }
+}
+
+#[test]
+fn cell_scroll_reveals_the_requested_column_without_moving_the_visible_row() {
+    let mut list = List::new(10_000);
+    list.app.tabs[0].folder_key = 42;
+    list.app
+        .columns
+        .edit(Change::Width(42, Column::Name, 1800), None);
+    list.app.tabs[0].offset = list.app.tabs[0].row_height() * 4.;
+    list.draw(vec![]);
+    let tree = list.draw(vec![]);
+    let y = list.app.tabs[0].offset;
+    assert!(y > 0.);
+    let (_, item) = row(&tree, 8);
+    let key = item.author_id().unwrap();
+    let tags_id = format!("{key}/column-key/tags");
+    let name_id = format!("{key}/column-key/name");
+    let grid = bounds(list.screen.delete_focus.body.unwrap());
+    let (target, tags) = by_id(&tree, &tags_id);
+    assert!(tags.supports_action(Action::ScrollIntoView));
+    assert!(tags.bounds().unwrap().x0 > grid.x1);
+    let right = list.act(*target, Action::ScrollIntoView, None);
+    assert!(right.nodes.len() < 1000);
+    let x = list.app.tabs[0].horizontal_offset;
+    assert!(x > 0.);
+    assert_eq!(list.app.tabs[0].offset, y);
+    assert!(by_id(&right, &tags_id).1.bounds().unwrap().x1 <= grid.x1);
+    list.act(*target, Action::ScrollIntoView, None);
+    assert_eq!(list.app.tabs[0].horizontal_offset, x);
+    assert_eq!(list.app.tabs[0].offset, y);
+    let left = list.act(by_id(&right, &name_id).0, Action::ScrollIntoView, None);
+    assert!(by_id(&left, &name_id).1.bounds().unwrap().x0 >= grid.x0);
+    assert!(list.app.tabs[0].horizontal_offset < x);
+    assert_eq!(list.app.tabs[0].offset, y);
+    assert_eq!(row(&left, 8).1.is_selected(), Some(false));
+}
+
+#[test]
 fn selection_item_click_adds_and_removes_without_opening_or_renaming() {
     let mut list = List::new(3);
     let tree = list.draw(vec![]);

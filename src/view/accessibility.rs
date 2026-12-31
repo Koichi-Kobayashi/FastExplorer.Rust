@@ -197,6 +197,8 @@ pub(super) fn header(response: &Response, sort: Sort, layout: Layout, column: Co
         node.set_author_id(column_key(column));
         if let Some(index) = columns(layout).position(|c| c == column) {
             node.set_column_index(index);
+            // Windows の AriaProperties には数値の index とは別に表示用の番号を渡す。
+            node.set_column_index_text((index + 1).to_string());
         }
         if sort.column == column {
             node.set_sort_direction(if sort.descending {
@@ -225,6 +227,41 @@ pub(super) fn selection_modifiers(response: &Response) -> egui::Modifiers {
 }
 
 impl ListView<'_> {
+    // egui が子 UI の ScrollIntoView を中央寄せで処理する前に受け取る。
+    // 通常の描画ではセルごとに入力状態をロックしない。
+    fn reveal_cell(&self, ui: &Ui, row: Id, line: Rect) {
+        let requested = ui.input_mut(|input| {
+            if !input.events.iter().any(|event| {
+                matches!(event, egui::Event::AccessKitActionRequest(request)
+                    if request.action == Action::ScrollIntoView)
+            }) {
+                return None;
+            }
+            columns(self.columns.layout).find(|&column| {
+                let mut reveal = false;
+                input.consume_accesskit_action_requests(row.with(("cell", column)), |request| {
+                    let scroll = request.action == Action::ScrollIntoView;
+                    reveal |= scroll;
+                    scroll
+                });
+                reveal
+            })
+        });
+        if let Some(column) = requested
+            && ui.is_enabled()
+        {
+            let mut cell = self.columns.cell(line, column);
+            // ScrollArea の内側にはつまみの余白も含まれる。実際に描ける範囲を使い、
+            // はみ出た軸だけを動かす。一覧より広い名前列は文字の先頭を優先する。
+            cell.max = cell.max.min(cell.min + self.body.size());
+            let delta = (self.body.min - cell.min).max(egui::Vec2::ZERO)
+                + (self.body.max - cell.max).min(egui::Vec2::ZERO);
+            if delta != egui::Vec2::ZERO {
+                ui.scroll_with_delta(delta);
+            }
+        }
+    }
+
     fn cell_text(
         &self,
         tab: &Tab,
@@ -286,6 +323,7 @@ impl ListView<'_> {
         let index = tab.order.visible[position];
         let Some(path) = tab.path(index) else { return };
         let key = row_key(&path);
+        let row_number = (position + 1).to_string();
         if self.edit.is_none() {
             focus_on_action(response);
         }
@@ -298,11 +336,14 @@ impl ListView<'_> {
             node.set_position_in_set(position);
             node.set_size_of_set(tab.order.visible.len());
             node.set_row_index(position);
+            node.set_row_index_text(row_number.as_str());
             node.add_action(Action::ScrollIntoView);
         });
         if tab.mode != grid::Mode::Details {
             return;
         }
+        self.reveal_cell(ui, response.id, line);
+        let enabled = ui.is_enabled();
         for (number, column) in columns(self.columns.layout).enumerate() {
             let cell = self.columns.cell(line, column);
             let value = self.cell_text(tab, icons, index, &path, column);
@@ -319,6 +360,11 @@ impl ListView<'_> {
                 node.set_author_id(format!("{key}/{}", column_key(column)));
                 node.set_row_index(position);
                 node.set_column_index(number);
+                node.set_row_index_text(row_number.as_str());
+                node.set_column_index_text((number + 1).to_string());
+                if enabled {
+                    node.add_action(Action::ScrollIntoView);
+                }
                 node.set_label(value.as_str());
                 let title = columns::title(column);
                 node.set_description(title);
