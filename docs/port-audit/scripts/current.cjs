@@ -1,0 +1,219 @@
+// 初回のCSVは不変。判定を変えたIDだけを差分として保持する。Node.js標準機能だけで再集計する。
+const fs=require('node:fs'), path=require('node:path')
+const dir=path.join(__dirname,'..')
+const read=name=>fs.readFileSync(path.join(dir,name),'utf8').replace(/^\uFEFF/,'').trimEnd()
+const save=(name,body)=>fs.writeFileSync(path.join(dir,name),body+'\n')
+const records=read('feature-comparison.csv').split(/\r?\n/).map(line=>line.slice(1,-1).split('","').map(s=>s.replaceAll('""','"')))
+const header=records.shift()
+const [done,unproven,partial,absent,broken,different,external,out,review]=['完全対応済み','実装済み・検証不足','部分対応','未対応','動作不良','意図的な仕様変更','実環境でのみ検証可能','Rust版では不要','判断保留']
+const convert={'完全対応':done,'部分対応':partial,'仕様差異':partial,'未対応':absent,'動作不良':broken,'意図的変更':different,'環境依存':external,'未確認':unproven,'Rust版独自':out,'対象外':out}
+const rows=records.map(c=>{
+ if(c.length!==header.length||!convert[c[5]]) throw Error(c[0])
+ const [id,cat,name,wpf,rust,initial,level,gap,steps,p,ws,rs,evidence,action,,missing]=c
+ return {id,cat,name,wpf,rust,initial,gap,p,rs,status:convert[initial],steps,action,missing,proof:evidence,commits:[],ui:level.includes('実画面確認'),auto:evidence.includes('（成功）')}
+})
+const byId=new Map(rows.map(r=>[r.id,r]))
+if(rows.length!==417||byId.size!==417) throw Error('監査原本の変更を確認してください')
+const main=rows.filter(r=>r.status!==out)
+const major=main.filter(r=>[2,3,4,5,6,7,8,9,10,11,12,13,17,18,23,24].includes(+r.id.slice(0,2)))
+const count=(a,f)=>a.filter(f).length
+const rate=(k,n)=>n?k+' / '+n+'（'+(k*100/n).toFixed(1)+'%）':'対象なし'
+if(main.length!==403||major.length!==295||count(main,r=>r.ui)!==102||count(main,r=>r.auto)!==296)throw Error('初回と集計基準が異なります')
+function update(ids,status,hash,proof,method='',action=''){
+ for(const id of ids.split(' ')){
+   const r=byId.get(id)
+   if(!r)throw Error(id)
+   r.status=status
+   if(hash)r.commits.push(hash)
+   r.proof=proof
+   r.action=status===done?'完了':action||r.action
+   if(method.includes('T'))r.auto=true
+   if(method.includes('U'))r.ui=true
+ }
+}
+const prior=[
+['17-15','4199e25','別接続でIDが再利用された場合の更新拒否'],
+['10-14','34398f6 5bd650b','混在選択とShell送出直前の差替え拒否'],
+['13-14','12862a1','上書きの本文と代替ストリーム照合・巻き戻し'],
+['10-15','c959df7','競合ファイルのハンドル保持と最終照合'],
+['12-07','d1c1c76','メニュー表示前に削除対象を固定し変更時は拒否'],
+['11-11','4ccf100','タブ転送先の実体、祖先、追加権限を確認'],
+['13-07','bc0035a','入力のリンクと差替えを検査。日時を戻した同一長編集は対象外',partial],
+['02-15','bf37662','実属性を使った全列挙方式の比較'],
+['05-05','0149d0d','フォーカスと対象世代・リピートの保護'],
+['17-06','2b23def','表記混在とロールバックのSQLite試験'],
+['23-13 23-18','f4e9832','バックアップ付き所属修復、窓配置とタブ別の競合試験'],
+['06-15 07-04 09-09 09-12','fa6b92e','監視中の実改名、F5と左右の表示・D&D入力の試験'],
+['05-11','3039a62','Ctrl+Tは新規タブを維持。タグ編集はCtrl+K',different],
+['14-15','3039a62','現在タブ・別タブ・管理の入力を区別'],
+['22-01 22-02 22-03 22-05 22-06','a7dbf45','AccessKitで可視行を公開。Windowsの各パターンは個別検証が必要',partial],
+['22-08 22-09','','実IME、読み上げ、イベント観測を要する',external,''],
+['24-15','bf854e2','再開情報の世代・排他は実装。パッケージ更新は未確認',partial],
+['02-05','9326a2c','コンテンツ専用の仮想化表示を追加'],
+['05-07 05-09','78b850a','現在行移動、見出し開閉と一括選択を試験'],
+['05-13 08-02','273d0c5','見出しのキーボード移動と追加位置・所属を試験'],
+['06-10','b8b8fa9','変換イベントは合成のみ',external],
+['06-16','b8b8fa9','監視通知と改名完了の順序を検査'],
+['07-14','33961c4','検索完了前の戻るは待機を取り消す'],
+['07-15 15-11 15-14','33961c4','期限切れと拒否を模擬。許可済みの共有が必要',external],
+['07-52','ce2a79b','コマンド欄の絶対パスを直接処理'],
+['07-54 10-55','ce2a79b','引数なしの現在地を追加。引数と操作元に制限あり',partial],
+['09-02 09-08','02f9d61','非表示の右タブの再開と左右の転送を検査'],
+['09-15','02f9d61','反対側のフォーカスと更新先を検査',unproven],
+['10-04','f303503','改名先の衝突・元と親の置換を検査'],
+['10-19 10-20 10-21 10-24','ab68f14 5211a9b','結合の親を再照合し、履歴制限を表示。Shell内部の部分結果に制約',partial],
+['11-06','c1f3e17','タブ・クリップボードが変わると貼り付けを中止'],
+['11-08','0890d92','名前列とグループ見出しのヒット試験'],
+['11-01 11-12 11-13','0890d92','OLE形式の合成試験。別プロセスとの実操作は未確認',external],
+['12-10','5490bc5','タグ結果の対象を固定。操作は一部のみ',partial],
+['12-03 12-13 12-14','a8ee773','候補とShellへの引き渡しを検査。拡張の起動未確認',unproven],
+['13-05','a8f9a3f','ZIPの互換モードとUnicode明示指定を試験'],
+['15-08','1ae9984','初回と割当変更時の期限判定を検査'],
+['16-14','fd37b94','表示中の状態を定期更新。実アカウントは未検証',external],
+['17-09','96d7dc8','列・選択と並べ替えを実装。一括操作等が不足',partial],
+['17-13 23-10','2e09a1e','DB使用中の対象再照合と再試行。継続的な競合に制約',partial],
+['17-14','2e09a1e','同名で新規作成した場合の関連付け継承を試験'],
+['18-08 18-11 18-13','85fd068','絞り込み後の選択対象と監視通知を検査'],
+['23-15','b0097a2','未知の原本を保ち別のフォルダーに救出・再読込'],
+['24-02','5210287','パス指定時は通常設定のタブを変更しない',different],
+['24-09 24-13 24-01 24-05','5210287 793a867','実デスクトップの初回表示、格納、待機交代、完全終了',done,'TU'],
+['24-14','5210287','終了照会の模擬試験のみ',external],
+['12-15','9326a2c','7表示を列挙。独自ソートとグループ表示に差',partial,''],
+['24-17','3d2bbf8','言語切替の再起動時にも比較基準を引き継ぐ',different]
+]
+for(const [ids,h,n,s=done,m='T'] of prior)update(ids,s,h,n,m)
+byId.get('23-18').commits.push('3d2bbf8 793a867')
+for(const r of rows)r.before=r.status
+// 今回の追加判定。初回の実画面・関連試験の証跡は取り消さない。
+// 今回の変更は判定と同じIDで追跡する。再検証のみの行には無関係なコミットを割り当てない。
+const links = [
+  ['13-08 13-21','0ad6126'],
+  ['07-02','e48e1ae'],
+  ['15-10','ff1ab90'],
+  ['11-16','8f89af4'],
+  ['02-13 03-01 03-05 03-06 23-06 23-07 23-08','99403f6'],
+  ['18-01 18-07 18-12','9d1b5d9'],
+  ['05-12 08-05','ea63fa1'],
+  ['08-18 11-07','5b87107'],
+  ['09-01','c896d30'],
+  ['05-08','a28f895 d6f5544'],
+  ['02-03 02-09 02-17 03-13','6c127fe'],
+  ['07-06 12-25','695ab61'],
+  ['12-05 12-18','256505d'],
+  ['11-03','b40fe67'],
+  ['10-05 10-06 10-52 21-06 21-07 21-08','2a1d352'],
+  ['07-53','7a3d244'],
+  ['21-03 21-04','2a1d352 7a3d244'],
+  ['05-14','1639b91'],
+  ['19-02 21-02','2a1d352 5738934'],
+  ['19-06 19-08 20-04 20-06 22-10','5738934'],
+  ['19-14','2a1d352 adc5bfd'],
+  ['19-15 19-17','adc5bfd'],
+  ['17-01 17-02 17-04 17-05 17-16','ba01f82'],
+  ['17-07','ba01f82 d6f5544'],
+  ['03-12 12-10 17-09','d6f5544'],
+  ['20-13 22-01 22-02 22-03 22-05 22-06 22-07 22-08 22-09','6bcde3d'],
+  ['08-09 08-15 09-11 12-24','a9784aa'],
+  ['04-16','']
+]
+const fixes = new Map()
+for(const [ids,hashes] of links) for(const id of ids.split(' ')){
+  if(!byId.has(id)||fixes.has(id)) throw Error('変更IDの重複または不一致 '+id)
+  fixes.set(id,hashes)
+}
+function now(ids,state,proof,method='T',action=''){
+  for(const id of ids.split(' ')){
+    if(!fixes.has(id)) throw Error('変更履歴の指定が必要 '+id)
+    update(id,state,fixes.get(id),proof,method,action)
+    byId.get(id).current=true
+  }
+}
+now('13-08 13-21',done,'分割公開中の後発同名・中断で自分の公開済み片だけ巻き戻す。archive::volumes')
+now('02-13',done,'共有指定なしでもタグ列を表示。状態列はクラウドのみ。columns')
+now('03-05',done,'共通のWidthを読み込み、フォルダー固有値を優先。columns::shared')
+now('23-06',partial,'Widthの単独指定に対応。特殊列は通常の詳細と異なる','T','特殊列も含む往復検証と永続化範囲の確定')
+now('03-01 03-06 23-07',partial,'24 DIPまで縮小可能。名前列は編集のため最小120、DBの端数は丸める','T','小数の保存と履歴の保持順、名前列の編集下限を検討')
+now('23-08',partial,'復元時の読み込み失敗を通知。settings','T','書込失敗時も上書き競合を防ぎ再投入できるか検討')
+now('07-02',done,'親ボタンでドライブ直下からホームに移動。navigation')
+now('05-12 08-05',done,'畳んだグループを飛ばす巡回と、閉じたグループ内の隣接タブを確認。app')
+now('08-18',done,'切替を700msとし、699ms以前の静止と切替後の転送元を確認。file_drop')
+now('11-07',done,'GetSystemMetricsForDpiの水平・垂直距離を使う。view::file_drag')
+now('11-03',unproven,'WM_CLIPBOARDUPDATE購読で再描画。通知ハンドラで内容を取得しない','','別プロセスで差し替えた直後の表示と解除を確認')
+now('12-05',done,'複数選択で開くを省く。通常・よく使う操作の候補を検査。context_menu')
+now('12-18',unproven,'ごみ箱の余白に更新を追加。削除操作とは別経路','','専用環境で余白メニューから更新し選択を確認')
+now('18-01 18-12',done,'通常列挙中の保留・仮想場所への遷移・改名後の絞り込み維持。app')
+now('18-07',unproven,'内部空白・全角空白の文字列を使った試験。実IMEは別','T','実IMEの確定から再検索まで確認')
+now('09-01',partial,'初回分割で通常の場所を右に複製。既存の右ペインを優先','T','仮想場所やロックをどこまで初期状態として複製するか検証')
+now('15-10',done,'同じ探索を共有し最大2本。待ち行列16件、待機込み45秒。network::tests')
+now('05-08',done,'左右40 DIP、ページ単位移動。タグ一覧でも選択保持を確認')
+now('11-16',done,'不在の項目を飛ばして次のリンクを作成。shell::shortcut')
+now('04-16',unproven,'通常3、ホバー6 DIPのつまみ、操作領域とレイアウトの合成試験','T','実機で拡大率と明暗、ドラッグ時の見え方を比較')
+now('17-01 17-02 17-04 17-05 17-16',done,'新しいDBだけ標準タグを作成。同名のキー区別、アルファ・負の順序、単件の反転と引用符のある旧パスを検査。tags::sqlite')
+now('17-07',partial,'全件への付与と解除を明示。選択・親・定義を照合','T','混在時にWPFと同じ単一の反転操作を併設するか判断')
+now('12-10 17-09',partial,'複数選択、矩形、ドラッグでのコピー、タグ一括操作、プロパティ、ごみ箱の対象保護。app::tag_view','T','Shell全項目・外部ドロップや切取済みの同一親への貼付けは通常一覧を使用。実体保護を維持して共通化を検討')
+now('03-12',partial,'名前の直後に420 DIPのフルパス列。並べ替え、幅変更と再読込時の保持','T','タブの再生成・再起動後の専用列保存が未対応')
+now('02-03 02-09 02-17',done,'タイルの更新日とサイズ、ドットファイルの種類、実測幅による省略ヒント。entries・view::grid')
+now('03-13',done,'Unicodeの十進数字分類をグループ見出しに使用。app::groups')
+now('07-06',partial,'ルートと現在地・親を優先。極端に狭い場合は独自の幅判定','T','異なるDPIでの省略位置を確認')
+now('08-09 08-15 12-25',done,'縦末尾の挿入と端送り、タグのヒント、パンくずの省略先を検査。view::tabs・breadcrumbs')
+now('09-11 12-24',unproven,'分割線のドロップと余白操作を追加。縦横の追加ボタン右クリックを検査','T','実ドラッグとネイティブメニューの最終操作を確認')
+now('20-13',done,'複数選択時に主行の枠を表示。詳細一覧の描画試験')
+now('07-53 10-05 10-06 10-52',done,'組み込み別名、表示言語での作成名と連番・安全な短い日付。commands・language')
+now('19-02 19-08 19-14 19-15 19-17 20-06',done,'言語判定、背景の小数精度、日時見本、タブ配置と複数チェック。preferences・background')
+now('19-06 20-04',partial,'任意の3色とOSのコントラスト配色に対応。暗色は固定色も使用','T','明暗切替・OSへの追従・複数窓の実機確認')
+now('21-02 21-03 21-04 21-06 21-07',partial,'別名、引数エラー、入力例、日時と単位などを8言語で補強。Measure-LanguageCoverage','T','辞書外と動的な文、地域設定と表示言語が異なる場合を確認')
+now('21-08',unproven,'翻訳を追加。欠落検査は画面上の切れを保証しない','T','各言語で最小幅の設定・ダイアログを確認')
+now('22-01',done,'詳細のID・名前と行キーを実際のUIAで取得。Test-DesktopAutomation','TU')
+now('22-02 22-03 22-06',partial,'DataGrid・Selection、行のSelectionItem・ScrollItemと見出しのInvokeを確認。Select、並べ替え、RangeValueでの末尾移動に成功','TU','アダプターにGrid・Table・Scroll・VirtualizedItem等の制約。複数選択と非表示行の提供方法を検討')
+now('22-05 22-07',partial,'タブ・ナビゲーションの役割と操作を追加。実UIAからタブ選択成功。全フォーカス順・開閉は未確認','T','Tab巡回と展開パターンを実機確認')
+now('22-08 22-09',external,'編集欄等のIDを公開。実IME・読み上げ・通知の評価が残る','T','専用環境でValueと日英入力、ナレーターで選択変更を確認')
+now('22-10',unproven,'システム色を使用し設定変更時に再取得。実コントラストテーマ未確認','T','設定の異なる専用環境で文字・選択・入力欄を確認')
+
+now('05-14',done,'コマンド欄のF1と分割中のCtrl+L/R。候補・IMEと衝突せずペインを選ぶ。desktop::tests::command_keys')
+// 監査で優先度を付けなかった項目は後から母数に足さない。
+if(count(rows,r=>r.current)!==fixes.size)throw Error('判定と変更履歴の件数が不一致')
+const quote=v=>'"'+String(v).replaceAll('"','""')+'"'
+const lines=[['監査ID','優先度','カテゴリ','機能','初回判定','前回までの判定','現在の状態','必要な対応','検証方法','結果','コミットID','今回の対応','実画面の根拠あり','関連試験成功あり','初回の差分','初回の未検証事項','初回のRust参照先']]
+for(const r of rows){
+  const changes=r.commits.length>0 || r.before!==convert[r.initial]
+  const how=(r.auto?'関連回帰試験、':'')+(r.ui?'実画面の一部、':'')+'初回の再現条件 → '+r.steps
+  if(!changes && r.status!==done) r.proof='初回判定を維持。'+r.gap
+  if(r.status===out) r.action='初回から比較母数外。'+r.initial
+  if(r.status===done) r.action='主条件を維持'
+  r.check=how
+  lines.push([r.id,r.p,r.cat,r.name,r.initial,r.before===out?r.initial:r.before,r.status===out?r.initial:r.status,r.action,how,r.proof,r.commits.join(' / ')||'—',r.current?'有':'—',r.ui?'有':'—',r.auto?'有':'—',r.gap,r.missing,r.rs])
+}
+if(lines.some(row=>row.length!==lines[0].length||row.some(cell=>cell===undefined)))throw Error('CSV列')
+fs.writeFileSync(path.join(dir,'current-feature-comparison.csv'),'\uFEFF'+lines.map(a=>a.map(quote).join(',')).join('\r\n')+'\r\n')
+const pending=main.filter(r=>r.status!==done)
+const md=s=>s.replaceAll('|','／').replace(/[\r\n]/g,' ')
+const t=a=>'| '+a.map(v=>md(String(v))).join(' | ')+' |'
+const open=['# 残件と次に確認する操作','','[全件と履歴](current-feature-comparison.csv) ・ [集計](final-remediation-ja.md) ・ [実機手順](manual-verification-ja.md)','','完全対応以外の '+pending.length+' 件。表の「初回判定を維持」は今回新しい証拠を得ていない。再現条件はCSVの検証方法を参照。初回の仕様差異は、解消を確認できたものを除き部分対応に含めた。']
+for(const [title,states] of [['実装・不具合',[partial,absent,broken]],['実装済みで検証が不足',[unproven]],['環境依存',[external]],['仕様判断・意図的な差',[different,review]]]){
+  const group=pending.filter(r=>states.includes(r.status)).sort((a,b)=>a.p.localeCompare(b.p)||a.id.localeCompare(b.id))
+  open.push('','## '+title+'（'+group.length+'件）','','| 優先度 | ID | 機能 | 状態 | 結果と制約 | 次の対応 |','|---|---|---|---|---|---|')
+  for(const r of group)open.push(t([r.p,r.id,r.name,r.status,r.proof,r.action]))
+}
+save('remaining-items-ja.md',open.join('\n'))
+const totals=['# 監査後の対応状況　2026-12-31','','[監査原本](final-feature-audit-ja.md) ・ [全417件のCSV](current-feature-comparison.csv) ・ [残件](remaining-items-ja.md) ・ [試験記録](remediation.md) ・ [公開判断](release-readiness-ja.md)','','比較元はWPF a6c7cf7、初回のRustは8a91342（監査資料fbfaa80）、前回はc20f0c5。今回の製品コードは a9784aa まで。再検証のみの04-16に新規コミットはない。初回のファイルは変更していない。前回は監査後のコミットと試験記録から同じ基準で再判定した値で、当時の公表値ではない。','','## 機能単位の推移','','|対象|初回|前回|今回|','|---|---:|---:|---:|']
+const isDone=r=>r.status===done
+for(const [k,list] of [['全体',main],['主要',major]]){
+ totals.push(t([k,...[r=>r.initial==='完全対応',r=>r.before===done,isDone].map(f=>rate(count(list,f),list.length))]))
+}
+totals.push('','初回と同じく独自13件と対象外1件を除く。主要はカテゴリ02～13、17～18、23～24。完全対応は当該行の主条件を満たしたもの。部分対応・検証待ち・仕様変更を分子に含めない。優先度がない意図的変更20-18も全体に残す。','','- 一部以上の実画面観測は '+rate(count(main,r=>r.ui),main.length)+'（初回102）。','- 少なくとも一つの関連回帰試験に成功した機能は '+rate(count(main,r=>r.auto),main.length)+'（初回296）。','- [言語別の辞書充足率](localization-current-ja.md) は日本語以外の7言語で5,530 / 5,530。実画面での全訳確認は残る。','','実画面と試験の率は初回に対応が判明しているIDと追加で関連付けたIDの和集合。同じIDは1件。前回の実画面結果も含み、機能全体の成功率やコードの網羅率を表さない。初回の参照行番号と試験名は原本に残した。','','## 優先度ごとの監査指摘','','|優先度|初回件数|前回まで完了|今回新規完了|今回対応・再検証（内数）|部分・不良|未対応|検証不足|実機待ち|見送り・保留|未完合計|累計解消率|','|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
+function cells(list){
+  return [[partial,broken],[absent],[unproven],[external],[different,review]].map(s=>count(list,r=>s.includes(r.status)))
+}
+for(const p of ['P0','P1','P2','P3']){
+ const list=main.filter(r=>r.p===p), n=list.length, d=count(list,isDone), b=count(list,r=>r.before===done)
+ if(cells(list).reduce((a,b)=>a+b,0)+d!==n) throw Error(p)
+ totals.push(t([p,n,b,d-b,count(list,r=>r.current),...cells(list),n-d,rate(d,n)]))
+}
+totals.push('','今回対応・再検証は試験のみの項目を含む。単独の修正が複数IDに影響する場合もあり、コミット数とは異なる。','','## カテゴリ別','','|カテゴリ|対象|完全対応|部分・不良|未対応|未検証（実機含む）|見送り・保留|対応率|','|---|---:|---:|---:|---:|---:|---:|---:|')
+for(const cat of new Set(main.map(r=>r.cat))){
+ const list=main.filter(r=>r.cat===cat), d=count(list,isDone)
+ const [a,b,c,e,f]=cells(list)
+ totals.push(t([cat,list.length,d,a,b,c+e,f,rate(d,list.length)]))
+}
+totals.push('','再集計はリポジトリ直下で node docs/port-audit/scripts/current.cjs を実行する。判定と追加の証跡はスクリプトのID別の記録で管理。CSVはUTF-8 BOM付き。実行だけで製品や監査原本は変更しない。')
+save('final-remediation-ja.md',totals.join('\n'))
