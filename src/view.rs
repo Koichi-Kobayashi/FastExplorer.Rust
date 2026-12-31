@@ -365,7 +365,7 @@ pub struct Screen {
 
 impl Screen {
     // eguiは画面を描く前にEscでフォーカスを外す。IMEの変換中だけは先に
-    // EnterとEscを取り除き、変換候補や確定文字はそのまま入力欄に渡す。
+    // Enter・Esc・Tabを取り除き、変換候補や確定文字はそのまま入力欄に渡す。
     pub fn edit_input(&self, input: &mut egui::RawInput) {
         use egui::{Event, Key};
         if self.composing || input.events.iter().any(|e| matches!(e, Event::Ime(_))) {
@@ -373,7 +373,7 @@ impl Screen {
                 !matches!(
                     event,
                     Event::Key {
-                        key: Key::Enter | Key::Escape,
+                        key: Key::Enter | Key::Escape | Key::Tab,
                         pressed: true,
                         ..
                     }
@@ -771,12 +771,6 @@ impl Screen {
                 if input.consume_key(plain, egui::Key::ArrowUp) {
                     app.completion.step(false);
                 }
-                if input.consume_key(plain, egui::Key::Tab) {
-                    out.push(Message::Complete(
-                        app.completion.selected.unwrap_or(0),
-                        false,
-                    ));
-                }
             });
         }
         let mut finish = None;
@@ -785,7 +779,20 @@ impl Screen {
                 return;
             }
             let mut ime = self.composing;
+            let mut tab_forward = None;
             for event in &i.events {
+                // consume_key(NONE, Tab) は Shift と Alt も許すため、
+                // 通常の補完と逆方向の移動を修飾キーごとに区別する。
+                if let egui::Event::Key {
+                    key: egui::Key::Tab,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                    && (modifiers.is_none() || modifiers.shift_only())
+                {
+                    tab_forward = Some(!modifiers.shift);
+                }
                 if !editing
                     && let egui::Event::MouseWheel {
                         delta, modifiers, ..
@@ -808,9 +815,18 @@ impl Screen {
                         matches!(e, egui::ImeEvent::Preedit{text,..} if !text.is_empty());
                 }
             }
-            if editing && !ime && !self.marquee.active() {
+            if let Some(edit) = &app.edit
+                && !ime
+                && !self.marquee.active()
+            {
                 if i.key_pressed(egui::Key::Escape) {
                     finish = Some(Message::Cancel);
+                } else if let Some(forward) = tab_forward {
+                    finish = Some(if forward && !app.completion.choices.is_empty() {
+                        Message::Complete(app.completion.selected.unwrap_or(0), false)
+                    } else {
+                        Message::LeaveEditor(edit.id)
+                    });
                 } else if i.key_pressed(egui::Key::Enter) {
                     finish = Some(
                         app.completion

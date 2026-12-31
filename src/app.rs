@@ -243,6 +243,7 @@ pub enum Message {
     AddressAncestor(u64, PathBuf),
     EditText(String),
     FilterText(u64, String),
+    LeaveEditor(u64),
     Submit,
     Cancel,
     Action(Action),
@@ -3017,6 +3018,22 @@ impl Explorer {
                             .change(&text, matches!(edit.kind, EditKind::Command));
                     }
                     edit.text = text;
+                }
+            }
+            Message::LeaveEditor(id) => {
+                // Tab でフォーカスを移す場合、実行や名前変更は確定せず、
+                // 反映済みの絞り込み条件と選択はそのまま残す。
+                if self.edit.as_ref().is_some_and(|edit| {
+                    edit.id == id
+                        && matches!(
+                            edit.kind,
+                            EditKind::Filter
+                                | EditKind::Address
+                                | EditKind::Rename(_)
+                                | EditKind::Command
+                        )
+                }) {
+                    self.cancel_edit();
                 }
             }
             Message::FilterText(id, text) => {

@@ -113,9 +113,17 @@ fn hidden_right_pane_survives_shared_session_and_loads_only_when_split_again() -
     Ok(())
 }
 
+// draw は実ウィンドウと同じ RawInput のフックを通す。逆順のフォーカスは
+// egui が次フレームで確定するので、どちらの方向も入力なしでもう一度描く。
+fn tab_step(d: &mut Desktop, modifiers: Modifiers) -> Option<egui::Response> {
+    draw(d, press_release(Key::Tab, modifiers));
+    draw(d, vec![]);
+    let ctx = d.left.workers.ctx();
+    ctx.read_response(ctx.memory(|m| m.focused())?)
+}
+
 // egui の実際の Tab 順をたどる。右へは Tab、左へは Shift+Tab。
 fn focus_list(d: &mut Desktop, right: bool) {
-    let ctx = d.left.workers.ctx();
     let modifiers = if right {
         Modifiers::NONE
     } else {
@@ -124,10 +132,7 @@ fn focus_list(d: &mut Desktop, right: bool) {
     let bounds = d.bounds.unwrap()[usize::from(right)];
     let height = d.pane(right).explorer.tabs[0].row_height();
     for _ in 0..150 {
-        draw(d, press_release(Key::Tab, modifiers));
-        draw(d, vec![]);
-        if let Some(id) = ctx.memory(|m| m.focused())
-            && let Some(response) = ctx.read_response(id)
+        if let Some(response) = tab_step(d, modifiers)
             && bounds.contains_rect(response.interact_rect)
             && response.interact_rect.width() > bounds.width() * 0.5
             && (response.interact_rect.height() - height).abs() < 1.
@@ -140,6 +145,222 @@ fn focus_list(d: &mut Desktop, right: bool) {
 }
 
 #[test]
+fn tab_and_shift_tab_traverse_the_split_window_in_opposite_order() {
+    let mut d = split_desktop();
+    draw(&mut d, vec![]);
+    let bounds = d.bounds.unwrap();
+    let height = d.left.explorer.tabs[0].row_height();
+    let mut route = vec![];
+    let mut lists = [false; 2];
+    let mut sidebar = false;
+    let mut title = false;
+    loop {
+        let target = tab_step(&mut d, Modifiers::NONE).expect("Tab の移動先がありません");
+        if route.first() == Some(&target.id) {
+            break;
+        }
+        assert!(
+            route.len() < 160 && !route.contains(&target.id),
+            "Tab の巡回が途中で止まりました"
+        );
+        route.push(target.id);
+        let rect = target.interact_rect;
+        if rect.is_positive() {
+            title |= rect.bottom() <= bounds[0].top();
+            sidebar |= rect.right() <= bounds[0].left() && rect.top() >= bounds[0].top();
+            for (i, pane) in bounds.iter().enumerate() {
+                if pane.contains_rect(rect)
+                    && rect.width() > pane.width() * 0.5
+                    && (rect.height() - height).abs() < 1.
+                {
+                    assert_eq!(d.right_active, i == 1);
+                    lists[i] = true;
+                }
+            }
+        }
+    }
+    assert!(
+        title && sidebar && lists == [true, true],
+        "title={title}, sidebar={sidebar}, lists={lists:?}"
+    );
+    // 先頭から最後に折り返して、表示中の全コントロールを一巡する。
+    for expected in route.into_iter().rev() {
+        let target = tab_step(&mut d, Modifiers::SHIFT).expect("Shift+Tab の移動先がありません");
+        assert_eq!(target.id, expected);
+    }
+}
+
+#[test]
+fn tab_leaves_inline_edit_without_renaming_or_resetting_the_filter() {
+    for (right, modifiers) in [(false, Modifiers::NONE), (true, Modifiers::SHIFT)] {
+        let mut d = split_desktop();
+        d.right_active = right;
+        draw(&mut d, vec![]);
+        draw(&mut d, press_release(Key::Home, Modifiers::NONE));
+        draw(&mut d, press_release(Key::F2, Modifiers::NONE));
+        draw(&mut d, vec![]);
+        draw(&mut d, vec![Event::Text("未確定".into())]);
+        let rename = d.active().explorer.edit.as_ref().unwrap();
+        assert_eq!(rename.text, "未確定.txt");
+        let old_id = rename.id;
+        tab_step(&mut d, modifiers);
+        let app = &d.pane(right).explorer;
+        assert!(!app.busy && app.edit.is_none());
+        assert_eq!(app.tabs[0].entries[0].name, "0.txt");
+
+        focus_list(&mut d, !right);
+        draw(&mut d, press_release(Key::L, Modifiers::CTRL));
+        draw(&mut d, vec![]);
+        assert!(matches!(
+            d.active().explorer.edit.as_ref().map(|e| &e.kind),
+            Some(EditKind::Address)
+        ));
+        tab_step(&mut d, modifiers);
+        assert!(d.pane(!right).explorer.edit.is_none());
+        assert!(!d.pane(!right).explorer.tabs[0].loading);
+
+        focus_list(&mut d, right);
+        draw(&mut d, press_release(Key::F, Modifiers::CTRL));
+        draw(&mut d, vec![]);
+        draw(&mut d, vec![Event::Text("txt".into())]);
+        let pane = d.active();
+        // 同じペインの旧リネーム欄からの通知では、新しい入力欄を閉じない。
+        pane.explorer
+            .update(Message::LeaveEditor(old_id), &pane.workers);
+        assert!(pane.explorer.edit.is_some());
+        assert_eq!(pane.explorer.tabs[0].filter, "txt");
+        tab_step(&mut d, modifiers);
+        assert!(d.pane(right).explorer.edit.is_none());
+        assert_eq!(d.pane(right).explorer.tabs[0].filter, "txt");
+        focus_list(&mut d, !right);
+    }
+}
+
+#[test]
+fn tab_completion_and_ime_do_not_retarget_the_other_pane() {
+    let mut d = split_desktop();
+    let ctx = d.left.workers.ctx();
+    let pane = d.active();
+    pane.explorer.update(Message::Command, &pane.workers);
+    pane.explorer
+        .update(Message::EditText("/sort ".into()), &pane.workers);
+    draw(&mut d, vec![]);
+    let expected = d.active().explorer.completion.choices[0].text.clone();
+    let command = ctx.memory(|m| m.focused()).unwrap();
+    tab_step(&mut d, Modifiers::NONE);
+    assert_eq!(d.active().explorer.edit.as_ref().unwrap().text, expected);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(command));
+    let pane = d.active();
+    pane.explorer
+        .update(Message::EditText("/sort ".into()), &pane.workers);
+    assert!(!pane.explorer.completion.choices.is_empty());
+    tab_step(&mut d, Modifiers::SHIFT);
+    assert!(d.left.explorer.edit.is_none());
+
+    focus_list(&mut d, true);
+    draw(&mut d, press_release(Key::F, Modifiers::CTRL));
+    draw(&mut d, vec![]);
+    let field = ctx.memory(|m| m.focused()).unwrap();
+    let mut preedit = vec![Event::Ime(egui::ImeEvent::Preedit {
+        text: "へんかん".into(),
+        active_range_chars: None,
+    })];
+    preedit.extend(press_release(Key::Tab, Modifiers::NONE));
+    draw(&mut d, preedit);
+    tab_step(&mut d, Modifiers::SHIFT);
+    assert!(d.right_active);
+    assert!(matches!(
+        d.active().explorer.edit.as_ref().map(|e| &e.kind),
+        Some(EditKind::Filter)
+    ));
+    assert_eq!(ctx.memory(|m| m.focused()), Some(field));
+}
+
+#[test]
+fn tab_focus_in_inactive_pane_dialog_returns_keys_to_the_original_pane() {
+    for right in [false, true] {
+        let mut d = split_desktop();
+        d.right_active = right;
+        draw(&mut d, vec![]);
+        // 操作先とダイアログの所有者が異なる場合も、名前欄の Tab は背後へ渡さない。
+        let owner = d.pane(!right);
+        owner
+            .explorer
+            .update(Message::Favorites(Some("テスト".into())), &owner.workers);
+        draw(&mut d, vec![]);
+        draw(&mut d, vec![]);
+        let ctx = d.left.workers.ctx();
+        let layer = ctx.memory(|m| m.top_modal_layer()).unwrap();
+        let editor = ctx.memory(|m| m.focused()).unwrap();
+        assert_eq!(ctx.read_response(editor).unwrap().layer_id, layer);
+        let next = tab_step(&mut d, Modifiers::NONE).unwrap();
+        assert_eq!(next.layer_id, layer);
+        assert_ne!(next.id, editor);
+        assert_eq!(tab_step(&mut d, Modifiers::SHIFT).unwrap().id, editor);
+        draw(&mut d, press_release(Key::F, Modifiers::CTRL));
+        assert_eq!(d.modal_owner(), Some(!right));
+        assert!(
+            d.left.explorer.edit.is_none() && d.right.as_ref().unwrap().explorer.edit.is_none()
+        );
+        draw(&mut d, press_release(Key::Escape, Modifiers::NONE));
+        draw(&mut d, vec![]);
+        assert_eq!(d.modal_owner(), None);
+        assert_eq!(d.right_active, right);
+        draw(&mut d, press_release(Key::F, Modifiers::CTRL));
+        assert!(matches!(
+            d.active().explorer.edit.as_ref().map(|e| &e.kind),
+            Some(EditKind::Filter)
+        ));
+        assert!(d.pane(!right).explorer.edit.is_none());
+    }
+}
+
+fn check_delete_dialog(d: &mut Desktop, right: bool, name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let pane = d.active();
+        let Some(EditKind::Recycle(prompt)) = pane.explorer.edit.as_ref().map(|e| &e.kind) else {
+            panic!("ごみ箱の確認がありません");
+        };
+        if prompt.ready() {
+            assert!(prompt.question().contains(name), "{}", prompt.question());
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        pane.process();
+        std::thread::yield_now();
+    }
+    draw(d, vec![]);
+    draw(d, vec![]);
+    let ctx = d.left.workers.ctx();
+    let layer = ctx.memory(|m| m.top_modal_layer()).unwrap();
+    let requests = [
+        d.left.explorer.tabs[0].request,
+        d.right.as_ref().unwrap().explorer.tabs[0].request,
+    ];
+    // どちらの方向でも確認とキャンセルの両方を通り、背後の部品へ移らない。
+    // Enter や Space は送らず、最後に必ず Esc で閉じる。
+    for direction in [Modifiers::NONE, Modifiers::SHIFT] {
+        let mut buttons = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let target = tab_step(d, direction).expect("確認画面内にフォーカスがありません");
+            assert_eq!(target.layer_id, layer);
+            assert_eq!(d.right_active, right);
+            if (target.rect.height() - 34.).abs() < 1. {
+                buttons.insert(target.id);
+            }
+        }
+        assert_eq!(buttons.len(), 2);
+    }
+    for key in [Key::F5, Key::Delete] {
+        draw(d, press_release(key, Modifiers::NONE));
+        assert_eq!(d.modal_owner(), Some(right));
+        assert!(d.left.explorer.tabs[0].request == requests[0]);
+        assert!(d.right.as_ref().unwrap().explorer.tabs[0].request == requests[1]);
+    }
+}
+
+#[test]
 fn tab_focus_routes_refresh_and_delete_confirmation_to_the_list_that_gained_focus() -> io::Result<()>
 {
     let temp = tempfile::tempdir()?;
@@ -147,7 +368,7 @@ fn tab_focus_routes_refresh_and_delete_confirmation_to_the_list_that_gained_focu
     for (pane, label) in [(&mut d.left, "左"), (d.right.as_mut().unwrap(), "右")] {
         let path = temp.path().join(label);
         fs::create_dir(&path)?;
-        fs::write(path.join("選択.txt"), b"keep")?;
+        fs::write(path.join(format!("{label}の選択.txt")), b"keep")?;
         open(pane, &path);
         pane.explorer
             .update(Message::Keyboard(keyboard::Key::SelectAll), &pane.workers);
@@ -167,11 +388,38 @@ fn tab_focus_routes_refresh_and_delete_confirmation_to_the_list_that_gained_focu
             Some(EditKind::Recycle(_))
         ));
         assert!(d.pane(!right).explorer.edit.is_none());
+        check_delete_dialog(
+            &mut d,
+            right,
+            if right {
+                "右の選択.txt"
+            } else {
+                "左の選択.txt"
+            },
+        );
         draw(&mut d, press_release(Key::Escape, Modifiers::NONE));
         assert!(d.pane(right).explorer.edit.is_none());
+        draw(&mut d, vec![]);
+        draw(&mut d, press_release(Key::F, Modifiers::CTRL));
+        assert!(matches!(
+            d.pane(right).explorer.edit.as_ref().map(|e| &e.kind),
+            Some(EditKind::Filter)
+        ));
+        assert!(d.pane(!right).explorer.edit.is_none());
+        draw(&mut d, press_release(Key::Escape, Modifiers::NONE));
+        assert!(d.modal_owner().is_none() && d.active().explorer.edit.is_none());
+        // 移動先が確定していないフレームでは、旧ペインにも新ペインにも削除を送らない。
+        focus_list(&mut d, right);
+        let mut keys = press_release(Key::Tab, Modifiers::NONE);
+        keys.extend(press_release(Key::Delete, Modifiers::NONE));
+        draw(&mut d, keys);
+        assert!(d.modal_owner().is_none());
     }
     for label in ["左", "右"] {
-        assert_eq!(fs::read(temp.path().join(label).join("選択.txt"))?, b"keep");
+        assert_eq!(
+            fs::read(temp.path().join(label).join(format!("{label}の選択.txt")))?,
+            b"keep"
+        );
     }
     Ok(())
 }
