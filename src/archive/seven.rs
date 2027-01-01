@@ -40,7 +40,7 @@ fn failure(error: sevenz_rust2::Error) -> io::Error {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct Settings {
+pub(crate) struct Settings {
     pub dictionary: u32,
     pub word: u32,
     pub threads: u32,

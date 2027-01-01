@@ -1,8 +1,7 @@
 //! ZIP・7zの入出力。作業用の一時フォルダーで全件を処理し、成功した結果だけを公開する。
 pub(crate) mod extraction;
 mod input;
-#[cfg(feature = "egui")]
-mod options;
+pub(crate) mod options;
 pub(crate) mod outcome;
 pub(crate) mod overwrite;
 mod preflight;
@@ -11,7 +10,6 @@ mod volumes;
 mod zip_parallel;
 use fast_explorer::shell::{publish_unique, validate_name};
 use input::{Folders, Input};
-#[cfg(feature = "egui")]
 pub use options::Options;
 pub use preflight::invalid_header;
 use std::{

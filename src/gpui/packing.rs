@@ -1,4 +1,5 @@
 //! 圧縮と展開の入力・確認・進捗。書庫の検査や一時ファイルの管理は共通の Job に任せる。
+mod advanced;
 mod question;
 use super::{
     Explorer,
@@ -8,13 +9,11 @@ use super::{
     view::Palette,
 };
 use crate::{
-    archive::{Job, Mode, archive_path},
+    archive::{Job, Mode, Options, archive_path, options::Resources},
     language::{fill, tr},
 };
-use fast_explorer::{
-    entries::Entry,
-    shell::{picker::Owner, validate_name},
-};
+use advanced::Field;
+use fast_explorer::{entries::Entry, shell::picker::Owner};
 use gpui::{
     App, Context, Div, Entity, Focusable, KeyDownEvent, PathBuilder, Stateful, Window, canvas, div,
     linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgb, rgba,
@@ -44,7 +43,9 @@ impl Packing {
 }
 
 pub(super) struct Form {
-    mode: Mode,
+    options: Options,
+    field: Field,
+    scroll: gpui::ScrollHandle,
     folder: PathBuf,
     entries: Arc<Vec<Entry>>,
     selected: Vec<usize>,
@@ -53,40 +54,47 @@ pub(super) struct Form {
     password: Entity<TextInput>,
     repeat: Entity<TextInput>,
     error: Option<String>,
-    unicode_zip: bool,
 }
 
 impl Form {
     fn job(&self, cx: &App) -> Result<Job, String> {
-        let mut job = Job::new(self.mode);
+        let mode = self.options.mode;
         let password = self.password.read(cx).text();
-        let mut part = 0;
-        let mut stem = None;
-        if self.mode.packing() {
+        if mode.packing() {
             if password != self.repeat.read(cx).text() {
                 return Err(tr("パスワードが一致しません").into());
             }
             if password.chars().any(char::is_control) {
                 return Err(tr("パスワードに制御文字は使用できません").into());
             }
-            if matches!(self.mode, Mode::Zip(_)) && !password.is_ascii() && !self.unicode_zip {
+            if matches!(mode, Mode::Zip(_))
+                && !password.is_ascii()
+                && !self.options.allow_unicode_zip
+            {
                 return Err(tr(UNICODE_ZIP).into());
             }
-            let name = self.name.read(cx).text();
-            if !name.is_empty() {
-                validate_name(name).map_err(|e| e.to_string())?;
-                stem = Some(name.into());
-            }
-            part = split_size(self.part.read(cx).text())?;
+            // 画面側にはパスワードを複製して保持せず、確定時にだけ共通の検証へ渡す。
+            let mut options = self.options.clone();
+            options.name = self.name.read(cx).text().to_owned();
+            options.split = split_size(self.part.read(cx).text())?;
+            options
+                .check_name()
+                .map_err(|e| tr(&e.to_string()).to_owned())?;
+            options.password.push_str(password);
+            options.repeat.push_str(self.repeat.read(cx).text());
+            return options
+                .into_job()
+                .ok_or_else(|| tr("パスワードが一致しません").to_owned());
         } else if self.selected.iter().any(|&i| {
             let entry = &self.entries[i];
             entry.directory || !is_archive(Path::new(&entry.name))
         }) {
             return Err("ZIP または 7z ファイルを選択してください".into());
-        } else if self.mode == Mode::Choose && self.selected.len() != 1 {
+        } else if mode == Mode::Choose && self.selected.len() != 1 {
             return Err("展開先を指定する場合は書庫を1件選択してください".into());
         }
-        job.configure(Zeroizing::new(password.to_owned()), part, stem);
+        let mut job = Job::new(mode);
+        job.configure(Zeroizing::new(password.to_owned()), 0, None);
         Ok(job)
     }
 }
@@ -264,30 +272,56 @@ impl Explorer {
         }
         self.focus_list(window, cx);
         let (entries, selected) = self.tab().selection_snapshot();
+        let folder = self.tab().path().to_owned();
+        let mut options = Options::new(mode, selected.len() == 1);
+        if mode.packing() {
+            let source = if let [i] = selected.as_slice() {
+                Path::new(&entries[*i].name)
+            } else {
+                folder.as_path()
+            };
+            options = options.with_default_name(source);
+            options.resources = Some(Resources::new());
+        }
+        let name = cx.new(|cx| {
+            let mut input = TextInput::with_placeholder("空欄なら自動で決定", cx);
+            input.set_text(std::mem::take(&mut options.name), cx);
+            input.select_all(cx);
+            input
+        });
         let form = Form {
-            mode,
-            folder: self.tab().path().to_owned(),
+            options,
+            field: Field::Name,
+            scroll: Default::default(),
+            folder,
             entries,
             selected,
-            name: cx.new(|cx| TextInput::with_placeholder("空欄なら自動で決定", cx)),
+            name,
             part: cx.new(|cx| TextInput::with_placeholder("空欄は分割なし", cx)),
             password: cx.new(TextInput::password),
             repeat: cx.new(TextInput::password),
             error: None,
-            unicode_zip: false,
         };
         for field in [&form.name, &form.part, &form.password, &form.repeat] {
-            cx.subscribe_in(field, window, |this, _, event, window, cx| match event {
-                InputEvent::Cancel => this.cancel_archive(window, cx),
-                InputEvent::Submit => this.run_archive(window, cx),
-                InputEvent::Changed => {
-                    if let Packing::Setup(form) = &mut this.packing {
-                        form.error.take();
-                        form.unicode_zip = false;
-                        cx.notify();
+            let password_input = field.entity_id() == form.password.entity_id()
+                || field.entity_id() == form.repeat.entity_id();
+            cx.subscribe_in(
+                field,
+                window,
+                move |this, _, event, window, cx| match event {
+                    InputEvent::Cancel => this.cancel_archive(window, cx),
+                    InputEvent::Submit => this.run_archive(window, cx),
+                    InputEvent::Changed => {
+                        if let Packing::Setup(form) = &mut this.packing {
+                            form.error.take();
+                            if password_input {
+                                form.options.allow_unicode_zip = false;
+                            }
+                            cx.notify();
+                        }
                     }
-                }
-            })
+                },
+            )
             .detach();
         }
         let first = if mode.packing() {
@@ -296,6 +330,36 @@ impl Explorer {
             &form.password
         };
         window.focus(&first.focus_handle(cx), cx);
+        if mode.packing() {
+            // ダイアログを開いている間だけ、空きメモリと推定並列数の表示を更新する。
+            let dialog = form.name.entity_id();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if !matches!(
+                        this.update(cx, |this, cx| {
+                            let Packing::Setup(form) = &mut this.packing else {
+                                return false;
+                            };
+                            if form.name.entity_id() != dialog {
+                                return false;
+                            }
+                            if matches!(form.options.mode, Mode::Seven(_))
+                                && let Some(resources) = &mut form.options.resources
+                            {
+                                resources.refresh();
+                                cx.notify();
+                            }
+                            true
+                        }),
+                        Ok(true)
+                    ) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         self.packing = Packing::Setup(Box::new(form));
         cx.notify();
     }
@@ -437,6 +501,13 @@ impl Explorer {
             // 変換中の Enter や Esc も含め、入力欄のキーは TextInput に任せる。
             return true;
         }
+        if let Packing::Setup(form) = &mut self.packing
+            && form.options.mode.packing()
+            && form.navigate(event, &self.focus, window, cx)
+        {
+            cx.stop_propagation();
+            return true;
+        }
         if !event.is_held {
             match event.keystroke.key.as_str() {
                 "escape" => self.cancel_archive(window, cx),
@@ -445,23 +516,6 @@ impl Explorer {
                 }
                 "enter" if matches!(self.packing, Packing::Setup(_)) => {
                     self.run_archive(window, cx)
-                }
-                "tab" => {
-                    if let Packing::Setup(form) = &self.packing
-                        && form.mode.packing()
-                    {
-                        let fields = [&form.name, &form.part, &form.password, &form.repeat];
-                        let pos = fields
-                            .iter()
-                            .position(|f| f.focus_handle(cx).is_focused(window))
-                            .unwrap_or(0);
-                        let step = if event.keystroke.modifiers.shift {
-                            fields.len() - 1
-                        } else {
-                            1
-                        };
-                        window.focus(&fields[(pos + step) % fields.len()].focus_handle(cx), cx);
-                    }
                 }
                 // 文字入力の伝播はここで止めない。GPUI が IME へキーを渡す必要がある。
                 _ if matches!(self.packing, Packing::Setup(_)) => return true,
@@ -494,16 +548,13 @@ impl Explorer {
         match &self.packing {
             Packing::Hidden => return None,
             Packing::Setup(form) => {
-                body = body.child(
-                    div()
-                        .id("archive-options")
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(form.controls(p, cx)),
-                );
+                body = body.w(px(646.)).child(form.controls(p, cx));
+                if let Some(error) = &form.error {
+                    body = body.child(div().text_color(rgb(p.accent)).child(error.clone()));
+                }
                 buttons = buttons.child(
                     button(
-                        if form.mode.packing() {
+                        if form.options.mode.packing() {
                             "圧縮"
                         } else {
                             "展開"
@@ -594,121 +645,6 @@ fn button(label: &'static str, active: bool, p: Palette) -> Stateful<Div> {
         .when(active, |d| d.bg(rgb(p.select)).border_color(rgb(p.accent)))
         .hover(|s| s.bg(rgb(p.hover)))
         .child(tr(label))
-}
-
-impl Form {
-    fn controls(&self, p: Palette, cx: &Context<Explorer>) -> Div {
-        let row = |label: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(div().w(px(110.)).child(tr(label)))
-        };
-        let input = |field: &Entity<TextInput>| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(p.line))
-                .bg(rgb(p.bar))
-                .px(px(7.))
-                .py(px(3.))
-                .child(field.clone())
-        };
-        let choice = |label, mode, active| {
-            button(label, active, p).on_click(cx.listener(move |this, _, _, cx| {
-                if let Packing::Setup(form) = &mut this.packing {
-                    form.mode = mode;
-                    form.unicode_zip = false;
-                    form.error = None;
-                    cx.notify();
-                }
-            }))
-        };
-        let mut content = div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(heading(self.mode.title()))
-            .child(div().text_color(rgb(p.sub)).truncate().child(
-                if let [i] = self.selected.as_slice() {
-                    self.entries[*i].name.to_string_lossy().into_owned()
-                } else {
-                    format!("{} 件の項目", self.selected.len())
-                },
-            ));
-        if self.mode.packing() {
-            let zip = matches!(self.mode, Mode::Zip(_));
-            let levels = [
-                ("最速", if zip { Mode::Zip(1) } else { Mode::Seven(1) }),
-                ("標準", if zip { Mode::Zip(6) } else { Mode::Seven(5) }),
-                ("最高", if zip { Mode::Zip(9) } else { Mode::Seven(9) }),
-            ];
-            content = content
-                .child(
-                    row("形式")
-                        .child(choice("ZIP", Mode::Zip(6), zip))
-                        .child(choice("7z", Mode::Seven(5), !zip)),
-                )
-                .child(
-                    row("名前")
-                        .child(input(&self.name))
-                        .child(if zip { ".zip" } else { ".7z" }),
-                )
-                .child(
-                    row("圧縮レベル").children(
-                        levels
-                            .into_iter()
-                            .map(|(label, mode)| choice(label, mode, mode == self.mode)),
-                    ),
-                )
-                .child(row("分割サイズ").child(input(&self.part)).child("MiB"))
-                .child(div().text_color(rgb(p.sub)).child(if zip {
-                    tr("空欄なら暗号化しません。ZIPではファイル名は表示されます。")
-                } else {
-                    tr("空欄なら暗号化しません。7zではファイル名も暗号化します。")
-                }));
-        } else {
-            content = content.child(
-                div().flex().gap(px(5.)).children(
-                    [
-                        ("同名フォルダー", Mode::Extract),
-                        ("ここに展開", Mode::Here),
-                        ("スマート", Mode::Smart),
-                        ("展開先を指定", Mode::Choose),
-                    ]
-                    .into_iter()
-                    .map(|(label, mode)| choice(label, mode, mode == self.mode)),
-                ),
-            );
-        }
-        content
-            .child(row("パスワード").child(input(&self.password)))
-            .when(self.mode.packing(), |d| {
-                d.child(row("もう一度入力").child(input(&self.repeat)))
-            })
-            .when(
-                matches!(self.mode, Mode::Zip(_)) && !self.password.read(cx).text().is_ascii(),
-                |d| {
-                    d.child(
-                        button(UNICODE_ZIP, self.unicode_zip, p).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                if let Packing::Setup(form) = &mut this.packing {
-                                    form.unicode_zip = !form.unicode_zip;
-                                    form.error.take();
-                                    cx.notify();
-                                }
-                            },
-                        )),
-                    )
-                },
-            )
-            .when_some(self.error.clone(), |d, error| {
-                d.child(div().text_color(rgb(p.accent)).child(error))
-            })
-    }
 }
 
 #[cfg(test)]
