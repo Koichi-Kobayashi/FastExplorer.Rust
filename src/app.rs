@@ -3260,7 +3260,7 @@ impl Explorer {
                 };
                 self.journal.finish(redo, &report);
                 self.note = report.note();
-                if !self.tags.empty() && report.done.iter().any(|step| step.moves_tags()) {
+                if self.tags.follows_move(&report.done, false) {
                     self.save_tags(tags::Edit::Moved(report.done.clone(), redo));
                 }
                 for tab in &mut self.tabs {
@@ -3473,6 +3473,8 @@ impl Explorer {
                 let failed = Outcome::failed(transfer.destination.clone());
                 let progress = Arc::default();
                 self.transfer_progress = Some(Arc::clone(&progress));
+                // 未確認の Shell 通知は共有割当だけに使用する。履歴の移動先は
+                // このフラグと独立して記録されるので個人用だけなら通知を増やさない。
                 let track_moves = !self.tags.empty();
                 let language = crate::language::current();
                 _ = context.submit(
@@ -3559,8 +3561,9 @@ impl Explorer {
                     self.journal.invalidate_redo();
                 }
                 if !outcome.sources.is_empty()
-                    && !self.tags.empty()
-                    && (!outcome.history.is_empty() || !outcome.tag_paths.is_empty())
+                    && self
+                        .tags
+                        .follows_move(&outcome.history, !outcome.tag_paths.is_empty())
                 {
                     self.save_tags(tags::Edit::Transferred(
                         outcome.history.clone(),

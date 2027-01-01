@@ -1,4 +1,4 @@
-//! 共有タグの正本は WPF の data.db。個人用 (owner IS NOT NULL) は更新しない。
+//! 共有タグの正本は WPF の data.db。個人用は表示・編集せず、確認できた移動時のみパスを追従する。
 use super::{Edit, Relocations, Tag, Tags, key};
 use crate::interop::{file::invalid, tabs::color};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+mod private;
 mod retry;
 
 fn busy(e: &rusqlite::Error) -> bool {
@@ -239,7 +240,11 @@ fn add(c: &Connection, id: u64, tag: &Tag) -> io::Result<String> {
 
 // WPF の UpdatePathAsync と同じく、元の行を確定してから一括で差し替える。
 // 表示用に統合したパスでは、割当ごとの元の表記・日時・tag_id を復元できない。
-fn relocate(c: &Connection, moves: Relocations<'_>) -> io::Result<()> {
+fn relocate(
+    c: &Connection,
+    moves: Relocations<'_>,
+    mut private: Option<&mut private::Moves<'_>>,
+) -> io::Result<()> {
     if moves.0.is_empty() {
         return Ok(());
     }
@@ -249,11 +254,11 @@ fn relocate(c: &Connection, moves: Relocations<'_>) -> io::Result<()> {
     {
         let mut stmt = c
             .prepare(
-                "SELECT a.path,a.tag_id,a.assigned_utc FROM tag_assignments a
-             JOIN tags t USING(tag_id) WHERE t.owner IS NULL",
+                "SELECT a.path,a.tag_id,a.assigned_utc,t.owner IS NOT NULL FROM tag_assignments a
+             JOIN tags t USING(tag_id) WHERE t.owner IS NULL OR ?1",
             )
             .map_err(db)?;
-        let mut rows = stmt.query([]).map_err(db)?;
+        let mut rows = stmt.query([private.is_some()]).map_err(db)?;
         while let Some(row) = rows.next().map_err(db)? {
             let original: String = row.get(0).map_err(db)?;
             let cleaned = stored_path(&original);
@@ -263,7 +268,13 @@ fn relocate(c: &Connection, moves: Relocations<'_>) -> io::Result<()> {
             }
             let id: i64 = row.get(1).map_err(db)?;
             let old = key(path);
-            let Some(to) = moves.destination(&old, path) else {
+            let owned: bool = row.get(3).map_err(db)?;
+            let Some(to) = moves.destination(&old, path).filter(|to| {
+                !owned
+                    || private
+                        .as_mut()
+                        .is_some_and(|p| p.permits(&original, &old, to))
+            }) else {
                 destinations.insert((old, id), None);
                 continue;
             };
@@ -580,13 +591,20 @@ impl Database {
         let moves = edit.relocations();
         // 「再試行でタグの移動を保存」の通知は実際に移動した場合だけ。
         let retried_move = moves.is_some() && guards.is_some();
-        let mut tags = if let Some(moves) = moves {
-            relocate(&tx, moves)?;
-            load(&tx)?
+        let (mut tags, _private_guards) = if let Some(moves) = moves {
+            // 個人用の行は画面のスナップショットに含めない。待機前の行と照合
+            // できないので、ロック待ちのなかった操作だけを対象にする。
+            let mut private = if guards.is_none() {
+                private::Moves::new(&edit)
+            } else {
+                None
+            };
+            relocate(&tx, moves, private.as_mut())?;
+            (load(&tx)?, private)
         } else {
             let current = load(&tx)?;
             check_targets(before, &current, &edit)?;
-            apply(&tx, current, edit)?
+            (apply(&tx, current, edit)?, None)
         };
         load_usage(&tx, &mut tags)?;
         tx.commit().map_err(db)?;

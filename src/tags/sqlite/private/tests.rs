@@ -1,0 +1,168 @@
+use super::*;
+use crate::{
+    journal::{ParentCache, Version},
+    tags::sqlite::{Database, connect, db, load},
+};
+use rusqlite::{Connection, params};
+use std::{fs, io, sync::Arc};
+
+fn owner(c: &Connection, name: &str) -> io::Result<i64> {
+    c.execute(
+        "INSERT INTO tags(tag_key_id,owner) SELECT tag_key_id,? FROM tag_keys WHERE key='home'",
+        [name],
+    )
+    .map_err(db)?;
+    Ok(c.last_insert_rowid())
+}
+
+fn assign(c: &Connection, id: i64, path: &Path, date: &str) -> io::Result<()> {
+    c.execute(
+        "INSERT INTO tag_assignments VALUES(?,?,?)",
+        params![path.to_str().unwrap(), id, date],
+    )
+    .map_err(db)?;
+    Ok(())
+}
+
+fn check(c: &Connection, id: i64, path: &Path, date: &str) -> io::Result<()> {
+    let row: (String, String, i64) = c
+        .query_row(
+            "SELECT path,assigned_utc,count(*) FROM tag_assignments WHERE tag_id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(db)?;
+    assert_eq!(row, (path.to_str().unwrap().into(), date.into(), 1));
+    Ok(())
+}
+
+fn prepare(from: &Path, to: &Path) -> io::Result<Arc<Vec<Step>>> {
+    let step = ParentCache::default()
+        .prepare(from, to, Version::read(from)?)
+        .unwrap();
+    fs::rename(from, to)?;
+    Ok(Arc::new(vec![step]))
+}
+
+#[test]
+fn private_descendants_follow_moves_and_undo_without_becoming_shared() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let c = connect(&root.join("data.db"))?;
+    let from = root.join("資料");
+    let to = root.join("移動先");
+    let child = Path::new(r"子\資料📁.txt");
+    fs::create_dir_all(from.join(child).parent().unwrap())?;
+    fs::write(from.join(child), "テスト")?;
+    let a = owner(&c, "alice")?;
+    let b = owner(&c, "bob")?;
+    let folder = owner(&c, "")?;
+    assign(&c, a, &from.join(child), "2001")?;
+    assign(&c, b, &from.join(child), "2002")?;
+    assign(&c, folder, &from, "2003")?;
+    let mut database = Database::default();
+    let mut before = database.read(root, &root.join("unused"))?;
+    let steps = prepare(&from, &to)?;
+    for forward in [true, false, true] {
+        assert!(before.empty());
+        assert!(before.follows_move(&steps, false));
+        assert!(!before.follows_move(&[], true));
+        let (source, target) = steps[0].paths(forward);
+        if !target.try_exists()? {
+            fs::rename(source, target)?;
+        }
+        before = database.save(root, &before, Edit::Moved(steps.clone(), forward))?;
+        assert!(before.paths.is_empty() && before.search(None, "").is_empty());
+        assert_eq!(before.badges(&target.join(child)).count(), 0);
+        check(&c, a, &target.join(child), "2001")?;
+        check(&c, b, &target.join(child), "2002")?;
+        check(&c, folder, target, "2003")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn private_destination_wins_only_for_the_same_tag_id() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let c = connect(&root.join("data.db"))?;
+    let from = root.join("元.txt");
+    let to = root.join("先.txt");
+    fs::write(&from, "テスト")?;
+    let a = owner(&c, "alice")?;
+    let b = owner(&c, "bob")?;
+    assign(&c, a, &from, "2001")?;
+    assign(&c, a, &to, "2002")?;
+    assign(&c, b, &from, "2003")?;
+    let shared = c.query_row(
+        "SELECT tag_id FROM tags JOIN tag_keys USING(tag_key_id) WHERE key='home' AND owner IS NULL",
+        [], |row| row.get(0)).map_err(db)?;
+    assign(&c, shared, &from, "2004")?;
+    let edit = Edit::Transferred(prepare(&from, &to)?, Arc::default());
+    let saved = Database::default().save(root, &load(&c)?, edit)?;
+    assert_eq!(saved.badges(&to).count(), 1);
+    check(&c, a, &to, "2002")?;
+    check(&c, b, &to, "2003")?;
+    check(&c, shared, &to, "2004")
+}
+
+#[test]
+fn private_paths_reject_unverified_notifications_and_replacements() -> io::Result<()> {
+    for reason in ["notification", "replaced", "different_child"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let c = connect(&root.join("data.db"))?;
+        let from = root.join("元");
+        let to = root.join("先");
+        fs::create_dir(&from)?;
+        let original = from.join("子.txt");
+        fs::write(&original, "テスト")?;
+        let id = owner(&c, "alice")?;
+        assign(&c, id, &original, "2001")?;
+        let steps = prepare(&from, &to)?;
+        let edit = match reason {
+            "notification" => Edit::Rename(from, to),
+            "replaced" => {
+                fs::rename(&to, root.join("退避"))?;
+                fs::create_dir(&to)?;
+                Edit::Moved(steps, true)
+            }
+            _ => Edit::Transferred(steps, Arc::new(vec![(original.clone(), to.join("別.txt"))])),
+        };
+        let saved = Database::default().save(root, &load(&c)?, edit)?;
+        assert!(saved.paths.is_empty());
+        check(&c, id, &original, "2001")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn private_assignment_changed_by_another_connection_is_preserved_during_move_retry()
+-> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let c = connect(&root.join("data.db"))?;
+    let from = root.join("元.txt");
+    let to = root.join("先.txt");
+    fs::write(&from, "テスト")?;
+    let id = owner(&c, "alice")?;
+    assign(&c, id, &from, "2001")?;
+    let shared = c.query_row(
+        "SELECT tag_id FROM tags JOIN tag_keys USING(tag_key_id) WHERE key='work' AND owner IS NULL",
+        [], |row| row.get(0)).map_err(db)?;
+    assign(&c, shared, &from, "2002")?;
+    let before = load(&c)?;
+    let edit = Edit::Moved(prepare(&from, &to)?, true);
+    c.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
+    let (saved, retried) = Database::default().save_with_pause(root, &before, edit, || {
+        c.execute(
+            "UPDATE tag_assignments SET assigned_utc='2003' WHERE tag_id=?",
+            [id],
+        )
+        .unwrap();
+        c.execute_batch("COMMIT").unwrap();
+    })?;
+    assert!(retried && saved.badges(&to).count() == 1 && saved.badges(&from).count() == 0);
+    check(&c, id, &from, "2003")?;
+    check(&c, shared, &to, "2002")
+}

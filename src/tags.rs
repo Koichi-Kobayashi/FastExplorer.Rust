@@ -220,6 +220,13 @@ impl Tags {
         self.paths.is_empty()
     }
 
+    // 表示用の一覧は共有タグだけ。履歴で確認した移動は個人用だけの DB でも
+    // 保存する。定義削除の保護に使う集合を再利用し、起動時の問い合わせは増やさない。
+    pub(crate) fn follows_move(&self, steps: &[crate::journal::Step], has_receipts: bool) -> bool {
+        (!self.empty() && has_receipts)
+            || ((!self.empty() || !self.in_use.is_empty()) && steps.iter().any(|s| s.moves_tags()))
+    }
+
     pub fn search(&self, filter: Option<u64>, query: &str) -> Vec<Arc<Path>> {
         let q = query.trim().to_lowercase();
         self.paths
