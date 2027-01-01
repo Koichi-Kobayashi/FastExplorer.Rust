@@ -746,8 +746,10 @@ pub fn guide(ui: &mut egui::Ui) {
     ui.label("/select    *.txt    /select    file?.txt");
     ui.label(tr("空白入りの名前は二重引用符で囲みます。"));
     ui.label(tr(
-        "移動・削除の対象は、表示中の名前と完全に一致する項目に限ります。",
+        "削除する項目は一覧に表示されているとおりの名前で指定してください。",
     ));
+    ui.label(tr("別のフォルダーからは、同一ボリューム内で通常ファイルを1件ずつ移動できます。既存の項目は上書きしません。"));
+    ui.label(r#"/move "sub\file name.txt" "new name.txt""#);
     ui.label(tr(
         "名前を変更するときは、元と同じフォルダーを指定してください。",
     ));

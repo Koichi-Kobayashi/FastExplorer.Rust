@@ -626,10 +626,13 @@ impl Screen {
                     Some(NewItem::Folder) => ("新しいフォルダー", '\u{e8f4}', "作成"),
                     Some(NewItem::TextFile) => ("空のファイルを新規作成", '\u{e7c3}', "作成"),
                     None if prompt.renaming() => ("名前の変更", '\u{e8ac}', "名前の変更"),
+                    None if prompt.moving() => ("移動", '\u{e8de}', "移動"),
                     None => ("コピー", '\u{e8c8}', "コピー"),
                 };
                 delete::heading(ui, tr(title), p, icon, 540.);
-                if prompt.source().is_some() && !prompt.renaming() {
+                if prompt.moving() {
+                    ui.label(tr("移動後、元の場所にはファイルが残りません。両方のパスを確認してください。"));
+                } else if prompt.source().is_some() && !prompt.renaming() {
                     ui.label(tr("別のフォルダーのファイルをコピーするときは、実行前に両方のパスを確認します。"));
                 } else if !prompt.missing_parents().is_empty() {
                     ui.strong(crate::language::item_count(prompt.missing_parents().len() + 1));

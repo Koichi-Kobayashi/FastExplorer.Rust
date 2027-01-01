@@ -341,13 +341,19 @@ impl Location {
         self.0.iter().any(|parent| parent.target.is_some())
     }
 
-    // 一覧外の改名で、大文字・小文字や短い別名を使って現在の一覧の
+    // 一覧外の操作で、大文字・小文字や短い別名を使って現在の一覧の
     // 照合を迂回させない。表示中のフォルダー自身やその祖先も対象外とする。
-    pub(super) fn allows_external_rename(&self, source: &Location, item: Version) -> bool {
+    pub(super) fn allows_external_change(&self, source: &Location, item: Version) -> bool {
         !self.includes_link()
             && !source.includes_link()
             && self.0.last() != source.0.last()
             && !self.0.iter().any(|parent| parent.entry == item.into())
+    }
+
+    pub(super) fn on_same_volume(&self, item: Version) -> bool {
+        self.0
+            .last()
+            .is_some_and(|parent| parent.entry.volume == item.volume)
     }
 
     // 同じ操作の準備時に取得した、同一の親と祖先の記録を共有しているか。

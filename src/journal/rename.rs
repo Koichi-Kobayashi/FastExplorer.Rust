@@ -57,6 +57,47 @@ fn replaced() -> io::Error {
     io::Error::other("名前変更の対象が変更されたため中止しました。一覧を確認してください。")
 }
 
+fn external_step(visible: &Path, path: &Path, to: &Path) -> Option<Step> {
+    let mut parents = ParentCache::default();
+    let version = Version::read(path).ok()?;
+    let step = parents.prepare(path, to, version)?;
+    let current = parents.capture(visible)?;
+    if !current.allows_external_change(&step.source, version)
+        || step.destination.includes_link()
+        || !step.destination.on_same_volume(version)
+    {
+        return None;
+    }
+    Some(step)
+}
+
+fn absent(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+// 一覧外の /move は通常ファイル1件だけを同じボリューム内で移動する。
+// シェルへの再依頼や、別ボリュームへのコピー＋元削除には切り替えない。
+#[derive(Clone)]
+pub(crate) struct FileMove(Step);
+
+impl FileMove {
+    pub(crate) fn capture(visible: &Path, path: &Path, to: &Path) -> Option<Self> {
+        let step = external_step(visible, path, to)?;
+        let blocked = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+        (step.version.attrs & blocked.0 == 0 && absent(to)).then_some(Self(step))
+    }
+
+    pub(crate) fn paths(&self) -> (&Path, &Path) {
+        self.0.paths(true)
+    }
+
+    pub(crate) fn execute(&self) -> io::Result<Step> {
+        // やり直しと同じく、両方の親を保護して照合したハンドルでのみ移動する。
+        self.0.execute(true, &mut Guards::default())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Pending {
     step: Step,
@@ -68,16 +109,23 @@ impl Pending {
     // 含まない実体と親を記録する。承認後は通常の改名と同じ execute で再照合する。
     pub(crate) fn capture_command(visible: &Path, path: &Path, name: &str) -> Option<Self> {
         shell::validate_name(name).ok()?;
-        let mut parents = ParentCache::default();
-        let version = Version::read(path).ok()?;
-        let step = parents.prepare(path, &path.with_file_name(name), version)?;
-        let current = parents.capture(visible)?;
-        if !current.allows_external_rename(&step.source, version)
-            || !step
-                .to
-                .symlink_metadata()
-                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-        {
+        let mut step = external_step(visible, path, &path.with_file_name(name))?;
+        if step.from == step.to {
+            return None;
+        }
+        // 大小文字を区別しないフォルダーでは、変更先を開くと変更元が見える。
+        // 同じ実体である場合だけ許可し、確認画面と Undo には実際の綴りを残す。
+        if crate::tags::key(&step.from) == crate::tags::key(&step.to) {
+            if !absent(&step.to) && Version::read(&step.to).ok()? != step.version {
+                return None;
+            }
+            let actual = std::fs::canonicalize(&step.from).ok()?;
+            let from = step.from.with_file_name(actual.file_name()?);
+            if from == step.to || crate::tags::key(&from) != crate::tags::key(&step.from) {
+                return None;
+            }
+            step.from = from;
+        } else if !absent(&step.to) {
             return None;
         }
         Some(Self {
@@ -129,6 +177,13 @@ impl Pending {
         // 確認待ちにハードリンクが増えても、通常は ID や更新日時が変わらない。
         // 一覧外から指定した場合は、同じハンドルでリンク数も改めて検査する。
         if Version::inspect_entry(&file, self.allow_links)? != step.version {
+            return Err(replaced());
+        }
+        // 確認中に別の操作が綴りだけ変えた場合、実体と日時の照合だけでは分からない。
+        if !self.allow_links
+            && crate::tags::key(&step.from) == crate::tags::key(&step.to)
+            && std::fs::canonicalize(&step.from)?.file_name() != step.from.file_name()
+        {
             return Err(replaced());
         }
         rename_handle(&file, &step.to)?;
