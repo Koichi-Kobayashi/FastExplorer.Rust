@@ -58,9 +58,14 @@ fn system_palette() -> Palette {
         let [r, g, b, _] = unsafe { GetSysColor(id) }.to_le_bytes();
         Color::from_rgb(r, g, b)
     };
-    let surface = read(COLOR_WINDOW);
-    let text = read(COLOR_WINDOWTEXT);
-    let highlight = read(COLOR_HIGHLIGHT);
+    contrast_palette(
+        read(COLOR_WINDOW),
+        read(COLOR_WINDOWTEXT),
+        read(COLOR_HIGHLIGHT),
+    )
+}
+
+fn contrast_palette(surface: Color, text: Color, highlight: Color) -> Palette {
     let accent = if contrast(highlight, surface) >= 3.5 {
         highlight
     } else {
@@ -130,6 +135,98 @@ pub(super) fn palette(dark: bool, colors: Scheme) -> Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wpf_palette_follows_system_changes_independently_in_two_windows() -> std::io::Result<()> {
+        use crate::{app::Explorer, interop::Shared};
+        use egui::{Context, Theme, ThemePreference};
+        // Windows の表示設定は参照・変更せず、egui に届く明暗の通知だけを再現する。
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                invalidate();
+            }
+        }
+        let _reset = Reset;
+        invalidate();
+        HIGH_CONTRAST.set(Some(false));
+        let temp = tempfile::tempdir()?;
+        let settings = temp.path().join("window_settings.json");
+        let local = temp.path().join("preferences-v1.txt");
+        std::fs::write(
+            &settings,
+            serde_json::json!({
+                "Theme":"System", "ThemeColorName":"Blue", "ThemeColorCode":"#FFF5CFD4",
+                "ThemeSecondaryColorCode":"#FAEDEF", "ThemeThirdColorCode":"#F4DBE4"
+            })
+            .to_string(),
+        )?;
+        let mut a = Explorer::create(None);
+        a.preferences = Shared::open(temp.path().into()).preferences(&local)?.0;
+        let mut b = Explorer::create(None);
+        b.preferences.theme = ThemePreference::Light;
+        b.preferences.scheme = Scheme::default();
+        let (first, second) = (Context::default(), Context::default());
+        first.set_theme(a.preferences.theme);
+        second.set_theme(b.preferences.theme);
+        let draw = |ctx: &Context, app: &Explorer, system: Theme| {
+            let input = egui::RawInput {
+                system_theme: Some(system),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| super::super::apply_theme(ui, app))
+                .textures_delta
+                .clear();
+            let style = ctx.global_style();
+            let p = Palette::themed(ctx.theme() == Theme::Dark, app.preferences.scheme);
+            assert_eq!(style.visuals.panel_fill, p.bar);
+            assert_eq!(style.visuals.faint_bg_color, p.header);
+            assert_eq!(style.visuals.window_fill, p.list);
+            assert_eq!(style.visuals.selection.bg_fill, p.active_tab);
+            assert_eq!(style.visuals.hyperlink_color, p.accent);
+            p
+        };
+        for os in [Theme::Light, Theme::Dark, Theme::Light] {
+            let p = draw(&first, &a, os);
+            assert_eq!(first.theme(), os);
+            if os == Theme::Light {
+                assert_eq!(p.window, Color::from_rgb(245, 207, 212));
+                assert_eq!(p.bar, Color::from_rgb(250, 237, 239));
+                assert_eq!(p.header, Color::from_rgb(244, 219, 228));
+                assert!(p.accent.r() > p.accent.b());
+            } else {
+                // WPF は暗色表示時のみ固定の背景色を使い、保存済みの 3 色は保持する。
+                assert_eq!(p.window, Color::from_gray(30));
+                assert_eq!(p.bar, Color::from_rgb(37, 37, 38));
+            }
+            let q = draw(&second, &b, os);
+            assert_eq!(second.theme(), Theme::Light);
+            assert_eq!(q.window, Scheme::default().main);
+            assert_eq!(first.global_style().visuals.panel_fill, p.bar);
+            assert_ne!(p.active_tab, q.active_tab);
+        }
+        second.set_theme(ThemePreference::Dark);
+        let q = draw(&second, &b, Theme::Light);
+        assert_eq!(second.theme(), Theme::Dark);
+        assert_eq!(q.window, Color::from_gray(30));
+        assert_eq!(first.theme(), Theme::Light);
+        Ok(())
+    }
+
+    #[test]
+    fn simulated_high_contrast_uses_readable_windows_colors_on_both_surfaces() {
+        for (surface, text) in [(Color::WHITE, Color::BLACK), (Color::BLACK, Color::WHITE)] {
+            let p = contrast_palette(surface, text, surface);
+            assert_eq!(p.accent, text);
+            assert_eq!(p.window, surface);
+            assert_eq!(p.stroke, text);
+            assert_ne!(p.selection, p.hover);
+            assert!(contrast(p.text, p.active_tab) >= 4.5);
+            let highlight = Color::from_rgb(60, 120, 182);
+            assert_eq!(contrast_palette(surface, text, highlight).accent, highlight);
+        }
+    }
+
     #[test]
     fn theme_colors_remain_legible_for_presets_and_dark_custom_surfaces() {
         let custom = Scheme::from_colors(

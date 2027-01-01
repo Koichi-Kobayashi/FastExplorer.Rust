@@ -153,8 +153,17 @@ pub fn snapshot(p: &Preferences, design: &Design) -> Value {
 }
 
 pub fn merge(d: &mut Value, old: &Value, new: &Value) {
+    // WPF の SharedPersistence と同じ単位で保存する。別窓の配色と一部の色が
+    // 共通でも、プリセット名と 3 色が別々の窓から混ざらないようにする。
+    const PALETTE: [&str; 4] = [
+        "ThemeColorName",
+        "ThemeColorCode",
+        "ThemeSecondaryColorCode",
+        "ThemeThirdColorCode",
+    ];
+    let palette_changed = PALETTE.iter().any(|key| old.get(*key) != new.get(*key));
     for (key, value) in new.as_object().into_iter().flatten() {
-        if old.get(key) == Some(value) {
+        if old.get(key) == Some(value) && !(palette_changed && PALETTE.contains(&key.as_str())) {
             continue;
         }
         if key == "ContextMenuFavorites" {
@@ -178,6 +187,42 @@ pub fn merge(d: &mut Value, old: &Value, new: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_save_palette_as_a_unit_without_overwriting_a_peers_theme() -> std::io::Result<()> {
+        use crate::interop::Shared;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("window_settings.json");
+        let local = temp.path().join("preferences-v1.txt");
+        // Gray と Overcast は副色と第三色を共有している。
+        let original = json!({
+            "Theme": "System", "ThemeColorName": "Gray", "ThemeColorCode": "#E2E1E1",
+            "ThemeSecondaryColorCode": "#F6F6F6", "ThemeThirdColorCode": "#F0F0F0",
+            "Future": 42
+        });
+        std::fs::write(&path, original.to_string())?;
+        let mut first = Shared::open(temp.path().into());
+        let mut second = Shared::open(temp.path().into());
+        let (mut a, design) = first.preferences(&local)?;
+        let (mut b, _) = second.preferences(&local)?;
+        assert_eq!(b.scheme.key, "Gray");
+        a.theme = ThemePreference::Dark;
+        a.scheme = Scheme::default();
+        first.save_preferences(&a, &design)?;
+        b.scheme = *COLORS.iter().find(|s| s.key == "Overcast").unwrap();
+        second.save_preferences(&b, &design)?;
+        // 先に起動した窓が配色に無関係の項目だけを変更しても、後の選択を残す。
+        a.horizontal_lines = !a.horizontal_lines;
+        first.save_preferences(&a, &design)?;
+        let (loaded, _) = Shared::open(temp.path().into()).preferences(&local)?;
+        assert_eq!(loaded.theme, ThemePreference::Dark);
+        assert_eq!(loaded.scheme, b.scheme);
+        assert_eq!(loaded.horizontal_lines, a.horizontal_lines);
+        let result: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(result["ThemeColorName"], b.scheme.name);
+        assert_eq!(result["Future"], 42);
+        Ok(())
+    }
 
     #[test]
     fn wpf_first_column_only_keeps_the_same_selection_area_on_round_trip() {
