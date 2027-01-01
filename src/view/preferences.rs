@@ -418,6 +418,14 @@ impl Dialog {
             .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
         let y = footer.top() + 12.;
         let button = |x, w| rect(x, y, w, 34.);
+        // 左右のボタンを動かさず、収まらない言語や幅ではホバーで全文を表示する。
+        save_hint(
+            ui,
+            footer
+                .with_min_x(body.left() + 137.)
+                .with_max_x(body.right() - 124.),
+            p,
+        );
         let reset = ui.place(
             button(body.left(), 125.),
             egui::Button::new(egui::RichText::new(tr("既定値に戻す")).color(p.text)).fill(p.bar),
@@ -606,6 +614,26 @@ impl Dialog {
                 }
             }
         }
+    }
+}
+
+const SAVE_DRAFT: &str = "閉じる・×・Alt+F4 で全ページを保存";
+const DISCARD_DRAFT: &str = "Esc・外側クリックで取消（保存済みの言語・タグを除く）";
+
+fn save_hint(ui: &mut Ui, bounds: Rect, p: Palette) {
+    if bounds.width() < 16. {
+        return;
+    }
+    let mut hint = child(ui, bounds.shrink2(vec2(0., 6.)), "settings-save-hint");
+    hint.spacing_mut().item_spacing.y = 0.;
+    let save = tr(SAVE_DRAFT);
+    let cancel = tr(DISCARD_DRAFT);
+    let text = format!("{save}\n{cancel}");
+    for message in [save, cancel] {
+        hint.add(
+            egui::Label::new(egui::RichText::new(message).size(12.).color(p.muted)).truncate(),
+        )
+        .on_hover_text(&text);
     }
 }
 
