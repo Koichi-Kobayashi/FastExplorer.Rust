@@ -1,5 +1,18 @@
 # SQLite の同時利用
 
+<p align="center">
+  <strong>日本語</strong> &nbsp;·&nbsp;
+  <a href="sqlite-concurrency.en.md">English</a> &nbsp;·&nbsp;
+  <a href="sqlite-concurrency.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
+  <a href="sqlite-concurrency.es.md">Español</a> &nbsp;·&nbsp;
+  <a href="sqlite-concurrency.de.md">Deutsch</a> &nbsp;·&nbsp;
+  <a href="sqlite-concurrency.fr.md">Français</a> &nbsp;·&nbsp;
+  <a href="sqlite-concurrency.ko.md">한국어</a> &nbsp;·&nbsp;
+  <a href="sqlite-concurrency.hi.md">हिन्दी</a>
+</p>
+
+[README](../../README.md) · [共通データの仕様](README.md)
+
 通常の読み書きに設定用 Mutex を使わない。data.db は [SQLite の WAL](https://sqlite.org/wal.html) と [トランザクション](https://sqlite.org/lang_transaction.html) を使う。共有 DB は同じ端末のローカルディスクに置く。稼働中の db ファイルだけをコピーしたり、-wal や -shm を手作業で削除したりしない。
 
 - Microsoft.Data.Sqlite 10.0.16、SQLitePCLRaw.lib.e_sqlite3 2.1.14（実測 SQLite 3.54.0）。WPF は既存の接続プールを使用。タグサービスの既定コマンドタイムアウトは30秒、列幅は2秒。DB 初期化接続は既存設定の synchronous=NORMAL、共有タグの通常接続は外部キーを有効にする。

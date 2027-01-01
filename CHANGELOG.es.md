@@ -107,7 +107,7 @@ Seguimos probando la sincronización real con OneDrive, los dispositivos de red 
 - Al iniciar normalmente, la configuración, los favoritos, las pestañas, las etiquetas y los anchos de columna se comparten con la versión WPF.
 - Si la versión WPF no admite escrituras simultáneas, no ejecute ambas versiones a la vez con la misma configuración.
 
-La primera vez, [usa un perfil de prueba](README.es.md#try-it). [Datos compartidos y precauciones al usar ambas versiones](docs/interoperability/README.md)
+La primera vez, [usa un perfil de prueba](README.es.md#try-it). [Datos compartidos y precauciones al usar ambas versiones](docs/interoperability/README.es.md)
 
 ### Pestañas y configuración
 
@@ -146,4 +146,4 @@ El 23 de diciembre trasladamos la interfaz a egui y eframe. El 26 de diciembre a
 
 - Se puede navegar por la ruta y hacer doble clic en un espacio vacío para subir al directorio superior.
 
-El primer prototipo usaba Windows Reactor y WinUI 3 para probar la navegación entre carpetas y la lista de archivos. [Notas del primer prototipo](docs/reactor-limitations.md)
+El primer prototipo usaba Windows Reactor y WinUI 3 para probar la navegación entre carpetas y la lista de archivos. [Notas del primer prototipo](docs/reactor-limitations.es.md)

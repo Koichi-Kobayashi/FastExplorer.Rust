@@ -38,7 +38,7 @@
 >
 > सामान्य रूप से शुरू करने पर दोनों संस्करण एक ही सेटिंग्स, पसंदीदा, टैब, टैग और कॉलम की चौड़ाई का इस्तेमाल करते हैं। सार्वजनिक रूप से उपलब्ध WPF संस्करण में दोनों ऐप के एक साथ डेटा सहेजने पर टकराव हो सकता है। पहले WPF संस्करण पूरी तरह बंद करें, भले ही वह बैकग्राउंड में चल रहा हो। अपनी सेटिंग्स का बैकअप लें और पहली बार [जाँच के लिए अलग प्रोफ़ाइल से शुरू करें](#try-it)।
 
-साझा डेटा का विनिर्देश और विस्तृत ऑडिट रिपोर्ट जापानी में उपलब्ध हैं।
+विस्तृत ऑडिट रिपोर्ट जापानी में उपलब्ध हैं।
 
 ## काम के हिसाब से टैब के समूह बनाएँ
 
@@ -128,7 +128,7 @@ $null = New-Item -ItemType File -Path "$test/.interop-test"
 ./scripts/Start-Interop.ps1 -ProfilePath $test -Implementation Rust -Folder "$test/files" -NewWindow
 ```
 
-उसी प्रोफ़ाइल से दोबारा शुरू करने के लिए उसी PowerShell विंडो में आखिरी पंक्ति फिर से चलाएँ। सेटिंग्स अलग रखने पर भी ऐप में खोली गई फ़ाइलों में किए गए बदलाव असली फ़ाइलों पर लागू होते हैं। [WPF संस्करण के साथ इस्तेमाल करने से पहले](docs/interoperability/README.md)
+उसी प्रोफ़ाइल से दोबारा शुरू करने के लिए उसी PowerShell विंडो में आखिरी पंक्ति फिर से चलाएँ। सेटिंग्स अलग रखने पर भी ऐप में खोली गई फ़ाइलों में किए गए बदलाव असली फ़ाइलों पर लागू होते हैं। [WPF संस्करण के साथ इस्तेमाल करने से पहले](docs/interoperability/README.hi.md)
 
 <details>
 <summary><strong>नए इंस्टॉल किए गए Windows 11 पर ऐप चलाना</strong></summary>
@@ -161,6 +161,6 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 
 हम [Fast Explorer के WPF संस्करण](https://github.com/Koichi-Kobayashi/FastExplorer) को Rust में पोर्ट कर रहे हैं ताकि इसे इस्तेमाल करने का तरीका जाना-पहचाना रहे। इंटरफ़ेस को रेंडर करने के लिए [egui](https://docs.rs/egui/0.38.1/egui/) और [eframe](https://docs.rs/eframe/0.38.1/eframe/) के साथ OpenGL का इस्तेमाल होता है। फ़ाइलों से जुड़े कामों और राइट-क्लिक मेनू के लिए ऐप Windows Shell के साथ काम करता है।
 
-[डिज़ाइन और आगे की योजना](docs/architecture.md) · [सुविधाओं की सूची](docs/feature-matrix.hi.md) · [साझा डेटा का विनिर्देश](docs/interoperability/README.md) · [पुराने Windows Reactor संस्करण की जाँच](docs/reactor-limitations.md)
+[डिज़ाइन और आगे की योजना](docs/architecture.hi.md) · [सुविधाओं की सूची](docs/feature-matrix.hi.md) · [साझा डेटा का विनिर्देश](docs/interoperability/README.hi.md) · [पुराने Windows Reactor संस्करण की जाँच](docs/reactor-limitations.hi.md)
 
 [MIT लाइसेंस](LICENSE)

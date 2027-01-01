@@ -13,7 +13,7 @@
   <a href="guide.hi.md">हिन्दी</a>
 </p>
 
-[README](../README.es.md) · [Primeros pasos](../README.es.md#try-it) · [Historial de cambios](../CHANGELOG.es.md) · [Compatibilidad con la versión WPF](interoperability/README.md)
+[README](../README.es.md) · [Primeros pasos](../README.es.md#try-it) · [Historial de cambios](../CHANGELOG.es.md) · [Compatibilidad con la versión WPF](interoperability/README.es.md)
 
 | Tarea | Temas relacionados |
 | --- | --- |
@@ -466,7 +466,7 @@ Si la restauración suspende la escritura, abre la advertencia de la barra de es
 - Si falta un grupo, repara la pertenencia de las pestañas. Se guarda una copia de seguridad y se eliminan solo las referencias a grupos inexistentes.
 - Guardar las pestañas actuales por separado escribe las recuperadas y la vista actual en `recovered-tabs-…` dentro de la carpeta de configuración. Copia la ruta y, en otra sesión de PowerShell, asígnala a `$env:FAST_EXPLORER_SETTINGS_DIR` antes de iniciar la aplicación. Se conservan la configuración original y el próximo inicio habitual. Los favoritos y la base de datos de etiquetas quedan fuera de la copia.
 
-Al iniciar sin argumentos y cerrar normalmente se guardan orden y ubicación de las pestañas, orden de archivos, filtros, tamaño del texto, pestaña seleccionada, división y proporción, apertura de navegación, posición, tamaño y maximización de la ventana. Consulta el [esquema de sesión](interoperability/session-schema.md). Rust guarda la vista propia en `%LOCALAPPDATA%\FastExplorer.Rust\session-v1.txt`.
+Al iniciar sin argumentos y cerrar normalmente se guardan orden y ubicación de las pestañas, orden de archivos, filtros, tamaño del texto, pestaña seleccionada, división y proporción, apertura de navegación, posición, tamaño y maximización de la ventana. Consulta el [esquema de sesión](interoperability/session-schema.es.md). Rust guarda la vista propia en `%LOCALAPPDATA%\FastExplorer.Rust\session-v1.txt`.
 
 El próximo inicio da prioridad a las pestañas visibles y carga las otras al seleccionarlas por primera vez. Si la carpeta activa izquierda tiene letra de unidad y usa Detalles por nombre ascendente sin filtro, se carga a la vez que se inicializan los gráficos.
 

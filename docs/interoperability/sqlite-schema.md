@@ -1,5 +1,18 @@
 # SQLite v1
 
+<p align="center">
+  <strong>日本語</strong> &nbsp;·&nbsp;
+  <a href="sqlite-schema.en.md">English</a> &nbsp;·&nbsp;
+  <a href="sqlite-schema.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
+  <a href="sqlite-schema.es.md">Español</a> &nbsp;·&nbsp;
+  <a href="sqlite-schema.de.md">Deutsch</a> &nbsp;·&nbsp;
+  <a href="sqlite-schema.fr.md">Français</a> &nbsp;·&nbsp;
+  <a href="sqlite-schema.ko.md">한국어</a> &nbsp;·&nbsp;
+  <a href="sqlite-schema.hi.md">हिन्दी</a>
+</p>
+
+[README](../../README.md) · [共通データの仕様](README.md)
+
 同じデータディレクトリ内に 2 ファイルを置く。リポジトリ直下の FastExplorer.sqlite3 は今回の実行時アクセス対象に含めない。以下の SQL は WPF の初期化コードから抽出し、Rust の include_str! で実行する。変更時は両言語の DB を作ってテーブル、列、インデックスと外部キーを照合する。
 
 - [data-v1.sql](data-v1.sql) は data.db の DDL と初回のシステムタグ 5 件。meta の値は別途 schema_version=1、app_name=FastExplorer、app_version=1.0.0、created_utc を登録する。WPF の schema_version は TEXT の "1"。user_version は使用しない。Rust の旧タグ取り込み済みの印は meta の rust_tags_v1。

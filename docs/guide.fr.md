@@ -13,7 +13,7 @@
   <a href="guide.hi.md">हिन्दी</a>
 </p>
 
-[README](../README.fr.md) · [Premiers pas](../README.fr.md#try-it) · [Historique des versions](../CHANGELOG.fr.md) · [Compatibilité avec la version WPF](interoperability/README.md)
+[README](../README.fr.md) · [Premiers pas](../README.fr.md#try-it) · [Historique des versions](../CHANGELOG.fr.md) · [Compatibilité avec la version WPF](interoperability/README.fr.md)
 
 | Tâche | Rubriques |
 | --- | --- |
@@ -449,7 +449,7 @@ Si la restauration bloque l’écrasement de la session, ouvrez l’avertissemen
 - « Réparer les groupes d’onglets » sauvegarde les paramètres d’origine puis retire uniquement les références à des groupes inexistants.
 - « Enregistrer les onglets dans un dossier distinct » écrit les onglets récupérés et leur affichage dans `recovered-tabs-…` sous les paramètres. Copiez le chemin indiqué et, dans une autre fenêtre PowerShell, affectez-le à `$env:FAST_EXPLORER_SETTINGS_DIR` avant de lancer l’application pour vérifier. Les originaux et le prochain lancement normal ne changent pas. Ni les favoris ni la base des étiquettes ne sont dupliqués.
 
-Après un lancement sans argument, la fermeture normale enregistre ordre, emplacements, tris, filtres et taille du texte des onglets, onglet sélectionné, fractionnement et proportions, état de la navigation, position, taille et agrandissement de fenêtre. Consultez le [format de session](interoperability/session-schema.md). Les données d’affichage propres à Rust restent dans `%LOCALAPPDATA%\FastExplorer.Rust\session-v1.txt`. Au lancement normal suivant, les onglets visibles sont prioritaires, les autres se chargent à leur première sélection. Le dossier actif à gauche se charge en parallèle de l’initialisation graphique s’il a une lettre de lecteur et utilise les détails, le tri par nom croissant et aucun filtre.
+Après un lancement sans argument, la fermeture normale enregistre ordre, emplacements, tris, filtres et taille du texte des onglets, onglet sélectionné, fractionnement et proportions, état de la navigation, position, taille et agrandissement de fenêtre. Consultez le [format de session](interoperability/session-schema.fr.md). Les données d’affichage propres à Rust restent dans `%LOCALAPPDATA%\FastExplorer.Rust\session-v1.txt`. Au lancement normal suivant, les onglets visibles sont prioritaires, les autres se chargent à leur première sélection. Le dossier actif à gauche se charge en parallèle de l’initialisation graphique s’il a une lettre de lecteur et utilise les détails, le tri par nom croissant et aucun filtre.
 
 Une fenêtre ouverte avec un dossier en argument ne restaure ni ne remplace cette session. Les modifications déjà enregistrées dans la session partagée par une autre fenêtre sont conservées. Le redémarrage rétablit largeur d’aperçu, regroupement et défilement dans les limites disponibles. La sélection des fichiers et l’état de chaque groupe de la liste ne sont pas enregistrés.
 

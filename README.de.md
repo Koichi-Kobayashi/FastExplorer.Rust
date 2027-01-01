@@ -38,7 +38,7 @@
 >
 > Beim regulären Start teilen sich beide Versionen Einstellungen, Favoriten, Tabs, Tags und Spaltenbreiten. Die veröffentlichte WPF-Version schützt noch nicht vor Konflikten bei gleichzeitigen Schreibzugriffen. Beenden Sie auch im Hintergrund laufende WPF-Instanzen und sichern Sie Ihre Einstellungen. Verwenden Sie beim ersten Start ein [separates Testprofil](#try-it).
 
-Die Spezifikation der gemeinsamen Daten und die ausführlichen Prüfberichte sind auf Japanisch verfügbar.
+Die ausführlichen Prüfberichte sind auf Japanisch verfügbar.
 
 ## Tabs nach Aufgabe gruppieren
 
@@ -128,7 +128,7 @@ $null = New-Item -ItemType File -Path "$test/.interop-test"
 ./scripts/Start-Interop.ps1 -ProfilePath $test -Implementation Rust -Folder "$test/files" -NewWindow
 ```
 
-Um mit demselben Profil neu zu starten, führen Sie im selben PowerShell-Fenster die letzte Zeile erneut aus. Das separate Profil trennt nur die Einstellungen. Änderungen an Dateien wirken sich direkt auf die geöffneten Dateien aus. [Hinweise zur gemeinsamen Nutzung mit der WPF-Version](docs/interoperability/README.md)
+Um mit demselben Profil neu zu starten, führen Sie im selben PowerShell-Fenster die letzte Zeile erneut aus. Das separate Profil trennt nur die Einstellungen. Änderungen an Dateien wirken sich direkt auf die geöffneten Dateien aus. [Hinweise zur gemeinsamen Nutzung mit der WPF-Version](docs/interoperability/README.de.md)
 
 <details>
 <summary><strong>Auf einem frisch installierten Windows 11 starten</strong></summary>
@@ -161,6 +161,6 @@ Mit expliziter Zielplattform liegt die ausführbare Datei unter `target\x86_64-p
 
 Wir portieren die [WPF-Version von Fast Explorer](https://github.com/Koichi-Kobayashi/FastExplorer) nach Rust und behalten die vertraute Bedienung bei. Die Oberfläche nutzt [egui](https://docs.rs/egui/0.38.1/egui/) und [eframe](https://docs.rs/eframe/0.38.1/eframe/) mit OpenGL. Für Dateioperationen und Kontextmenüs arbeitet Fast Explorer mit der Windows-Shell zusammen.
 
-[Architektur und Roadmap](docs/architecture.md) · [Funktionsübersicht](docs/feature-matrix.de.md) · [Spezifikation der gemeinsamen Daten](docs/interoperability/README.md) · [Untersuchung zur früheren Windows-Reactor-Version](docs/reactor-limitations.md)
+[Architektur und Roadmap](docs/architecture.de.md) · [Funktionsübersicht](docs/feature-matrix.de.md) · [Spezifikation der gemeinsamen Daten](docs/interoperability/README.de.md) · [Untersuchung zur früheren Windows-Reactor-Version](docs/reactor-limitations.de.md)
 
 [MIT-Lizenz](LICENSE)

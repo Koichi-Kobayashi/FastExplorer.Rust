@@ -107,7 +107,7 @@ $env:FAST_EXPLORER_SETTINGS_DIR = Join-Path $env:LOCALAPPDATA 'FastExplorer-Prev
 - 正常启动时，设置、收藏夹、标签页、标签及列宽与 WPF 版共享。
 - 如果 WPF 版不支持并发写入，请勿使用同一套设置同时运行两个版本。
 
-首次使用时，请[使用独立的测试设置启动](README.zh-CN.md#try-it)。[共享的数据及同时使用两个版本时的注意事项](docs/interoperability/README.md)
+首次使用时，请[使用独立的测试设置启动](README.zh-CN.md#try-it)。[共享的数据及同时使用两个版本时的注意事项](docs/interoperability/README.zh-CN.md)
 
 ### 标签页和设置
 
@@ -146,4 +146,4 @@ v0.2.0 中每个窗格最多保留 32 次操作。v0.4.0 中左右窗格共享�
 
 - 新增面包屑导航和双击空白处返回上级文件夹。
 
-最初使用 Windows Reactor 和 WinUI 3 开发原型，验证文件夹导航和文件列表显示。[早期原型的调研记录](docs/reactor-limitations.md)
+最初使用 Windows Reactor 和 WinUI 3 开发原型，验证文件夹导航和文件列表显示。[早期原型的调研记录](docs/reactor-limitations.zh-CN.md)

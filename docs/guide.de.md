@@ -13,7 +13,7 @@
   <a href="guide.hi.md">हिन्दी</a>
 </p>
 
-[README](../README.de.md) · [Erste Schritte](../README.de.md#try-it) · [Änderungen](../CHANGELOG.de.md) · [Kompatibilität mit der WPF-Version](interoperability/README.md)
+[README](../README.de.md) · [Erste Schritte](../README.de.md#try-it) · [Änderungen](../CHANGELOG.de.md) · [Kompatibilität mit der WPF-Version](interoperability/README.de.md)
 
 | Aufgabe | Themen |
 | --- | --- |
@@ -449,7 +449,7 @@ Falls nach der Wiederherstellung das Überschreiben gesperrt ist, öffnen Sie di
 - „Tabzuordnung reparieren“ sichert die ursprünglichen Einstellungen und löst nur Verweise auf fehlende Gruppen.
 - „Aktuelle Tabs in separatem Ordner speichern“ schreibt wiederhergestellte Tabs und Ansicht nach `recovered-tabs-…` im Einstellungsordner. Kopieren Sie den angezeigten Pfad und starten Sie zum Prüfen in einer separaten PowerShell mit diesem Ordner in `$env:FAST_EXPLORER_SETTINGS_DIR`. Originale und nächster regulärer Start bleiben unverändert. Favoriten und Tag-Datenbank werden nicht mitkopiert.
 
-Nach dem Start ohne Argumente speichert das reguläre Beenden Reihenfolge, Orte, Sortierungen, Filter, Schriftgrößen und aktiven Tab, Teilung und Breitenverhältnis, Navigationszustand sowie Fensterposition, Größe und Maximierung. Siehe [Sitzungsformat](interoperability/session-schema.md). Rust-spezifische Anzeigen stehen in `%LOCALAPPDATA%\FastExplorer.Rust\session-v1.txt`. Beim nächsten normalen Start laden sichtbare Tabs zuerst, andere erst bei Auswahl. Ein links aktiver Ordner mit Laufwerksbuchstaben, Details, Namen aufsteigend und ohne Filter lädt parallel zur Grafikinitialisierung.
+Nach dem Start ohne Argumente speichert das reguläre Beenden Reihenfolge, Orte, Sortierungen, Filter, Schriftgrößen und aktiven Tab, Teilung und Breitenverhältnis, Navigationszustand sowie Fensterposition, Größe und Maximierung. Siehe [Sitzungsformat](interoperability/session-schema.de.md). Rust-spezifische Anzeigen stehen in `%LOCALAPPDATA%\FastExplorer.Rust\session-v1.txt`. Beim nächsten normalen Start laden sichtbare Tabs zuerst, andere erst bei Auswahl. Ein links aktiver Ordner mit Laufwerksbuchstaben, Details, Namen aufsteigend und ohne Filter lädt parallel zur Grafikinitialisierung.
 
 Ein neues Fenster mit Ordnerargument stellt diese Sitzung weder wieder her noch überschreibt es sie. Frühere Änderungen eines anderen Fensters an der gemeinsamen Sitzung bleiben erhalten. Neustarts stellen Vorschaubreite, Gruppierungsart und Scrollposition im verfügbaren Bereich wieder her. Dateiauswahl und Aufklappzustand der Listengruppen werden nicht gespeichert.
 

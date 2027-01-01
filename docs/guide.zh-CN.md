@@ -13,7 +13,7 @@
   <a href="guide.hi.md">हिन्दी</a>
 </p>
 
-[README](../README.zh-CN.md) · [开始使用](../README.zh-CN.md#try-it) · [更新日志](../CHANGELOG.zh-CN.md) · [与 WPF 版的兼容性](interoperability/README.md)
+[README](../README.zh-CN.md) · [开始使用](../README.zh-CN.md#try-it) · [更新日志](../CHANGELOG.zh-CN.md) · [与 WPF 版的兼容性](interoperability/README.zh-CN.md)
 
 | 任务 | 相关操作 |
 | --- | --- |
@@ -470,7 +470,7 @@ Ctrl+Tab 和 Ctrl+Shift+Tab 会跳过折叠组中的标签页。关闭组末尾�
 - 找不到组时可选“修复标签页分组”，先备份原设置，只移除与不存在的组之间的关联。
 - “将当前标签页保存到单独的文件夹”会把已恢复的标签页及当前显示状态保存到设置目录下的 `recovered-tabs-…`，可从界面复制路径。不会更改原设置和下次启动位置。要检查，请另开 PowerShell，将 `$env:FAST_EXPLORER_SETTINGS_DIR` 设为该目录再启动。不会复制收藏夹和标签数据库。
 
-无参数启动并正常退出时会保存标签页顺序、位置、排序、筛选、字号、所选标签页、分栏及宽度比例、导航窗格开合、窗口位置、大小和最大化状态。共享范围见[会话规范](interoperability/session-schema.md)。Rust 版专用显示状态保存在 `%LOCALAPPDATA%\FastExplorer.Rust\session-v1.txt`。下次普通启动时优先加载可见标签页，其余首次选中时加载。若左窗格上次选中的文件夹路径带盘符，使用详细信息视图、名称升序且无筛选，加载会与绘图环境初始化并行。
+无参数启动并正常退出时会保存标签页顺序、位置、排序、筛选、字号、所选标签页、分栏及宽度比例、导航窗格开合、窗口位置、大小和最大化状态。共享范围见[会话规范](interoperability/session-schema.zh-CN.md)。Rust 版专用显示状态保存在 `%LOCALAPPDATA%\FastExplorer.Rust\session-v1.txt`。下次普通启动时优先加载可见标签页，其余首次选中时加载。若左窗格上次选中的文件夹路径带盘符，使用详细信息视图、名称升序且无筛选，加载会与绘图环境初始化并行。
 
 指定文件夹打开的新窗口不恢复或覆盖此会话。若其他窗口已修改共享会话，会保留其更改。重启时恢复预览宽度、分组方式和滚动位置。不会保存文件选区及列表各组开合。项目数量变化导致滚动位置越过末尾时会调整到可见范围。
 

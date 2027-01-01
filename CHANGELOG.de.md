@@ -107,7 +107,7 @@ Die Tests mit aktiver OneDrive-Synchronisierung, Netzwerkgeräten und im länger
 - Beim normalen Start werden Einstellungen, Favoriten, Tabs, Tags und Spaltenbreiten mit der WPF-Version geteilt.
 - Falls die WPF-Version keine gleichzeitigen Schreibzugriffe unterstützt, verwenden Sie beide Versionen nicht gleichzeitig mit denselben Einstellungen.
 
-[Verwenden Sie beim ersten Start ein Testprofil](README.de.md#try-it). [Gemeinsame Daten und Hinweise zum Betrieb beider Versionen](docs/interoperability/README.md)
+[Verwenden Sie beim ersten Start ein Testprofil](README.de.md#try-it). [Gemeinsame Daten und Hinweise zum Betrieb beider Versionen](docs/interoperability/README.de.md)
 
 ### Tabs und Einstellungen
 
@@ -146,4 +146,4 @@ Am 23. Dezember haben wir die Oberfläche auf egui und eframe umgestellt. Am 26.
 
 - Navigation über die Pfadleiste und Doppelklick auf freien Platz zum Wechsel in den übergeordneten Ordner hinzugefügt.
 
-Mit dem ersten Prototyp auf Basis von Windows Reactor und WinUI 3 haben wir die Ordnernavigation und die Dateiliste getestet. [Untersuchungen zum ersten Prototyp](docs/reactor-limitations.md)
+Mit dem ersten Prototyp auf Basis von Windows Reactor und WinUI 3 haben wir die Ordnernavigation und die Dateiliste getestet. [Untersuchungen zum ersten Prototyp](docs/reactor-limitations.de.md)

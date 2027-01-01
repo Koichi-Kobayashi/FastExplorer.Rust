@@ -36,7 +36,7 @@
 > [!IMPORTANT]
 > **如果你正在使用 WPF 版**，请注意，正常启动时，Rust 版会与 WPF 版共用设置、收藏夹、标签页、标签和列宽。已发布的 WPF 版尚不能处理同时写入导致的冲突。请先退出两个版本，包括在后台待机的 WPF 版，再备份设置和数据库。首次试用时，建议[使用独立的测试设置启动](#try-it)。
 
-共享数据规范和详细审计报告为日文。
+详细审计报告为日文。
 
 ## 按任务整理标签页
 
@@ -126,7 +126,7 @@ $null = New-Item -ItemType File -Path "$test/.interop-test"
 ./scripts/Start-Interop.ps1 -ProfilePath $test -Implementation Rust -Folder "$test/files" -NewWindow
 ```
 
-要使用相同设置重新启动，请在同一个 PowerShell 窗口中再次执行最后一行。即使设置保存在单独的文件夹中，在应用内对文件所做的更改也会直接影响实际文件。[与 WPF 版搭配使用前的注意事项](docs/interoperability/README.md)
+要使用相同设置重新启动，请在同一个 PowerShell 窗口中再次执行最后一行。即使设置保存在单独的文件夹中，在应用内对文件所做的更改也会直接影响实际文件。[与 WPF 版搭配使用前的注意事项](docs/interoperability/README.zh-CN.md)
 
 <details>
 <summary><strong>在全新安装的 Windows 11 上运行</strong></summary>
@@ -159,6 +159,6 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 
 我们正在将 [Fast Explorer 的 WPF 版](https://github.com/Koichi-Kobayashi/FastExplorer)移植到 Rust，保留原有的操作习惯。界面使用 [egui](https://docs.rs/egui/0.38.1/egui/) 和 [eframe](https://docs.rs/eframe/0.38.1/eframe/) 的 OpenGL 渲染功能，文件操作和右键菜单与 Windows Shell 集成。
 
-[架构设计和路线图](docs/architecture.md) · [功能列表](docs/feature-matrix.zh-CN.md) · [共享数据规范](docs/interoperability/README.md) · [早期 Windows Reactor 版的调研记录](docs/reactor-limitations.md)
+[架构设计和路线图](docs/architecture.zh-CN.md) · [功能列表](docs/feature-matrix.zh-CN.md) · [共享数据规范](docs/interoperability/README.zh-CN.md) · [早期 Windows Reactor 版的调研记录](docs/reactor-limitations.zh-CN.md)
 
 [MIT 许可证](LICENSE)

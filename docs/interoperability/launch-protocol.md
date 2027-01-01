@@ -1,5 +1,22 @@
 # 起動要求 v1
 
+<p align="center">
+  <strong>日本語</strong> &nbsp;·&nbsp;
+  <a href="launch-protocol.en.md">English</a> &nbsp;·&nbsp;
+  <a href="launch-protocol.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
+  <a href="launch-protocol.es.md">Español</a> &nbsp;·&nbsp;
+  <a href="launch-protocol.de.md">Deutsch</a> &nbsp;·&nbsp;
+  <a href="launch-protocol.fr.md">Français</a> &nbsp;·&nbsp;
+  <a href="launch-protocol.ko.md">한국어</a> &nbsp;·&nbsp;
+  <a href="launch-protocol.hi.md">हिन्दी</a>
+</p>
+
+[README](../../README.md) · [共通データの仕様](README.md)
+
+[実装選択と引数](#launch) · [起動引数の対応表](#arguments) · [実装別の通信](#ipc) · [保証の限界](#limits)
+
+<a name="launch"></a>
+
 ## 実装選択と引数
 
 開発用 [Start-Interop.ps1](../../scripts/Start-Interop.ps1) は、隔離プロファイルの `launch.json` にある `{"DefaultImplementation":"WPF"}` を読む。値は WPF または Rust。ファイルなしなら WPF。明示した -Implementation が優先する。未知の実装を exe のパスに解釈しない。通常の製品起動でこのファイルを読む共通ランチャー、設定画面、Store 配布は対象外。
@@ -11,6 +28,8 @@
 - 引数は一つずつ渡す。対象が自身と違う、版1の引数が不正、相対パスの場合は終了コード 2。要求 ID は診断用で永続的な重複排除には使わない。起動先を自動的に別の実装へ変更しない。
 - WPF の `Open` は WPF の待機先を探す。受理されれば呼び出しプロセスは終了するため、起動プロセス ID と表示先が異なる。待機先なし、応答拒否、通信失敗時は新しく表示する。`NewWindow` は転送を省略する。
 - Rust は `Open` と `NewWindow` のどちらでも独立したプロセスで開く。通常の引数なし、フォルダー指定でも同じ。タブの転送や言語変更といった内部処理には専用の入口を使う。v1 はファイル実行・関連付け・任意コマンド・更新要求を転送しない。
+
+<a name="arguments"></a>
 
 ## 起動引数の対応表
 
@@ -27,6 +46,8 @@
 
 `--single-tab` は WPF の内部呼び出しとの互換用。Rust 版ではドライブ・UNC の絶対パスと認識済みの仮想パスだけを許可する。場所の重複、不明なフラグ、デバイスパス、不正な座標は終了コード 2 で拒否する。位置は負数と小数にも対応し、WPF の論理座標をシステム DPI 基準で物理ピクセルに直して最寄りの画面に収める。単独の `--position` は拒否する。通常起動に内部引数は不要。
 
+<a name="ipc"></a>
+
 ## 実装別の通信
 
 両実装は起動引数を共有する。待機中のウィンドウを起動時に再利用する通信は WPF 内に限る。
@@ -36,6 +57,8 @@
 パイプ名は `FastExplorer.Resident.{scope}.{pid}`。CurrentUserOnly、接続待ち150 ms、送信側全体2秒、受信側1.5秒。4バイトの little-endian 符号付き長さと、最大32,768バイトのペイロード。先頭2バイトは版1とパス有無0/1、残りは UTF-8。応答1バイトの1が受理、0が拒否。既存の shell: と tag: は WPF 内だけで扱う。
 
 **Rust** は本体の初回表示に成功したときだけ、同じプロファイルで待機中の WPF に [`.Retire.WPF` イベント](resident-process.md) で通知する。終了するかどうかは WPF が判断する。既に開いている Rust の窓にタブを移す通信は、この通知や起動要求とは独立している。
+
+<a name="limits"></a>
 
 ## 保証の限界
 

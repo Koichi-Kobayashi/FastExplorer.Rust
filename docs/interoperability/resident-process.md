@@ -1,5 +1,18 @@
 # Rust の終了と WPF の待機
 
+<p align="center">
+  <strong>日本語</strong> &nbsp;·&nbsp;
+  <a href="resident-process.en.md">English</a> &nbsp;·&nbsp;
+  <a href="resident-process.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
+  <a href="resident-process.es.md">Español</a> &nbsp;·&nbsp;
+  <a href="resident-process.de.md">Deutsch</a> &nbsp;·&nbsp;
+  <a href="resident-process.fr.md">Français</a> &nbsp;·&nbsp;
+  <a href="resident-process.ko.md">한국어</a> &nbsp;·&nbsp;
+  <a href="resident-process.hi.md">हिन्दी</a>
+</p>
+
+[README](../../README.md) · [共通データの仕様](README.md)
+
 ## Rust の起動と終了
 
 Rust の通常起動、フォルダー指定、[起動要求 v1](launch-protocol.md) の `Open` と `NewWindow` はいずれも独立したプロセスでウィンドウを開く。既存の窓に起動を転送せず、複数の窓を個別に閉じられる。ウィンドウを閉じると、[セッションの保存条件](session-schema.md) に従って保存を終え、そのプロセスを終了する。通知領域への格納、非表示の待機、サインイン時の事前起動は行わない。

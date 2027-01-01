@@ -36,7 +36,7 @@
 > [!IMPORTANT]
 > **Si vous utilisez la version WPF**, sachez qu’au démarrage normal, les deux versions partagent les paramètres, les favoris, les onglets, les étiquettes et les largeurs de colonnes. La version WPF publiée ne gère pas encore les conflits d’écriture simultanée. Quittez complètement la version WPF, même si elle est en veille en arrière-plan, et faites une copie de sauvegarde de vos paramètres. Pour vos premiers essais, [utilisez un profil de test](#try-it).
 
-La spécification des données partagées et les rapports d’audit détaillés sont en japonais.
+Les rapports d’audit détaillés sont en japonais.
 
 ## Regroupez les onglets par projet
 
@@ -126,7 +126,7 @@ $null = New-Item -ItemType File -Path "$test/.interop-test"
 ./scripts/Start-Interop.ps1 -ProfilePath $test -Implementation Rust -Folder "$test/files" -NewWindow
 ```
 
-Pour redémarrer avec les mêmes paramètres, exécutez à nouveau la dernière ligne dans la même session PowerShell. Même avec un profil distinct, les modifications apportées aux fichiers ouverts depuis l’application affectent les originaux. [Avant d’utiliser les deux versions en parallèle](docs/interoperability/README.md)
+Pour redémarrer avec les mêmes paramètres, exécutez à nouveau la dernière ligne dans la même session PowerShell. Même avec un profil distinct, les modifications apportées aux fichiers ouverts depuis l’application affectent les originaux. [Avant d’utiliser les deux versions en parallèle](docs/interoperability/README.fr.md)
 
 <details>
 <summary><strong>Exécuter l’application sur une nouvelle installation de Windows 11</strong></summary>
@@ -159,6 +159,6 @@ Si vous indiquez la cible, le fichier généré se trouve dans `target\x86_64-pc
 
 Nous portons [la version WPF de Fast Explorer](https://github.com/Koichi-Kobayashi/FastExplorer) vers Rust en conservant les habitudes de navigation de la version d’origine. L’interface utilise le rendu OpenGL d’[egui](https://docs.rs/egui/0.38.1/egui/) et d’[eframe](https://docs.rs/eframe/0.38.1/eframe/). Les opérations sur les fichiers et les menus contextuels s’intègrent au Shell Windows.
 
-[Architecture et feuille de route](docs/architecture.md) · [Liste des fonctionnalités](docs/feature-matrix.fr.md) · [Spécification des données partagées](docs/interoperability/README.md) · [Étude de l’ancienne version sous Windows Reactor](docs/reactor-limitations.md)
+[Architecture et feuille de route](docs/architecture.fr.md) · [Liste des fonctionnalités](docs/feature-matrix.fr.md) · [Spécification des données partagées](docs/interoperability/README.fr.md) · [Étude de l’ancienne version sous Windows Reactor](docs/reactor-limitations.fr.md)
 
 [Licence MIT](LICENSE)

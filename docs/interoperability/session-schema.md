@@ -1,5 +1,20 @@
 # セッションの保存単位
 
+<p align="center">
+  <strong>日本語</strong> &nbsp;·&nbsp;
+  <a href="session-schema.en.md">English</a> &nbsp;·&nbsp;
+  <a href="session-schema.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
+  <a href="session-schema.es.md">Español</a> &nbsp;·&nbsp;
+  <a href="session-schema.de.md">Deutsch</a> &nbsp;·&nbsp;
+  <a href="session-schema.fr.md">Français</a> &nbsp;·&nbsp;
+  <a href="session-schema.ko.md">한국어</a> &nbsp;·&nbsp;
+  <a href="session-schema.hi.md">हिन्दी</a>
+</p>
+
+[README](../../README.md) · [共通データの仕様](README.md)
+
+[コピー後に復元されない場合](#restore) · [実データを含めずに再現用 JSON を作る](#sample) · [仮想パスの互換性](#virtual-paths)
+
 `window_settings.json` が通常起動の正本。各ウィンドウは起動時に読んだ状態を保存の基準とする。共有設定の変更と、前回閉じた画面の記録を分けて扱う。WPF の Store 更新専用の StoreRestartSession と Rust の別窓転送データはこの通常セッションと別に管理する。
 
 |表示|使用する配列の接頭辞|選択キー|
@@ -18,13 +33,17 @@
 - 位置とサイズは WPF の論理座標と Rust の物理ピクセルの間でシステム DPI を使って変換する。異なる DPI のモニター間の移動とモニター切断の組合せは追加検証が必要。
 - アクティブペイン、分割比、タブ別ソート・表示倍率・フィルター・プレビュー・一覧スクロールは従来 WPF の通常セッションに含まれない。Rust はローカルセッションを残し、タブ番号とパスが一致する場合に固有の表示情報を再利用する。選択行・移動履歴を新たに共有する機能は含まない。
 
-既知の制限として、同じ配列位置のグループを削除して直ちに再作成した場合の ID 再利用、WPF 固有の表示色や不正な配列の手動修復、多重起動後のセッション競合の通知 UI が残る。
+タブやウィンドウ配置などを分けて照合し、競合しない部分は保存します。別のウィンドウが先に保存した内容は上書きせず、競合を検出した場合は終了前に通知します。グループを削除して同じ配列位置にすぐ作り直した場合の ID 再利用、WPF 固有の表示色、不正な配列の手動修復は引き続き注意が必要です。
+
+<a name="restore"></a>
 
 ## コピー後に復元されない場合
 
 1. 原本を残して、空の検証フォルダーに `window_settings.json` と `favorites.json` だけをコピーする。新しい PowerShell で `$env:FAST_EXPLORER_SETTINGS_DIR = 'C:\Test\Profile'` のようにコピー先の絶対パスを指定する。このシェルから修正版の EXE を引数なしで実行する。通常プロファイルと混在させない。検証終了後はこのシェルを閉じる。
 2. 窓の下部の警告アイコンをクリックする。セッションの最初の不整合は例えば `LeftPaneTabGroupIds[2]` と表示される。添字は 0 始まりなので左の 3 番目のタブを調べる。構文エラーの場合は行と列、文字コードのエラーの場合は BOM を確認する。両ファイルは独立して読み込まれる。UTF-8 は BOM あり・なし、UTF-16 は LE・BE とも BOM ありに対応する。更新時の出力は UTF-8。
 3. まずアプリのバージョン、ファイル名、警告の項目と理由、左右のタブ数だけで切り分ける。テスト機で発生しない場合は、以下の方法で架空データを作り、同じ警告が出ることを確認してから共有する。
+
+<a name="sample"></a>
 
 ### 実データを含めずに再現用 JSON を作る
 
@@ -33,6 +52,8 @@
 - 上表の配列と選択位置、IsSplitPaneEnabled、TabDisplayMode だけを再現する。キーの大文字小文字、配列の長さと順序、null、空文字、省略、数値と文字列の区別を残す。文字コードと BOM も合わせる。
 - 実際のパスは `"C:\\Test\\Folder01"` など検証用のパスにし、タグは `"tag:sample"`、未対応の仮想パスは `"unknown:sample"` などにする。グループ名は `Group1` などにする。ID は同じものを同じ仮名にし、重複や参照先の欠落も再現する。
 - お気に入りは別ファイルに `[{"Path":"C:\\Test\\Folder01","Name":"Sample","IsPinned":true}]` のような架空の配列を作る。必要な場合だけ DetailsColumns や Theme などを一つずつ追加する。社内パス、ユーザー名、ホスト名、履歴、URL、コマンド、背景画像、データベースは共有しない。
+
+<a name="virtual-paths"></a>
 
 ## 仮想パスの互換性
 

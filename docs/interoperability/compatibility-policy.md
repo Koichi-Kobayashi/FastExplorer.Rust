@@ -1,5 +1,18 @@
 # 互換性の維持と切り戻し
 
+<p align="center">
+  <strong>日本語</strong> &nbsp;·&nbsp;
+  <a href="compatibility-policy.en.md">English</a> &nbsp;·&nbsp;
+  <a href="compatibility-policy.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
+  <a href="compatibility-policy.es.md">Español</a> &nbsp;·&nbsp;
+  <a href="compatibility-policy.de.md">Deutsch</a> &nbsp;·&nbsp;
+  <a href="compatibility-policy.fr.md">Français</a> &nbsp;·&nbsp;
+  <a href="compatibility-policy.ko.md">한국어</a> &nbsp;·&nbsp;
+  <a href="compatibility-policy.hi.md">हिन्दी</a>
+</p>
+
+[README](../../README.md) · [共通データの仕様](README.md)
+
 共通仕様の正本は FastExplorer.Rust の docs/interoperability 配下とする。WPF 側は共通仕様のリビジョンを参照する。Rust では同じ DDL をコンパイル時に取り込み、両言語から生成した data.db の sqlite_master を照合する。WPF の実装中の DDL と列幅 DB の変更も合わせてレビューする。別の仕様書や共有 DLL の配布は不要。
 
 ## 変更時の判断

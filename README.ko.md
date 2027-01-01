@@ -36,7 +36,7 @@
 > [!IMPORTANT]
 > **WPF 버전 사용자 안내** 일반적인 방법으로 실행하면 Rust 버전과 WPF 버전이 설정, 즐겨찾기, 탭, 태그, 열 너비를 공유합니다. 이미 배포된 WPF 버전에는 동시 쓰기로 인한 충돌을 방지하는 기능이 없습니다. 백그라운드에서 대기 중인 WPF 버전을 포함해 두 버전을 모두 종료한 다음 설정과 데이터베이스를 백업하세요. 처음에는 [테스트용 설정으로 실행](#try-it)하는 것이 좋습니다.
 
-공유 데이터 사양과 상세 감사 보고서는 일본어로 제공됩니다.
+상세 감사 보고서는 일본어로 제공됩니다.
 
 ## 작업별로 탭 묶기
 
@@ -126,7 +126,7 @@ $null = New-Item -ItemType File -Path "$test/.interop-test"
 ./scripts/Start-Interop.ps1 -ProfilePath $test -Implementation Rust -Folder "$test/files" -NewWindow
 ```
 
-같은 설정으로 다시 실행하려면 같은 PowerShell 창에서 마지막 줄을 한 번 더 실행하세요. 설정 저장 위치를 분리해도 앱에서 파일을 변경하면 실제 파일에 그대로 반영됩니다. [WPF 버전과 함께 사용하기 전에](docs/interoperability/README.md)
+같은 설정으로 다시 실행하려면 같은 PowerShell 창에서 마지막 줄을 한 번 더 실행하세요. 설정 저장 위치를 분리해도 앱에서 파일을 변경하면 실제 파일에 그대로 반영됩니다. [WPF 버전과 함께 사용하기 전에](docs/interoperability/README.ko.md)
 
 <details>
 <summary><strong>Windows 11을 새로 설치한 PC에서 실행하기</strong></summary>
@@ -159,6 +159,6 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 
 [Fast Explorer WPF 버전](https://github.com/Koichi-Kobayashi/FastExplorer)의 조작 방식을 유지하면서 Rust로 이식하고 있습니다. 화면은 [egui](https://docs.rs/egui/0.38.1/egui/)와 [eframe](https://docs.rs/eframe/0.38.1/eframe/)의 OpenGL 렌더링을 사용하며 파일 작업과 마우스 오른쪽 버튼 메뉴는 Windows Shell과 연동합니다.
 
-[설계와 로드맵](docs/architecture.md) · [기능 목록](docs/feature-matrix.ko.md) · [공유 데이터 사양](docs/interoperability/README.md) · [이전 Windows Reactor 버전 조사 기록](docs/reactor-limitations.md)
+[설계와 로드맵](docs/architecture.ko.md) · [기능 목록](docs/feature-matrix.ko.md) · [공유 데이터 사양](docs/interoperability/README.ko.md) · [이전 Windows Reactor 버전 조사 기록](docs/reactor-limitations.ko.md)
 
 [MIT 라이선스](LICENSE)

@@ -107,7 +107,7 @@ Les tests se poursuivent avec la synchronisation OneDrive en conditions réelles
 - Au démarrage normal, les paramètres, favoris, onglets, étiquettes et largeurs de colonnes sont partagés avec la version WPF.
 - Si la version WPF ne gère pas les écritures simultanées, ne lancez pas les deux versions en même temps avec les mêmes paramètres.
 
-Au premier démarrage, [utilisez un profil de test](README.fr.md#try-it). [Données partagées et précautions pour utiliser les deux versions](docs/interoperability/README.md)
+Au premier démarrage, [utilisez un profil de test](README.fr.md#try-it). [Données partagées et précautions pour utiliser les deux versions](docs/interoperability/README.fr.md)
 
 ### Onglets et paramètres
 
@@ -146,4 +146,4 @@ Le 23 décembre, nous avons migré l’interface vers egui et eframe. Le 26 déc
 
 - Navigation par fil d’Ariane et double-clic sur un espace vide pour remonter d’un dossier.
 
-Le premier prototype utilisait Windows Reactor et WinUI 3 pour tester la navigation dans les dossiers et l’affichage des fichiers. [Étude du premier prototype](docs/reactor-limitations.md)
+Le premier prototype utilisait Windows Reactor et WinUI 3 pour tester la navigation dans les dossiers et l’affichage des fichiers. [Étude du premier prototype](docs/reactor-limitations.fr.md)

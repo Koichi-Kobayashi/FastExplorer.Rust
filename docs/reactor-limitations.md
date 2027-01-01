@@ -1,5 +1,18 @@
 # Windows Reactor 0.100.0の調査
 
+<p align="center">
+  <strong>日本語</strong> &nbsp;·&nbsp;
+  <a href="reactor-limitations.en.md">English</a> &nbsp;·&nbsp;
+  <a href="reactor-limitations.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
+  <a href="reactor-limitations.es.md">Español</a> &nbsp;·&nbsp;
+  <a href="reactor-limitations.de.md">Deutsch</a> &nbsp;·&nbsp;
+  <a href="reactor-limitations.fr.md">Français</a> &nbsp;·&nbsp;
+  <a href="reactor-limitations.ko.md">한국어</a> &nbsp;·&nbsp;
+  <a href="reactor-limitations.hi.md">हिन्दी</a>
+</p>
+
+[README](../README.md) · [設計とロードマップ](architecture.md) · [共通データの仕様](interoperability/README.md)
+
 > Windows Reactorを使用していた旧版（`4826d90`）の調査記録です。現行版は[eguiとeframe](architecture.md)を使います。以下のWindows App Runtimeの要件は旧版にのみ適用されます。
 
 Cargoで公開されている `windows-reactor 0.100.0` を固定しました。配布クレートの `.cargo_vcs_info.json` が指すMicrosoftのコミットは `a57cc321bfdbac6bb98c488ba49f399da8fcb98a` です。開発ブランチの `window_frame` などは公開版と異なります。[公開API](https://docs.rs/windows-reactor/0.100.0/windows_reactor/)・[対応コミットのサンプル](https://github.com/microsoft/windows-rs/tree/a57cc321bfdbac6bb98c488ba49f399da8fcb98a/crates/samples/reactor)

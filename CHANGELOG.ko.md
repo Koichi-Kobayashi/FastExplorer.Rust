@@ -107,7 +107,7 @@ $env:FAST_EXPLORER_SETTINGS_DIR = Join-Path $env:LOCALAPPDATA 'FastExplorer-Prev
 - 일반 실행 시 WPF 버전과 설정, 즐겨찾기, 탭, 태그, 열 너비를 공유합니다.
 - 동시 쓰기를 지원하지 않는 WPF 버전과 같은 설정을 사용해 두 버전을 동시에 실행하지 마세요.
 
-처음에는 [테스트용 설정으로 실행](README.ko.md#try-it)하세요. [공유 데이터 및 두 버전을 함께 사용할 때의 주의 사항](docs/interoperability/README.md)
+처음에는 [테스트용 설정으로 실행](README.ko.md#try-it)하세요. [공유 데이터 및 두 버전을 함께 사용할 때의 주의 사항](docs/interoperability/README.ko.md)
 
 ### 탭 및 설정
 
@@ -146,4 +146,4 @@ Git 상태 표시는 Windows [셸 확장](docs/guide.ko.md#guide-overlays)에 �
 
 - 경로 탐색과 빈 공간을 두 번 클릭해 상위 폴더로 이동하는 기능을 추가했습니다.
 
-Windows Reactor와 WinUI 3로 초기 버전을 만들어 폴더 이동과 파일 목록 표시를 검증했습니다. [초기 버전 조사 기록](docs/reactor-limitations.md)
+Windows Reactor와 WinUI 3로 초기 버전을 만들어 폴더 이동과 파일 목록 표시를 검증했습니다. [초기 버전 조사 기록](docs/reactor-limitations.ko.md)

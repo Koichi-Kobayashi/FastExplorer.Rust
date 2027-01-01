@@ -1,5 +1,20 @@
 # アーキテクチャ
 
+<p align="center">
+  <strong>日本語</strong> &nbsp;·&nbsp;
+  <a href="architecture.en.md">English</a> &nbsp;·&nbsp;
+  <a href="architecture.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
+  <a href="architecture.es.md">Español</a> &nbsp;·&nbsp;
+  <a href="architecture.de.md">Deutsch</a> &nbsp;·&nbsp;
+  <a href="architecture.fr.md">Français</a> &nbsp;·&nbsp;
+  <a href="architecture.ko.md">한국어</a> &nbsp;·&nbsp;
+  <a href="architecture.hi.md">हिन्दी</a>
+</p>
+
+[README](../README.md) · [共通データの仕様](interoperability/README.md) · [旧 Windows Reactor 版の調査記録](reactor-limitations.md) · [性能計測](performance.md) · [WPF 版からの移植状況](feature-matrix.md)
+
+[詳細一覧の列](#columns) · [ホームとタブ](#home-tabs) · [表示フォルダーの監視](#watcher) · [左右分割とウィンドウ間の受け渡し](#panes) · [バージョンと更新履歴](#version) · [元に戻す・やり直し](#undo) · [閉じたタブの復元](#closed-tabs) · [新規作成と名前変更](#new-rename) · [ロードマップ](#roadmap)
+
 ウィンドウと描画は [eframe 0.38.1](https://docs.rs/eframe/0.38.1/eframe/) とeguiで構築します。`view::title` がウィンドウごとに1本のタイトルバーを描画します。移動・サイズ変更用の領域を `WM_NCHITTEST` でWindowsに返し、ボタンやコマンド欄はeguiで操作します。行の表示範囲と名前欄の編集位置を同じコードで決められることが採用理由です。起動速度やメモリ使用量は再計測が必要です。
 
 1. `desktop.rs` の `Desktop` が `eframe::App` を実装します。`raw_input_hook` でテキスト編集中の入力と一覧のキー操作を振り分けます。
@@ -21,11 +36,21 @@
 - **Windows Shell**。既知フォルダーは `SHGetKnownFolderPath`、ドライブ文字は `GetLogicalDrives` を使用します。ファイルの起動は `ShellExecuteW`、コピー・移動・ごみ箱は `IFileOperation` を使います。完了通知から実際の作成名を取り出し、貼り付け先の一覧を更新するときに選択します。名前変更は `MoveFileExW` で上書きを禁止し、失敗時のエラーを分類します。外向きのドラッグはワーカーで識別子を用意し、ボタンを押している間だけUIスレッドで [SHDoDragDrop](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shdodragdrop) に引き渡します。外部ドロップは `src/file_drop/ole.rs` でメインウィンドウに `IDropTarget` を登録し、表示中の転送先と解放時の再判定が一致した場合だけワーカーへ渡します。ファイル名はUnicodeの `CF_HDROP` を上限64 MiBで保持します。送信側が許可した操作の範囲内でCtrl・Shift、希望操作、ドライブの順に判定します。移動は[Windowsの最適化された移動の規約](https://learn.microsoft.com/en-us/windows/win32/shell/datascenarios#handling-optimized-move-operations)に合わせ、`Performed DropEffect` と戻り値を両方とも `DROPEFFECT_NONE` にして送信側の追加削除を防ぎます。受信側での実行結果はアプリ内に表示します。クリップボードは `CF_HDROP` と `Preferred DropEffect` を読み書きし、パスのコピーは `CF_UNICODETEXT` を使用します。COMオブジェクトとShellアイコンのハンドルは取得したワーカー内で解放します。
 - **失敗時**。一覧は最後に成功したフォルダーを保持し、ステータスにエラーを表示します。Shell操作が途中で中断されたときも、反映済みの変更を表示するため一覧を更新します。
 
+<a name="columns"></a>
+
 ## 詳細一覧の列
 
 `src/columns.rs` で列の表示と順序、場所別の列幅を管理します。名前は必ず先頭に残し、非表示の列の順番も保持します。ドラッグ中は表示だけを変え、ボタンを離したときに変更を確定します。見出しと行は同じ列幅から位置を求め、縦横のスクロールに1つの `ScrollArea` を使います。作成日時は列挙で取得し、表示対象の行だけを現地時刻に変換します。
 
-設定の読み書きは `settings::Store` の専用スレッドで順番に処理します。保存時はファイルごとにロックを取得し、一時ファイルを置き換えます。列設定とお気に入り・履歴は読み直して変更分を反映します。表示設定は「保存」を押した時点、セッションは引数なしのウィンドウを閉じた時点の状態を保存します。テストでは `FAST_EXPLORER_SETTINGS_DIR` に専用フォルダーの絶対パスを指定できます。
+設定の読み書きは `settings::Store` の専用スレッドで順番に処理します。保存時はファイルごとにロックを取得し、一時ファイルを置き換えます。列設定とお気に入り・履歴は読み直して変更分を反映します。表示設定は「閉じる」・×・Alt+F4で全ページ分を保存します。Esc・画面外クリックは未保存の変更を破棄します。引数なしで起動したウィンドウは閉じるときにセッションを保存します。テストでは `FAST_EXPLORER_SETTINGS_DIR` に専用フォルダーの絶対パスを指定できます。
+
+**Rust専用の列幅記録** (`columns-v1.txt`)
+
+手動で幅を変えた直近1万か所分まで保存します。フォルダーの照合には、パスの区切りと英字の大小を揃えた上で求めた `DefaultHasher` の値を使います。パス自体は記録しません。ハッシュの衝突やRust標準ライブラリの変更で列幅の対応が変わる可能性があるため、ファイル操作にはこの値を使用しません。
+
+[WPFと共有する列幅DB](interoperability/sqlite-schema.md) の `folder_column_widths.db` には正規化したフォルダーパスを保存します。
+
+<a name="home-tabs"></a>
 
 ## ホームとタブ
 
@@ -33,13 +58,15 @@
 - ホームの最近使ったファイルは、表示中にだけワーカーがアプリ内履歴とWindowsのクイックアクセスから取得します。画面を離れると世代を更新して古い応答を無視します。
 - `tab_history::TabHistory` はタブ選択順をIDで管理します。ロックしたタブからの移動では仮のタブで読み込み、成功後にだけ挿入します。再起動後の非表示タブは初回選択まで列挙を保留します。
 
-手動で幅を変えた直近1万か所分まで保存します。フォルダーの照合には、パスの区切りと英字の大小を揃えた上で求めた `DefaultHasher` の値を使います。パス自体は記録しません。ハッシュの衝突やRust標準ライブラリの変更で列幅の対応が変わる可能性があるため、ファイル操作にはこの値を使用しません。
+<a name="watcher"></a>
 
 ## 表示フォルダーの監視
 
 [Watcher](../src/app/watch.rs) はペインごとに1本のスレッドで、固定ディスク上の対象タブの直下の `FindFirstChangeNotificationW` の通知を待ちます。サブフォルダーは走査しません。150ミリ秒ごとに通知を確認し、さらに150ミリ秒分をまとめ、現在の一覧を表示したままワーカーが新しい表示順と選択を組み立てます。タブ、場所、読み込み世代、並び順や選択が変わったら古い結果を使用しません。編集・ドラッグ中は一覧の差し替えを保留します。
 
 選択保持にはファイル名を使用します。外部で名前が変わると選択は外れ、同じ名前で置換された場合は選択が残ります。非表示タブの監視は設定したタブ数を境に休止でき、再開時に選択を保って再取得します。タブを閉じると監視用の弱参照が切れ、監視スレッドがハンドルを解放します。ネットワーク共有と取り外し可能なドライブは監視対象外です。監視が利用できない場合はF5で更新できます。
+
+<a name="panes"></a>
 
 ## 左右分割とウィンドウ間の受け渡し
 
@@ -65,25 +92,35 @@ Rust版の初回表示に成功したときだけ、同じプロファイルで�
 
 同名フォルダーの転送は `transfer/merge.rs` で結合に必要な階層だけを調べます。移動では [GetFileInformationByHandleEx](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex) で名前付きストリームを調べ、元と先のフォルダーの識別情報を照合します。子が残るフォルダーは残し、空になった元フォルダーだけを下位から処理します。[SetFileInformationByHandle](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle) に渡すのは検証済みのディレクトリハンドルです。失敗してもパスを使った再帰削除はしません。
 
+<a name="version"></a>
+
 ## バージョンと更新履歴
 
 1. `Cargo.toml` の `[package]` にある `version` を変更し、`cargo check` で `Cargo.lock` を更新します。「Fast Explorer について」はこの番号を表示します。`build.rs` が実行ファイルのバージョン情報とマニフェストを生成し、Windows の数値欄には末尾に 0 を補います。
 2. [更新履歴](../CHANGELOG.md)の先頭の版より上に `## バージョン — YYYY-MM-DD` を追加します。`###` は機能別の見出し、`- ` は変更点です。それぞれ1行に書き、補足やリンクは通常の段落に分けます。設定の「更新履歴」には見出しと箇条書きだけをビルド時に埋め込んだ文書から表示します。
 3. 新しい機能見出しと変更点を `src/labels.txt` に8言語で登録します。`cargo test --locked --bin FastExplorer -- view::preferences::tests:: language::tests::` で先頭の版と Cargo の一致、訳文、設定画面の表示を確認できます。
 
-## 閉じたタブの復元
+<a name="undo"></a>
+
+## 元に戻す・やり直し
 
 ファイル操作の取り消しには `journal::ParentCache` で移動前の両親フォルダーと各祖先のボリューム、ファイルID、作成時刻を記録します。再解析ポイントはリンクとリンク先を個別に確認します。取り消し・やり直しのワーカーでは同じ組の処理中だけ親のハンドルを保持し、別の組に移ったら解放します。フォルダーの更新日時は子の追加でも変わるため、この照合には使いません。結合中に移動した子の履歴は空フォルダーの整理後に確定します。元の親を整理した場合は、履歴に子、親の順で追加します。取り消し時はその逆順で処理し、再作成に成功した親の新しいIDを子の履歴に反映します。
 
-履歴はペインごとに最大32操作を保持します。操作の種類は `src/journal.rs` の `Kind` にまとめています。ワーカーが項目を検証して成功分と失敗分を分け、UIは成功分だけを反対側の履歴へ送り、影響を受けた一覧を更新します。入力欄内のUndoはテキスト編集に任せます。
+操作履歴は左右のペインで共有し、1ウィンドウにつき最大50操作を保持します。操作の種類は `src/journal.rs` の `Kind` にまとめています。ワーカーが項目を検証して成功分と失敗分を分け、UIは成功分だけを反対側の履歴へ送り、影響を受けた一覧を更新します。入力欄内のUndoはテキスト編集に任せます。
 
 - `created.rs` は空の項目の作成と取り消しを扱います。ファイルは通常の空ストリームだけを許し、ディレクトリは空の場合に限りWindowsが取り除きます。
 - `copies.rs` は新規コピーを転送先の一時領域で検査し、本文と名前付きストリームを記録します。取り消し時は対象を開いたままツリーを検査し、照合したハンドルに対して子から順に処理します。異常終了や外部プロセスとの競合を含む複数ファイルの操作全体を原子的には実行できません。やり直しでは、移動元と移動先の親の照合記録を共有する連続したコピーを一括でShellに渡し、同名競合や失敗は項目ごとに扱います。
 - `recycled.rs` は [PostDeleteItem](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperationprogresssink-postdeleteitem) が返すごみ箱内の項目のPIDLとプロパティを使います。復元時は再列挙して照合し、やり直し時は [PreDeleteItem](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperationprogresssink-predeleteitem) でも対象とごみ箱フラグを確認します。
 
+<a name="closed-tabs"></a>
+
+## 閉じたタブの復元
+
 `ClosedTabs` は閉じたタブのID、元の位置、移動履歴、並べ替えと絞り込みの条件を最大20件保持します。閉じるときに処理をキャンセルし、ファイル一覧、選択状態、画面部品は履歴に含めません。
 
 復元時は新しいIDのタブを用意し、通常の更新と同じ処理で一覧を読み直します。成功したときだけ元の位置に挿入し、閉じたタブの履歴から該当するIDを取り除きます。復元中に別のタブを閉じても、履歴の表示順に左右されません。
+
+<a name="new-rename"></a>
 
 ## 新規作成と名前変更
 
@@ -92,6 +129,8 @@ Rust版の初回表示に成功したときだけ、同じプロファイルで�
 操作開始時のタブIDと読み込み世代が一致する場合だけ、一覧を更新します。並べ替え後の行番号は変わるため、ワーカーが実際に作成・変更した名前を使って選択対象を探します。項目を作成したタブが表示中で、ほかの入力を始めていない場合だけ、名前編集を開始します。
 
 名前列の `TextEdit` は選択行と同じ位置に配置します。編集開始時には対象が見える範囲までスクロールします。日本語や絵文字を含む名前でも拡張子を除いて選択するため、選択範囲はバイト数から文字数に変換します。Escで入力を破棄しても新規作成済みの項目は残ります。
+
+<a name="roadmap"></a>
 
 ## ロードマップ
 

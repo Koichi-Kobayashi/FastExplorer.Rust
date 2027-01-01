@@ -36,7 +36,7 @@
 > [!IMPORTANT]
 > **Si utilizas la versión WPF**, ten en cuenta que, al iniciar la aplicación de la forma habitual, ambas versiones comparten la configuración, los favoritos, las pestañas, las etiquetas y los anchos de columna. La versión publicada de WPF aún no evita los conflictos de escritura simultánea. Cierra por completo la versión WPF, incluso si está en espera en segundo plano, y haz una copia de seguridad de tu configuración. Para empezar, [usa un perfil de prueba](#try-it).
 
-La especificación de los datos compartidos y los informes de auditoría detallados están en japonés.
+Los informes de auditoría detallados están en japonés.
 
 ## Agrupa las pestañas por proyecto
 
@@ -126,7 +126,7 @@ $null = New-Item -ItemType File -Path "$test/.interop-test"
 ./scripts/Start-Interop.ps1 -ProfilePath $test -Implementation Rust -Folder "$test/files" -NewWindow
 ```
 
-Para volver a iniciar la aplicación con la misma configuración, repite la última línea en la misma sesión de PowerShell. Aunque uses un perfil independiente, los cambios que hagas en los archivos que abras desde la aplicación afectarán a los originales. [Antes de usar las dos versiones en paralelo](docs/interoperability/README.md)
+Para volver a iniciar la aplicación con la misma configuración, repite la última línea en la misma sesión de PowerShell. Aunque uses un perfil independiente, los cambios que hagas en los archivos que abras desde la aplicación afectarán a los originales. [Antes de usar las dos versiones en paralelo](docs/interoperability/README.es.md)
 
 <details>
 <summary><strong>Ejecutar la aplicación en una instalación limpia de Windows 11</strong></summary>
@@ -159,6 +159,6 @@ Si especificas el destino, el ejecutable se genera en `target\x86_64-pc-windows-
 
 Estamos migrando [Fast Explorer para WPF](https://github.com/Koichi-Kobayashi/FastExplorer) a Rust para conservar la experiencia de uso de la aplicación original. La interfaz se dibuja con OpenGL mediante [egui](https://docs.rs/egui/0.38.1/egui/) y [eframe](https://docs.rs/eframe/0.38.1/eframe/). Las operaciones con archivos y los menús contextuales se integran con el Shell de Windows.
 
-[Arquitectura y hoja de ruta](docs/architecture.md) · [Lista de funciones](docs/feature-matrix.es.md) · [Especificación de los datos compartidos](docs/interoperability/README.md) · [Estudio de la antigua versión con Windows Reactor](docs/reactor-limitations.md)
+[Arquitectura y hoja de ruta](docs/architecture.es.md) · [Lista de funciones](docs/feature-matrix.es.md) · [Especificación de los datos compartidos](docs/interoperability/README.es.md) · [Estudio de la antigua versión con Windows Reactor](docs/reactor-limitations.es.md)
 
 [Licencia MIT](LICENSE)

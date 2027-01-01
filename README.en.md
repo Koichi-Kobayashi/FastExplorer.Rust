@@ -36,7 +36,7 @@
 > [!IMPORTANT]
 > **If you use the WPF version**, the Rust app shares its settings, favorites, tabs, tags, and column widths with the WPF app by default. The published WPF version doesn’t yet guard against conflicting writes. Quit the WPF app completely, including any instance running in the background, and back up your settings. For your first run, [use a separate test profile](#try-it).
 
-The shared data specification and detailed audit reports are in Japanese.
+Detailed audit reports are available in Japanese.
 
 ## Group tabs by project
 
@@ -126,7 +126,7 @@ $null = New-Item -ItemType File -Path "$test/.interop-test"
 ./scripts/Start-Interop.ps1 -ProfilePath $test -Implementation Rust -Folder "$test/files" -NewWindow
 ```
 
-To restart with the same settings, run the last line again in the same PowerShell session. A separate profile isolates your settings only. Changes you make to files in the app still affect the originals. [Before using both versions](docs/interoperability/README.md)
+To restart with the same settings, run the last line again in the same PowerShell session. A separate profile isolates your settings only. Changes you make to files in the app still affect the originals. [Before using both versions](docs/interoperability/README.en.md)
 
 <details>
 <summary><strong>Run on a clean installation of Windows 11</strong></summary>
@@ -159,6 +159,6 @@ Specifying the target puts the executable in `target\x86_64-pc-windows-msvc\rele
 
 We’re porting [Fast Explorer for WPF](https://github.com/Koichi-Kobayashi/FastExplorer) to Rust while keeping the controls familiar. The interface uses [egui](https://docs.rs/egui/0.38.1/egui/) and [eframe](https://docs.rs/eframe/0.38.1/eframe/) with OpenGL rendering. File operations and context menus integrate with the Windows Shell.
 
-[Architecture and roadmap](docs/architecture.md) · [Feature matrix](docs/feature-matrix.en.md) · [Shared data format](docs/interoperability/README.md) · [Notes on the earlier Windows Reactor version](docs/reactor-limitations.md)
+[Architecture and roadmap](docs/architecture.en.md) · [Feature matrix](docs/feature-matrix.en.md) · [Shared data format](docs/interoperability/README.en.md) · [Notes on the earlier Windows Reactor version](docs/reactor-limitations.en.md)
 
 [MIT License](LICENSE)

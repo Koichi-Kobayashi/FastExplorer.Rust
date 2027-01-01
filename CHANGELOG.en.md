@@ -107,7 +107,7 @@ Testing continues with live OneDrive sync, network devices and extended daily us
 - On a normal launch, Fast Explorer shares settings, favorites, tabs, tags and column widths with the WPF version.
 - If your WPF version does not support concurrent writes, do not run both versions at the same time with the same settings.
 
-For your first run, [use a test profile](README.en.md#try-it). [Shared data and precautions when using both versions](docs/interoperability/README.md)
+For your first run, [use a test profile](README.en.md#try-it). [Shared data and precautions when using both versions](docs/interoperability/README.en.md)
 
 ### Tabs and settings
 
@@ -146,4 +146,4 @@ The UI moved to egui and eframe on December 23. On December 26, we expanded sele
 
 - Added breadcrumb navigation and double-clicking empty space to go up one folder.
 
-We built the first prototype with Windows Reactor and WinUI 3 to test folder navigation and file listing. [Notes on the first prototype](docs/reactor-limitations.md)
+We built the first prototype with Windows Reactor and WinUI 3 to test folder navigation and file listing. [Notes on the first prototype](docs/reactor-limitations.en.md)

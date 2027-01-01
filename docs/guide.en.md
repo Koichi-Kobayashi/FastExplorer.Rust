@@ -13,7 +13,7 @@
   <a href="guide.hi.md">हिन्दी</a>
 </p>
 
-[README](../README.en.md) · [Getting started](../README.en.md#try-it) · [Changelog](../CHANGELOG.en.md) · [Compatibility with the WPF version](interoperability/README.md)
+[README](../README.en.md) · [Getting started](../README.en.md#try-it) · [Changelog](../CHANGELOG.en.md) · [Compatibility with the WPF version](interoperability/README.en.md)
 
 | Task | Topics |
 | --- | --- |
@@ -469,7 +469,7 @@ If restoring a session blocks overwriting it, open the warning in the status bar
 - For missing groups, choose the repair option to back up the original settings and remove only references to groups that no longer exist.
 - Saving current tabs to a separate folder writes recovered tabs and display state to `recovered-tabs-…` in the settings directory. Copy the path from the dialog. The original settings and next launch stay unchanged. To inspect the recovery, set `$env:FAST_EXPLORER_SETTINGS_DIR` to that folder in a separate PowerShell window before launching. Favorites and the tag database aren't copied.
 
-After launching without arguments, normal exit saves tab order, locations, sorting, filters, text sizes, active tab, split and width ratio, sidebar state and window position, size and maximized state. See the [session format](interoperability/session-schema.md) for shared fields. Rust-specific state stays in `%LOCALAPPDATA%\FastExplorer.Rust\session-v1.txt`.
+After launching without arguments, normal exit saves tab order, locations, sorting, filters, text sizes, active tab, split and width ratio, sidebar state and window position, size and maximized state. See the [session format](interoperability/session-schema.en.md) for shared fields. Rust-specific state stays in `%LOCALAPPDATA%\FastExplorer.Rust\session-v1.txt`.
 
 The next normal launch loads visible tabs first and others on first selection. If the left pane's active folder has a drive letter, uses Details sorted by name ascending and has no filter, loading can run alongside graphics initialization.
 
