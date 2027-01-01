@@ -1,6 +1,8 @@
 //! Windowsとの連携処理。既知のフォルダー、既定アプリ、ファイル操作、クリップボードを扱う。
 
 mod cloud_places;
+mod drives;
+pub use drives::{Media, drive_overview, drives};
 pub mod drop_data;
 pub mod menu;
 mod network;
@@ -23,7 +25,7 @@ pub use transferred::{Receipt, SourceCheck, TransferIssues, TransferProgress, Tr
 use windows::{
     Win32::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
-        Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives},
+        Storage::FileSystem::GetDriveTypeW,
         System::{
             Com::*,
             DataExchange::*,
@@ -35,6 +37,7 @@ use windows::{
     core::{GUID, PCWSTR, Result, w},
 };
 
+#[derive(Clone)]
 pub struct Place {
     pub cloud: bool,
     pub capacity: Option<(u64, u64)>,
@@ -69,74 +72,6 @@ pub fn places() -> Vec<Place> {
         .collect();
     cloud_places::add_photos(&mut places);
     places
-}
-
-// ドライブ名も空き容量と同じワーカーで取得する。ラベル未設定ならドライブ文字を残す。
-fn volume_name(root: &[u16]) -> Option<String> {
-    let mut buffer = [0; 261];
-    // root は末尾が NUL のドライブのルートパス。出力先の長さはスライスから渡される。
-    unsafe {
-        windows::Win32::Storage::FileSystem::GetVolumeInformationW(
-            PCWSTR(root.as_ptr()),
-            Some(&mut buffer),
-            None,
-            None,
-            None,
-            None,
-        )
-    }
-    .ok()?;
-    let len = buffer.iter().position(|&c| c == 0)?;
-    (len != 0).then(|| String::from_utf16_lossy(&buffer[..len]))
-}
-
-pub fn drives() -> Vec<Place> {
-    // 割り当て済みのドライブ文字だけを取得する。この時点では各ドライブの中身を読まない。
-    let mask = unsafe { GetLogicalDrives() };
-    (0..26)
-        .filter(|i| mask & (1 << i) != 0)
-        .map(|i| {
-            let label = format!("{}:", char::from(b'A' + i));
-            let path = PathBuf::from(format!("{label}\\"));
-            // DRIVE_REMOTE = 4。ドライブの種類もワーカー上でまとめて取得する。
-            let root = wide(path.as_os_str());
-            let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
-            let network = kind == 4;
-            // 空き容量は固定ディスクだけを対象にする。未接続の共有先や光学ドライブを起こさない。
-            let (mut free, mut total) = (0, 0);
-            let capacity = if kind == 3
-                && unsafe {
-                    windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-                        PCWSTR(root.as_ptr()),
-                        Some(&mut free),
-                        Some(&mut total),
-                        None,
-                    )
-                }
-                .is_ok()
-                && total > 0
-            {
-                Some((free, total))
-            } else {
-                None
-            };
-            // ネットワークやメディア待ちのドライブは名前の取得で起こさない。
-            let label = if kind == 3
-                && let Some(name) = volume_name(&root)
-            {
-                format!("{name} ({label})")
-            } else {
-                label
-            };
-            Place {
-                capacity,
-                cloud: false,
-                label,
-                path,
-                network,
-            }
-        })
-        .collect()
 }
 
 /// ダウンロードの移動先はユーザーごとに異なる。列挙ワーカーでWindowsに問い合わせる。

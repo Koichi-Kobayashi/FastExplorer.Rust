@@ -168,7 +168,8 @@ pub enum Message {
     ViewMenu(POINT),
     Section(u64, u64, usize, bool),
     Start,
-    Places(Arc<(Vec<Place>, Vec<Place>)>),
+    Places(Arc<(Vec<Place>, Vec<Place>)>, shell::Media),
+    DriveMedia(Arc<(Vec<Place>, Vec<Place>)>, Arc<Vec<Place>>),
     Navigate(PathBuf),
     OpenInTab(PathBuf),
     Favorites(Option<PathBuf>),
@@ -2268,8 +2269,12 @@ impl Explorer {
         self.places_dirty = false;
         self.places_loading = true;
         _ = ctx.submit(
-            |_| Message::Places(Arc::new((shell::places(), shell::drives()))),
-            Message::Places(self.places.clone()),
+            |_| {
+                let places = shell::places();
+                let (drives, media) = shell::drive_overview();
+                Message::Places(Arc::new((places, drives)), media)
+            },
+            Message::Places(self.places.clone(), shell::Media::default()),
         );
     }
 
@@ -2311,7 +2316,8 @@ impl Explorer {
                 | Message::PreviewReady(..)
                 | Message::Overlay(..)
                 | Message::TreeLoaded(..)
-                | Message::Places(_)
+                | Message::Places(..)
+                | Message::DriveMedia(..)
                 | Message::RecentFiles(..)
                 | Message::RecentFolders(..)
                 | Message::Tagged(..)
@@ -2450,7 +2456,7 @@ impl Explorer {
                 }
                 self.refresh_places(context);
             }
-            Message::Places(places) => {
+            Message::Places(places, media) => {
                 self.places_loading = false;
                 if !self.places_dirty {
                     // 初回のお気に入り用にも、通常の場所一覧を再利用する。
@@ -2460,7 +2466,34 @@ impl Explorer {
                     {
                         store.save(Save::InitialPlaces(places.clone()));
                     }
+                    if !media.is_empty() {
+                        // 最初の一覧はすぐに表示する。遅い機器の問い合わせは別のキューへ。
+                        let ticket = places.clone();
+                        _ = context.submit_home(
+                            move |_| Message::DriveMedia(ticket, Arc::new(media.query())),
+                            Message::DriveMedia(places.clone(), Arc::default()),
+                        );
+                    }
                     self.replace_places(places);
+                }
+            }
+            Message::DriveMedia(ticket, ready) => {
+                // 更新中や取り外し後のドライブに、以前の媒体の名前と容量を重ねない。
+                if !self.places_dirty
+                    && !self.places_loading
+                    && Arc::ptr_eq(&ticket, &self.places)
+                    && !ready.is_empty()
+                {
+                    drop(ticket);
+                    for drive in &mut Arc::make_mut(&mut self.places).1 {
+                        if !drive.network
+                            && drive.capacity.is_none()
+                            && let Some(info) = ready.iter().find(|d| d.path == drive.path)
+                        {
+                            drive.label.clone_from(&info.label);
+                            drive.capacity = info.capacity;
+                        }
+                    }
                 }
             }
             Message::Tagged(ticket, items) => {
@@ -4831,6 +4864,53 @@ mod tests {
         right.columns.edit(Change::Show(Column::Cloud, false), None);
         assert!(right.current_layout().available(Column::Cloud));
         assert!(!right.current_layout().visible(Column::Cloud));
+    }
+
+    #[test]
+    fn drive_media_ignores_replaced_roots_and_updates_both_panes() {
+        let mut left = Explorer::create(None);
+        let mut right = Explorer::create(None);
+        let workers = Workers::new(egui::Context::default());
+        let drive = |letter: &str, network, capacity| Place {
+            label: letter.into(),
+            path: format!(r"{letter}\").into(),
+            network,
+            capacity,
+            cloud: false,
+        };
+        let roots = || {
+            Arc::new((
+                vec![],
+                vec![
+                    drive("C:", false, Some((4, 5))),
+                    drive("E:", false, None),
+                    drive("M:", true, None),
+                ],
+            ))
+        };
+        left.places = roots();
+        right.sync_library(&left);
+        let mut usb = drive("E:", false, Some((10, 20)));
+        usb.label = "USB (E:)".into();
+        let response = Arc::new(vec![
+            usb,
+            drive("C:", false, Some((2, 9))),
+            drive("M:", false, Some((1, 8))),
+        ]);
+        let message = |ticket| Message::DriveMedia(ticket, response.clone());
+        left.update(message(roots()), &workers);
+        assert_eq!(left.places.1[1].capacity, None);
+        left.places_dirty = true;
+        left.update(message(left.places.clone()), &workers);
+        assert_eq!(left.places.1[1].capacity, None);
+        left.places_dirty = false;
+        left.update(message(left.places.clone()), &workers);
+        right.sync_library(&left);
+        assert_eq!(right.places.1[0].capacity, Some((4, 5)));
+        assert_eq!(right.places.1[1].capacity, Some((10, 20)));
+        assert_eq!(right.places.1[1].label, "USB (E:)");
+        assert_eq!(right.places.1[2].capacity, None);
+        assert!(Arc::ptr_eq(&right.places, &left.places));
     }
 
     #[test]

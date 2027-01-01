@@ -84,7 +84,7 @@ fn section(
                             response = response.on_hover_text(format!(
                                 "{}\n{}",
                                 item.path.display(),
-                                tr("空き領域は容量を取得できた固定ドライブにのみ表示します。")
+                                tr("このドライブの空き領域を取得できません。")
                             ));
                         } else {
                             response = response.on_hover_text(item.path.display().to_string());
@@ -479,9 +479,24 @@ fn network_context_menus_act_only_on_the_clicked_row_or_empty_space() {
 }
 
 fn quick(app: &Explorer) -> Vec<Tile<'_>> {
+    quick_tiles(app, app.recent_folders())
+}
+
+fn same_location(left: &Path, right: &Path) -> bool {
+    match virtual_place(left) {
+        Some(Virtual::Tag) => {
+            fast_explorer::navigation::tag_key(left) == fast_explorer::navigation::tag_key(right)
+        }
+        Some(kind @ (Virtual::Network | Virtual::RecycleBin)) => virtual_place(right) == Some(kind),
+        _ => sidebar::same_folder(left, right),
+    }
+}
+
+fn quick_tiles<'a>(app: &'a Explorer, recent: &'a [PathBuf]) -> Vec<Tile<'a>> {
     let mut tiles = Vec::<Tile<'_>>::new();
-    // 標準フォルダーとごみ箱はピンの有無にかかわらず登録名を優先する。
-    // 任意のピンと未登録の既知フォルダーも、従来どおりホームから開けるようにする。
+    let mut pins = Vec::<Tile<'_>>::new();
+    // WPF の ReadPinnedFolders と同じ6種類＋ごみ箱は登録順に表示。
+    // お気に入りから削除された標準フォルダーを勝手に戻さない。
     for f in &app.library.favorites {
         let bin = virtual_place(&f.path) == Some(Virtual::RecycleBin);
         let place = app
@@ -489,18 +504,28 @@ fn quick(app: &Explorer) -> Vec<Tile<'_>> {
             .0
             .iter()
             .find(|p| sidebar::same_folder(&p.path, &f.path));
-        if !f.pinned && !bin && place.is_none() {
+        let standard = bin
+            || place.is_some_and(|p| {
+                !p.cloud
+                    && matches!(
+                        p.label.as_str(),
+                        "デスクトップ"
+                            | "ダウンロード"
+                            | "ドキュメント"
+                            | "ピクチャ"
+                            | "ミュージック"
+                            | "ビデオ"
+                    )
+            });
+        if !standard && !f.pinned {
             continue;
         }
-        if bin
-            && tiles
-                .iter()
-                .any(|t| virtual_place(t.path) == Some(Virtual::RecycleBin))
-            || place.is_some() && tiles.iter().any(|t| sidebar::same_folder(t.path, &f.path))
-        {
+        // 従来の Rust 版で明示的にピン留めした場所も、標準項目の後ろに残す。
+        let target = if standard { &mut tiles } else { &mut pins };
+        if target.iter().any(|t| same_location(t.path, &f.path)) {
             continue;
         }
-        tiles.push(Tile {
+        target.push(Tile {
             name: sidebar::favorite_name(f, &app.places.0),
             path: &f.path,
             icon: if bin {
@@ -512,41 +537,21 @@ fn quick(app: &Explorer) -> Vec<Tile<'_>> {
             capacity: None,
         });
     }
-    if !tiles
-        .iter()
-        .any(|t| virtual_place(t.path) == Some(Virtual::RecycleBin))
-    {
-        tiles.push(Tile {
-            name: tr("ごみ箱"),
-            path: Path::new(fast_explorer::navigation::BIN),
-            icon: '\u{e74d}',
-            file: false,
-            capacity: None,
-        });
-    }
-    for place in app
-        .places
-        .0
-        .iter()
-        .filter(|place| !place.is_photos_shortcut())
-    {
-        if !tiles
-            .iter()
-            .any(|t| sidebar::same_folder(t.path, &place.path))
-        {
+    tiles.extend(pins);
+    for path in recent {
+        if !tiles.iter().any(|t| same_location(t.path, path)) {
+            let name = match virtual_place(path) {
+                Some(Virtual::RecycleBin) => tr("ごみ箱"),
+                Some(Virtual::Network) => tr("ネットワーク"),
+                _ => app
+                    .places
+                    .0
+                    .iter()
+                    .find(|p| sidebar::same_folder(&p.path, path))
+                    .map_or("", place_name),
+            };
             tiles.push(Tile {
-                name: place_name(place),
-                path: &place.path,
-                icon: place_glyph(place),
-                file: false,
-                capacity: None,
-            });
-        }
-    }
-    for path in app.recent_folders() {
-        if !tiles.iter().any(|t| sidebar::same_folder(t.path, path)) {
-            tiles.push(Tile {
-                name: "",
+                name,
                 path,
                 icon: '\u{e823}',
                 file: false,
@@ -589,29 +594,56 @@ fn quick_access_uses_registered_names_without_duplicate_standard_paths() {
     use crate::library::{Favorite, Library};
     use fast_explorer::shell::Place;
     let mut app = Explorer::create(None);
+    let place = |label: &str, path: &str| Place {
+        label: label.into(),
+        path: path.into(),
+        cloud: false,
+        capacity: None,
+        network: false,
+    };
     app.places = std::sync::Arc::new((
-        vec![Place {
-            label: "ダウンロード".into(),
-            path: r"C:\User\Downloads".into(),
-            cloud: false,
-            capacity: None,
-            network: false,
-        }],
+        vec![
+            place("ダウンロード", r"C:\User\Downloads"),
+            place("デスクトップ", r"C:\User\Desktop"),
+            place("ユーザーフォルダー", r"C:\User"),
+        ],
         vec![],
     ));
     let mut standard = Favorite::new(Path::new(r"c:/user/downloads/"));
     standard.name = "受信箱".into();
     let mut pin = Favorite::new(Path::new(r"D:\資料"));
     pin.pinned = true;
+    let mut duplicate = Favorite::new(Path::new(r"d:/資料/"));
+    duplicate.pinned = true;
     app.library = std::sync::Arc::new(Library {
-        favorites: vec![standard, pin, Favorite::new(Path::new(r"D:\未固定"))],
+        favorites: vec![
+            pin,
+            standard,
+            Favorite::new(Path::new("SHELL:RecycleBinFolder")),
+            duplicate,
+            Favorite::new(Path::new(r"D:\未固定")),
+            Favorite::new(Path::new(r"C:\User")),
+        ],
         ..Default::default()
     });
-    let tiles = quick(&app);
-    assert_eq!(tiles.len(), 3);
+    let recent = [
+        PathBuf::from(r"C:\User\Downloads"),
+        PathBuf::from("shell:RecycleBinFolder"),
+        PathBuf::from(r"D:\資料"),
+        PathBuf::from(r"D:\最近"),
+    ];
+    let tiles = quick_tiles(&app, &recent);
+    assert_eq!(tiles.len(), 4);
     assert_eq!(tiles[0].name, "受信箱");
-    assert_eq!(tiles[1].path, Path::new(r"D:\資料"));
-    assert_eq!(virtual_place(tiles[2].path), Some(Virtual::RecycleBin));
+    assert_eq!(virtual_place(tiles[1].path), Some(Virtual::RecycleBin));
+    assert_eq!(tiles[2].path, Path::new(r"D:\資料"));
+    assert_eq!(tiles[3].path, Path::new(r"D:\最近"));
+    app.library = Default::default();
+    assert!(quick(&app).is_empty());
+    assert!(!same_location(
+        Path::new("tag:仕事/資料"),
+        Path::new(r"tag:仕事\資料")
+    ));
 }
 
 #[test]
