@@ -210,7 +210,7 @@ mod tests {
     fn concurrent_wpf_edits() -> io::Result<()> {
         use std::{
             io::{BufRead, BufReader, Write},
-            process::{Command, Stdio},
+            process::Stdio,
         };
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -218,21 +218,9 @@ mod tests {
         let mut shared = Shared::open(root.into());
         let file = shared.favorites();
         let original = shared_rows();
-        fs::write(root.join(".interop-test"), "favorites")?;
         fs::write(&file, original.to_string())?;
         let list = shared.library(Library::default())?;
-        let mut child = Command::new("dotnet")
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/wpf-favorites"))
-            .env("FAST_EXPLORER_SETTINGS_DIR", root)
-            .args([
-                "exec",
-                "--runtimeconfig",
-                "FastExplorer.runtimeconfig.json",
-                "--depsfile",
-                "FastExplorer.deps.json",
-                "Peer.dll",
-                "favorites",
-            ])
+        let mut child = crate::interop::tests::wpf_peer(&dir, "favorites")?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;

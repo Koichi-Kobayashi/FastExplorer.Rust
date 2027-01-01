@@ -32,9 +32,13 @@ use windows::{
 
 const WORDS: usize = 32768;
 const BYTES: usize = 2 * WORDS;
-thread_local! { static FOLDER:RefCell<Option<PathBuf>>=const {RefCell::new(None)}; }
+// フォルダー指定のない復帰も、次の描画で受け取るまでは一件の要求として保持する。
+struct Pending {
+    folder: Option<PathBuf>,
+}
+thread_local! { static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) }; }
 pub fn take() -> Option<PathBuf> {
-    FOLDER.take()
+    PENDING.take()?.folder
 }
 
 fn name(sender: u32, target: u32, id: u64) -> io::Result<HSTRING> {
@@ -126,6 +130,11 @@ pub fn accept(sender: u32, id: u64) -> io::Result<()> {
 }
 
 fn receive(name: &HSTRING) -> io::Result<()> {
+    // ShowWindow 中の再入で次の通知が届いても、受理済みのパスを上書きしない。
+    // 後続のイベントを消費せず返すと、その起動元は自分の窓で要求を処理できる。
+    if PENDING.with_borrow(Option::is_some) {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
     let mut data = vec![0u16; WORDS];
     unsafe {
         let h = OpenFileMappingW(FILE_MAP_READ.0, false, name)?;
@@ -152,9 +161,7 @@ fn receive(name: &HSTRING) -> io::Result<()> {
             return Err(invalid());
         }
     }
-    if let Some(path) = path {
-        FOLDER.set(Some(path));
-    }
+    PENDING.set(Some(Pending { folder: path }));
     Ok(())
 }
 
@@ -190,6 +197,40 @@ mod tests {
         assert!(take().is_none());
         assert!(request.finish());
         assert!(receive(&name).is_err());
+    }
+
+    #[test]
+    fn burst_before_next_frame_preserves_the_first_wake_and_releases_other_senders() {
+        // 送信元ごとに実際の共有領域とイベントを用意し、UI がまだ復帰を
+        // 取り出していない同一スレッドに、別の要求が続けて届く状況を作る。
+        for first in [Some(Path::new(r"C:\先頭📁")), None] {
+            let name = unique();
+            let request = publish(&name, 1, first).unwrap();
+            receive(&name).unwrap();
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = (2..=17)
+                    .map(|id| {
+                        scope.spawn(move || {
+                            let name = unique();
+                            let path = PathBuf::from(format!(r"C:\後続{id}"));
+                            let request = publish(&name, id, Some(&path)).unwrap();
+                            (name, request)
+                        })
+                    })
+                    .collect();
+                for worker in workers {
+                    let (other, sender) = worker.join().unwrap();
+                    assert_eq!(
+                        receive(&other).unwrap_err().kind(),
+                        io::ErrorKind::WouldBlock
+                    );
+                    assert!(!sender.finish());
+                }
+            });
+            assert!(request.finish());
+            assert_eq!(take().as_deref(), first);
+            assert!(take().is_none());
+        }
     }
 
     #[test]

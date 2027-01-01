@@ -62,3 +62,48 @@ fn standby_ready_targets_only_the_other_implementation_and_resets_after_each_req
     assert!(!other.requested());
     Ok(())
 }
+
+#[test]
+#[ignore = "現行 WPF の StandbyLease と一時プロファイルで待機枠を交代"]
+fn hand_over_the_same_profile_to_wpf_and_back_under_contention() -> io::Result<()> {
+    use crate::interop::tests::wpf_peer;
+    use std::time::{Duration, Instant};
+
+    let profile = tempfile::Builder::new().prefix("待機📁").tempdir()?;
+    let scope = scope_in(profile.path())?;
+    let owner = Lease::claim_in(&scope)?;
+    let other = Lease::claim_in(&scope_in(&profile.path().join("別窓"))?)?;
+    std::fs::write(profile.path().join("window_settings.json"), "{}")?;
+
+    // Rust が所有中は WPF が取得できず、WPF の Ready 通知で Rust だけが譲る。
+    assert!(wpf_peer(&profile, "deny")?.status()?.success());
+    assert!(!owner.requested());
+    assert!(wpf_peer(&profile, "ready")?.status()?.success());
+    assert!(owner.requested() && !owner.requested());
+    drop(owner);
+
+    // 交代後は WPF が所有中。Rust の複数スレッドが同時に取得を試みても譲渡前は取得不可。
+    let mut wpf = wpf_peer(&profile, "claim")?.spawn()?;
+    let started = Instant::now();
+    while !profile.path().join("holding").exists() {
+        if wpf.try_wait()?.is_some() || started.elapsed() > Duration::from_secs(8) {
+            let _ = wpf.wait();
+            return Err(io::Error::other("WPF が待機枠を取得できませんでした"));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::scope(|s| {
+        for _ in 0..16 {
+            s.spawn(|| {
+                assert!(
+                    matches!(Lease::claim_in(&scope), Err(e) if e.kind() == io::ErrorKind::TimedOut)
+                );
+            });
+        }
+    });
+    ready_in(&scope)?;
+    assert!(wpf.wait()?.success());
+    let new_owner = Lease::claim_in(&scope)?;
+    assert!(!new_owner.requested() && !other.requested());
+    Ok(())
+}

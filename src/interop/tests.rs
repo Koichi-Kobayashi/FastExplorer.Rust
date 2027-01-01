@@ -10,6 +10,30 @@ mod restore;
 mod session_merge;
 mod session_repair;
 
+// Prepare-Interop.ps1 -FavoritesOnly で得た、互換パッチ不要な現行 WPF の実 DLL。
+// 通常プロファイルを渡せないよう、呼び出し側の一時ディレクトリを必須にする。
+pub(super) fn wpf_peer(
+    profile: &tempfile::TempDir,
+    action: &str,
+) -> io::Result<std::process::Command> {
+    let root = profile.path();
+    assert!(root.is_absolute());
+    fs::write(root.join(".interop-test"), action)?;
+    let mut peer = std::process::Command::new("dotnet");
+    peer.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/wpf-favorites"))
+        .env("FAST_EXPLORER_SETTINGS_DIR", root)
+        .args([
+            "exec",
+            "--runtimeconfig",
+            "FastExplorer.runtimeconfig.json",
+            "--depsfile",
+            "FastExplorer.deps.json",
+            "Peer.dll",
+            action,
+        ]);
+    Ok(peer)
+}
+
 #[test]
 fn saving_only_language_preserves_other_settings_and_unknown_keys() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
