@@ -2,6 +2,62 @@
 use super::*;
 use sevenz_rust2::EncoderMethod;
 
+// 生成した一時データのみを相互に渡す。製品から外部プログラムを起動する経路は設けない。
+#[test]
+#[ignore = "Program Files にインストール済みの 7-Zip を使う相互運用試験"]
+fn external_7zip_roundtrips_zip_and_seven_with_unicode_directories() -> io::Result<()> {
+    use std::process::{Command, Stdio};
+    let seven = PathBuf::from(
+        std::env::var_os("ProgramFiles")
+            .ok_or_else(|| io::Error::other("Program Files がありません"))?,
+    )
+    .join(r"7-Zip\7z.exe");
+    assert!(seven.is_absolute() && seven.is_file(), "7z.exe が必要です");
+    let original = "日本語の資料\r\n".repeat(100);
+    for (mode, format) in [(Mode::Zip(6), "zip"), (Mode::Seven(5), "7z")] {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let data = dir.join("書庫テスト");
+        fs::create_dir_all(data.join("空の場所"))?;
+        fs::write(data.join("照合📁.txt"), &original)?;
+        fs::write(data.join("空.txt"), [])?;
+        let verify = |path: &Path| -> io::Result<()> {
+            let folder = path.join("書庫テスト");
+            assert!(folder.join("空の場所").is_dir());
+            assert!(fs::read(folder.join("空.txt"))?.is_empty());
+            assert_eq!(fs::read_to_string(folder.join("照合📁.txt"))?, original);
+            Ok(())
+        };
+        let run = |command: &mut Command| -> io::Result<()> {
+            let output = command.current_dir(dir).stdin(Stdio::null()).output()?;
+            assert!(
+                output.status.success(),
+                "7-Zip {format}: {:?} {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        };
+        let from_rust = Job::new(mode).process(vec![data])?;
+        run(Command::new(&seven)
+            .args(["x", "-o読み出し", "-y"])
+            .arg(from_rust))?;
+        verify(&dir.join("読み出し"))?;
+        let from_seven = format!("別の書庫.{format}");
+        let mut write = Command::new(&seven);
+        write.args(["a", "-mx=3", "-mmt=1"]);
+        if format == "zip" {
+            // ZIP の古い OEM コードページ依存を避け、書庫内の名前を UTF-8 に固定する。
+            write.arg("-mcu=on");
+        }
+        run(write.arg(&from_seven).arg("書庫テスト"))?;
+        let dest = tempfile::tempdir_in(dir)?;
+        Job::new(Mode::Here).process_to(&[dir.join(from_seven)], dest.path())?;
+        verify(dest.path())?;
+    }
+    Ok(())
+}
+
 fn fixture(path: &Path, method: EncoderMethod, data: &[u8]) -> io::Result<()> {
     let mut writer = ArchiveWriter::new(File::create_new(path)?).map_err(failure)?;
     writer.set_content_methods(vec![method.into()]);

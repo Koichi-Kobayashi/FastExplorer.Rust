@@ -42,7 +42,7 @@ pub(super) fn thread_limit(available: usize) -> u32 {
 
 impl Settings {
     // 見積もりと実際の圧縮で辞書・単語サイズと入力の分割単位を揃える。
-    fn encoder(&self, level: u32) -> (lzma_rust2::LzmaOptions, u64) {
+    pub(super) fn encoder(&self, level: u32) -> (lzma_rust2::LzmaOptions, u64) {
         let mut options = lzma_rust2::LzmaOptions::with_preset(level);
         let preset_dictionary = options.dict_size;
         options.dict_size = match self.dictionary {

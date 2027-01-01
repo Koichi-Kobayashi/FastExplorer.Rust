@@ -24,24 +24,33 @@ pub(super) enum Answer {
 pub(super) struct Question {
     pub lines: Vec<String>,
     pub sender: mpsc::Sender<Answer>,
+    pub first: bool,
+}
+
+fn comparison(archive: &Path, target: &Path) -> String {
+    // 同じ名前の書庫やファイルも判別できるよう、両方の絶対パスを残す。
+    format!("{}\n→ {}", archive.display(), target.display())
 }
 
 impl Question {
-    pub fn show(&self, ui: &mut egui::Ui) -> bool {
+    pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
         ui.strong(tr("ファイルの上書き確認"));
         ui.label(fill(
             "同じ名前のファイルが {0} 件あります。上書きしますか？",
             self.lines.len(),
         ));
         ui.weak(tr("書庫名 → 上書き先"));
-        let row = ui.text_style_height(&egui::TextStyle::Body);
-        egui::ScrollArea::vertical()
+        // 1件を固定の2行で扱い、長い共通部分は横スクロールで確認できるようにする。
+        // 仮想化は維持し、非表示行に対して書庫の再照会や文字組みは行わない。
+        let row = ui.text_style_height(&egui::TextStyle::Body) * 2.;
+        egui::ScrollArea::both()
+            .id_salt("archive-overwrite-paths")
             .max_height(180.)
             .auto_shrink([false, true])
             .show_rows(ui, row, self.lines.len(), |ui, range| {
                 for i in range {
                     let text = &self.lines[i];
-                    ui.add(egui::Label::new(text.as_str()).truncate())
+                    ui.add(egui::Label::new(text.as_str()).extend().selectable(true))
                         .on_hover_text(text);
                 }
             });
@@ -49,7 +58,11 @@ impl Question {
         // Enter の押しっぱなしや Esc と同じフレームのクリックでは上書きしない。
         let mut answer = None;
         ui.horizontal_wrapped(|ui| {
-            if ui.button(tr("キャンセル")).clicked() {
+            let cancel = ui.button(tr("キャンセル"));
+            if std::mem::take(&mut self.first) {
+                cancel.request_focus();
+            }
+            if cancel.clicked() {
                 answer = Some(Answer::Cancel);
             }
             if ui.button(tr("連番を付ける")).clicked() {
@@ -270,14 +283,7 @@ impl Plan {
                         ),
                     ));
                 }
-                let archive = sources[origin]
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                let name = target.file_name().unwrap_or_default().to_string_lossy();
-                let parent = target.parent().unwrap_or(dest);
-                plan.conflicts
-                    .push(format!("{archive} → {name}  ({})", parent.display()));
+                plan.conflicts.push(comparison(&sources[origin], &target));
                 // 既存の内容を読めない場合は上書き候補にしない。直接展開は
                 // 従来の連番保存に戻せるが、中止要求はそのまま呼び出し元へ返す。
                 let saved = TargetVersion::capture(&target, v, || job.check()).map_err(|e| {
@@ -447,6 +453,67 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_overwrite_paths_keep_both_parents_and_default_to_cancellation() {
+        let common = r"C:\一時\繰り返しの長いフォルダー名".to_owned() + &r"\共通".repeat(40);
+        let source = PathBuf::from(r"D:\元の場所\データ.zip");
+        let names = ["親その一", "親その二"];
+        let lines: Vec<_> = names
+            .iter()
+            .map(|name| {
+                let target = PathBuf::from(&common).join(name).join("同じ📁.txt");
+                let line = comparison(&source, &target);
+                assert_eq!(
+                    line,
+                    format!("{}\n→ {}", source.display(), target.display())
+                );
+                line
+            })
+            .collect();
+        for key in [egui::Key::Enter, egui::Key::Escape] {
+            let ctx = egui::Context::default();
+            let (sender, response) = mpsc::channel();
+            let mut q = Question {
+                lines: lines.clone(),
+                sender,
+                first: true,
+            };
+            let mut draw = |events| {
+                let mut frame = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(480., 460.),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.set_width(420.);
+                        q.show(ui);
+                    },
+                );
+                frame.textures_delta.clear();
+                frame
+            };
+            draw(vec![]);
+            let frame = draw(vec![]);
+            for line in &lines {
+                assert!(frame.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Text(t) if t.galley.text() == line && !t.galley.elided)));
+            }
+            assert!(response.try_recv().is_err());
+            draw(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                modifiers: egui::Modifiers::NONE,
+                pressed: true,
+                repeat: false,
+            }]);
+            assert!(matches!(response.try_recv(), Ok(Answer::Cancel)), "{key:?}");
+        }
+    }
 
     fn confirmed(path: &Path) -> io::Result<VerifiedTarget> {
         TargetVersion::capture(path, Version::read(path)?, || Ok(()))?.lock(path, || Ok(()))

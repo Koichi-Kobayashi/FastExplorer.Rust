@@ -25,7 +25,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::FileOptions};
 
 // WPF の ArchiveCreation.DefaultName と同じく、元の拡張子も名前に含める。
 // ドライブ直下など、複数選択時に親フォルダー名がない場合だけ Archive を使う。
-fn default_name(item_or_folder: &Path) -> &OsStr {
+pub(crate) fn default_name(item_or_folder: &Path) -> &OsStr {
     item_or_folder.file_name().unwrap_or(OsStr::new("Archive"))
 }
 

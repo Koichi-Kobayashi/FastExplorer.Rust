@@ -217,7 +217,11 @@ impl Job {
     pub(super) fn ask_overwrite(&self, lines: Vec<String>) -> io::Result<overwrite::Answer> {
         let (sender, receiver) = mpsc::channel();
         self.wait_for_answer(
-            Prompt::Overwrite(overwrite::Question { lines, sender }),
+            Prompt::Overwrite(overwrite::Question {
+                lines,
+                sender,
+                first: true,
+            }),
             receiver,
         )
     }

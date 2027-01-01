@@ -995,6 +995,10 @@ pub struct SelectedPaths {
 }
 
 impl SelectedPaths {
+    pub(crate) fn archive_base(&self) -> &Path {
+        &self.parent
+    }
+
     pub(crate) fn tag_counts(
         &self,
         tags: &crate::tags::Tags,

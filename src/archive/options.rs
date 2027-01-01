@@ -7,6 +7,7 @@ use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTAT
 use zeroize::Zeroizing;
 
 const SEVEN_LEVELS: [u32; 6] = [0, 1, 3, 5, 7, 9];
+const ZIP_LEVELS: [i64; 6] = [0, 1, 3, 6, 8, 9];
 const MIB: u64 = 1024 * 1024;
 
 // 7z の設定を表示したときだけ取得する。描画のたびに OS へ問い合わせない。
@@ -136,25 +137,188 @@ impl Options {
         matches!(self.mode, Mode::Zip(_)) && !self.password.is_ascii()
     }
 
+    // 画面の段階とエンコーダーの指定値は異なる。説明にも実行にも同じ値を使う。
+    fn effective_mode(&self) -> Mode {
+        match self.mode {
+            Mode::Zip(_) => Mode::Zip(ZIP_LEVELS[self.level]),
+            Mode::Seven(_) => Mode::Seven(SEVEN_LEVELS[self.level]),
+            mode => mode,
+        }
+    }
+
     pub fn into_job(self) -> Option<Job> {
         if !self.valid() {
             return None;
         }
-        let mut job = Job::new(match self.mode {
-            Mode::Zip(_) => Mode::Zip([0, 1, 3, 6, 8, 9][self.level]),
-            Mode::Seven(_) => Mode::Seven(SEVEN_LEVELS[self.level]),
-            mode => mode,
-        });
+        let mut job = Job::new(self.effective_mode());
         if self.mode.packing() {
             job.stem = (!self.name.is_empty()).then(|| self.name.into());
             job.part_size = u64::from(self.split) * MIB;
-            job.seven = self.seven;
+            if matches!(self.mode, Mode::Seven(_)) {
+                job.seven = self.seven;
+            }
         } else {
             job.extraction.choose_destination = !self.single && self.choose_destination;
             job.extraction.collision = Some(self.collision);
         }
         job.password = self.password;
         Some(job)
+    }
+
+    fn fields(&mut self, ui: &mut egui::Ui, password_id: egui::Id, repeat_id: egui::Id) {
+        let pack = self.mode.packing();
+        if pack {
+            ui.horizontal(|ui| {
+                ui.label(tr("名前"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.name)
+                        .desired_width(300.)
+                        .hint_text(tr("空欄なら自動で決定")),
+                );
+                ui.label(self.mode.extension().unwrap_or_default());
+            });
+            ui.horizontal(|ui| {
+                ui.label(tr("形式"));
+                ui.selectable_value(&mut self.mode, Mode::Zip(6), "ZIP");
+                ui.selectable_value(&mut self.mode, Mode::Seven(5), "7z");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr("圧縮レベル"));
+                for (level, label) in ["無圧縮", "最速", "低", "標準", "高", "最高"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    ui.selectable_value(&mut self.level, level, tr(label));
+                }
+            });
+            ui.horizontal(|ui| {
+                choice(
+                    ui,
+                    "分割サイズ",
+                    &mut self.split,
+                    &[
+                        0, 10, 100, 650, 700, 1024, 2048, 4092, 4480, 5120, 8128, 23040,
+                    ],
+                    "なし",
+                    " MiB",
+                );
+            });
+            if self.level == 0 {
+                ui.weak(tr("無圧縮では辞書と圧縮用スレッドを使用しません。"));
+            } else if let Mode::Zip(level) = self.effective_mode() {
+                ui.weak(crate::language::fill(
+                    "ZIPはDeflateで圧縮します。レベル {0}、1スレッド固定です。",
+                    level,
+                ));
+            } else {
+                let resources = self.resources.get_or_insert_with(Resources::new);
+                ui.horizontal_wrapped(|ui| {
+                    choice(
+                        ui,
+                        "辞書",
+                        &mut self.seven.dictionary,
+                        &[0, 1, 2, 4, 8, 16, 32, 64],
+                        "自動",
+                        " MiB",
+                    );
+                    choice(
+                        ui,
+                        "単語",
+                        &mut self.seven.word,
+                        &[0, 16, 24, 32, 48, 64, 128, 256],
+                        "自動",
+                        "",
+                    );
+                    choice(
+                        ui,
+                        "スレッド",
+                        &mut self.seven.threads,
+                        &resources.threads,
+                        "自動 (1)",
+                        "",
+                    );
+                });
+                let level = SEVEN_LEVELS[self.level];
+                let (encoder, _) = self.seven.encoder(level);
+                ui.weak(format!(
+                    "LZMA2 · {} {} MiB · {} {} · {} {}",
+                    tr("辞書"),
+                    u64::from(encoder.dict_size) / MIB,
+                    tr("単語"),
+                    encoder.nice_len,
+                    tr("スレッド"),
+                    self.seven.threads.max(1)
+                ));
+                if self.seven.threads == 0 {
+                    ui.weak(tr("自動では暗号化の有無にかかわらず1スレッドです。"));
+                }
+                resources.show_memory(ui, self.seven.estimated_bytes(level));
+            }
+            if let Err(error) = self.check_name() {
+                ui.colored_label(ui.visuals().error_fg_color, tr(&error.to_string()));
+            }
+            ui.weak(tr(if matches!(self.mode, Mode::Zip(_)) {
+                "空欄なら暗号化しません。ZIPではファイル名は表示されます。"
+            } else {
+                "空欄なら暗号化しません。7zではファイル名も暗号化します。"
+            }));
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                for (mode, label) in [
+                    (Mode::Extract, "同名フォルダー"),
+                    (Mode::Here, "ここに展開"),
+                    (Mode::Smart, "スマート"),
+                ] {
+                    ui.selectable_value(&mut self.mode, mode, tr(label));
+                }
+                if self.single {
+                    ui.selectable_value(&mut self.mode, Mode::Choose, tr("展開先を選択"));
+                }
+            });
+            if !self.single {
+                ui.checkbox(&mut self.choose_destination, tr("共通の展開先を選択する"));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr("同じ名前がある場合"));
+                ui.selectable_value(&mut self.collision, Collision::Number, tr("連番を付ける"));
+                ui.selectable_value(&mut self.collision, Collision::Ask, tr("上書きを確認"));
+                ui.selectable_value(&mut self.collision, Collision::Stop, tr("展開を中止"));
+            });
+            ui.weak(tr(if self.single {
+                "空欄なら暗号化された書庫の展開時に入力を求めます。"
+            } else {
+                "共通のパスワードを入力するか、空欄にして暗号化された書庫ごとに指定します。"
+            }));
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut *self.password)
+                .id(password_id)
+                .password(true)
+                .hint_text(tr("パスワード"))
+                .desired_width(f32::INFINITY),
+        );
+        if pack {
+            ui.add(
+                egui::TextEdit::singleline(&mut *self.repeat)
+                    .id(repeat_id)
+                    .password(true)
+                    .hint_text(tr("もう一度入力"))
+                    .desired_width(f32::INFINITY),
+            );
+            if self.password != self.repeat {
+                ui.colored_label(ui.visuals().error_fg_color, tr("パスワードが一致しません"));
+            } else if self.password.chars().any(char::is_control) {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    tr("パスワードに制御文字は使用できません"),
+                );
+            } else if self.unicode_zip() {
+                // パスワードを変換すると展開できなくなるので、必ず入力どおりに渡す。
+                ui.checkbox(&mut self.allow_unicode_zip, tr("半角英数字・記号以外を含むZIPパスワードを使う（一部のアプリでは展開できません）"));
+            } else {
+                self.allow_unicode_zip = false;
+            }
+        }
     }
 
     pub fn show(&mut self, ui: &egui::Ui) -> Option<bool> {
@@ -171,134 +335,12 @@ impl Options {
                 "パスワードを指定して展開"
             }));
             ui.separator();
-            if pack {
-                ui.horizontal(|ui| {
-                    ui.label(tr("名前"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.name)
-                            .desired_width(300.)
-                            .hint_text(tr("空欄なら自動で決定")),
-                    );
-                    ui.label(self.mode.extension().unwrap_or_default());
-                });
-                ui.horizontal(|ui| {
-                    ui.label(tr("形式"));
-                    ui.selectable_value(&mut self.mode, Mode::Zip(6), "ZIP");
-                    ui.selectable_value(&mut self.mode, Mode::Seven(5), "7z");
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(tr("圧縮レベル"));
-                    for (level, label) in ["無圧縮", "最速", "低", "標準", "高", "最高"]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        ui.selectable_value(&mut self.level, level, tr(label));
-                    }
-                });
-                ui.horizontal(|ui| {
-                    choice(
-                        ui,
-                        "分割サイズ",
-                        &mut self.split,
-                        &[
-                            0, 10, 100, 650, 700, 1024, 2048, 4092, 4480, 5120, 8128, 23040,
-                        ],
-                        "なし",
-                        " MiB",
-                    );
-                });
-                if matches!(self.mode, Mode::Seven(_)) && self.level > 0 {
-                    let resources = self.resources.get_or_insert_with(Resources::new);
-                    ui.horizontal_wrapped(|ui| {
-                        choice(
-                            ui,
-                            "辞書",
-                            &mut self.seven.dictionary,
-                            &[0, 1, 2, 4, 8, 16, 32, 64],
-                            "自動",
-                            " MiB",
-                        );
-                        choice(
-                            ui,
-                            "単語",
-                            &mut self.seven.word,
-                            &[0, 16, 24, 32, 48, 64, 128, 256],
-                            "自動",
-                            "",
-                        );
-                        choice(
-                            ui,
-                            "スレッド",
-                            &mut self.seven.threads,
-                            &resources.threads,
-                            "自動 (1)",
-                            "",
-                        );
-                    });
-                    resources.show_memory(ui, self.seven.estimated_bytes(SEVEN_LEVELS[self.level]));
-                }
-                if let Err(error) = self.check_name() {
-                    ui.colored_label(ui.visuals().error_fg_color, tr(&error.to_string()));
-                }
-                ui.weak(tr(if matches!(self.mode, Mode::Zip(_)) {
-                    "空欄なら暗号化しません。ZIPではファイル名は表示されます。"
-                } else {
-                    "空欄なら暗号化しません。7zではファイル名も暗号化します。"
-                }));
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    for (mode, label) in [
-                        (Mode::Extract, "同名フォルダー"),
-                        (Mode::Here, "ここに展開"),
-                        (Mode::Smart, "スマート"),
-                    ] {
-                        ui.selectable_value(&mut self.mode, mode, tr(label));
-                    }
-                    if self.single {
-                        ui.selectable_value(&mut self.mode, Mode::Choose, tr("展開先を選択"));
-                    }
-                });
-                if !self.single {
-                    ui.checkbox(&mut self.choose_destination, tr("共通の展開先を選択する"));
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(tr("同じ名前がある場合"));
-                    ui.selectable_value(&mut self.collision, Collision::Number, tr("連番を付ける"));
-                    ui.selectable_value(&mut self.collision, Collision::Ask, tr("上書きを確認"));
-                    ui.selectable_value(&mut self.collision, Collision::Stop, tr("展開を中止"));
-                });
-                ui.weak(tr(if self.single {
-                    "空欄なら暗号化された書庫の展開時に入力を求めます。"
-                } else {
-                    "共通のパスワードを入力するか、空欄にして暗号化された書庫ごとに指定します。"
-                }));
-            }
-            ui.add(
-                egui::TextEdit::singleline(&mut *self.password)
-                    .id(password_id)
-                    .password(true)
-                    .hint_text(tr("パスワード"))
-                    .desired_width(f32::INFINITY),
-            );
-            if pack {
-                ui.add(
-                    egui::TextEdit::singleline(&mut *self.repeat)
-                        .id(repeat_id)
-                        .password(true)
-                        .hint_text(tr("もう一度入力"))
-                        .desired_width(f32::INFINITY),
-                );
-                if self.password != self.repeat {
-                    ui.colored_label(ui.visuals().error_fg_color, tr("パスワードが一致しません"));
-                } else if self.password.chars().any(char::is_control) {
-                    ui.colored_label(ui.visuals().error_fg_color, tr("パスワードに制御文字は使用できません"));
-                } else if self.unicode_zip() {
-                    // パスワードを変換すると展開できなくなるので、必ず入力どおりに渡す。
-                    ui.checkbox(&mut self.allow_unicode_zip, tr("半角英数字・記号以外を含むZIPパスワードを使う（一部のアプリでは展開できません）"));
-                } else {
-                    self.allow_unicode_zip = false;
-                }
-            }
+            // 長い翻訳や小さなウィンドウでも、決定とキャンセルは表示したままにする。
+            egui::ScrollArea::vertical()
+                .id_salt("archive-options-body")
+                .auto_shrink([false, true])
+                .max_height((ui.ctx().content_rect().height() - 148.).max(80.))
+                .show(ui, |ui| self.fields(ui, password_id, repeat_id));
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button(tr("キャンセル")).clicked() {
@@ -356,6 +398,79 @@ fn choice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compression_display_uses_the_writer_level_and_actual_threads() {
+        for (index, expected) in [0, 1, 3, 6, 8, 9].into_iter().enumerate() {
+            let mut dialog = Options::new(Mode::Zip(6), true);
+            dialog.level = index;
+            // 7zから切り替えた場合にZIPへスレッド指定を持ち込まない。
+            dialog.seven.threads = 3;
+            assert!(dialog.effective_mode() == Mode::Zip(expected));
+            let job = dialog.into_job().unwrap();
+            assert!(job.mode == Mode::Zip(expected));
+            assert_eq!(job.seven.threads, 0);
+        }
+        for (mode, index, threads, expected) in [
+            (
+                Mode::Zip(6),
+                3,
+                0,
+                "ZIPはDeflateで圧縮します。レベル 6、1スレッド固定です。",
+            ),
+            (
+                Mode::Seven(5),
+                0,
+                0,
+                "無圧縮では辞書と圧縮用スレッドを使用しません。",
+            ),
+            (
+                Mode::Seven(5),
+                3,
+                0,
+                "自動では暗号化の有無にかかわらず1スレッドです。",
+            ),
+            (Mode::Seven(5), 3, 1, "圧縮用メモリの目安"),
+        ] {
+            let mut dialog = Options::new(mode, true);
+            dialog.level = index;
+            dialog.seven.threads = threads;
+            let ctx = egui::Context::default();
+            let mut draw = || {
+                let mut frame = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(920., 860.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        assert!(dialog.show(ui).is_none());
+                    },
+                );
+                frame.textures_delta.clear();
+                frame
+            };
+            draw();
+            let frame = draw();
+            let has = |label: &str| {
+                frame.shapes.iter().any(|s| {
+                    matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text().contains(label))
+                })
+            };
+            assert!(has(expected), "{expected}");
+            assert_eq!(
+                has("圧縮用メモリの目安"),
+                index > 0 && matches!(mode, Mode::Seven(_))
+            );
+            assert_eq!(
+                has("自動では暗号化"),
+                index > 0 && threads == 0 && matches!(mode, Mode::Seven(_))
+            );
+        }
+    }
 
     #[test]
     fn compression_dialog_translates_options_and_input_errors() {

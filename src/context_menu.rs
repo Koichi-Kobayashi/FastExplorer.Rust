@@ -210,12 +210,20 @@ fn frequent<T: Clone>(
     Ok(())
 }
 
+// 実際の出力名と同じ規則で候補を表記する。ファイル名中の & はアクセスキーにしない。
+fn archive_label(base: &Path, extension: &str) -> String {
+    let name = crate::archive::default_name(base)
+        .to_string_lossy()
+        .replace('&', "&&");
+    crate::language::fill("{0} を作成", format_args!("{name}{extension}"))
+}
+
 // 通常欄と「よく使う操作」で同じ候補・同じ実行条件を使う。各階層は別のHMENUを所有する。
 fn row_submenu(
     menu: &mut PopupMenu<RowCommand>,
     item: Item,
     tags: &crate::tags::Tags,
-    path: Option<&Path>,
+    archive_base: &Path,
     selection: &TagCounts<'_>,
 ) -> Result<()> {
     use crate::archive::Mode;
@@ -223,19 +231,22 @@ fn row_submenu(
         Item::Tag => return tag_menu(menu, tags, selection, RowCommand::Tag),
         Item::Compress => {
             menu.submenu(tr("圧縮"), |sub| {
-                for (label, level) in [
-                    (tr("ZIP（標準）"), 6),
-                    (tr("ZIP（速度優先）"), 1),
-                    (tr("ZIP（サイズ優先）"), 9),
-                ] {
-                    sub.add(label, RowCommand::Archive(Mode::Zip(level)))?;
-                }
-                sub.add(tr("7z（標準）"), RowCommand::Archive(Mode::Seven(5)))?;
-                sub.separator()?;
+                // WPF と同じく設定、標準のZIP、標準の7zの順。従来の即時圧縮も残す。
                 sub.add(
                     tr("圧縮の設定・パスワード…"),
                     RowCommand::ArchiveOptions(Mode::Zip(6)),
-                )
+                )?;
+                sub.add(
+                    &archive_label(archive_base, ".zip"),
+                    RowCommand::Archive(Mode::Zip(6)),
+                )?;
+                sub.add(
+                    &archive_label(archive_base, ".7z"),
+                    RowCommand::Archive(Mode::Seven(5)),
+                )?;
+                sub.separator()?;
+                sub.add(tr("ZIP（速度優先）"), RowCommand::Archive(Mode::Zip(1)))?;
+                sub.add(tr("ZIP（サイズ優先）"), RowCommand::Archive(Mode::Zip(9)))
             })?;
         }
         Item::Extract => {
@@ -251,12 +262,15 @@ fn row_submenu(
                     RowCommand::Archive(Mode::Smart),
                 )?;
                 sub.add(tr("ここに展開"), RowCommand::Archive(Mode::Here))?;
-                let stem = path
-                    .map(crate::archive::archive_path)
-                    .as_deref()
-                    .and_then(Path::file_stem)
-                    .map(|s| s.to_string_lossy().replace('&', "&&"))
-                    .unwrap_or_else(|| "*".into());
+                let stem = match selection {
+                    TagCounts::One(path) => Some(*path),
+                    TagCounts::Many(_) => None,
+                }
+                .map(crate::archive::archive_path)
+                .as_deref()
+                .and_then(Path::file_stem)
+                .map(|s| s.to_string_lossy().replace('&', "&&"))
+                .unwrap_or_else(|| "*".into());
                 sub.add(
                     &crate::language::fill("{0} へ展開", stem),
                     RowCommand::Archive(Mode::Extract),
@@ -306,8 +320,10 @@ pub fn choose(
             }
             let selection =
                 path.map_or_else(|| TagCounts::Many(paths.tag_counts(tags)), TagCounts::One);
-            let build =
-                |m: &mut PopupMenu<RowCommand>, item| row_submenu(m, item, tags, path, &selection);
+            let archive_base = path.unwrap_or_else(|| paths.archive_base());
+            let build = |m: &mut PopupMenu<RowCommand>, item| {
+                row_submenu(m, item, tags, archive_base, &selection)
+            };
             for &item in &groups {
                 build(&mut menu, item)?;
             }
@@ -950,6 +966,62 @@ impl<T> Drop for PopupMenu<T> {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{GetMenuState, GetSubMenu, MF_BYPOSITION};
+
+    #[test]
+    fn archive_menu_preserves_default_names_shortcuts_and_single_selection_rules() -> Result<()> {
+        use crate::archive::Mode;
+        let file = Path::new(r"C:\和&文\会議📁.txt");
+        let parent = file.parent().unwrap();
+        let tags = crate::tags::Tags::default();
+        for lang in crate::language::Language::all() {
+            lang.with_active(|| {
+                let named = archive_label(file, ".zip");
+                assert!(named.contains("会議📁.txt.zip"));
+                assert!(archive_label(parent, ".7z").contains("和&&文.7z"));
+                assert!(archive_label(Path::new(r"C:\"), ".zip").contains("Archive.zip"));
+                if lang != crate::language::Language::default() {
+                    assert_ne!(tr("{0} を作成"), "{0} を作成");
+                }
+            });
+        }
+        for single in [true, false] {
+            let mut menu = PopupMenu::new()?;
+            let selection = if single {
+                TagCounts::One(file)
+            } else {
+                TagCounts::Many((2, Default::default()))
+            };
+            for item in [Item::Compress, Item::Extract] {
+                row_submenu(
+                    &mut menu,
+                    item,
+                    &tags,
+                    if single { file } else { parent },
+                    &selection,
+                )?;
+            }
+            assert!(matches!(
+                menu.commands.as_slice(),
+                [
+                    RowCommand::ArchiveOptions(Mode::Zip(6)),
+                    RowCommand::Archive(Mode::Zip(6)),
+                    RowCommand::Archive(Mode::Seven(5)),
+                    RowCommand::Archive(Mode::Zip(1)),
+                    RowCommand::Archive(Mode::Zip(9)),
+                    RowCommand::Archive(Mode::Choose),
+                    RowCommand::Archive(Mode::Smart),
+                    RowCommand::Archive(Mode::Here),
+                    RowCommand::Archive(Mode::Extract),
+                    RowCommand::ArchiveOptions(Mode::Extract),
+                ]
+            ));
+            let extract = unsafe { GetSubMenu(menu.handle, 1) };
+            let state = unsafe { GetMenuState(extract, 0, MF_BYPOSITION) };
+            assert_ne!(state, u32::MAX);
+            assert_eq!(state & MF_GRAYED.0 == 0, single);
+        }
+        Ok(())
+    }
 
     #[test]
     fn background_paste_and_favorites_use_the_same_mock_clipboard_formats() -> Result<()> {
