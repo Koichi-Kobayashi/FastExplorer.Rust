@@ -170,6 +170,7 @@ impl Job {
             .for_each_entries(|entry, reader| {
                 self.check()?;
                 let path = output.join(relative(&entry.name)?);
+                self.processing(&entry.name);
                 if entry.is_directory {
                     fs::create_dir_all(path)?;
                 } else {

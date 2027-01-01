@@ -367,11 +367,19 @@ impl Plan {
         }
         // 上書き対象がなければ、従来どおり最上位をまとめて移動する。
         job.finishing.store(true, Relaxed);
+        let mut published = outcome::Batch::default();
         for (n, item) in self.items.into_iter().enumerate() {
-            move_without_replace(&item.staged, &item.target).map_err(|e| {
+            if let Err(e) = move_without_replace(&item.staged, &item.target) {
+                published.finish(job, true);
                 let message = fill("{0}件反映後に展開を中止しました。", n);
-                io::Error::other(format!("{message} {}  {e}", item.target.display()))
-            })?;
+                return Err(io::Error::other(format!(
+                    "{message} {}  {e}",
+                    item.target.display()
+                )));
+            }
+            if let (Some(folder), Some(name)) = (item.target.parent(), item.target.file_name()) {
+                published.record(folder, name.to_owned(), false, false);
+            }
         }
         Ok(())
     }
@@ -419,7 +427,19 @@ impl Job {
         if matches!(answer, Answer::Number) {
             return self.publish_new(outputs, dest, Collision::Number);
         }
+        // 既存の木に結合した子や置き換えた項目を選ばない。全体が成功した時だけ選択を渡す。
+        let mut created = outcome::Batch::default();
+        for item in &plan.items {
+            if item.replacement.is_none()
+                && item.target.parent() == Some(dest)
+                && let Some(name) = item.target.file_name()
+                && item.staged.is_dir()
+            {
+                created.record(dest, name.to_owned(), false, true);
+            }
+        }
         plan.publish(self)?;
+        created.finish(self, false);
         Ok(first)
     }
 }

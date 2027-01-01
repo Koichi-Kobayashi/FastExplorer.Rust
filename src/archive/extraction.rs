@@ -373,23 +373,39 @@ impl Job {
         self.check()?;
         self.finishing.store(true, Relaxed);
         let mut selected = None;
-        for (n, (_, output, mut stem, ext)) in outputs.into_iter().enumerate() {
+        let mut batch = outcome::Batch::default();
+        for (n, (_, output, stem, ext)) in outputs.into_iter().enumerate() {
+            // 「ここに展開」でできた直下のフォルダーも対象。拡張子を分離した出力はファイル。
+            let grouped = ext.is_empty() && output.is_dir();
+            let mut requested = stem.clone();
+            requested.push(&ext);
             let name = if collision == Collision::Stop {
                 // 事前確認後に同名項目が作られた場合も、上書きも削除もしない。
-                stem.push(ext);
-                fast_explorer::shell::move_without_replace(&output, &destination.join(&stem))
-                    .map(|()| stem)
+                fast_explorer::shell::move_without_replace(&output, &destination.join(&requested))
+                    .map(|()| requested.clone())
                     .map_err(io::Error::other)
             } else {
                 publish_unique(&output, destination, stem, &ext)
+            };
+            let name = match name {
+                Ok(name) => name,
+                Err(e) => {
+                    batch.finish(self, true);
+                    let message =
+                        crate::language::fill("最上位の{0}件を展開後、出力に失敗しました。", n);
+                    return Err(io::Error::other(format!(
+                        "{message} {}  {e}",
+                        destination.join(&requested).display()
+                    )));
+                }
+            };
+            if selected.is_none() {
+                selected = Some(name.clone());
             }
-            .map_err(|e| {
-                let message =
-                    crate::language::fill("最上位の{0}件を展開後、出力に失敗しました。", n);
-                io::Error::other(format!("{message} {e}"))
-            })?;
-            selected.get_or_insert(name);
+            let numbered = name != requested;
+            batch.record(destination, name, numbered, grouped);
         }
+        batch.finish(self, false);
         selected.ok_or_else(|| io::Error::other("展開する項目がありません"))
     }
 }

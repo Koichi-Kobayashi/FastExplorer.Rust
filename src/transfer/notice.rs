@@ -307,11 +307,23 @@ impl Review {
 // Shell のエラー文は転送ワーカーで一度だけ取得し、UIには表示用の情報だけを渡す。
 // 結果の履歴やタグ、ファイル操作のためのハンドルは保持しない。
 pub(crate) struct IssueReport {
+    heading: &'static str,
     rows: Vec<(String, String)>,
     omitted: usize,
 }
 
 impl IssueReport {
+    pub(crate) fn title(&self) -> &str {
+        tr(self.heading)
+    }
+    pub(crate) fn extracted(rows: Vec<(String, String)>, omitted: usize) -> Arc<Self> {
+        Arc::new(Self {
+            heading: "展開結果",
+            rows,
+            omitted,
+        })
+    }
+
     pub(crate) fn new(issues: &fast_explorer::shell::TransferIssues) -> Option<Arc<Self>> {
         if issues.examples.is_empty() && issues.stopped.is_none() {
             return None;
@@ -335,6 +347,7 @@ impl IssueReport {
             )
         }));
         Some(Arc::new(Self {
+            heading: "転送エラーの詳細",
             rows,
             omitted: issues.omitted,
         }))
@@ -342,7 +355,7 @@ impl IssueReport {
 
     pub(crate) fn show(&self, ui: &mut Ui) {
         let size = ui.ctx().content_rect().size();
-        ui.strong(tr("転送エラーの詳細"));
+        ui.strong(self.title());
         if self.omitted > 0 {
             ui.label(fill("詳細を省略した通知 {0} 件", self.omitted));
         }

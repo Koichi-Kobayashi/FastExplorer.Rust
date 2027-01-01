@@ -2,6 +2,7 @@
 mod extraction;
 mod input;
 mod options;
+mod outcome;
 mod overwrite;
 mod seven;
 mod volumes;
@@ -86,6 +87,7 @@ pub struct Job {
     part_size: u64,
     seven: seven::Settings,
     extraction: extraction::Settings,
+    output: outcome::Published,
     stem: Option<OsString>,
     pub split_total: AtomicU64,
     pub split_done: AtomicU64,
@@ -99,6 +101,8 @@ pub struct Job {
     pub finishing: AtomicBool,
     pub confirm: AtomicBool,
     pub approved: AtomicBool,
+    // 項目が変わったときだけ更新し、画面側は既存の進捗タイマーで読む。
+    current: std::sync::Mutex<String>,
 }
 
 impl Job {
@@ -110,6 +114,7 @@ impl Job {
             part_size: 0,
             seven: Default::default(),
             extraction: Default::default(),
+            output: Default::default(),
             stem: None,
             split_total: 0.into(),
             split_done: 0.into(),
@@ -123,6 +128,30 @@ impl Job {
             finishing: false.into(),
             confirm: false.into(),
             approved: false.into(),
+            current: Default::default(),
+        }
+    }
+    pub(crate) fn current_item(&self) -> Option<String> {
+        let name = self.current.try_lock().ok()?;
+        (!name.is_empty()).then(|| name.clone())
+    }
+    fn processing(&self, name: &str) {
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        // 同じ領域を繰り返し使い、読み書きのバッファ単位ではロックしない。
+        current.clear();
+        if name.len() <= 1024 {
+            current.push_str(name);
+        } else {
+            // UNC 等の長い名前も UTF-8 文字の途中で切らず、末尾のファイル名を優先する。
+            current.push('…');
+            current.push_str(&name[name.ceil_char_boundary(name.len() - 1024)..]);
+        }
+    }
+    pub(crate) fn compression_threads(&self) -> Option<u32> {
+        match self.mode {
+            Mode::Zip(level) if level > 0 => Some(1),
+            Mode::Seven(level) if level > 0 => Some(self.seven.threads.max(1)),
+            _ => None,
         }
     }
     fn check(&self) -> io::Result<()> {
@@ -259,16 +288,19 @@ impl Job {
         let mut outputs = Vec::new();
         for (index, source) in paths.iter().enumerate() {
             self.check()?;
+            self.processing(&source.file_name().unwrap_or_default().to_string_lossy());
             let archive_path = volumes::archive_path(source);
             let ext = archive_path.extension().unwrap_or_default();
             let output = temp.path().join(index.to_string());
-            if ext.eq_ignore_ascii_case("zip") {
-                self.extract(source, &output)?;
+            let result = if ext.eq_ignore_ascii_case("zip") {
+                self.extract(source, &output)
             } else if ext.eq_ignore_ascii_case("7z") {
-                self.extract_seven(source, &output)?;
+                self.extract_seven(source, &output)
             } else {
-                return Err(io::Error::other("ZIPまたは7zファイルを選択してください"));
-            }
+                Err(io::Error::other("ZIPまたは7zファイルを選択してください"))
+            };
+            // ここでは全書庫がまだ一時領域にある。出力の確定後に起きた失敗と区別する。
+            result.map_err(|e| outcome::unpack_error(source, index, paths.len(), e))?;
             // 手入力時は検証済みの書庫全体をフォルダー単位で公開する。
             // 同名があっても中身を混ぜず、書庫が壊れていれば空フォルダーも残さない。
             if let Some(name) = new_folder {
@@ -328,6 +360,7 @@ impl Job {
         let mut folders = Folders::default();
         for input in files {
             self.check()?;
+            self.processing(&input.name);
             let options =
                 options.last_modified_time(zip_time(input.version.modified).unwrap_or_default());
             if let Some(file) = folders.open(&input)? {
@@ -396,7 +429,9 @@ impl Job {
             } else {
                 archive.by_index(i)?
             };
-            let path = output.join(relative(&entry.name()?)?);
+            let name = entry.name()?;
+            let path = output.join(relative(&name)?);
+            self.processing(&name);
             if entry.is_dir() {
                 fs::create_dir_all(&path)?;
             } else {
@@ -730,6 +765,25 @@ mod tests {
     }
 
     #[test]
+    fn archive_progress_keeps_the_last_item_and_valid_unicode() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("資料😀.txt");
+        fs::write(&path, b"test")?;
+        for mode in [Mode::Zip(1), Mode::Seven(1)] {
+            let job = Job::new(mode);
+            let archive = root.path().join(job.process(vec![path.clone()])?);
+            assert_eq!(job.current_item().as_deref(), Some("資料😀.txt"));
+            let unpack = Job::new(Mode::Extract);
+            unpack.process(vec![archive])?;
+            assert_eq!(unpack.current_item().as_deref(), Some("資料😀.txt"));
+            unpack.processing(&format!("{}資料😀.txt", "長い😀/".repeat(300)));
+            let tail = unpack.current_item().unwrap();
+            assert!(tail.len() <= 1027 && tail.ends_with("資料😀.txt"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bad_second_zip_prevents_publication_of_first() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
@@ -739,11 +793,10 @@ mod tests {
         let bad = root.join("bad.zip");
         fs::write(&bad, "invalid")?;
         let dest = tempfile::tempdir()?;
-        assert!(
-            Job::new(Mode::Here)
-                .process_to(&[good, bad], dest.path())
-                .is_err()
-        );
+        let error = Job::new(Mode::Here)
+            .process_to(&[good, bad], dest.path())
+            .unwrap_err();
+        assert!(error.to_string().contains("bad.zip (2 / 2)"));
         assert!(dest.path().read_dir()?.next().is_none());
         Ok(())
     }

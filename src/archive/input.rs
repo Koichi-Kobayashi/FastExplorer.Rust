@@ -137,6 +137,7 @@ impl Job {
                 .and_then(Path::to_str)
                 .ok_or_else(|| io::Error::other("書庫に変換できない名前です"))?
                 .replace('\\', "/");
+            self.processing(&name);
             let input = Input {
                 path,
                 name,

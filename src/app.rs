@@ -3432,6 +3432,12 @@ impl Explorer {
                 if index == self.active && matches!(result.as_ref(), Ok(None)) {
                     self.note = crate::language::tr("操作が完了しました").into();
                 }
+                if let Some(report) = archive.as_ref().and_then(|job| job.output_report()) {
+                    if result.is_ok() {
+                        self.note = crate::language::tr("展開結果").to_owned();
+                    }
+                    self.transfer_report = Some((self.note.clone(), report));
+                }
                 if refresh {
                     // タグ一覧は保存完了時の新しいパスで再検索する。古いタグ情報で
                     // 仮想タブを先に読み直すと、選択を引き継ぐ前に行が消えてしまう。
@@ -4425,11 +4431,16 @@ impl Explorer {
         }
         let owner = shell::picker::Owner::current();
         let job = Arc::new(job);
+        self.transfer_report = None;
         self.archive = Some(job.clone());
         self.run_background(
             move || {
-                job.run(paths, owner)
-                    .map(|name| name.map(ItemChange::Published))
+                job.run(paths, owner).map(|name| {
+                    name.map(|first| match job.extracted_names() {
+                        Some(names) => ItemChange::Transferred(names),
+                        None => ItemChange::Published(first),
+                    })
+                })
             },
             true,
             context,
@@ -4640,6 +4651,9 @@ impl Explorer {
         );
     }
 }
+
+#[cfg(test)]
+mod archive_tests;
 
 #[cfg(test)]
 mod tests {

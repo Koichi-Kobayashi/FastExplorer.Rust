@@ -2851,7 +2851,7 @@ fn transfer_status(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect) -> bool {
         }
         let response = ui
             .place(button, egui::Button::new(tr("詳細")))
-            .on_hover_text(tr("転送エラーの詳細"));
+            .on_hover_text(report.title());
         egui::Popup::menu(&response)
             .width((ui.ctx().content_rect().width() - 64.).clamp(120., 560.))
             .show(|ui| report.show(ui));

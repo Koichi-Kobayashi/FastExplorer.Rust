@@ -36,6 +36,7 @@ impl Read for Source<'_> {
             return Ok(0);
         }
         if let Some(input) = self.pending.take() {
+            self.job.processing(&input.name);
             // ソリッド圧縮の SeqReader はフォルダーと空ファイルも格納順に読む。
             // 同時には 1 項目だけ開き、親のハンドルはブロックをまたいで共有する。
             self.file = self
@@ -137,6 +138,7 @@ pub(super) fn write(
                     Some(source)
                 } else {
                     // 単独ブロックのフォルダーはライブラリが read を呼ばない。
+                    job.processing(&input.name);
                     folders.borrow_mut().open(input)?;
                     None
                 };

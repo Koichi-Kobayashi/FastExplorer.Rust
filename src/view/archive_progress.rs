@@ -225,6 +225,17 @@ fn content(ui: &mut Ui, job: &Job, scheme: Scheme, elapsed: f64) {
     if job.show_extract_prompt(ui) {
         return;
     }
+    if !job.finishing.load(Relaxed) && job.split_total.load(Relaxed) == 0 {
+        ui.horizontal(|ui| {
+            if let Some(count) = job.compression_threads() {
+                ui.weak(format!("{} {count}", tr("スレッド")));
+            }
+            if let Some(name) = job.current_item() {
+                ui.add(egui::Label::new(&name).truncate())
+                    .on_hover_text(name);
+            }
+        });
+    }
     let size = job.size.load(Relaxed);
     let bytes = job.bytes.load(Relaxed);
     let total = job.total.load(Relaxed);
@@ -316,6 +327,21 @@ fn content(ui: &mut Ui, job: &Job, scheme: Scheme, elapsed: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_progress_only_shows_threads_for_compression() {
+        use crate::archive::Mode;
+        for (mode, threads) in [
+            (Mode::Zip(1), Some(1)),
+            (Mode::Seven(5), Some(1)),
+            (Mode::Here, None),
+            (Mode::Seven(0), None),
+        ] {
+            let job = Job::new(mode);
+            assert_eq!(job.compression_threads(), threads);
+            assert!(job.current_item().is_none());
+        }
+    }
 
     #[test]
     fn extraction_progress_translates_counts_and_times() {
