@@ -27,8 +27,8 @@
 
 <p align="center">
   <a href="#try-it"><strong>Download or build</strong></a> ·
-  <a href="docs/guide.md">User guide</a> ·
-  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="docs/guide.en.md">User guide</a> ·
+  <a href="CHANGELOG.en.md">Changelog</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="docs/feature-matrix.md">WPF porting progress</a>
 </p>
@@ -36,7 +36,7 @@
 > [!IMPORTANT]
 > **If you use the WPF version**, the Rust app shares its settings, favorites, tabs, tags, and column widths with the WPF app by default. The published WPF version doesn’t yet guard against conflicting writes. Quit the WPF app completely, including any instance running in the background, and back up your settings. For your first run, [use a separate test profile](#try-it).
 
-The user guide, changelog, and other project documentation linked here are in Japanese.
+The technical notes on performance, settings compatibility and the WPF port are in Japanese.
 
 ## Group tabs by project
 
@@ -44,7 +44,7 @@ Group your shoot locations under “A Trip to Shinshu” and your editing and pr
 
 <img src="docs/readme/en/tabs.jpg" width="100%" alt="Fast Explorer in light mode with blue and orange vertical tab groups beside a list of photos from Kamikochi">
 
-Use the arrows in the title bar to retrace your steps through the tabs you visited. Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>T</kbd> to reopen a closed tab with its filter and scroll position intact. [Working with tabs](docs/guide.md#縦タブとタブの選択履歴)
+Use the arrows in the title bar to retrace your steps through the tabs you visited. Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>T</kbd> to reopen a closed tab with its filter and scroll position intact. [Working with tabs](docs/guide.en.md#guide-vertical-tabs)
 
 ## Open two folders side by side
 
@@ -52,7 +52,7 @@ Keep your photos in view on the left. On the right, find the folder where you’
 
 <img src="docs/readme/en/split.jpg" width="100%" alt="Fast Explorer in dark mode with photos from Kamikochi in the left pane and production files for the photo book in the right pane">
 
-Use the split view button on the toolbar to switch between one and two panes. As you drag a file to the other pane, hold <kbd>Ctrl</kbd> to copy it or <kbd>Shift</kbd> to move it on the same drive. If you drop a file from another drive into the Rust app’s file list, it’s copied even if you hold <kbd>Shift</kbd>. [Split view and separate windows](docs/guide.md#左右分割と別ウィンドウ)
+Use the split view button on the toolbar to switch between one and two panes. As you drag a file to the other pane, hold <kbd>Ctrl</kbd> to copy it or <kbd>Shift</kbd> to move it on the same drive. If you drop a file from another drive into the Rust app’s file list, it’s copied even if you hold <kbd>Shift</kbd>. [Split view and separate windows](docs/guide.en.md#guide-split-view)
 
 ## Try the keyboard shortcuts
 
@@ -65,7 +65,7 @@ Use the split view button on the toolbar to switch between one and two panes. As
 | Extract ZIP or 7z archives | Press <kbd>Ctrl</kbd> + <kbd>E</kbd> to choose a destination or <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>E</kbd> for smart extraction. |
 | Sort only the right pane by date modified | In split view, run `/R sort date`. Use `/help` for the full command list. |
 
-[All keyboard shortcuts](docs/guide.md#キー操作) · [Color-coded tags](docs/guide.md#タグ) · [Git status](docs/guide.md#gitなどのアイコンオーバーレイ) · [Undo and redo](docs/guide.md#操作履歴) · [Themes and background images](docs/guide.md#設定と操作ガイド)
+[All keyboard shortcuts](docs/guide.en.md#guide-shortcuts) · [Color-coded tags](docs/guide.en.md#guide-tags) · [Git status](docs/guide.en.md#guide-overlays) · [Undo and redo](docs/guide.en.md#guide-history) · [Themes and background images](docs/guide.en.md#guide-settings)
 
 <a id="benchmarks"></a>
 

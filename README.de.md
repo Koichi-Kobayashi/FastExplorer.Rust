@@ -27,8 +27,8 @@
 
 <p align="center">
   <a href="#try-it"><strong>Download und Build</strong></a> ·
-  <a href="docs/guide.md">Anleitung</a> ·
-  <a href="CHANGELOG.md">Änderungen</a> ·
+  <a href="docs/guide.de.md">Anleitung</a> ·
+  <a href="CHANGELOG.de.md">Änderungen</a> ·
   <a href="#benchmarks">Leistungsmessung</a> ·
   <a href="docs/feature-matrix.md">Stand der WPF-Portierung</a>
 </p>
@@ -38,7 +38,7 @@
 >
 > Beim regulären Start teilen sich beide Versionen Einstellungen, Favoriten, Tabs, Tags und Spaltenbreiten. Die veröffentlichte WPF-Version schützt noch nicht vor Konflikten bei gleichzeitigen Schreibzugriffen. Beenden Sie auch im Hintergrund laufende WPF-Instanzen und sichern Sie Ihre Einstellungen. Verwenden Sie beim ersten Start ein [separates Testprofil](#try-it).
 
-Die verlinkte Anleitung, das Änderungsprotokoll und die weiterführende Dokumentation sind auf Japanisch.
+Die technischen Hinweise zu Leistung, Kompatibilität der Einstellungen und Stand der WPF-Portierung sind auf Japanisch.
 
 ## Tabs nach Aufgabe gruppieren
 
@@ -46,7 +46,7 @@ Fassen Sie die Ordner der einzelnen Aufnahmeorte unter „Reise nach Shinshu“ 
 
 <img src="docs/readme/de/tabs.jpg" width="100%" alt="Fast Explorer im hellen Design mit blauen und orangefarbenen vertikalen Tabgruppen neben der Fotoliste aus Kamikochi">
 
-Mit den Pfeilen in der Titelleiste navigieren Sie durch den Verlauf Ihrer Tab-Auswahl. <kbd>Strg</kbd> + <kbd>Umschalt</kbd> + <kbd>T</kbd> öffnet einen geschlossenen Tab wieder, einschließlich Filter und Scrollposition. [Mit Tabs arbeiten](docs/guide.md#縦タブとタブの選択履歴)
+Mit den Pfeilen in der Titelleiste navigieren Sie durch den Verlauf Ihrer Tab-Auswahl. <kbd>Strg</kbd> + <kbd>Umschalt</kbd> + <kbd>T</kbd> öffnet einen geschlossenen Tab wieder, einschließlich Filter und Scrollposition. [Mit Tabs arbeiten](docs/guide.de.md#guide-vertical-tabs)
 
 ## Zwei Ordner nebeneinander anzeigen
 
@@ -54,7 +54,7 @@ Lassen Sie links die Fotos geöffnet, während Sie rechts den Ordner für die Dr
 
 <img src="docs/readme/de/split.jpg" width="100%" alt="Fast Explorer im dunklen Design mit geteilter Ansicht. Links die Fotos aus Kamikochi, rechts die Projektdateien des Fotobuchs">
 
-Die Schaltfläche für die geteilte Ansicht in der Symbolleiste schaltet zwischen einer und zwei Seiten um. Ziehen Sie eine Datei auf die andere Seite und halten Sie zum Kopieren <kbd>Strg</kbd> gedrückt. Auf demselben Laufwerk können Sie die Datei mit <kbd>Umschalt</kbd> verschieben. Wenn Sie eine Datei von einem anderen Laufwerk in die Dateiliste der Rust-Version ziehen, wird sie auch mit <kbd>Umschalt</kbd> kopiert. [Geteilte Ansicht und separate Fenster](docs/guide.md#左右分割と別ウィンドウ)
+Die Schaltfläche für die geteilte Ansicht in der Symbolleiste schaltet zwischen einer und zwei Seiten um. Ziehen Sie eine Datei auf die andere Seite und halten Sie zum Kopieren <kbd>Strg</kbd> gedrückt. Auf demselben Laufwerk können Sie die Datei mit <kbd>Umschalt</kbd> verschieben. Wenn Sie eine Datei von einem anderen Laufwerk in die Dateiliste der Rust-Version ziehen, wird sie auch mit <kbd>Umschalt</kbd> kopiert. [Geteilte Ansicht und separate Fenster](docs/guide.de.md#guide-split-view)
 
 ## Mit der Tastatur arbeiten
 
@@ -67,7 +67,7 @@ Die Schaltfläche für die geteilte Ansicht in der Symbolleiste schaltet zwische
 | ZIP- oder 7z-Archive entpacken | Mit <kbd>Strg</kbd> + <kbd>E</kbd> das Ziel wählen oder mit <kbd>Strg</kbd> + <kbd>Umschalt</kbd> + <kbd>E</kbd> das intelligente Entpacken starten. |
 | Nur rechts nach Änderungsdatum sortieren | In der geteilten Ansicht `/R sort date` ausführen. `/help` zeigt alle Befehle. |
 
-[Alle Tastenkombinationen](docs/guide.md#キー操作) · [Farbige Tags](docs/guide.md#タグ) · [Git-Status](docs/guide.md#gitなどのアイコンオーバーレイ) · [Rückgängig machen und wiederholen](docs/guide.md#操作履歴) · [Designs und Hintergrundbilder](docs/guide.md#設定と操作ガイド)
+[Alle Tastenkombinationen](docs/guide.de.md#guide-shortcuts) · [Farbige Tags](docs/guide.de.md#guide-tags) · [Git-Status](docs/guide.de.md#guide-overlays) · [Rückgängig machen und wiederholen](docs/guide.de.md#guide-history) · [Designs und Hintergrundbilder](docs/guide.de.md#guide-settings)
 
 <a id="benchmarks"></a>
 

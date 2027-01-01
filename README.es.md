@@ -27,8 +27,8 @@
 
 <p align="center">
   <a href="#try-it"><strong>Descargar o compilar</strong></a> ·
-  <a href="docs/guide.md">Guía de uso</a> ·
-  <a href="CHANGELOG.md">Historial de cambios</a> ·
+  <a href="docs/guide.es.md">Guía de uso</a> ·
+  <a href="CHANGELOG.es.md">Historial de cambios</a> ·
   <a href="#benchmarks">Rendimiento</a> ·
   <a href="docs/feature-matrix.md">Progreso de la migración desde WPF</a>
 </p>
@@ -36,7 +36,7 @@
 > [!IMPORTANT]
 > **Si utilizas la versión WPF**, ten en cuenta que, al iniciar la aplicación de la forma habitual, ambas versiones comparten la configuración, los favoritos, las pestañas, las etiquetas y los anchos de columna. La versión publicada de WPF aún no evita los conflictos de escritura simultánea. Cierra por completo la versión WPF, incluso si está en espera en segundo plano, y haz una copia de seguridad de tu configuración. Para empezar, [usa un perfil de prueba](#try-it).
 
-La guía de uso, el historial de cambios y el resto de la documentación enlazada del proyecto están en japonés.
+Las notas técnicas sobre rendimiento, compatibilidad de la configuración y migración desde WPF están en japonés.
 
 ## Agrupa las pestañas por proyecto
 
@@ -44,7 +44,7 @@ Por ejemplo, reúne las carpetas de cada lugar que fotografiaste en «Viaje a Sh
 
 <img src="docs/readme/es/tabs.jpg" width="100%" alt="Fast Explorer en modo claro con grupos de pestañas verticales en azul y naranja y la lista de fotos de Kamikochi">
 
-Las flechas de la barra de título te permiten volver a las pestañas en el orden en que las visitaste. Con <kbd>Ctrl</kbd> + <kbd>Mayús</kbd> + <kbd>T</kbd> puedes recuperar una pestaña cerrada con su filtro y su posición de desplazamiento. [Cómo usar las pestañas](docs/guide.md#縦タブとタブの選択履歴)
+Las flechas de la barra de título te permiten volver a las pestañas en el orden en que las visitaste. Con <kbd>Ctrl</kbd> + <kbd>Mayús</kbd> + <kbd>T</kbd> puedes recuperar una pestaña cerrada con su filtro y su posición de desplazamiento. [Cómo usar las pestañas](docs/guide.es.md#guide-vertical-tabs)
 
 ## Abre dos carpetas en paralelo
 
@@ -52,7 +52,7 @@ Mantén la lista de fotos a la izquierda mientras buscas a la derecha la carpeta
 
 <img src="docs/readme/es/split.jpg" width="100%" alt="Fast Explorer con el tema oscuro y la vista dividida. A la izquierda aparecen fotos de Kamikochi y a la derecha, los archivos de producción del álbum">
 
-Activa o desactiva la vista dividida con el botón de la barra de herramientas. Al arrastrar un archivo al otro panel, mantén pulsada la tecla <kbd>Ctrl</kbd> para copiarlo o <kbd>Mayús</kbd> para moverlo dentro de la misma unidad. Si lo sueltas en la lista de archivos de la versión Rust desde otra unidad, se copiará incluso con <kbd>Mayús</kbd>. [Vista dividida y ventanas independientes](docs/guide.md#左右分割と別ウィンドウ)
+Activa o desactiva la vista dividida con el botón de la barra de herramientas. Al arrastrar un archivo al otro panel, mantén pulsada la tecla <kbd>Ctrl</kbd> para copiarlo o <kbd>Mayús</kbd> para moverlo dentro de la misma unidad. Si lo sueltas en la lista de archivos de la versión Rust desde otra unidad, se copiará incluso con <kbd>Mayús</kbd>. [Vista dividida y ventanas independientes](docs/guide.es.md#guide-split-view)
 
 ## Prueba los atajos de teclado
 
@@ -65,7 +65,7 @@ Activa o desactiva la vista dividida con el botón de la barra de herramientas. 
 | Extraer archivos ZIP o 7z | Pulsa <kbd>Ctrl</kbd> + <kbd>E</kbd> para elegir el destino o <kbd>Ctrl</kbd> + <kbd>Mayús</kbd> + <kbd>E</kbd> para la extracción inteligente. |
 | Ordenar solo el panel derecho por fecha de modificación | En la vista dividida, ejecuta `/R sort date`. Consulta la lista de comandos con `/help`. |
 
-[Todos los atajos](docs/guide.md#キー操作) · [Etiquetas de colores](docs/guide.md#タグ) · [Estado de Git](docs/guide.md#gitなどのアイコンオーバーレイ) · [Deshacer y rehacer](docs/guide.md#操作履歴) · [Temas e imágenes de fondo](docs/guide.md#設定と操作ガイド)
+[Todos los atajos](docs/guide.es.md#guide-shortcuts) · [Etiquetas de colores](docs/guide.es.md#guide-tags) · [Estado de Git](docs/guide.es.md#guide-overlays) · [Deshacer y rehacer](docs/guide.es.md#guide-history) · [Temas e imágenes de fondo](docs/guide.es.md#guide-settings)
 
 <a id="benchmarks"></a>
 

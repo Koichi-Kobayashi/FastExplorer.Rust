@@ -27,8 +27,8 @@
 
 <p align="center">
   <a href="#try-it"><strong>다운로드 및 빌드</strong></a> ·
-  <a href="docs/guide.md">사용 가이드</a> ·
-  <a href="CHANGELOG.md">업데이트 내역</a> ·
+  <a href="docs/guide.ko.md">사용 가이드</a> ·
+  <a href="CHANGELOG.ko.md">업데이트 내역</a> ·
   <a href="#benchmarks">성능 측정</a> ·
   <a href="docs/feature-matrix.md">WPF 버전 이식 현황</a>
 </p>
@@ -36,7 +36,7 @@
 > [!IMPORTANT]
 > **WPF 버전 사용자 안내** 일반적인 방법으로 실행하면 Rust 버전과 WPF 버전이 설정, 즐겨찾기, 탭, 태그, 열 너비를 공유합니다. 이미 배포된 WPF 버전에는 동시 쓰기로 인한 충돌을 방지하는 기능이 없습니다. 백그라운드에서 대기 중인 WPF 버전을 포함해 두 버전을 모두 종료한 다음 설정과 데이터베이스를 백업하세요. 처음에는 [테스트용 설정으로 실행](#try-it)하는 것이 좋습니다.
 
-사용 가이드와 업데이트 내역 등 프로젝트 문서는 주로 일본어로 작성되어 있습니다.
+성능, 설정 호환성, WPF 버전 이식 현황에 관한 기술 문서는 일본어로 제공됩니다.
 
 ## 작업별로 탭 묶기
 
@@ -44,7 +44,7 @@
 
 <img src="docs/readme/ko/tabs.jpg" width="100%" alt="밝은 테마에서 파란색과 주황색 세로 탭 그룹 옆에 표시된 가미코치 사진 목록">
 
-제목 표시줄의 화살표를 누르면 탭을 선택했던 순서대로 되돌아갈 수 있습니다. <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>T</kbd>를 누르면 닫은 탭이 필터 조건과 스크롤 위치까지 함께 복원됩니다. [탭 사용법](docs/guide.md#縦タブとタブの選択履歴)
+제목 표시줄의 화살표를 누르면 탭을 선택했던 순서대로 되돌아갈 수 있습니다. <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>T</kbd>를 누르면 닫은 탭이 필터 조건과 스크롤 위치까지 함께 복원됩니다. [탭 사용법](docs/guide.ko.md#guide-vertical-tabs)
 
 ## 두 폴더를 나란히 보기
 
@@ -52,7 +52,7 @@
 
 <img src="docs/readme/ko/split.jpg" width="100%" alt="어두운 테마의 Fast Explorer 분할 창. 왼쪽에는 가미코치 사진, 오른쪽에는 사진집 제작 파일이 보입니다.">
 
-도구 모음의 분할 버튼으로 화면을 나누거나 다시 합칠 수 있습니다. 파일 이름을 반대쪽으로 끌 때 <kbd>Ctrl</kbd>을 누르면 복사되고, 같은 드라이브 안에서 <kbd>Shift</kbd>를 누르면 이동합니다. 다른 드라이브에서 Rust 버전의 파일 목록으로 끌면 <kbd>Shift</kbd>를 눌러도 복사됩니다. [좌우 분할과 별도 창](docs/guide.md#左右分割と別ウィンドウ)
+도구 모음의 분할 버튼으로 화면을 나누거나 다시 합칠 수 있습니다. 파일 이름을 반대쪽으로 끌 때 <kbd>Ctrl</kbd>을 누르면 복사되고, 같은 드라이브 안에서 <kbd>Shift</kbd>를 누르면 이동합니다. 다른 드라이브에서 Rust 버전의 파일 목록으로 끌면 <kbd>Shift</kbd>를 눌러도 복사됩니다. [좌우 분할과 별도 창](docs/guide.ko.md#guide-split-view)
 
 ## 키보드로 사용해 보기
 
@@ -65,7 +65,7 @@
 | ZIP 또는 7z 압축 풀기 | <kbd>Ctrl</kbd> + <kbd>E</kbd>로 압축을 풀 위치를 지정합니다. <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>E</kbd>로 스마트 압축 풀기를 실행합니다. |
 | 오른쪽만 수정한 날짜순으로 정렬하기 | 좌우 분할 상태에서 `/R sort date`를 실행합니다. 명령어 목록은 `/help`로 확인합니다. |
 
-[전체 키보드 단축키](docs/guide.md#キー操作) · [색상 태그](docs/guide.md#タグ) · [Git 상태 표시](docs/guide.md#gitなどのアイコンオーバーレイ) · [실행 취소와 다시 실행](docs/guide.md#操作履歴) · [테마와 배경 이미지](docs/guide.md#設定と操作ガイド)
+[전체 키보드 단축키](docs/guide.ko.md#guide-shortcuts) · [색상 태그](docs/guide.ko.md#guide-tags) · [Git 상태 표시](docs/guide.ko.md#guide-overlays) · [실행 취소와 다시 실행](docs/guide.ko.md#guide-history) · [테마와 배경 이미지](docs/guide.ko.md#guide-settings)
 
 <a id="benchmarks"></a>
 

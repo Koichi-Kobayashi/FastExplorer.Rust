@@ -1,5 +1,16 @@
 # Fast Explorer 更新履歴
 
+<p align="center">
+  <strong>日本語</strong> &nbsp;·&nbsp;
+  <a href="CHANGELOG.en.md">English</a> &nbsp;·&nbsp;
+  <a href="CHANGELOG.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
+  <a href="CHANGELOG.es.md">Español</a> &nbsp;·&nbsp;
+  <a href="CHANGELOG.de.md">Deutsch</a> &nbsp;·&nbsp;
+  <a href="CHANGELOG.fr.md">Français</a> &nbsp;·&nbsp;
+  <a href="CHANGELOG.ko.md">한국어</a> &nbsp;·&nbsp;
+  <a href="CHANGELOG.hi.md">हिन्दी</a>
+</p>
+
 [README](README.md) · [操作ガイド](docs/guide.md) · [WPF 版からの移植状況](docs/feature-matrix.md)
 
 Rust 版の主な変更を新しい順にまとめています。日付は開発上の節目を示します。
@@ -119,7 +130,7 @@ Git のマークは Windows の [Shell 拡張](docs/guide.md#gitなどのアイ�
 - 同名ファイルのサイズと日時を比較して、置換、スキップ、両方保持を選べます。
 - ZIPと7zの圧縮・展開に対応しました。パスワードや分割サイズも指定できます。
 
-履歴は各ペインで最大32操作までです。上書きや完全削除は取り消せません。[履歴に残る条件](docs/guide.md#操作履歴) · [圧縮と展開](docs/guide.md#圧縮と展開)
+v0.2.0では各ペインに最大32操作を記録していました。v0.4.0では左右のペインで履歴を共有し、ウィンドウごとに最大50操作を記録します。上書きや完全削除は取り消せません。[履歴に残る条件](docs/guide.md#操作履歴) · [圧縮と展開](docs/guide.md#圧縮と展開)
 
 ### 改善と修正
 

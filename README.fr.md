@@ -27,8 +27,8 @@
 
 <p align="center">
   <a href="#try-it"><strong>Télécharger ou compiler</strong></a> ·
-  <a href="docs/guide.md">Guide d’utilisation</a> ·
-  <a href="CHANGELOG.md">Historique des versions</a> ·
+  <a href="docs/guide.fr.md">Guide d’utilisation</a> ·
+  <a href="CHANGELOG.fr.md">Historique des versions</a> ·
   <a href="#benchmarks">Performances</a> ·
   <a href="docs/feature-matrix.md">Avancement du portage depuis WPF</a>
 </p>
@@ -36,7 +36,7 @@
 > [!IMPORTANT]
 > **Si vous utilisez la version WPF**, sachez qu’au démarrage normal, les deux versions partagent les paramètres, les favoris, les onglets, les étiquettes et les largeurs de colonnes. La version WPF publiée ne gère pas encore les conflits d’écriture simultanée. Quittez complètement la version WPF, même si elle est en veille en arrière-plan, et faites une copie de sauvegarde de vos paramètres. Pour vos premiers essais, [utilisez un profil de test](#try-it).
 
-Le guide d’utilisation, l’historique des versions et les autres documents du projet accessibles depuis cette page sont en japonais.
+Les notes techniques sur les performances, la compatibilité des paramètres et le portage depuis WPF sont en japonais.
 
 ## Regroupez les onglets par projet
 
@@ -44,7 +44,7 @@ Vous pouvez, par exemple, ranger les dossiers de chaque lieu photographié dans 
 
 <img src="docs/readme/fr/tabs.jpg" width="100%" alt="Fast Explorer en thème clair avec deux groupes d’onglets verticaux, bleu et orange, à côté des photos de Kamikochi">
 
-Les flèches de la barre de titre permettent de revenir aux onglets précédents dans l’ordre de consultation. Avec <kbd>Ctrl</kbd> + <kbd>Maj</kbd> + <kbd>T</kbd>, vous pouvez rouvrir un onglet fermé et retrouver son filtre et sa position de défilement. [Utiliser les onglets](docs/guide.md#縦タブとタブの選択履歴)
+Les flèches de la barre de titre permettent de revenir aux onglets précédents dans l’ordre de consultation. Avec <kbd>Ctrl</kbd> + <kbd>Maj</kbd> + <kbd>T</kbd>, vous pouvez rouvrir un onglet fermé et retrouver son filtre et sa position de défilement. [Utiliser les onglets](docs/guide.fr.md#guide-vertical-tabs)
 
 ## Affichez deux dossiers côte à côte
 
@@ -52,7 +52,7 @@ Gardez la liste des photos à gauche pendant que vous cherchez à droite le doss
 
 <img src="docs/readme/fr/split.jpg" width="100%" alt="Fast Explorer en thème sombre avec deux volets. À gauche, les photos de Kamikochi. À droite, les fichiers de production de l’album.">
 
-Activez ou désactivez l’affichage à deux volets avec le bouton de la barre d’outils. Lorsque vous faites glisser un fichier dans l’autre volet, maintenez <kbd>Ctrl</kbd> pour le copier ou <kbd>Maj</kbd> pour le déplacer sur le même lecteur. Si vous le déposez dans la liste des fichiers de la version Rust depuis un autre lecteur, il sera copié même avec <kbd>Maj</kbd>. [Affichage à deux volets et fenêtres séparées](docs/guide.md#左右分割と別ウィンドウ)
+Activez ou désactivez l’affichage à deux volets avec le bouton de la barre d’outils. Lorsque vous faites glisser un fichier dans l’autre volet, maintenez <kbd>Ctrl</kbd> pour le copier ou <kbd>Maj</kbd> pour le déplacer sur le même lecteur. Si vous le déposez dans la liste des fichiers de la version Rust depuis un autre lecteur, il sera copié même avec <kbd>Maj</kbd>. [Affichage à deux volets et fenêtres séparées](docs/guide.fr.md#guide-split-view)
 
 ## Essayez les raccourcis clavier
 
@@ -65,7 +65,7 @@ Activez ou désactivez l’affichage à deux volets avec le bouton de la barre d
 | Extraire une archive ZIP ou 7z | Appuyez sur <kbd>Ctrl</kbd> + <kbd>E</kbd> pour choisir la destination ou sur <kbd>Ctrl</kbd> + <kbd>Maj</kbd> + <kbd>E</kbd> pour l’extraction intelligente. |
 | Trier uniquement le volet droit par date de modification | En affichage à deux volets, exécutez `/R sort date`. Pour afficher la liste des commandes, tapez `/help`. |
 
-[Tous les raccourcis](docs/guide.md#キー操作) · [Étiquettes de couleur](docs/guide.md#タグ) · [État Git](docs/guide.md#gitなどのアイコンオーバーレイ) · [Annuler et rétablir](docs/guide.md#操作履歴) · [Thèmes et images d’arrière-plan](docs/guide.md#設定と操作ガイド)
+[Tous les raccourcis](docs/guide.fr.md#guide-shortcuts) · [Étiquettes de couleur](docs/guide.fr.md#guide-tags) · [État Git](docs/guide.fr.md#guide-overlays) · [Annuler et rétablir](docs/guide.fr.md#guide-history) · [Thèmes et images d’arrière-plan](docs/guide.fr.md#guide-settings)
 
 <a id="benchmarks"></a>
 

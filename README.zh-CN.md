@@ -27,8 +27,8 @@
 
 <p align="center">
   <a href="#try-it"><strong>下载或构建</strong></a> ·
-  <a href="docs/guide.md">使用指南</a> ·
-  <a href="CHANGELOG.md">更新日志</a> ·
+  <a href="docs/guide.zh-CN.md">使用指南</a> ·
+  <a href="CHANGELOG.zh-CN.md">更新日志</a> ·
   <a href="#benchmarks">性能测试</a> ·
   <a href="docs/feature-matrix.md">WPF 版移植进度</a>
 </p>
@@ -36,7 +36,7 @@
 > [!IMPORTANT]
 > **如果你正在使用 WPF 版**，请注意，正常启动时，Rust 版会与 WPF 版共用设置、收藏夹、标签页、标签和列宽。已发布的 WPF 版尚不能处理同时写入导致的冲突。请先退出两个版本，包括在后台待机的 WPF 版，再备份设置和数据库。首次试用时，建议[使用独立的测试设置启动](#try-it)。
 
-使用指南、更新日志和其他项目文档主要以日语编写。
+性能测试、设置兼容性和 WPF 版移植进度的技术文档为日语。
 
 ## 按任务整理标签页
 
@@ -44,7 +44,7 @@
 
 <img src="docs/readme/zh-CN/tabs.jpg" width="100%" alt="浅色主题下的蓝色和橙色垂直标签页组，右侧为上高地照片列表">
 
-使用标题栏上的箭头，可以按访问顺序返回之前选过的标签页。按 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>T</kbd> 可重新打开已关闭的标签页，同时恢复筛选条件和滚动位置。[标签页使用方法](docs/guide.md#縦タブとタブの選択履歴)
+使用标题栏上的箭头，可以按访问顺序返回之前选过的标签页。按 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>T</kbd> 可重新打开已关闭的标签页，同时恢复筛选条件和滚动位置。[标签页使用方法](docs/guide.zh-CN.md#guide-vertical-tabs)
 
 ## 并排查看两个文件夹
 
@@ -52,7 +52,7 @@
 
 <img src="docs/readme/zh-CN/split.jpg" width="100%" alt="深色主题的 Fast Explorer 分栏视图。左侧显示上高地的照片，右侧显示制作摄影集所用的文件">
 
-单击工具栏上的分栏按钮即可切换视图。将文件名拖到另一侧时，按住 <kbd>Ctrl</kbd> 可复制，在同一驱动器内按住 <kbd>Shift</kbd> 可移动。从其他驱动器拖到 Rust 版的文件列表时，即使按住 <kbd>Shift</kbd> 也只会复制。[分栏视图和独立窗口](docs/guide.md#左右分割と別ウィンドウ)
+单击工具栏上的分栏按钮即可切换视图。将文件名拖到另一侧时，按住 <kbd>Ctrl</kbd> 可复制，在同一驱动器内按住 <kbd>Shift</kbd> 可移动。从其他驱动器拖到 Rust 版的文件列表时，即使按住 <kbd>Shift</kbd> 也只会复制。[分栏视图和独立窗口](docs/guide.zh-CN.md#guide-split-view)
 
 ## 试试键盘操作
 
@@ -65,7 +65,7 @@
 | 解压 ZIP 或 7z 文件 | 按 <kbd>Ctrl</kbd> + <kbd>E</kbd> 指定解压位置。按 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>E</kbd> 智能解压 |
 | 仅在右侧按修改时间排序 | 在分栏视图中执行 `/R sort date`。输入 `/help` 查看命令列表 |
 
-[全部快捷键](docs/guide.md#キー操作) · [彩色标签](docs/guide.md#タグ) · [Git 状态显示](docs/guide.md#gitなどのアイコンオーバーレイ) · [撤销和重做](docs/guide.md#操作履歴) · [主题和背景图片](docs/guide.md#設定と操作ガイド)
+[全部快捷键](docs/guide.zh-CN.md#guide-shortcuts) · [彩色标签](docs/guide.zh-CN.md#guide-tags) · [Git 状态显示](docs/guide.zh-CN.md#guide-overlays) · [撤销和重做](docs/guide.zh-CN.md#guide-history) · [主题和背景图片](docs/guide.zh-CN.md#guide-settings)
 
 <a id="benchmarks"></a>
 
