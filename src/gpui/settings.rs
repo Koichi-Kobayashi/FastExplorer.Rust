@@ -442,6 +442,7 @@ impl Explorer {
                 p,
                 cx,
             ))
+            .child(hint("Windows 11 24H2以降の高精度タッチパッドで、右にスワイプすると戻り、左にスワイプすると進みます。", p))
     }
 
     fn appearance_page(&self, draft: &Draft, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -621,9 +622,15 @@ impl Explorer {
             .child(rule(p))
             .child(tr("選択する列"))
             .child(select)
+            .child(hint(if draft.general.name_only {
+                "名前列を強調します。サイズや日時の列からドラッグすると矩形選択できます。"
+            } else {
+                "選択した行全体を強調します。項目の右クリックやダブルクリックは名前列で操作します。"
+            },p))
             .child(rule(p))
             .child(tr("日時の表示形式"))
             .child(dates)
+            .child(div().text_color(rgb(p.sub)).child(crate::language::fill("例　{0}", crate::dates::Clock::new(opts.dates).example())))
             .child(rule(p))
             .child(tr("タブの配置"))
             .child(tabs)
@@ -668,6 +675,33 @@ impl Explorer {
                     .child(g.recent_folders.to_string()),
             )
             .child(adjust("recent-more", "+", 1))
+    }
+
+    fn settings_location(&self, p: Palette) -> Div {
+        let mut section = group().child(rule(p)).child(tr("設定の保存先"));
+        if let Some(file) = self.profile.session_path() {
+            section = section.child(
+                div()
+                    .text_color(rgb(p.sub))
+                    .child(file.display().to_string()),
+            );
+            if let Some(path) = file.to_str() {
+                let path = path.to_owned();
+                section = section.child(
+                    field_button("copy-settings-path", "パスをコピー", p, false)
+                        .w(px(160.))
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.clone()));
+                        }),
+                );
+            }
+        } else if self.profile.warning.is_none() {
+            section = section.child(hint("このウィンドウのセッションは保存されません。", p));
+        }
+        if let Some(warning) = &self.profile.warning {
+            section = section.child(div().child(warning.clone()));
+        }
+        section
     }
 
     fn settings_content(&self, dialog: &Dialog, p: Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -752,7 +786,8 @@ impl Explorer {
                     field_button("about-changelog", "更新履歴", p, false)
                         .w(px(160.))
                         .on_click(cx.listener(|this, _, w, cx| this.choose_page(Changes, w, cx))),
-                ),
+                )
+                .child(self.settings_location(p)),
         };
         dialog.body.wrap(body.child(fields), p).into_any_element()
     }

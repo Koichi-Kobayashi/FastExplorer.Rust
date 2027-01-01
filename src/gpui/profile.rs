@@ -151,6 +151,11 @@ fn session_warning(data: &Value, filename: &str) -> Option<String> {
 }
 
 impl Profile {
+    // 引数付き起動・子ウィンドウでは保存先がない。既定パスを推測して表示しない。
+    pub(super) fn session_path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     pub fn detach(&mut self) {
         self.path = None;
     }
@@ -847,6 +852,17 @@ mod tests {
         assert!(shared.flush().is_err());
         shared.flush()?;
         assert_eq!(Profile::read(dir.path())?.data, json!({"Theme":"Dark"}));
+        Ok(())
+    }
+
+    #[test]
+    fn session_path_reports_only_the_attached_profile() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut normal = Profile::read(dir.path())?;
+        assert_eq!(normal.session_path(), Some(dir.path().join(FILE).as_path()));
+        normal.detach();
+        assert!(normal.session_path().is_none());
+        assert!(Profile::empty().session_path().is_none());
         Ok(())
     }
 
