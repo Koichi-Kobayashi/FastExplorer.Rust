@@ -794,11 +794,13 @@ impl Explorer {
             return;
         }
         let start = self.marquee_point(e.position);
-        // 見出しは自身でマウス入力を消費する。最終行より下は両モードとも余白。
-        if self.columns.mode() == Mode::Details
-            && start.y < px(self.tab().lines() as f32 * self.columns.row_height())
-            && self.row_hit(e.position) != RowHit::Background
-        {
+        // 列の位置はウィンドウ座標、表示行の位置はスクロールを戻した一覧内の座標。
+        if !self.columns.can_start_marquee(
+            e.position.x,
+            start.y,
+            self.tab().lines(),
+            self.general.name_only,
+        ) {
             return;
         }
         self.icons.marquee = Some(Marquee {

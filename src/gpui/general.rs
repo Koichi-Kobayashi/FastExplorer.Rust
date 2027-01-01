@@ -65,7 +65,8 @@ impl General {
                 .unwrap_or_default(),
             legacy: flag(&d["ShowLegacyContextMenu"], true),
             toggle_blank: flag(&d["IsPaneToggleOnEmptySpaceEnabled"], false),
-            name_only: flag(&d["IsRowSelectionFirstColumnOnly"], false),
+            // 通常版の full_row は既定で false。共有 JSON のフラグは逆向き。
+            name_only: flag(&d["IsRowSelectionFirstColumnOnly"], true),
             after: flag(
                 &d["SideTabInsertionPosition"],
                 d["SideTabInsertionPosition"]
@@ -174,6 +175,26 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selection_defaults_to_name_only_and_preserves_explicit_row_choice() {
+        assert!(General::default().name_only);
+        for (raw, first) in [
+            (Value::Null, true),
+            (json!(true), true),
+            (json!(false), false),
+            (json!(0), false),
+            (json!("1"), true),
+            (json!("False"), false),
+        ] {
+            let mut data = json!({"IsRowSelectionFirstColumnOnly": raw});
+            let settings = General::load(&data);
+            assert_eq!(settings.name_only, first);
+            settings.save(&mut data);
+            assert_eq!(data["IsRowSelectionFirstColumnOnly"], first);
+            assert_eq!(General::load(&data).name_only, first);
+        }
+    }
+
     #[test]
     fn sort_order_is_shared_and_defaults_to_folders_first() {
         assert!(!General::default().explorer_order);

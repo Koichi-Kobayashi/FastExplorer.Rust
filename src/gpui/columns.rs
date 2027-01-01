@@ -239,22 +239,36 @@ impl Columns {
             })
     }
 
-    pub(super) fn row_hit(&self, x: Pixels, name_only: bool) -> RowHit {
+    fn name_at(&self, x: Pixels) -> bool {
         // 名前列の幅 0 は残り幅に伸びる指定。ヘッダーと行は同じセル配置なので、
         // 横スクロールや分割後も、描画済みの名前セルと同じウィンドウ座標で判定する。
-        if self.mode() != Mode::Details
-            || self
-                .bounds
-                .borrow()
-                .first()
-                .is_some_and(|name| x >= name.left() && x < name.right())
-        {
+        self.bounds
+            .borrow()
+            .first()
+            .is_some_and(|name| x >= name.left() && x < name.right())
+    }
+
+    pub(super) fn row_hit(&self, x: Pixels, name_only: bool) -> RowHit {
+        if self.mode() != Mode::Details || self.name_at(x) {
             RowHit::Item
         } else if name_only {
             RowHit::Background
         } else {
             RowHit::SelectOnly
         }
+    }
+
+    // 通常版の item_at と同じ境界。最終行より下の余白は両方の設定で選択を開始できる。
+    pub(super) fn can_start_marquee(
+        &self,
+        x: Pixels,
+        content_y: Pixels,
+        lines: usize,
+        name_only: bool,
+    ) -> bool {
+        self.mode() != Mode::Details
+            || content_y >= px(lines as f32 * self.row_height())
+            || self.row_hit(x, name_only) == RowHit::Background
     }
 
     pub fn minimum_width(&self) -> f32 {
@@ -700,6 +714,29 @@ mod tests {
         }
         c.toggle_icons();
         assert_eq!(c.row_hit(px(1600.), true), RowHit::Item);
+    }
+
+    #[test]
+    fn default_allows_marquee_from_details_and_full_row_preserves_blank_marquee() {
+        let mut c = Columns::from_json(&json!({}));
+        c.bounds.borrow_mut().push(Bounds::new(
+            gpui::point(px(375.), px(88.)),
+            gpui::size(px(298.), px(HEADER)),
+        ));
+        let y = px(c.row_height() * 1.5);
+        let first = crate::gui::general::General::default().name_only;
+        for x in [px(673.), px(800.), px(1200.)] {
+            assert_eq!(c.row_hit(x, false), RowHit::SelectOnly);
+            assert_eq!(c.row_hit(x, first), RowHit::Background);
+            assert!(c.can_start_marquee(x, y, 3, first));
+            assert!(!c.can_start_marquee(x, y, 3, false));
+        }
+        for name_only in [true, false] {
+            assert!(!c.can_start_marquee(px(672.), y, 3, name_only));
+            assert!(c.can_start_marquee(px(672.), px(c.row_height() * 3.), 3, name_only));
+        }
+        c.toggle_icons();
+        assert!(c.can_start_marquee(px(672.), y, 3, first));
     }
 
     #[test]
