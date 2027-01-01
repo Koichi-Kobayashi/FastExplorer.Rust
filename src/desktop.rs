@@ -276,6 +276,22 @@ impl Desktop {
         }
     }
 
+    fn store_update_busy(&self) -> bool {
+        // WPF の CanEndForStoreUpdate と同様に、変更中の項目とダイアログを守る。
+        // アドレス欄や絞り込みへのフォーカスだけで更新や定期保存を妨げない。
+        let renaming = |pane: &Pane| {
+            pane.explorer
+                .edit
+                .as_ref()
+                .is_some_and(|edit| matches!(edit.kind, crate::app::EditKind::Rename(_)))
+        };
+        self.working()
+            || self.session_gate.blocked()
+            || self.modal_owner().is_some()
+            || (self.tray.is_none()
+                && (renaming(&self.left) || self.right.as_ref().is_some_and(renaming)))
+    }
+
     fn checkpoint(&mut self, frame: &eframe::Frame, force: bool) {
         if !self
             .store_restart
@@ -283,14 +299,7 @@ impl Desktop {
             .is_some_and(|r| force || r.due())
             || self.left.explorer.waiting_for_appearance()
             || self.left.explorer.restored_split.is_some()
-            || self.session_gate.blocked()
-            || self.working()
-            || self.modal_owner().is_some()
-            || self.left.explorer.edit.is_some()
-            || self
-                .right
-                .as_ref()
-                .is_some_and(|r| r.explorer.edit.is_some())
+            || self.store_update_busy()
         {
             return;
         }
@@ -947,6 +956,11 @@ impl eframe::App for Desktop {
     }
 
     fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
+        // 通常起動では Store の終了照会に介入しない。早期 return したフレームも
+        // 含め、確定した画面での操作状態だけをウィンドウ側へ伝える。
+        if self.store_restart.is_some() {
+            self.caption.set_update_busy(self.store_update_busy());
+        }
         // 再レイアウトで最初の描画内容が破棄されても、最終結果にだけ撮影を追加する。
         if let Some(tray) = &mut self.tray
             && tray.pending()
@@ -1013,6 +1027,43 @@ mod tests {
             Arc::get_mut(&mut tab.order).unwrap().visible = Arc::new((0..20).collect());
         }
         desktop
+    }
+
+    #[test]
+    fn store_update_protects_work_and_rename_in_either_pane_only_while_pending() {
+        use crate::app::{Edit, EditKind};
+
+        let mut desktop = split_desktop();
+        assert!(!desktop.store_update_busy());
+        for right in [false, true] {
+            desktop.pane(right).explorer.busy = true;
+            assert!(desktop.store_update_busy());
+            desktop.pane(right).explorer.busy = false;
+            for kind in [EditKind::Address, EditKind::Filter, EditKind::Command] {
+                desktop.pane(right).explorer.edit = Some(Edit {
+                    id: 1,
+                    kind,
+                    text: "未送信".into(),
+                });
+                assert!(!desktop.store_update_busy());
+            }
+            desktop.pane(right).explorer.edit.as_mut().unwrap().kind =
+                EditKind::Rename("資料.txt".into());
+            assert!(desktop.store_update_busy());
+            desktop.pane(right).explorer.edit = None;
+            assert!(!desktop.store_update_busy());
+        }
+        desktop.session_gate = session_gate::Gate::RepairPrompt;
+        assert!(desktop.store_update_busy());
+        desktop.session_gate = session_gate::Gate::Idle;
+        desktop.left.explorer.edit = Some(Edit {
+            id: 2,
+            kind: EditKind::DeleteFailure,
+            text: String::new(),
+        });
+        assert!(desktop.store_update_busy());
+        desktop.left.explorer.edit = None;
+        assert!(!desktop.store_update_busy());
     }
 
     fn draw(desktop: &mut Desktop, events: Vec<Event>) {

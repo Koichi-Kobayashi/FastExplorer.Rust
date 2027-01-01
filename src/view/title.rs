@@ -123,11 +123,22 @@ pub(crate) fn take_session_save(closing: bool, hidden: bool) -> bool {
 }
 
 #[derive(Default)]
-pub struct Caption(Option<HWND>);
+pub struct Caption {
+    window: Option<HWND>,
+    update_busy: bool,
+}
+
+// ENDSESSION_CLOSEAPP は Restart Manager などが対象アプリを閉じる照会。
+// 通常のシャットダウン、ログオフ、強制終了は従来の Windows 処理を通す。
+fn defer_update(message: u32, flags: u32, busy: bool) -> bool {
+    busy && message == WM_QUERYENDSESSION
+        && flags & ENDSESSION_CLOSEAPP != 0
+        && flags & (ENDSESSION_CRITICAL | ENDSESSION_LOGOFF) == 0
+}
 
 impl Drop for Caption {
     fn drop(&mut self) {
-        if let Some(hwnd) = self.0 {
+        if let Some(hwnd) = self.window {
             SESSION_END.set(SessionEnd::Running);
             unsafe {
                 let _ = RemoveClipboardFormatListener(hwnd);
@@ -144,7 +155,7 @@ unsafe extern "system" fn callback(
     w: WPARAM,
     l: LPARAM,
     _: usize,
-    _: usize,
+    update_busy: usize,
 ) -> LRESULT {
     unsafe {
         // マウスキャプチャ中は領域外でも Windows からボタン解放が届く。
@@ -171,6 +182,10 @@ unsafe extern "system" fn callback(
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
         }
         if matches!(msg, WM_QUERYENDSESSION | WM_ENDSESSION) {
+            // 終了に同意していない段階では格納・復帰を止めず、終了保存も発行しない。
+            if defer_update(msg, l.0 as u32, update_busy != 0) {
+                return LRESULT(0);
+            }
             session_message(msg, w.0 != 0);
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
         }
@@ -270,13 +285,25 @@ impl Caption {
         PLACES_CHANGED.replace(false)
     }
     pub fn attach(&mut self, frame: &eframe::Frame) {
-        if self.0.is_none()
+        if self.window.is_none()
             && let Some(hwnd) = crate::session::hwnd(frame)
             && unsafe { SetWindowSubclass(hwnd, Some(callback), SUBCLASS, 0) }.as_bool()
         {
-            self.0 = Some(hwnd);
+            self.window = Some(hwnd);
             // 登録に失敗した場合も従来のフォーカス復帰時の照合は有効。
             let _ = unsafe { AddClipboardFormatListener(hwnd) };
+        }
+    }
+
+    // 同じ HWND・関数・識別子で登録済みの参照値だけを更新する。
+    // コールバックには画面へのポインターを渡さず、他の窓の判定に影響させない。
+    pub(crate) fn set_update_busy(&mut self, busy: bool) {
+        if self.update_busy != busy
+            && let Some(hwnd) = self.window
+            && unsafe { SetWindowSubclass(hwnd, Some(callback), SUBCLASS, usize::from(busy)) }
+                .as_bool()
+        {
+            self.update_busy = busy;
         }
     }
 }
@@ -455,6 +482,116 @@ impl Screen {
             out.clear();
         }
         out
+    }
+}
+
+#[test]
+fn store_update_query_is_scoped_to_the_busy_window_and_released_after_edit()
+-> windows::core::Result<()> {
+    use windows::{Win32::System::Threading::GetCurrentThreadId, core::w};
+
+    // テストスレッドが作るメッセージ専用窓。列挙せず、既存 HWND は受け取らない。
+    struct Probe(HWND);
+    impl Probe {
+        fn new() -> windows::core::Result<Self> {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    None,
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )?
+            };
+            assert!(!hwnd.0.is_null() && hwnd != HWND_BROADCAST && hwnd != HWND_MESSAGE);
+            let probe = Self(hwnd);
+            probe.check_owner();
+            unsafe { SetWindowSubclass(hwnd, Some(callback), SUBCLASS, 0) }.ok()?;
+            Ok(probe)
+        }
+
+        fn check_owner(&self) {
+            let mut pid = 0;
+            unsafe {
+                assert_eq!(
+                    GetWindowThreadProcessId(self.0, Some(&mut pid)),
+                    GetCurrentThreadId()
+                );
+                assert_eq!(pid, std::process::id());
+                assert!(!IsWindowVisible(self.0).as_bool());
+            }
+        }
+
+        fn query(&self, flags: u32) -> bool {
+            self.check_owner();
+            let result = unsafe {
+                SendMessageW(
+                    self.0,
+                    WM_QUERYENDSESSION,
+                    None,
+                    Some(LPARAM(flags as isize)),
+                )
+            };
+            if result.0 == 0 {
+                assert!(!ending_session());
+            }
+            // 照会の取り消しだけを送り、実際のシステム終了は要求しない。
+            self.check_owner();
+            unsafe { SendMessageW(self.0, WM_ENDSESSION, None, None) };
+            assert!(!ending_session());
+            result.0 != 0
+        }
+    }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    let first = Probe::new()?;
+    let second = Probe::new()?;
+    let mut caption = Caption {
+        window: Some(first.0),
+        ..Default::default()
+    };
+    caption.set_update_busy(true);
+    assert!(!first.query(ENDSESSION_CLOSEAPP));
+    assert!(second.query(ENDSESSION_CLOSEAPP));
+    assert!(first.query(ENDSESSION_LOGOFF));
+    assert!(first.query(0));
+    caption.set_update_busy(false);
+    assert!(first.query(ENDSESSION_CLOSEAPP));
+    Ok(())
+}
+
+#[test]
+fn only_defer_closeapp_queries_for_busy_packaged_windows() {
+    assert!(defer_update(WM_QUERYENDSESSION, ENDSESSION_CLOSEAPP, true));
+    assert!(!defer_update(
+        WM_QUERYENDSESSION,
+        ENDSESSION_CLOSEAPP,
+        false
+    ));
+    for flags in [
+        0,
+        ENDSESSION_LOGOFF,
+        ENDSESSION_CRITICAL,
+        ENDSESSION_CLOSEAPP | ENDSESSION_LOGOFF,
+        ENDSESSION_CLOSEAPP | ENDSESSION_CRITICAL,
+    ] {
+        assert!(!defer_update(WM_QUERYENDSESSION, flags, true));
+    }
+    for message in [WM_CLOSE, WM_ENDSESSION] {
+        assert!(!defer_update(message, ENDSESSION_CLOSEAPP, true));
     }
 }
 
