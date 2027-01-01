@@ -204,6 +204,7 @@ impl Drag {
 struct State {
     current: Option<Drag>,
     dropped: Option<Drag>,
+    refusal: Option<(POINTL, String)>,
 }
 
 #[implement(IDropTarget)]
@@ -334,7 +335,19 @@ impl IDropTarget_Impl for Receiver_Impl {
         if take_move {
             // 移動時は戻り値とPerformed DropEffectの両方をNONEにする。
             // 送信側が通知を拒んだら転送を開始しない。
-            if drop_data::own_move(data).is_err() {
+            if let Err(error) = drop_data::own_move(data) {
+                // 移動の予告後に外部アプリが通知を拒否する場合がある。
+                // 自動でコピーに変更せず、解放したペインに理由を一度だけ伝える。
+                let label = if allowed.contains(DROPEFFECT_COPY) {
+                    "移動を中止しました。Ctrlでコピーできます。移動通知エラー {0}"
+                } else {
+                    "移動を中止しました。移動通知エラー {0}"
+                };
+                let notice = crate::language::fill(label, format_args!("0x{:08X}", error.code().0));
+                let mut state = self.state.borrow_mut();
+                if state.current.is_none() && state.dropped.is_none() {
+                    state.refusal = Some((*point, notice));
+                }
                 return Ok(());
             }
         } else if !tab {
@@ -383,16 +396,25 @@ impl Listener {
         if !released {
             drag.landing.borrow_mut().take();
         }
-        let mut point = POINT {
-            x: drag.point.x,
-            y: drag.point.y,
-        };
-        unsafe { ScreenToClient(self.hwnd, &mut point) }.ok().ok()?;
         Some(Hover {
-            pos: pos2(point.x as f32, point.y as f32) / scale,
+            pos: self.position(drag.point, scale)?,
             released,
             drag,
         })
+    }
+
+    fn position(&self, screen: POINTL, scale: f32) -> Option<Pos2> {
+        let mut point = POINT {
+            x: screen.x,
+            y: screen.y,
+        };
+        unsafe { ScreenToClient(self.hwnd, &mut point) }.ok().ok()?;
+        Some(pos2(point.x as f32, point.y as f32) / scale)
+    }
+
+    pub fn take_refusal(&self, scale: f32) -> Option<(Pos2, String)> {
+        let (screen, message) = self.state.borrow_mut().refusal.take()?;
+        Some((self.position(screen, scale)?, message))
     }
 }
 impl Drop for Listener {

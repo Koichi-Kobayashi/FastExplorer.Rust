@@ -815,6 +815,14 @@ impl eframe::App for Desktop {
                 self.left.invalidate_bins();
             }
         }
+        if let Some((pos, notice)) = self
+            .drop_listener
+            .as_ref()
+            .and_then(|listener| listener.take_refusal(ui.ctx().pixels_per_point()))
+        {
+            let right = self.bounds.is_some_and(|panes| panes[1].contains(pos));
+            self.pane(right).explorer.note = notice;
+        }
         let count = self.left.explorer.tabs.len()
             + self.right.as_ref().map_or(0, |p| p.explorer.tabs.len());
         self.left.explorer.watch_folder(count, &self.left.workers);

@@ -21,6 +21,7 @@ struct ReadOnlySender {
     changed: Rc<Cell<bool>>,
     refused: Rc<Cell<bool>>,
     effect_query: HRESULT,
+    set_error: HRESULT,
 }
 
 impl IDataObject_Impl for ReadOnlySender_Impl {
@@ -59,7 +60,7 @@ impl IDataObject_Impl for ReadOnlySender_Impl {
 
     fn SetData(&self, _: *const FORMATETC, _: *const STGMEDIUM, _: BOOL) -> Result<()> {
         self.refused.set(true);
-        Err(E_FAIL.into())
+        Err(self.set_error.into())
     }
 
     fn GetDataHere(&self, _: *const FORMATETC, _: *mut STGMEDIUM) -> Result<()> {
@@ -108,6 +109,7 @@ fn external_drop_rejects_an_unreadable_advertised_effect() -> Result<()> {
             changed: Rc::new(Cell::new(false)),
             refused: Rc::new(Cell::new(false)),
             effect_query,
+            set_error: E_FAIL,
         }
         .into();
         assert_eq!(
@@ -123,10 +125,11 @@ fn external_drop_rejects_changed_second_item_or_refused_move_but_allows_explicit
 {
     let _ole = Apartment::enter()?;
     let plain = MODIFIERKEYS_FLAGS(0);
-    for (change, keys, refused, accepted) in [
-        (true, plain, false, false),
-        (false, plain, true, false),
-        (false, MK_CONTROL, false, true),
+    for (change, keys, refused, accepted, set_error) in [
+        (true, plain, false, false, E_FAIL),
+        (false, plain, true, false, E_FAIL),
+        (false, MK_SHIFT, true, false, E_NOTIMPL),
+        (false, MK_CONTROL, false, true, E_NOTIMPL),
     ] {
         let changed = Rc::new(Cell::new(false));
         let denied = Rc::new(Cell::new(false));
@@ -134,6 +137,7 @@ fn external_drop_rejects_changed_second_item_or_refused_move_but_allows_explicit
             changed: changed.clone(),
             refused: denied.clone(),
             effect_query: E_NOTIMPL,
+            set_error,
         }
         .into();
         let state = Rc::new(RefCell::new(State::default()));
@@ -168,6 +172,12 @@ fn external_drop_rejects_changed_second_item_or_refused_move_but_allows_explicit
             }
         );
         assert_eq!(denied.get(), refused);
+        let notice = state.borrow_mut().refusal.take();
+        assert_eq!(notice.is_some(), refused);
+        if let Some((_, message)) = notice {
+            assert!(message.contains("Ctrl"));
+            assert!(message.contains(&format!("0x{:08X}", set_error.0)));
+        }
         assert_eq!(state.borrow().dropped.is_some(), accepted);
         assert!(state.borrow().current.is_none());
     }
