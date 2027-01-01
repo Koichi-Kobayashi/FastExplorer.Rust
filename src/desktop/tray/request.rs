@@ -169,6 +169,16 @@ mod tests {
         ))
     }
 
+    fn hold(name: &HSTRING) -> io::Result<(OwnedHandle, OwnedHandle)> {
+        // 送信元でハンドルが閉じても受信元のハンドルが残っている状況を再現。
+        unsafe {
+            let file = OpenFileMappingW(FILE_MAP_READ.0, false, name)?;
+            let file = OwnedHandle::from_raw_handle(file.0);
+            let event = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &once(name))?;
+            Ok((file, OwnedHandle::from_raw_handle(event.0)))
+        }
+    }
+
     #[test]
     fn only_one_receiver_can_open_the_requested_folder() {
         let name = unique();
@@ -190,14 +200,7 @@ mod tests {
         assert!(!request.finish());
         let request = publish(&name, 2, None).unwrap();
         // 遅い受信側が両方のハンドルを開き終えていても、撤回済みなら受理不可。
-        let (_mapping, _event) = unsafe {
-            let file = OpenFileMappingW(FILE_MAP_READ.0, false, &name).unwrap();
-            let event = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &once(&name)).unwrap();
-            (
-                OwnedHandle::from_raw_handle(file.0),
-                OwnedHandle::from_raw_handle(event.0),
-            )
-        };
+        let _held = hold(&name).unwrap();
         assert!(!request.finish());
         assert!(receive(&name).is_err());
         assert!(take().is_none());
@@ -220,6 +223,136 @@ mod tests {
                 assert_eq!(accepted, job.join().unwrap());
             });
         }
+    }
+
+    #[test]
+    fn delayed_message_only_window_accepts_or_withdraws_even_if_reply_times_out() -> io::Result<()>
+    {
+        use super::super::RESTORE;
+        use std::{cell::Cell, sync::mpsc, thread, time::Duration};
+        use windows::{
+            Win32::{
+                Foundation::{LPARAM, LRESULT, WPARAM},
+                UI::{
+                    Shell::{DefSubclassProc, SetWindowSubclass},
+                    WindowsAndMessaging::*,
+                },
+            },
+            core::w,
+        };
+
+        // このスレッドのテスト専用窓で、指定した1回の通知だけを処理する。
+        // 本体のウィンドウ列挙・常駐スコープ・通知領域には一切アクセスしない。
+        thread_local! {
+            static ON_RESTORE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+        }
+        unsafe extern "system" fn delayed(
+            hwnd: HWND,
+            msg: u32,
+            w: WPARAM,
+            l: LPARAM,
+            id: usize,
+            _: usize,
+        ) -> LRESULT {
+            if msg == RESTORE && w.0 == std::process::id() as usize && l.0 as usize == id {
+                if let Some(run) = ON_RESTORE.take() {
+                    run();
+                    return LRESULT(1);
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefSubclassProc(hwnd, msg, w, l) }
+        }
+        struct Probe(HWND);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        const LIMIT: Duration = Duration::from_secs(5);
+        for accept_first in [false, true] {
+            let name = unique();
+            let path = Path::new(r"C:\試験用\遅延📁");
+            let id = windows::core::GUID::new()?.to_u128() as u64;
+            let request = publish(&name, id, Some(path))?;
+            let _held = hold(&name)?;
+            thread::scope(|scope| -> io::Result<()> {
+                let (created, ready) = mpsc::channel();
+                let (resume, wait) = mpsc::channel();
+                let (report, result) = mpsc::channel();
+                let (keep_alive, stop) = mpsc::channel::<()>();
+                let worker = scope.spawn(move || -> io::Result<()> {
+                    let window = Probe(unsafe {
+                        CreateWindowExW(
+                            Default::default(),
+                            w!("STATIC"),
+                            None,
+                            WS_POPUP,
+                            0,
+                            0,
+                            0,
+                            0,
+                            Some(HWND_MESSAGE),
+                            None,
+                            None,
+                            None,
+                        )?
+                    });
+                    unsafe { SetWindowSubclass(window.0, Some(delayed), id as usize, 0) }.ok()?;
+                    ON_RESTORE.set(Some(Box::new(move || {
+                        // 一方は受理直後、もう一方は受理直前で送信元の判断まで待つ。
+                        let early = accept_first && receive(&name).is_ok();
+                        if wait.recv_timeout(LIMIT).is_ok() {
+                            let accepted = early || (!accept_first && receive(&name).is_ok());
+                            let _ = report.send((accepted, take()));
+                        }
+                    })));
+                    let _ = created.send(window.0.0 as usize);
+                    // 受信中に送信側が失敗してもチャネルの切断で終了する。
+                    while matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                        unsafe {
+                            let _ =
+                                PeekMessageW(&mut MSG::default(), Some(window.0), 0, 0, PM_REMOVE);
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(())
+                });
+                let hwnd = HWND(ready.recv_timeout(LIMIT).unwrap() as *mut _);
+                assert!(!hwnd.0.is_null() && hwnd != HWND_MESSAGE && hwnd != HWND_BROADCAST);
+                let mut pid = 0;
+                unsafe {
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                }
+                assert_eq!(pid, std::process::id());
+                // restore_existing と同じフラグと制限時間。遅い返信の成否と
+                // 実際に受理したかどうかを混同すると二重に起動してしまう。
+                let sent = unsafe {
+                    SendMessageTimeoutW(
+                        hwnd,
+                        RESTORE,
+                        WPARAM(pid as usize),
+                        LPARAM(request.id as isize),
+                        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                        350,
+                        None,
+                    )
+                };
+                assert_eq!(sent.0, 0);
+                let restored = request.finish() && unsafe { IsWindow(Some(hwnd)) }.as_bool();
+                resume.send(()).unwrap();
+                let (accepted, folder) = result.recv_timeout(LIMIT).unwrap();
+                drop(keep_alive);
+                worker.join().unwrap()?;
+                assert_eq!(restored, accept_first);
+                assert_eq!(accepted, restored);
+                assert_eq!(folder.as_deref(), accept_first.then_some(path));
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[test]
