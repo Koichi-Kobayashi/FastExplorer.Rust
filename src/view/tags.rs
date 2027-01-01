@@ -211,7 +211,11 @@ pub(super) fn tab(
                     landing = Some((i, name.intersect(body)));
                 }
                 if rename.is_none() && preview.is_none() && external.is_none() && local.is_none() {
-                    if response.secondary_clicked() {
+                    if response.secondary_clicked()
+                        && response
+                            .interact_pointer_pos()
+                            .is_some_and(|pos| cols.name_at(pos.x - r.left()))
+                    {
                         view.context_select(i);
                         if let Some(point) = context_menu::cursor_position() {
                             out.push(view.action(i, Action::Menu(point.x, point.y)));

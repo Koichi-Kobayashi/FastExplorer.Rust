@@ -796,9 +796,11 @@ fn list_settings(ui: &mut Ui, draft: &mut Preferences, vertical: &mut bool) {
         ui.radio_value(&mut draft.full_row, false, tr("先頭列のみ"));
         ui.radio_value(&mut draft.full_row, true, tr("行全体"));
     });
-    ui.label(tr(
-        "行全体を選ぶと、サイズや日時の列でも項目を開いたりドラッグしたりできます。",
-    ));
+    ui.label(tr(if draft.full_row {
+        "選択した行全体を強調します。項目の右クリックやダブルクリックは名前列で操作します。"
+    } else {
+        "名前列を強調します。サイズや日時の列からドラッグすると矩形選択できます。"
+    }));
     ui.strong(tr("日時の表示形式"));
     ui.horizontal_wrapped(|ui| {
         use crate::dates::Format::*;

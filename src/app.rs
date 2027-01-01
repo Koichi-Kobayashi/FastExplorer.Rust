@@ -6045,6 +6045,98 @@ mod tests {
     }
 
     #[test]
+    fn detail_menu_uses_name_even_when_the_whole_row_is_highlighted() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        for i in 0..3 {
+            std::fs::write(root.path().join(format!("資料{i}.txt")), "x")?;
+        }
+        for full_row in [false, true] {
+            let (mut app, mut screen) = list_screen(3);
+            let workers = Workers::new(screen.ctx.clone());
+            app.preferences.full_row = full_row;
+            app.columns.edit(Change::Width(0, Column::Name, 240.), None);
+            let tab = app.current();
+            tab.history.visit(root.path().to_owned());
+            tab.select(0, false, false);
+            tab.select(1, true, false);
+            let row = tab.row_height();
+            screen.draw(&mut app, vec![]);
+            let mut right = |app: &mut Explorer, x: f32, y: f32| {
+                let pos = egui::pos2(x, y);
+                let click = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                screen.draw(
+                    app,
+                    vec![egui::Event::PointerMoved(pos), click(true), click(false)],
+                )
+            };
+            let name = view::PANE + 32.;
+            let background = right(&mut app, 820., 167.);
+            assert!(matches!(background.as_slice(), [Message::BlankMenu(..)]));
+            // メニュー表示前の対象決定までを実行し、実際のShell操作は行わない。
+            let menu = right(&mut app, name, 167.);
+            assert!(matches!(menu.as_slice(), [Message::RowMenu(_, _, 0, _)]));
+            app.update(menu[0].clone(), &workers);
+            assert_eq!(app.current().selection.count(3), 2);
+            let menu = right(&mut app, name, 167. + row * 2.);
+            assert!(matches!(menu.as_slice(), [Message::RowMenu(_, _, 2, _)]));
+            app.update(menu[0].clone(), &workers);
+            assert_eq!(app.current().single_index(), Some(2));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn group_heading_right_click_is_neither_a_file_nor_background() {
+        let (mut app, mut screen) = list_screen(3);
+        let tab = app.current();
+        let mut order = ListOrder::new(
+            &tab.entries,
+            tab.order.sorted.clone(),
+            tab.sort,
+            String::new(),
+            || false,
+        );
+        order.group(
+            &tab.entries,
+            sections::Settings {
+                by: sections::By::Kind,
+                ..Default::default()
+            },
+            None,
+            || false,
+        );
+        assert!(!order.sections.is_empty());
+        tab.set_order(&Arc::new(order));
+        screen.draw(&mut app, vec![]);
+        let pos = egui::pos2(view::PANE + 32., 167.);
+        for button in [egui::PointerButton::Secondary, egui::PointerButton::Primary] {
+            let click = |pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let commands = screen.draw(
+                &mut app,
+                vec![egui::Event::PointerMoved(pos), click(true), click(false)],
+            );
+            if button == egui::PointerButton::Primary {
+                assert!(matches!(
+                    commands.as_slice(),
+                    [Message::Section(_, _, 0, false)]
+                ));
+            } else {
+                assert!(commands.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn full_row_keeps_selection_but_double_click_outside_name_goes_up() {
         let workers = Workers::new(egui::Context::default());
         let (mut app, mut screen) = list_screen(3);

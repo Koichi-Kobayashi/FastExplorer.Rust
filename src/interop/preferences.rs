@@ -180,6 +180,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wpf_first_column_only_keeps_the_same_selection_area_on_round_trip() {
+        for first in [false, true] {
+            let mut p = Preferences::default();
+            let mut design = Design::default();
+            let d = json!({"IsRowSelectionFirstColumnOnly": first});
+            read(&d, &mut p, &mut design);
+            assert_eq!(p.full_row, !first);
+            assert_eq!(
+                snapshot(&p, &design)["IsRowSelectionFirstColumnOnly"],
+                first
+            );
+        }
+    }
+
+    #[test]
     fn custom_palette_and_fractional_opacity_survive_an_unrelated_save() -> std::io::Result<()> {
         use crate::interop::Shared;
         let temp = tempfile::tempdir()?;

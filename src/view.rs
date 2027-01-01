@@ -2450,11 +2450,7 @@ impl ListView<'_> {
         if accessibility::toggle(&fold, !item.folded, || format!("ListGroup/{}", item.label)) {
             out.push(Message::Section(tab.id, tab.order_revision, index, false));
         }
-        if fold.secondary_clicked()
-            && let Some(point) = context_menu::cursor_position()
-        {
-            out.push(Message::BlankMenu(tab.id, tab.dataset, point));
-        }
+        // グループ見出しは項目でも余白でもない。右クリックで背景メニューを開かない。
         if !item.folded {
             let select = line.with_min_x(area.right());
             label(ui, select, tr("すべて選択"), p.accent, 12.0);
@@ -2571,7 +2567,9 @@ impl ListView<'_> {
             if response.secondary_clicked()
                 && let Some(point) = context_menu::cursor_position()
             {
-                if !details || self.columns.item_at(x) {
+                // 行全体を選択色で強調していても、右クリックの対象は名前列だけ。
+                // サイズ・日時などで誤って選択中の複数ファイルを操作しないようにする。
+                if !details || self.columns.name_at(x) {
                     out.push(Message::RowMenu(tab.id, tab.order_revision, index, point));
                 } else {
                     out.push(Message::BlankMenu(tab.id, tab.dataset, point));
