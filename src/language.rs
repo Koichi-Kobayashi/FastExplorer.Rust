@@ -417,6 +417,37 @@ mod tests {
     }
 
     #[test]
+    fn terminal_errors_translate_the_reason_and_leave_windows_details_intact() {
+        use fast_explorer::shell::terminal::{Program, open_with};
+        // フォルダーでないことを検出したら、実行先を探す前に返る。
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let error = open_with(Program::Default, file.path()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+        let os = std::io::Error::from_raw_os_error(3);
+        let template = "ターミナルを開けませんでした（{0}）";
+        for language in Language::all() {
+            let text = language.setting_error(template, &error);
+            let reason = language.with_active(|| tr("作業フォルダーを確認してください"));
+            assert!(text.contains(reason));
+            assert!(
+                language
+                    .setting_error(template, &os)
+                    .contains(&os.to_string())
+            );
+            if language.code() != "ja-JP" {
+                assert_ne!(reason, error.to_string());
+                for key in [
+                    "メニューを準備できませんでした",
+                    "プロパティを表示できませんでした",
+                    "指定したアプリを既知のインストール先で見つけられません",
+                ] {
+                    assert_ne!(language.with_active(|| tr(key)), key);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn setting_errors_use_display_language_without_changing_the_cause() {
         let before = current();
         let os = std::io::Error::from_raw_os_error(5);

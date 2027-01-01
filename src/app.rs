@@ -3565,7 +3565,9 @@ impl Explorer {
                     token.clone(),
                     id,
                     revision,
-                    Arc::new(Err("ドラッグを準備できませんでした".into())),
+                    Arc::new(Err(
+                        crate::language::tr("ドラッグを準備できませんでした").into()
+                    )),
                 );
                 _ = context.submit(
                     move |_| {
@@ -4488,7 +4490,11 @@ impl Explorer {
         let done = move |result| Message::ShellReady(id, generation, action, Arc::new(result));
         _ = context.submit(
             move |_| done(prepare().map_err(|e| e.to_string())),
-            done(Err("メニューを準備できませんでした".into())),
+            done(Err(crate::language::tr(match action {
+                ShellUi::Properties => "プロパティを表示できませんでした",
+                ShellUi::Classic(_) => "メニューを準備できませんでした",
+            })
+            .into())),
         );
     }
 
@@ -4704,8 +4710,19 @@ impl Explorer {
     }
 
     fn run(&mut self, operation: Operation, refresh: bool, context: &Workers) {
+        let language = crate::language::current();
         self.run_background(
             move || {
+                // ライブラリがエラーを日本語の文字列にまとめる前に、コマンド欄と同じく
+                // 操作時の言語で案内し、Windows が返した詳細は残す。
+                if let Operation::Terminal(path) = &operation {
+                    use shell::terminal::{Program, open_with};
+                    return open_with(Program::Default, path)
+                        .map(|_| None)
+                        .map_err(|e| {
+                            language.setting_error("ターミナルを開けませんでした（{0}）", &e)
+                        });
+                }
                 let opened = if let Operation::Open(path) = &operation {
                     Some(ItemChange::Opened(path.clone()))
                 } else {

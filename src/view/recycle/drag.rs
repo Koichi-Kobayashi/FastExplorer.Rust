@@ -109,7 +109,9 @@ pub fn handle_drag(app: &mut Explorer, action: Drag, workers: &Workers) {
             }
             let failed = Message::BinDrag(Drag::Ready(
                 token.clone(),
-                Arc::new(Err("ドラッグを準備できませんでした".into())),
+                Arc::new(Err(
+                    crate::language::tr("ドラッグを準備できませんでした").into()
+                )),
             ));
             drag.task = Some(workers.submit(
                 move |task| {
