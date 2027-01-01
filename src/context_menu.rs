@@ -1,6 +1,7 @@
 //! 一覧の右クリックと閉じたタブの履歴で使うWindowsのポップアップメニュー。
 
 use crate::language::tr;
+use eframe::egui::Color32;
 mod symbol;
 pub(crate) mod tagged;
 pub(crate) mod theme;

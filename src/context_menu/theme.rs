@@ -1,7 +1,8 @@
 //! アプリの右クリックメニューをテーマ色で描画する。
 //! Windowsにキー操作と位置調整を任せ、Shellの通常項目は開いている間だけ描画を借りる。
-use eframe::egui::Color32;
+use super::Color32;
 #[cfg(test)]
+#[path = "theme/tests.rs"]
 mod tests;
 use std::{
     cell::{Cell, RefCell},

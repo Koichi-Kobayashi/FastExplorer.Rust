@@ -89,19 +89,34 @@ impl Session {
                 Commands::load(&prepared, self.parent, self.child, FIRST).map_err(|_| failed)?;
             self.context.set(commands).map_err(|_| failed)?;
             let commands = self.context.get().ok_or(failed)?;
-            // 位置の大きい順に取り除くと、残りの項目の位置は変わらない。
-            for pos in (0..GetMenuItemCount(Some(self.child))).rev() {
-                if !keep_extension(self.child, pos as u32, &commands.ids, |offset| {
-                    verb(&commands.context, offset).is_some_and(|v| built_in(&v))
-                }) {
-                    let _ = DeleteMenu(self.child, pos as u32, MF_BYPOSITION);
-                }
-            }
-            if GetMenuItemCount(Some(self.child)) == 0 {
+            if !filter(self.child, commands).map_err(|_| failed)? {
                 return Err(w!("利用できる拡張機能はありません"));
             }
         }
         Ok(())
+    }
+}
+
+// 通常版のサブメニューと GPUI が直接開くポップアップで同じ除外条件を使う。
+pub(super) fn filter(menu: HMENU, commands: &Commands) -> Result<bool> {
+    retain(menu, &commands.ids, |offset| {
+        verb(&commands.context, offset).is_some_and(|v| built_in(&v))
+    })
+}
+
+fn retain(
+    menu: HMENU,
+    ids: &std::ops::Range<u32>,
+    duplicate: impl Fn(u32) -> bool,
+) -> Result<bool> {
+    // 位置の大きい順に取り除くと、残りの項目の位置は変わらない。
+    unsafe {
+        for pos in (0..GetMenuItemCount(Some(menu))).rev() {
+            if !keep_extension(menu, pos as u32, ids, &duplicate) {
+                DeleteMenu(menu, pos as u32, MF_BYPOSITION)?;
+            }
+        }
+        Ok(GetMenuItemCount(Some(menu)) > 0)
     }
 }
 
@@ -377,6 +392,28 @@ mod tests {
         let prepared = session.prepared(Duration::ZERO).unwrap();
         assert_eq!(prepared.1.as_ref(), Some(&path));
         assert!(session.prepared(Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn standalone_popup_keeps_only_provider_entries_and_preserves_ids() -> Result<()> {
+        let popup = Menu(unsafe { CreatePopupMenu()? });
+        unsafe {
+            AppendMenuW(popup.0, MF_STRING, FIRST as usize, w!("既定の操作"))?;
+            AppendMenuW(popup.0, MF_SEPARATOR, 0, None)?;
+            AppendMenuW(
+                popup.0,
+                MF_STRING,
+                (FIRST + 1) as usize,
+                w!("検証専用の拡張"),
+            )?;
+            AppendMenuW(popup.0, MF_STRING, 1, w!("範囲外"))?;
+        }
+        let ids = FIRST..FIRST + 2;
+        assert!(retain(popup.0, &ids, |offset| offset == 0)?);
+        assert_eq!(unsafe { GetMenuItemCount(Some(popup.0)) }, 1);
+        assert!(has_command(popup.0, FIRST + 1));
+        assert!(!retain(popup.0, &ids, |_| true)?);
+        Ok(())
     }
 
     #[test]

@@ -87,7 +87,7 @@ impl Panels {
                                 return;
                             }
                             if let Some((_, cmd)) =
-                                this.actions(false).into_iter().find(|(label, _)| {
+                                this.actions(false, None).into_iter().find(|(label, _)| {
                                     label.to_lowercase().contains(&text.to_lowercase())
                                 })
                             {
@@ -178,7 +178,7 @@ impl Panels {
 
 #[derive(Clone, Copy)]
 enum Run {
-    Classic(bool),
+    Shell(bool, Option<Palette>),
     File(Command),
     Archive(Mode),
     Open,
@@ -385,7 +385,7 @@ impl Explorer {
         self.show_panel(Panel::Menu(position, row.is_none()), window, cx);
         cx.stop_propagation();
     }
-    fn actions(&self, blank: bool) -> Vec<(&'static str, Run)> {
+    fn actions(&self, blank: bool, palette: Option<Palette>) -> Vec<(&'static str, Run)> {
         use Command::*;
         use Run::*;
         let mut a = Vec::new();
@@ -472,8 +472,14 @@ impl Explorer {
                     .and_then(|item| self.general.menu.items().position(|v| v == item))
                     .unwrap_or(usize::MAX)
             });
-            if self.general.legacy && self.tab().history.current().is_some() {
-                a.push(("その他のオプションを表示", Classic(blank || n == 0)));
+            if self.tab().history.current().is_some() {
+                let background = blank || n == 0;
+                if let Some(p) = palette {
+                    a.push(("Shell extensions", Shell(background, Some(p))));
+                }
+                if self.general.legacy {
+                    a.push(("その他のオプションを表示", Shell(background, None)));
+                }
             }
         }
         a.into_iter().map(|(name, cmd)| (tr(name), cmd)).collect()
@@ -481,7 +487,7 @@ impl Explorer {
     fn execute(&mut self, cmd: Run, w: &mut Window, cx: &mut Context<Self>) {
         self.close_panel(w, cx);
         match cmd {
-            Run::Classic(blank) => self.classic_menu(blank, w, cx),
+            Run::Shell(blank, palette) => self.shell_menu(blank, palette, w, cx),
             Run::File(c) => self.operation(c, w, cx),
             Run::Archive(mode) => self.start_archive(mode, w, cx),
             Run::Terminal => self.run_shell(Operation::Terminal(self.tab().path().to_owned()), cx),
@@ -923,7 +929,7 @@ impl Explorer {
             Panel::Commands | Panel::Menu(..) => {
                 let query = self.panels.search.read(cx).text().to_lowercase();
                 for (i, (label, cmd)) in self
-                    .actions(matches!(current, Panel::Menu(_, true)))
+                    .actions(matches!(current, Panel::Menu(_, true)), Some(p))
                     .into_iter()
                     .enumerate()
                 {

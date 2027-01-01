@@ -2,6 +2,14 @@
 use super::*;
 use windows::core::Result;
 
+// egui / GPUI の親メニュー実装へ依存せず、合成した項目だけで検証する。
+struct Popup(HMENU);
+impl Drop for Popup {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyMenu(self.0) };
+    }
+}
+
 fn item(menu: HMENU, pos: u32) -> MENUITEMINFOW {
     let mut info = MENUITEMINFOW {
         cbSize: size_of::<MENUITEMINFOW>() as u32,
@@ -90,6 +98,57 @@ unsafe extern "system" fn delayed(
 }
 
 #[test]
+fn standalone_shell_root_restores_data_and_background_before_use() -> Result<()> {
+    unsafe {
+        let owner = CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            None,
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        let root = Popup(CreatePopupMenu()?);
+        AppendMenuW(root.0, MF_STRING, 0x4001, w!("テスト"))?;
+        AppendMenuW(root.0, MF_OWNERDRAW, 0x4002, None)?;
+        let before = background(root.0);
+        let text = item(root.0, 0);
+        let custom = item(root.0, 1);
+        for (scale, fill) in [
+            (1.0, Color32::from_rgb(245, 247, 255)),
+            (1.5, Color32::from_rgb(32, 36, 44)),
+        ] {
+            update(scale, [fill; 6]);
+            let skin = Skin::apply(owner, root.0, Some(root.0), None).unwrap();
+            assert_eq!(item(root.0, 0).dwItemData, text.dwItemData);
+            SendMessageW(
+                owner,
+                WM_INITMENUPOPUP,
+                Some(WPARAM(root.0.0 as usize)),
+                None,
+            );
+            assert!(item(root.0, 0).fType.contains(MFT_OWNERDRAW));
+            assert_eq!(item(root.0, 1).dwItemData, custom.dwItemData);
+            assert_eq!(painted_color(owner, root.0, false), rgb(fill));
+            drop(skin);
+            assert_eq!(item(root.0, 0).dwItemData, text.dwItemData);
+            assert_eq!(item(root.0, 0).fType, text.fType);
+            assert_eq!(item(root.0, 0).wID, text.wID);
+            assert_eq!(background(root.0), before);
+        }
+        THEME.set(None);
+        DestroyWindow(owner)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn shell_popups_follow_theme_only_while_open() -> Result<()> {
     unsafe {
         let owner = CreateWindowExW(
@@ -106,15 +165,10 @@ fn shell_popups_follow_theme_only_while_open() -> Result<()> {
             None,
             None,
         )?;
-        let root = super::super::PopupMenu::<()>::new()?;
+        let root = Popup(CreatePopupMenu()?);
         let shell = CreatePopupMenu()?;
         let child = CreatePopupMenu()?;
-        AppendMenuW(
-            root.handle,
-            MF_POPUP,
-            shell.0 as usize,
-            w!("Shell extensions"),
-        )?;
+        AppendMenuW(root.0, MF_POPUP, shell.0 as usize, w!("Shell extensions"))?;
         AppendMenuW(shell, MF_POPUP, child.0 as usize, w!("拡張(&E)"))?;
         AppendMenuW(shell, MF_GRAYED, 0x4001, w!("準備中"))?;
         let bitmap = CreateBitmap(20, 18, 1, 32, None);
@@ -161,13 +215,13 @@ fn shell_popups_follow_theme_only_while_open() -> Result<()> {
             [
                 fill,
                 hover,
-                Color32::GRAY,
-                Color32::BLACK,
-                Color32::GRAY,
-                Color32::RED,
+                Color32::from_rgb(128, 128, 128),
+                Color32::from_rgb(0, 0, 0),
+                Color32::from_rgb(128, 128, 128),
+                Color32::from_rgb(255, 0, 0),
             ],
         );
-        let skin = Skin::apply(owner, root.handle, Some(shell), None).unwrap();
+        let skin = Skin::apply(owner, root.0, Some(shell), None).unwrap();
         let renderer = &skin.renderer;
         assert_eq!(item(shell, 1).dwItemData, 0x1234);
         let permanent = renderer.rows.borrow().len();
