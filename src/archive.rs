@@ -89,7 +89,7 @@ pub struct Job {
     password: zeroize::Zeroizing<String>,
     part_size: u64,
     zip_threads: u32,
-    zip_active: std::sync::atomic::AtomicU32,
+    active_threads: std::sync::atomic::AtomicU32,
     seven: seven::Settings,
     extraction: extraction::Settings,
     output: outcome::Published,
@@ -118,7 +118,7 @@ impl Job {
             password: Default::default(),
             part_size: 0,
             zip_threads: 0,
-            zip_active: 1.into(),
+            active_threads: 1.into(),
             seven: Default::default(),
             extraction: Default::default(),
             output: Default::default(),
@@ -156,8 +156,7 @@ impl Job {
     }
     pub(crate) fn compression_threads(&self) -> Option<u32> {
         match self.mode {
-            Mode::Zip(level) if level > 0 => Some(self.zip_active.load(Relaxed)),
-            Mode::Seven(level) if level > 0 => Some(self.seven.threads.max(1)),
+            Mode::Zip(1..) | Mode::Seven(1..) => Some(self.active_threads.load(Relaxed)),
             _ => None,
         }
     }

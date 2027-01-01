@@ -126,7 +126,7 @@ pub(super) fn write(
                 .take(limit)
                 .take_while(|item| eligible(item, job.zip_threads == 0))
                 .count();
-            job.zip_active.store(count.max(1) as u32, Relaxed);
+            job.active_threads.store(count.max(1) as u32, Relaxed);
             if count < 2 {
                 let Some(input) = files.next() else { break };
                 job.processing(&input.name);
@@ -197,7 +197,7 @@ mod tests {
         let name = job.process(paths.iter().rev().cloned().collect())?;
         assert_eq!(job.done.load(Relaxed) as usize, paths.len());
         assert_eq!(
-            job.zip_active.load(Relaxed),
+            job.active_threads.load(Relaxed),
             threads(
                 2,
                 thread::available_parallelism().map_or(1, |n| n.get() as u32)

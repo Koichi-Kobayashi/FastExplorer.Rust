@@ -255,7 +255,11 @@ pub enum Message {
     Cancel,
     Action(Action),
     RowMenu(u64, u64, usize, POINT),
-    RowMenuReady(Arc<()>, Result<Arc<crate::journal::RecyclePlan>, String>, bool),
+    RowMenuReady(
+        Arc<()>,
+        Result<Arc<crate::journal::RecyclePlan>, String>,
+        bool,
+    ),
     OperationDone(u64, Generation, bool, Arc<OperationResult>),
     RenameRejected(
         u64,

@@ -15,13 +15,34 @@ fn external_7zip_roundtrips_zip_and_seven_with_unicode_directories() -> io::Resu
     assert!(seven.is_absolute() && seven.is_file(), "7z.exe が必要です");
     // 同じバイトの反復だと展開率100倍を超え、無人試験で安全確認の入力待ちになる。
     // 連番を使ってファイルごとに異なる内容を生成する。
-    let sample = |i: u32| {
-        (0..20 * 1024u32)
-            .flat_map(|n| (n * 5 + i).to_le_bytes())
-            .collect::<Vec<_>>()
-    };
     let original = "日本語の資料\r\n".repeat(100);
-    for (mode, format) in [(Mode::Zip(3), "zip"), (Mode::Seven(5), "7z")] {
+    for (mode, format, encrypted) in [
+        (Mode::Zip(3), "zip", false),
+        (Mode::Seven(5), "7z", false),
+        (Mode::Zip(3), "zip", true),
+        (Mode::Seven(1), "7z", true),
+    ] {
+        // このテストが生成する書庫専用の値。利用者の入力をコマンドに渡さない。
+        let password = "archive-fixture";
+        let mut pack = Job::new(mode);
+        let mut unpack = Job::new(Mode::Here);
+        if encrypted {
+            pack.password.push_str(password);
+            unpack.password.push_str(password);
+        }
+        // 自動の暗号化7zでは辞書1MiB、入力2MiB超。設定画面で2スレッドまで
+        // 許可された状態を再現し、空きメモリが十分なら並列エンコーダーも通す。
+        let count = if encrypted && format == "7z" {
+            pack.active_threads.store(2, Relaxed);
+            128 * 1024u32
+        } else {
+            20 * 1024u32
+        };
+        let sample = |i: u32| {
+            (0..count)
+                .flat_map(|n| (n * 5 + i).wrapping_mul(2_654_435_761).to_le_bytes())
+                .collect::<Vec<_>>()
+        };
         let root = tempfile::tempdir()?;
         let dir = root.path();
         let data = dir.join("書庫テスト");
@@ -43,6 +64,9 @@ fn external_7zip_roundtrips_zip_and_seven_with_unicode_directories() -> io::Resu
             Ok(())
         };
         let run = |command: &mut Command| -> io::Result<()> {
+            if encrypted {
+                command.arg(format!("-p{password}"));
+            }
             let output = command.current_dir(dir).stdin(Stdio::null()).output()?;
             assert!(
                 output.status.success(),
@@ -52,7 +76,7 @@ fn external_7zip_roundtrips_zip_and_seven_with_unicode_directories() -> io::Resu
             );
             Ok(())
         };
-        let from_rust = Job::new(mode).process(vec![data])?;
+        let from_rust = pack.process(vec![data])?;
         run(Command::new(&seven)
             .args(["x", "-o読み出し", "-y"])
             .arg(from_rust))?;
@@ -63,12 +87,20 @@ fn external_7zip_roundtrips_zip_and_seven_with_unicode_directories() -> io::Resu
         if format == "zip" {
             // ZIP の古い OEM コードページ依存を避け、書庫内の名前を UTF-8 に固定する。
             write.arg("-mcu=on");
+            if encrypted {
+                write.arg("-mem=AES256");
+            }
+        } else if encrypted {
+            write.args(["-m0=LZMA2", "-ms=on", "-mhe=on"]);
+        } else {
+            // WPF の非暗号化・自動で作成する方式。Rust の LZMA2 出力とは別に調べる。
+            write.args(["-m0=LZMA", "-ms=off"]);
         }
         run(write.arg(&from_seven).arg("書庫テスト"))?;
-        let size = original.len() + 5 * 80 * 1024;
+        let size = original.len() + 5 * count as usize * 4;
         assert!(fs::metadata(dir.join(&from_seven))?.len() * 100 >= size as u64);
         let dest = tempfile::tempdir_in(dir)?;
-        Job::new(Mode::Here).process_to(&[dir.join(from_seven)], dest.path())?;
+        unpack.process_to(&[dir.join(from_seven)], dest.path())?;
         verify(dest.path())?;
     }
     Ok(())
@@ -96,6 +128,7 @@ fn seven_extracts_additional_methods() -> io::Result<()> {
     let source = tempfile::tempdir()?;
     let data = "日本語\0テスト".repeat(256);
     for method in [
+        EncoderMethod::LZMA,
         EncoderMethod::DEFLATE,
         EncoderMethod::BZIP2,
         EncoderMethod::PPMD,

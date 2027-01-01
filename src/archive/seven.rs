@@ -28,7 +28,7 @@ fn failure(error: sevenz_rust2::Error) -> io::Error {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Settings {
     pub dictionary: u32,
     pub word: u32,
@@ -41,6 +41,36 @@ pub(super) fn thread_limit(available: usize) -> u32 {
 }
 
 impl Settings {
+    // WPF と同様、自動で並列化するのは暗号化時だけ。1スレッドごとの
+    // 辞書が大きいため、最大4スレッド、推定値は空き物理メモリの1/4まで。
+    // 出力キューや暗号化の作業領域は推定に含まれない。取得失敗時は従来の1本。
+    pub(super) fn resolved(
+        self,
+        level: u32,
+        encrypted: bool,
+        maximum: u32,
+        available: Option<u64>,
+        input: u64,
+    ) -> Self {
+        if level == 0 || !encrypted || self.threads != 0 {
+            return self;
+        }
+        let budget = available.unwrap_or(0) / 4;
+        let (_, chunk) = self.encoder(level, true);
+        let chunks = input.div_ceil(chunk);
+        let threads = (2..=maximum.min(4))
+            .rev()
+            .find(|&count| {
+                let candidate = Self {
+                    threads: count,
+                    ..self
+                };
+                u64::from(count) <= chunks && candidate.estimated_bytes(level, true) <= budget
+            })
+            .unwrap_or(1);
+        Self { threads, ..self }
+    }
+
     // 見積もりと実際の圧縮で辞書・単語サイズと入力の分割単位を揃える。
     pub(super) fn encoder(&self, level: u32, encrypted: bool) -> (lzma_rust2::LzmaOptions, u64) {
         let mut options = lzma_rust2::LzmaOptions::with_preset(level);
@@ -71,8 +101,12 @@ impl Settings {
     }
 
     pub(super) fn estimated_bytes(&self, level: u32, encrypted: bool) -> u64 {
+        if level == 0 {
+            // WPF の EstimateSevenZipMemory と同じ無圧縮時の目安。
+            return 1 << 20;
+        }
         let (options, chunk) = self.encoder(level, encrypted);
-        // 自動 (0) は従来どおり単一エンコーダー。暗号化の有無で方式は変わらない。
+        // 暗号化の自動設定は resolved で並列数を決めてから見積もる。
         let workers = u64::from(thread_limit(self.threads as usize));
         let encoders = u64::from(options.get_memory_usage()) * 1024 * workers;
         // lzma-rust2 0.27 の WorkPool::is_full は未回収数が並列数を超えると
@@ -116,9 +150,24 @@ impl Job {
         if level == 0 {
             methods.push(sevenz_rust2::EncoderMethod::COPY.into());
         } else {
-            let (options, chunk) = self.seven.encoder(level, !self.password.is_empty());
-            let mut lzma = if self.seven.threads > 1 {
-                Lzma2Options::from_level_mt(level, self.seven.threads, chunk)
+            // 列挙後に入力サイズと空き容量を再確認する。設定画面の表示値を
+            // 上限とし、入力が小さい場合やメモリが減った場合は並列度を下げる。
+            let encrypted = !self.password.is_empty();
+            let settings = if encrypted && self.seven.threads == 0 {
+                self.seven.resolved(
+                    level,
+                    true,
+                    self.active_threads.load(Relaxed),
+                    super::options::available_memory(),
+                    self.size.load(Relaxed),
+                )
+            } else {
+                self.seven
+            };
+            self.active_threads.store(settings.threads.max(1), Relaxed);
+            let (options, chunk) = settings.encoder(level, encrypted);
+            let mut lzma = if settings.threads > 1 {
+                Lzma2Options::from_level_mt(level, settings.threads, chunk)
             } else {
                 Lzma2Options::from_level(level)
             };
@@ -218,6 +267,41 @@ mod tests {
         assert_eq!(thread_limit(3), 3);
         assert_eq!(thread_limit(24), 24);
         assert_eq!(thread_limit(512), 256);
+    }
+
+    #[test]
+    fn encrypted_auto_respects_cpu_memory_input_and_the_dialog_limit() {
+        let settings = Settings::default();
+        let (_, chunk) = settings.encoder(5, true);
+        let two = Settings {
+            threads: 2,
+            ..settings
+        }
+        .estimated_bytes(5, true);
+        let all = Some(u64::MAX);
+        let large = chunk * 10;
+        for (limit, available, input, expected) in [
+            (16, all, large, 4),
+            (3, all, large, 3),
+            (3, None, large, 1),
+            (4, Some(two * 4), large, 2),
+            (4, Some(two * 4 - 1), large, 1),
+            (4, all, chunk, 1),
+            (4, all, chunk + 1, 2),
+        ] {
+            assert_eq!(
+                settings.resolved(5, true, limit, available, input).threads,
+                expected
+            );
+        }
+        assert_eq!(settings.resolved(5, false, 8, all, large).threads, 0);
+        assert_eq!(settings.resolved(0, true, 8, all, large).threads, 0);
+        assert_eq!(settings.estimated_bytes(0, true), 1 << 20);
+        let manual = Settings {
+            threads: 3,
+            ..settings
+        };
+        assert_eq!(manual.resolved(5, true, 1, None, 1).threads, 3);
     }
 
     #[test]

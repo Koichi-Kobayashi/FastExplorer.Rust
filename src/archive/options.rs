@@ -12,6 +12,8 @@ const ZIP_LEVELS: [i64; 6] = [0, 1, 3, 3, 7, 9];
 const ZIP_HINT: &str =
     "Deflate レベル {0}。4 MiB以下のファイルを並列圧縮します（自動は64 KiB以上、最大4スレッド）。";
 const MIB: u64 = 1024 * 1024;
+const SEVEN_AUTO_HINT: &str =
+    "自動では暗号化時のみ、CPU・空きメモリ・入力サイズに応じて最大4スレッドを使います。";
 
 // 圧縮の設定を表示したときだけ取得する。描画のたびに OS へ問い合わせない。
 struct Resources {
@@ -30,11 +32,29 @@ impl Resources {
         }
     }
 
-    fn show_memory(&mut self, ui: &mut egui::Ui, estimate: u64) {
+    fn refresh(&mut self) {
         if self.sampled.elapsed() >= Duration::from_secs(1) {
             self.available = available_memory();
             self.sampled = Instant::now();
         }
+    }
+
+    fn resolve(
+        &self,
+        settings: super::seven::Settings,
+        level: u32,
+        encrypted: bool,
+    ) -> super::seven::Settings {
+        settings.resolved(
+            level,
+            encrypted,
+            self.threads.last().copied().unwrap_or(1),
+            self.available,
+            u64::MAX,
+        )
+    }
+
+    fn show_memory(&self, ui: &mut egui::Ui, estimate: u64, compressed: bool) {
         let available = self
             .available
             .map_or_else(|| "—".into(), |n| format!("{} MiB", n / MIB));
@@ -44,9 +64,11 @@ impl Resources {
             estimate.div_ceil(MIB),
             tr("利用可能"),
         ));
-        ui.weak(tr(
-            "全スレッドの LZMA2 と入力バッファ分です。出力や暗号化は含みません。",
-        ));
+        if compressed {
+            ui.weak(tr(
+                "全スレッドの LZMA2 と入力バッファ分です。出力や暗号化は含みません。",
+            ));
+        }
         if self.available.is_some_and(|bytes| estimate > bytes) {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
@@ -56,7 +78,7 @@ impl Resources {
     }
 }
 
-fn available_memory() -> Option<u64> {
+pub(super) fn available_memory() -> Option<u64> {
     let mut status = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
@@ -159,8 +181,15 @@ impl Options {
         if self.mode.packing() {
             job.stem = (!self.name.is_empty()).then(|| self.name.into());
             job.part_size = u64::from(self.split) * MIB;
-            if matches!(self.mode, Mode::Seven(_)) {
+            if let Mode::Seven(level) = job.mode {
                 job.seven = self.seven;
+                let settings = self.resources.as_ref().map_or(self.seven, |resources| {
+                    resources.resolve(self.seven, level, !self.password.is_empty())
+                });
+                job.active_threads.store(
+                    settings.threads.max(1),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             } else if self.level > 0 {
                 job.zip_threads = self.zip_threads;
             }
@@ -212,6 +241,15 @@ impl Options {
             });
             if self.level == 0 {
                 ui.weak(tr("無圧縮では辞書と圧縮用スレッドを使用しません。"));
+                if matches!(self.mode, Mode::Seven(_)) {
+                    let resources = self.resources.get_or_insert_with(Resources::new);
+                    resources.refresh();
+                    resources.show_memory(
+                        ui,
+                        self.seven.estimated_bytes(0, !self.password.is_empty()),
+                        false,
+                    );
+                }
             } else if let Mode::Zip(level) = self.effective_mode() {
                 let resources = self.resources.get_or_insert_with(Resources::new);
                 let count = resources
@@ -231,6 +269,8 @@ impl Options {
                 ui.weak(crate::language::fill(ZIP_HINT, level));
             } else {
                 let resources = self.resources.get_or_insert_with(Resources::new);
+                resources.refresh();
+                let encrypted = !self.password.is_empty();
                 ui.horizontal_wrapped(|ui| {
                     choice(
                         ui,
@@ -253,13 +293,13 @@ impl Options {
                         "スレッド",
                         &mut self.seven.threads,
                         &resources.threads,
-                        "自動 (1)",
+                        if encrypted { "自動" } else { "自動 (1)" },
                         "",
                     );
                 });
                 let level = SEVEN_LEVELS[self.level];
-                let encrypted = !self.password.is_empty();
-                let (encoder, _) = self.seven.encoder(level, encrypted);
+                let settings = resources.resolve(self.seven, level, encrypted);
+                let (encoder, _) = settings.encoder(level, encrypted);
                 ui.weak(format!(
                     "LZMA2 · {} {} MiB · {} {} · {} {}",
                     tr("辞書"),
@@ -267,12 +307,12 @@ impl Options {
                     tr("単語"),
                     encoder.nice_len,
                     tr("スレッド"),
-                    self.seven.threads.max(1)
+                    settings.threads.max(1)
                 ));
                 if self.seven.threads == 0 {
-                    ui.weak(tr("自動では暗号化の有無にかかわらず1スレッドです。"));
+                    ui.weak(tr(SEVEN_AUTO_HINT));
                 }
-                resources.show_memory(ui, self.seven.estimated_bytes(level, encrypted));
+                resources.show_memory(ui, settings.estimated_bytes(level, encrypted), true);
             }
             if let Err(error) = self.check_name() {
                 ui.colored_label(ui.visuals().error_fg_color, tr(&error.to_string()));
@@ -441,12 +481,7 @@ mod tests {
                 0,
                 "無圧縮では辞書と圧縮用スレッドを使用しません。",
             ),
-            (
-                Mode::Seven(5),
-                3,
-                0,
-                "自動では暗号化の有無にかかわらず1スレッドです。",
-            ),
+            (Mode::Seven(5), 3, 0, SEVEN_AUTO_HINT),
             (Mode::Seven(5), 3, 1, "圧縮用メモリの目安"),
         ] {
             let mut dialog = Options::new(mode, true);
@@ -478,10 +513,7 @@ mod tests {
                 })
             };
             assert!(has(expected), "{expected}");
-            assert_eq!(
-                has("圧縮用メモリの目安"),
-                index > 0 && matches!(mode, Mode::Seven(_))
-            );
+            assert_eq!(has("圧縮用メモリの目安"), matches!(mode, Mode::Seven(_)));
             assert_eq!(
                 has("自動では暗号化"),
                 index > 0 && threads == 0 && matches!(mode, Mode::Seven(_))
@@ -586,6 +618,27 @@ mod tests {
         assert!(options.valid());
         options.name.clear();
         assert!(!options.valid());
+    }
+
+    #[test]
+    fn encrypted_thread_preview_caps_the_job_and_small_inputs_reduce_it() -> std::io::Result<()> {
+        let mut dialog = Options::new(Mode::Seven(5), true);
+        dialog.level = 1;
+        dialog.password.push_str("テスト用");
+        dialog.repeat.push_str("テスト用");
+        dialog.resources = Some(Resources {
+            threads: (0..=3).collect(),
+            sampled: Instant::now(),
+            available: Some(u64::MAX),
+        });
+        let job = dialog.into_job().unwrap();
+        assert_eq!(job.compression_threads(), Some(3));
+        let dir = tempfile::tempdir()?;
+        let tiny = dir.path().join("小さい.txt");
+        std::fs::write(&tiny, "sample")?;
+        job.process(vec![tiny])?;
+        assert_eq!(job.compression_threads(), Some(1));
+        Ok(())
     }
 
     #[test]
