@@ -1,6 +1,6 @@
 //! テスト用の子プロセスから、専用の匿名パイプを通して Shell の IDataObject を受け取る。
 //! クリップボード、ファイル、外部から接続できる名前付きパイプには COM データを置かない。
-use super::{Files, IDataObject, PathBuf, Result, sender_tests::Apartment};
+use super::{Files, IDataObject, PathBuf, Result};
 use fast_explorer::shell::menu::Prepared;
 use std::{
     env, fs,
@@ -18,6 +18,7 @@ use windows::{
                 COWAIT_DEFAULT, CoWaitForMultipleHandles, MSHCTX_LOCAL, MSHLFLAGS_NORMAL,
                 Marshal::{CoMarshalInterface, CoUnmarshalInterface},
             },
+            Ole::{OleInitialize, OleUninitialize},
             Threading::{CREATE_NO_WINDOW, WaitForSingleObject},
         },
         UI::Shell::{IStream_Read, IStream_Reset, IStream_Size, SHCreateMemStream},
@@ -27,6 +28,21 @@ use windows::{
 
 const SOURCE: &str = "FAST_EXPLORER_TEST_OLE_SOURCE";
 const MAX_PACKET: u64 = 1024 * 1024;
+
+pub(super) struct Apartment;
+
+impl Apartment {
+    pub(super) fn enter() -> Result<Self> {
+        unsafe { OleInitialize(None)? };
+        Ok(Self)
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { OleUninitialize() }
+    }
+}
 
 // 標準出力はテストランナーが使う。子の標準エラーだけを専用の応答路にする。
 fn serve(paths: &[PathBuf]) -> Result<()> {
@@ -96,12 +112,12 @@ fn packet(mut pipe: impl Read, pid: u32) -> io::Result<Vec<u8>> {
 }
 
 pub(super) fn with_sender(paths: &[PathBuf], f: impl FnOnce(&IDataObject)) -> Result<()> {
+    // 通常版と GPUI 版で同じテスト用送信プロセスを起動する。
+    let (_, module) = module_path!().split_once("::").unwrap();
     let mut sender = Sender(
         Command::new(env::current_exe()?)
-            .args([
-                "--exact",
-                "file_drop::ole::peer::shell_data_in_separate_process",
-            ])
+            .arg("--exact")
+            .arg(format!("{module}::shell_data_in_separate_process"))
             .env(SOURCE, env::join_paths(paths).unwrap())
             .creation_flags(CREATE_NO_WINDOW.0)
             .stdin(Stdio::piped())

@@ -14,6 +14,7 @@ mod paste;
 #[cfg(test)]
 mod replacement_tests;
 mod review;
+mod roots;
 #[cfg(test)]
 pub(crate) mod source_tests;
 use crate::{
@@ -24,8 +25,9 @@ use crate::{
 };
 use eframe::egui::{self, Ui};
 use fast_explorer::shell::TransferProgress;
+pub(crate) use paste::Source;
 use paste::{Mode, Routing};
-pub(crate) use paste::{Source, same_root};
+pub(crate) use roots::same_root;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
