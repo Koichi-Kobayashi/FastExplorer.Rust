@@ -3238,11 +3238,11 @@ impl Explorer {
                     }
                     Ok(Some(RowCommand::Application(key))) => {
                         if let Some(file) = path {
+                            let language = self.display_language;
                             self.run_background(
                                 move || {
-                                    shell::menu::associations::open(file.clone(), key).map_err(
-                                        |e| format!("指定したアプリで開けませんでした。{e}"),
-                                    )?;
+                                    shell::menu::associations::open(file.clone(), key)
+                                        .map_err(|e| language.open_with_error(e))?;
                                     Ok(Some(ItemChange::Opened(file)))
                                 },
                                 false,

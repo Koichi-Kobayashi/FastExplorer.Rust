@@ -103,21 +103,22 @@ impl Clock {
         match self.format {
             Format::System => format!("{y:04}/{m:02}/{d:02} {h:02}:{min:02}"),
             Format::Universal => format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}"),
-            Format::App => {
-                let clock = short_time(&dt);
-                if (y, m, d) == (self.today.wYear, self.today.wMonth, self.today.wDay) {
-                    clock
-                } else {
-                    let date = match crate::language::current().code() {
-                        "en-US" => format!("{m:02}/{d:02}/{y:04}"),
-                        "ko-KR" => format!("{y:04}년{m:02}월{d:02}일"),
-                        "de-DE" => format!("{d:02}.{m:02}.{y:04}"),
-                        "es-ES" | "fr-FR" | "hi-IN" => format!("{d:02}/{m:02}/{y:04}"),
-                        _ => format!("{y:04}年{m:02}月{d:02}日"),
-                    };
-                    format!("{date} {clock}")
-                }
-            }
+            Format::App => self.app_date(&dt, short_time(&dt)),
+        }
+    }
+
+    // 日付は表示言語、短い時刻は Windows の地域設定。異なる言語でも時刻はそのまま使う。
+    fn app_date(&self, dt: &SYSTEMTIME, clock: String) -> String {
+        let (y, m, d) = (dt.wYear, dt.wMonth, dt.wDay);
+        if (y, m, d) == (self.today.wYear, self.today.wMonth, self.today.wDay) {
+            return clock;
+        }
+        match crate::language::current().code() {
+            "en-US" => format!("{m:02}/{d:02}/{y:04} {clock}"),
+            "ko-KR" => format!("{y:04}년{m:02}월{d:02}일 {clock}"),
+            "de-DE" => format!("{d:02}.{m:02}.{y:04} {clock}"),
+            "es-ES" | "fr-FR" | "hi-IN" => format!("{d:02}/{m:02}/{y:04} {clock}"),
+            _ => format!("{y:04}年{m:02}月{d:02}日 {clock}"),
         }
     }
 
@@ -160,6 +161,55 @@ fn short_time(dt: &SYSTEMTIME) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regional_clocks_are_independent_of_display_language_at_midnight() {
+        use crate::language::Language;
+        let previous = SYSTEMTIME {
+            wYear: 2024,
+            wMonth: 12,
+            wDay: 31,
+            wHour: 23,
+            wMinute: 5,
+            ..Default::default()
+        };
+        let clock = Clock {
+            format: Format::App,
+            now: 0,
+            today: SYSTEMTIME {
+                wYear: 2025,
+                wMonth: 1,
+                wDay: 1,
+                ..Default::default()
+            },
+        };
+        // OS の設定を変更せずに、地域ごとの時刻の例を同じ日付に組み合わせる。
+        for language in Language::all() {
+            language.with_active(|| {
+                let date = match language.code() {
+                    "en-US" => "12/31/2024",
+                    "ko-KR" => "2024년12월31일",
+                    "de-DE" => "31.12.2024",
+                    "es-ES" | "fr-FR" | "hi-IN" => "31/12/2024",
+                    _ => "2024年12月31日",
+                };
+                for time in [
+                    "11:05 PM".into(),
+                    "23:05".into(),
+                    "午後 11:05".into(),
+                    short_time(&previous),
+                ] {
+                    assert_eq!(
+                        clock.app_date(&previous, time.clone()),
+                        format!("{date} {time}")
+                    );
+                }
+                for time in ["12:00 AM", "0:00", "午前 12:00"] {
+                    assert_eq!(clock.app_date(&clock.today, time.into()), time);
+                }
+            });
+        }
+    }
     #[test]
     fn setting_examples_use_the_actual_formatter_in_every_language() {
         use crate::language::Language;

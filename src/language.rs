@@ -32,10 +32,9 @@ impl Language {
     }
 
     fn supported(code: &str) -> Option<Self> {
-        let code = code.trim();
-        Self::all().find(|lang| {
-            lang.code().eq_ignore_ascii_case(code) || lang.code()[..2].eq_ignore_ascii_case(code)
-        })
+        // WPF の NormalizeLanguageCode と同じく、地域や文字体系が違っても主言語を使う。
+        let primary = code.trim().split('-').next()?;
+        Self::all().find(|lang| lang.code()[..2].eq_ignore_ascii_case(primary))
     }
 
     pub fn shared(code: &str) -> Self {
@@ -104,6 +103,11 @@ impl Language {
                 fill(label, tr(&error.to_string()))
             }
         })
+    }
+
+    // Shell が返した詳細やパスは翻訳せず、操作を開始した画面の言語で説明だけを付ける。
+    pub fn open_with_error(self, error: impl std::fmt::Display) -> String {
+        self.with_active(|| fill("指定したアプリで開けませんでした。{0}", error))
     }
 }
 
@@ -186,6 +190,84 @@ mod tests {
         assert_eq!(Language::from_ui_language(0x410).code(), "en-US");
         assert_eq!(Language::shared("other").code(), "en-US");
         assert_eq!(Language::parse("other").code(), "ja-JP");
+    }
+
+    #[test]
+    fn regional_wpf_codes_use_the_primary_language_only() {
+        for (code, expected) in [
+            ("JA-jp", "ja-JP"),
+            ("en-GB", "en-US"),
+            ("zh-Hant-TW", "zh-Hans"),
+            ("es-419", "es-ES"),
+            ("de-AT", "de-DE"),
+            (" fr-CA ", "fr-FR"),
+            ("ko-KP", "ko-KR"),
+            ("hi-Deva-IN", "hi-IN"),
+        ] {
+            assert_eq!(Language::shared(code).code(), expected);
+            assert_eq!(Language::parse(code).code(), expected);
+        }
+        for code in ["", "-fr", "deu", "fr_CA", "it-IT"] {
+            assert_eq!(Language::shared(code).code(), "en-US");
+            assert_eq!(Language::parse(code).code(), "ja-JP");
+        }
+    }
+
+    #[test]
+    fn open_with_uses_the_request_language_and_keeps_shell_details() {
+        let detail = r"C:\資料\{0} & 😀.txt (0x80070002)";
+        let previous = current();
+        for language in Language::all() {
+            let message = language.open_with_error(detail);
+            assert!(message.ends_with(detail));
+            assert_eq!(message.matches(detail).count(), 1);
+            assert_eq!(
+                message.starts_with("指定したアプリ"),
+                language.code() == "ja-JP"
+            );
+            assert_eq!(current(), previous);
+        }
+    }
+
+    #[test]
+    fn menus_toolbar_and_filter_hints_resolve_in_every_language() {
+        use crate::preferences::{menu::Item, toolbar::Toolbar};
+        let toolbar = Toolbar::default();
+        let titles = || {
+            Item::ALL
+                .iter()
+                .map(|item| item.title())
+                .chain(toolbar.0.iter().map(|(button, _)| button.label()))
+                .chain([
+                    tr("絞り込み（Ctrl+F）"),
+                    tr("この一覧を絞り込む"),
+                    tr("検索"),
+                    tr("絞り込みを解除"),
+                    tr("閉じたタブを開き直す\tCtrl+Shift+T"),
+                    tr("ファイルを展開…\tCtrl+E"),
+                    tr("ここに展開（スマート）\tCtrl+Shift+E"),
+                    tr("{0} へ展開"),
+                    tr("別のアプリを選択…"),
+                ])
+                .collect::<Vec<_>>()
+        };
+        let keys = Language::default().with_active(titles);
+        for language in Language::all() {
+            for (key, label) in keys.iter().copied().zip(language.with_active(titles)) {
+                assert_eq!(table()[key][language.0], label, "{key} {}", language.code());
+                if let Some((_, shortcut)) = key.split_once('\t') {
+                    assert!(label.ends_with(shortcut), "{label}");
+                }
+            }
+        }
+        Language::shared("hi").with_active(|| {
+            assert_eq!(tr("ファイルを展開…\tCtrl+E"), "फ़ाइलें निकालें…\tCtrl+E");
+            assert_eq!(
+                tr("ここに展開（スマート）\tCtrl+Shift+E"),
+                "यहाँ निकालें (स्मार्ट)\tCtrl+Shift+E"
+            );
+            assert_eq!(fill("{0} へ展開", "資料{0}"), "資料{0} में निकालें");
+        });
     }
 
     #[test]

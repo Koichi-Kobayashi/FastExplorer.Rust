@@ -820,11 +820,15 @@ mod tests {
     fn translated_command_errors_reach_the_status_for_each_language() {
         let workers = Workers::new(egui::Context::default());
         let mut app = Explorer::create(None);
+        app.tabs[0].history.visit(r"C:\資料".into());
         for language in crate::language::Language::all() {
             language.with_active(|| {
                 for (command, key) in [
                     (r#"/open "nonexistent_probe"#, "引用符を閉じてください"),
                     ("/L cd /R", "操作するペインは1つだけ指定してください"),
+                    (r#"/select "資料"abc"#, "引数の間に空白を入れてください"),
+                    (r#"/select 資"料""#, "名前全体を二重引用符で囲んでください"),
+                    (r#"/select """#, "引数を確認してください"),
                     (
                         "/sort unknown",
                         "sort に name / date / size / type を指定してください",

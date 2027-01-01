@@ -26,7 +26,7 @@ Windows 11 24H2以降の高精度タッチパッドで、右にスワイプす�
 ZIP（サイズ優先）|ZIP · Ultra|ZIP · 极限|ZIP · Máximo|ZIP · Ultra|ZIP · Ultra|ZIP · 최고|ZIP · अधिकतम
 ZIP（標準）|ZIP · Standard|ZIP · 标准|ZIP · Estándar|ZIP · Standard|ZIP · Standard|ZIP · 표준|ZIP · मानक
 ZIP（速度優先）|ZIP · Fastest|ZIP · 最快|ZIP · Más rápido|ZIP · Am schnellsten|ZIP · Le plus rapide|ZIP · 가장 빠름|ZIP · सबसे तेज़
-{0} へ展開|Extract to {0}|解压缩到 {0}|Extraer a {0}|Nach {0} entpacken|Extraire vers {0}|{0} 에 압축 해제|Extract to {0}
+{0} へ展開|Extract to {0}|解压缩到 {0}|Extraer a {0}|Nach {0} entpacken|Extraire vers {0}|{0} 에 압축 해제|{0} में निकालें
 {0} 個の項目を選択|{0} items selected|已选择 {0} 个项目|{0} elementos seleccionados|{0} Elemente ausgewählt|{0} éléments sélectionnés|{0}개 항목 선택됨|{0} आइटम चुने गए
 ★ よく使う操作|★ Favorite commands|★ 常用操作|★ Acciones favoritas|★ Häufige Aktionen|★ Actions favorites|★ 자주 사용하는 작업|★ पसंदीदा कार्रवाइयाँ
 「{0}」に追加|Add to “{0}”|添加到“{0}”|Añadir a «{0}»|Zu „{0}“ hinzufügen|Ajouter à « {0} »|“{0}”에 추가|“{0}” में जोड़ें
@@ -37,7 +37,7 @@ ZIP（速度優先）|ZIP · Fastest|ZIP · 最快|ZIP · Más rápido|ZIP · Am
 お気に入りの編集|Edit favorite|编辑收藏|Editar favorito|Favorit bearbeiten|Modifier le favori|즐겨찾기 편집|पसंदीदा संपादित करें
 お気に入りはありません|No favorites yet.|暂无收藏。|Todavía no hay favoritos.|Noch keine Favoriten.|Aucun favori pour le moment.|아직 즐겨찾기가 없습니다.|अभी कोई पसंदीदा नहीं है।
 ここに展開|Extract here|在此处解压|Extraer aquí|Hier entpacken|Extraire ici|여기에 압축 풀기|यहाँ निकालें
-ここに展開（スマート）	Ctrl+Shift+E|Extract here (Smart)	Ctrl+Shift+E|智能解压	Ctrl+Shift+E|Extraer aquí (Inteligente)	Ctrl+Shift+E|Hier entpacken (Smart)	Ctrl+Shift+E|Extraire ici (Intelligent)	Ctrl+Shift+E|여기에 압축 해제 (스마트)	Ctrl+Shift+E|Extract here (Smart)	Ctrl+Shift+E
+ここに展開（スマート）	Ctrl+Shift+E|Extract here (Smart)	Ctrl+Shift+E|智能解压	Ctrl+Shift+E|Extraer aquí (Inteligente)	Ctrl+Shift+E|Hier entpacken (Smart)	Ctrl+Shift+E|Extraire ici (Intelligent)	Ctrl+Shift+E|여기에 압축 해제 (스마트)	Ctrl+Shift+E|यहाँ निकालें (स्मार्ट)	Ctrl+Shift+E
 このグループをすべて選択|Select all items in this group|选择此组中的所有项目|Seleccionar todos los elementos de este grupo|Alle Elemente in dieser Gruppe auswählen|Sélectionner tous les éléments de ce groupe|이 그룹의 모든 항목 선택|इस समूह के सभी आइटम चुनें
 このデバイスで使用可能|Locally available|本地可用|Disponible localmente|Lokal verfügbar|Disponible localement|로컬에서 사용 가능|स्थानीय रूप से उपलब्ध
 このデバイス上で常に保持する|Always available on this device|始终在此设备上可用|Siempre disponible en este dispositivo|Immer auf diesem Gerät verfügbar|Toujours disponible sur cet appareil|이 장치에서 항상 사용 가능|इस डिवाइस पर हमेशा उपलब्ध
@@ -155,7 +155,7 @@ WPF版のタグ編集はCtrl+Tです。Rust版ではCtrl+Tで新しいタブを�
 ピン留め済み|Pinned|已固定|Fijado|Angeheftet|Épinglé|고정됨|पिन किया गया
 ファイル|File|文件|Archivo|Datei|Fichier|파일|फ़ाइल
 ファイルの仕分け|Sort Files|分类文件|Clasificar archivos|Dateien sortieren|Trier les fichiers|파일 정렬|फ़ाइलें क्रमबद्ध करें
-ファイルを展開…	Ctrl+E|Extract files…	Ctrl+E|解压缩文件…	Ctrl+E|Extraer archivos…	Ctrl+E|Dateien entpacken…	Ctrl+E|Extraire les fichiers…	Ctrl+E|파일 압축 해제…	Ctrl+E|Extract files…	Ctrl+E
+ファイルを展開…	Ctrl+E|Extract files…	Ctrl+E|解压缩文件…	Ctrl+E|Extraer archivos…	Ctrl+E|Dateien entpacken…	Ctrl+E|Extraire les fichiers…	Ctrl+E|파일 압축 해제…	Ctrl+E|फ़ाइलें निकालें…	Ctrl+E
 フォルダー|Folder|文件夹|Carpeta|Ordner|Dossier|폴더|फ़ोल्डर
 フォルダー	Ctrl+N|Folder	Ctrl+N|文件夹	Ctrl+N|Carpeta	Ctrl+N|Ordner	Ctrl+N|Dossier	Ctrl+N|폴더	Ctrl+N|फ़ोल्डर	Ctrl+N
 フォルダーのパスを入力|Enter a path|输入路径|Escribir ruta|Pfad eingeben|Saisir un chemin|경로 입력|पथ दर्ज करें
@@ -863,3 +863,4 @@ ZIPはDeflateで圧縮します。レベル {0}、1スレッド固定です。|Z
 同期状態が提供されていません|No sync status was provided|未提供同步状态|No se proporcionó el estado de sincronización|Kein Synchronisierungsstatus angegeben|État de synchronisation non fourni|동기화 상태가 제공되지 않았습니다|सिंक की स्थिति उपलब्ध नहीं कराई गई
 同期状態を取得できませんでした|Could not retrieve the sync status|无法获取同步状态|No se pudo obtener el estado de sincronización|Synchronisierungsstatus konnte nicht abgerufen werden|Impossible de récupérer l’état de synchronisation|동기화 상태를 가져올 수 없습니다|सिंक की स्थिति नहीं मिल सकी
 同期プロバイダーの追加情報|More information from the sync provider|同步提供程序的其他信息|Información adicional del proveedor de sincronización|Weitere Informationen des Synchronisierungsanbieters|Autres informations du fournisseur de synchronisation|동기화 공급자의 추가 정보|सिंक प्रदाता की अतिरिक्त जानकारी
+指定したアプリで開けませんでした。{0}|Couldn’t open with the selected app. {0}|无法使用所选应用打开。{0}|No se pudo abrir con la aplicación seleccionada. {0}|Öffnen mit der ausgewählten App fehlgeschlagen. {0}|Impossible d’ouvrir avec l’application sélectionnée. {0}|선택한 앱으로 열 수 없습니다. {0}|चुने हुए ऐप से नहीं खोला जा सका। {0}

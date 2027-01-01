@@ -55,13 +55,14 @@ impl Explorer {
             Ok(Some(Choice::Classic)) => self.classic(point, move || selected.prepare_menu(), ctx),
             Ok(Some(Choice::Application(key))) if count == 1 && !item.directory => {
                 let file = item.path.to_path_buf();
+                let language = self.display_language;
                 self.run_background(
                     move || {
                         if !selected.validate(&Task::default(), Action::OpenWith) {
                             return Err("選択内容を確認してください".into());
                         }
                         associations::open(file.clone(), key)
-                            .map_err(|e| format!("指定したアプリで開けませんでした。{e}"))?;
+                            .map_err(|e| language.open_with_error(e))?;
                         Ok(Some(crate::app::ItemChange::Opened(file)))
                     },
                     false,
