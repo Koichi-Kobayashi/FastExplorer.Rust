@@ -2791,7 +2791,36 @@ fn restore_warning(ui: &Ui, app: &mut Explorer, p: Palette, mut area: Rect) -> R
 // ホームやタグにタブを切り替えた後も、進捗と中止操作を同じ場所に残す。
 fn transfer_status(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect) -> bool {
     let Some(progress) = app.transfer_progress.as_ref().filter(|_| app.busy) else {
-        return false;
+        let Some((summary, report)) = &app.transfer_report else {
+            return false;
+        };
+        let tab = &app.tabs[app.active];
+        // 別操作のメッセージや読み込み中の表示に、前の転送結果を重ねない。
+        if app.busy || tab.loading || tab.filtering() || tab.error.is_some() || *summary != app.note
+        {
+            return false;
+        }
+        let area = r.shrink2(vec2(12., 0.));
+        let button = area
+            .with_min_x((area.right() - 98.).max(area.left()))
+            .shrink2(vec2(0., 2.));
+        if !button.is_positive() {
+            return false;
+        }
+        let text = area.with_max_x(button.left() - 8.);
+        accessibility::status(ui, area, || summary.clone());
+        if text.is_positive() {
+            label(ui, text, summary, p.muted, 13.);
+            ui.interact(text, ui.scope_id().with("status-note"), Sense::hover())
+                .on_hover_ui(|ui| crate::transfer::details(ui, summary));
+        }
+        let response = ui
+            .place(button, egui::Button::new(tr("詳細")))
+            .on_hover_text(tr("転送エラーの詳細"));
+        egui::Popup::menu(&response)
+            .width((ui.ctx().content_rect().width() - 64.).clamp(120., 560.))
+            .show(|ui| report.show(ui));
+        return true;
     };
     let mut area = r.shrink2(vec2(12.0, 0.0));
     let status: String = {
@@ -2932,6 +2961,61 @@ fn status_bar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Me
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_status_opens_details_only_for_the_matching_result() {
+        use std::sync::Arc;
+        let ctx = egui::Context::default();
+        let mut app = Explorer::create(None);
+        let mut outcome = crate::file_drop::Outcome::failed(r"C:\先".into());
+        let issues = fast_explorer::shell::TransferIssues {
+            failed: 4,
+            examples: (1..=4)
+                .map(|i| {
+                    (
+                        PathBuf::from(format!("file{i}.txt")),
+                        windows::Win32::Foundation::E_ACCESSDENIED,
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        outcome.issue_report = crate::transfer::IssueReport::new(&issues);
+        app.update(
+            Message::DropDone(Arc::new(outcome)),
+            &crate::worker::Workers::new(ctx.clone()),
+        );
+        let draw = |app: &Explorer, pressed: Option<bool>| {
+            let pos = pos2(450., 390.);
+            let mut input = egui::RawInput {
+                screen_rect: Some(rect(0., 0., 640., 420.)),
+                events: vec![egui::Event::PointerMoved(pos)],
+                ..Default::default()
+            };
+            if let Some(pressed) = pressed {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: Default::default(),
+                });
+            }
+            let mut frame = ctx.run_ui(input, |ui| {
+                transfer_status(ui, app, Palette::new(false), rect(0., 376., 512., 28.));
+            });
+            frame.textures_delta.clear();
+            frame.shapes.iter().any(|shape| {
+                matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == "file4.txt")
+            })
+        };
+        assert!(!draw(&app, None));
+        draw(&app, Some(true));
+        draw(&app, Some(false));
+        assert!(draw(&app, None));
+        app.note.clear();
+        assert!(!draw(&app, None));
+    }
 
     #[test]
     fn transfer_status_shows_the_batch_and_cancels_only_the_running_transfer() {

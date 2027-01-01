@@ -109,6 +109,7 @@ pub struct Outcome {
     pub mixed: bool,
     pub destination: PathBuf,
     pub result: Result<(), String>,
+    pub issue_report: Option<Arc<crate::transfer::IssueReport>>,
     pub history: Arc<Vec<crate::journal::Step>>,
     pub tag_paths: Arc<Vec<(PathBuf, PathBuf)>>,
     pub created: Arc<std::collections::HashSet<std::ffi::OsString>>,
@@ -125,6 +126,7 @@ impl Outcome {
             sources: Vec::new(),
             mixed: false,
             result: Err("ファイル転送を完了できませんでした".into()),
+            issue_report: None,
             history: Arc::default(),
             tag_paths: Arc::default(),
             created: Arc::default(),
@@ -301,6 +303,7 @@ pub(crate) fn transfer_as(
             parent,
         );
         outcome.skipped = published.issues.skipped;
+        outcome.issue_report = crate::transfer::IssueReport::new(&published.issues);
         outcome.created = Arc::new(published.names);
         outcome.recorded_copies = budget.recorded;
         outcome.unrecorded = budget.unrecorded;
@@ -331,6 +334,7 @@ pub(crate) fn transfer_as(
             outcome.history = Arc::new(Step::renamed_moves(vec![step], parent, &created));
         }
         outcome.skipped = receipt.issues.skipped;
+        outcome.issue_report = crate::transfer::IssueReport::new(&receipt.issues);
         outcome.created = Arc::new(created);
     }
     Message::DropDone(Arc::new(outcome))

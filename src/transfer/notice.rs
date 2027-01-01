@@ -304,6 +304,68 @@ impl Review {
     }
 }
 
+// Shell のエラー文は転送ワーカーで一度だけ取得し、UIには表示用の情報だけを渡す。
+// 結果の履歴やタグ、ファイル操作のためのハンドルは保持しない。
+pub(crate) struct IssueReport {
+    rows: Vec<(String, String)>,
+    omitted: usize,
+}
+
+impl IssueReport {
+    pub(crate) fn new(issues: &fast_explorer::shell::TransferIssues) -> Option<Arc<Self>> {
+        if issues.examples.is_empty() && issues.stopped.is_none() {
+            return None;
+        }
+        let mut rows =
+            Vec::with_capacity(issues.examples.len() + usize::from(issues.stopped.is_some()));
+        if let Some((path, code)) = &issues.stopped {
+            let reason = if *code == windows::Win32::Foundation::E_ABORT {
+                fill("転送元の項目または親フォルダーを再確認できません。{0}", "")
+                    .trim_end()
+                    .into()
+            } else {
+                windows::core::Error::from_hresult(*code).to_string()
+            };
+            rows.push((path.display().to_string(), reason));
+        }
+        rows.extend(issues.examples.iter().map(|(path, code)| {
+            (
+                path.display().to_string(),
+                windows::core::Error::from_hresult(*code).to_string(),
+            )
+        }));
+        Some(Arc::new(Self {
+            rows,
+            omitted: issues.omitted,
+        }))
+    }
+
+    pub(crate) fn show(&self, ui: &mut Ui) {
+        let size = ui.ctx().content_rect().size();
+        ui.strong(tr("転送エラーの詳細"));
+        if self.omitted > 0 {
+            ui.label(fill("詳細を省略した通知 {0} 件", self.omitted));
+        }
+        ui.separator();
+        // 折り返した長いパスで画面外へはみ出さないよう、一覧は各2行で固定する。
+        // 表示範囲の行だけを組み立て、マウスを置いた行では全文も確認できる。
+        let height = ui.text_style_height(&egui::TextStyle::Body).max(18.);
+        let space = ui.spacing().item_spacing.y;
+        crate::view::ScrollArea::vertical()
+            .max_height((size.y * 0.55).clamp(64., 360.))
+            .show_rows(ui, height * 2. + space, self.rows.len(), |ui, range| {
+                for index in range {
+                    let (path, reason) = &self.rows[index];
+                    let width = ui.available_width();
+                    for text in [path, reason] {
+                        ui.add_sized([width, height], egui::Label::new(text.as_str()).truncate())
+                            .on_hover_ui(|ui| details(ui, text));
+                    }
+                }
+            });
+    }
+}
+
 // Shell に送った項目と、送る前に中止した項目を分ける。Windows の中で
 // 完了通知がないものを「未着手」「失敗」「成功」のいずれにも決めつけない。
 pub(crate) fn completion(
@@ -357,7 +419,8 @@ pub(crate) fn completion(
             parts.push(path.display().to_string());
         }
     }
-    for (source, hr) in &issues.examples {
+    // ステータスバーと読み上げの要約は従来通り3件まで。残りは詳細画面に表示する。
+    for (source, hr) in issues.examples.iter().take(3) {
         parts.push(format!(
             "{}（{}）",
             source.display(),
@@ -393,6 +456,40 @@ pub(crate) fn history_note(status: &str, outcome: &Outcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_report_keeps_more_notifications_than_the_status_summary() {
+        use windows::Win32::Foundation::E_ACCESSDENIED;
+        let target = Path::new(r"C:\先");
+        assert!(IssueReport::new(&Default::default()).is_none());
+        let issues = fast_explorer::shell::TransferIssues {
+            failed: 1,
+            child_errors: 135,
+            omitted: 8,
+            examples: (1..=128)
+                .map(|i| {
+                    (
+                        PathBuf::from(format!(r"C:\資料\項目{i:03}.txt")),
+                        E_ACCESSDENIED,
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        for language in crate::language::Language::all() {
+            language.with_active(|| {
+                let summary = completion(Ok(()), 4, 3, 1, 0, &issues, target).unwrap_err();
+                assert!(summary.contains("項目003.txt") && !summary.contains("項目004.txt"));
+                assert!(summary.contains(&fill("フォルダー内のエラー通知 {0} 件", 135)));
+                assert!(summary.contains(&fill("結果未確認 {0} 件", 1)));
+                let report = IssueReport::new(&issues).unwrap();
+                assert_eq!(report.omitted, 8);
+                assert_eq!(report.rows.len(), 128);
+                assert!(report.rows[127].0.ends_with("項目128.txt"));
+                assert!(!report.rows[127].1.is_empty());
+            });
+        }
+    }
 
     #[test]
     fn incomplete_copy_estimates_offer_review_without_claiming_an_overflow() {

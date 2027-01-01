@@ -2,7 +2,7 @@
 //! 比較結果の届いていない行でもスキップやキャンセルを選べる。
 use crate::language::{fill, tr};
 mod notice;
-pub(crate) use notice::{completion, details, history_note};
+pub(crate) use notice::{IssueReport, completion, details, history_note};
 mod merge;
 mod paste;
 #[cfg(test)]
@@ -522,6 +522,7 @@ impl Plan {
             mixed: self.routing.mode == Mode::Mixed,
             destination: self.destination.clone(),
             result,
+            issue_report: IssueReport::new(&completed.issues),
             history: Arc::new(completed.history),
             tag_paths: Arc::new(completed.tag_paths),
             created: Arc::new(completed.created),

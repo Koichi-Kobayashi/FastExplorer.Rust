@@ -330,6 +330,8 @@ WPF版のタグ編集はCtrl+Tです。Rust版ではCtrl+Tで新しいタブを�
 設定|Settings|设置|Configuración|Einstellungen|Paramètres|설정|सेटिंग्स
 設定と操作ガイド|Settings|设置|Configuración|Einstellungen|Paramètres|설정|सेटिंग्स
 詳細|Details|详细信息|Detalles|Details|Détails|자세히|विवरण
+転送エラーの詳細|Transfer error details|传输错误详细信息|Detalles de los errores de transferencia|Details zu Übertragungsfehlern|Détails des erreurs de transfert|전송 오류 세부 정보|स्थानांतरण की त्रुटियों का विवरण
+詳細を省略した通知 {0} 件|Notifications omitted from the list: {0}|未列出的通知数：{0}|Notificaciones omitidas de la lista: {0}|Ausgelassene Meldungen: {0}|Notifications omises de la liste : {0}|목록에서 생략된 알림 {0}개|सूची से छोड़ी गई सूचनाएँ: {0}
 詳細一覧|Details|详细信息|Detalles|Details|Détails|자세히|विवरण
 読み取り専用|Read-only|只读|Solo lectura|Nur-Lese|Lecture seule|읽기 전용|केवल पढ़ने के लिए
 読み込み中…|Loading...|加载中...|Cargando...|Wird geladen...|Chargement...|로딩 중...|लोड हो रहा है...

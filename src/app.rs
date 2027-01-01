@@ -576,6 +576,7 @@ pub struct Explorer {
     pending_row_menu: Option<recycle::PendingMenu>,
     pub busy: bool,
     pub transfer_progress: Option<Arc<shell::TransferProgress>>,
+    pub transfer_report: Option<(String, Arc<crate::transfer::IssueReport>)>,
     transfer_target: Option<(u64, Generation)>,
     journal: crate::journal::History,
     pub note: String,
@@ -1849,6 +1850,7 @@ impl Explorer {
             pending_row_menu: None,
             busy: false,
             transfer_progress: None,
+            transfer_report: None,
             transfer_target: None,
             journal: Default::default(),
             note: String::new(),
@@ -2188,6 +2190,9 @@ impl Explorer {
     }
 
     pub fn update(&mut self, message: Message, context: &Workers) {
+        // 別のステータスに切り替わったら、以前の一時的なエラー一覧を手放す。
+        self.transfer_report
+            .take_if(|(summary, _)| *summary != self.note);
         // 操作元のタブが閉じられた後でも、成功した改名は残りのタブに反映する。
         self.follow_folder_changes(&message, context);
         // 一覧の別操作で検索を終了する。アイコンなどの到着で入力は途切れさせない。
@@ -3473,6 +3478,7 @@ impl Explorer {
                 let failed = Outcome::failed(transfer.destination.clone());
                 let progress = Arc::default();
                 self.transfer_progress = Some(Arc::clone(&progress));
+                self.transfer_report = None;
                 // 未確認の Shell 通知は共有割当だけに使用する。履歴の移動先は
                 // このフラグと独立して記録されるので個人用だけなら通知を増やさない。
                 let track_moves = !self.tags.empty();
@@ -3585,6 +3591,10 @@ impl Explorer {
                 if outcome.unrecorded > 0 {
                     self.note = crate::transfer::history_note(&self.note, &outcome);
                 }
+                self.transfer_report = outcome
+                    .issue_report
+                    .as_ref()
+                    .map(|report| (self.note.clone(), report.clone()));
                 let target = self.transfer_target.take();
                 // タブの切り替え後や一部だけ転送された場合も、関係する一覧を更新する。
                 for tab in &mut self.tabs {

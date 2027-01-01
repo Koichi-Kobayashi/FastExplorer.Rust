@@ -55,8 +55,10 @@ impl TransferProgress {
 
 pub type SourceCheck = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
-// 進捗画面が閉じた後も、Windows が通知した範囲だけを
-// 伝える。全件のパスを保持せず、該当する項目の例は最初の3件に絞る。
+// 大量の失敗でも全件のパスは保持しない。通知されなかったものと区別できるよう、
+// 上限で省いた通知だけを別に数える。成功時には一覧用のメモリを確保しない。
+const ISSUE_LIMIT: usize = 128;
+
 #[derive(Default)]
 pub struct TransferIssues {
     pub failed: usize,
@@ -67,6 +69,7 @@ pub struct TransferIssues {
     // PreCopyItem / PreMoveItem で止めると Post が届かないこともある。
     pub stopped: Option<(PathBuf, HRESULT)>,
     pub examples: Vec<(PathBuf, HRESULT)>,
+    pub omitted: usize,
 }
 
 impl TransferIssues {
@@ -98,9 +101,7 @@ impl TransferIssues {
             self.record(original, hr);
         } else if hr.is_err() && actual.starts_with(original) {
             self.child_errors += 1;
-            if self.examples.len() < 3 {
-                self.examples.push((actual.to_owned(), hr));
-            }
+            self.example(actual, hr);
         }
     }
 
@@ -126,8 +127,14 @@ impl TransferIssues {
         } else {
             return;
         }
-        if self.examples.len() < 3 {
+        self.example(source, hr);
+    }
+
+    fn example(&mut self, source: &Path, hr: HRESULT) {
+        if self.examples.len() < ISSUE_LIMIT {
             self.examples.push((source.to_owned(), hr));
+        } else {
+            self.omitted += 1;
         }
     }
 
@@ -137,12 +144,10 @@ impl TransferIssues {
         self.skipped += other.skipped;
         self.child_errors += other.child_errors;
         self.stopped = self.stopped.take().or(other.stopped);
-        self.examples.extend(
-            other
-                .examples
-                .into_iter()
-                .take(3usize.saturating_sub(self.examples.len())),
-        );
+        let remaining = ISSUE_LIMIT.saturating_sub(self.examples.len());
+        self.omitted += other.omitted + other.examples.len().saturating_sub(remaining);
+        self.examples
+            .extend(other.examples.into_iter().take(remaining));
     }
 }
 
@@ -483,8 +488,24 @@ fn transfer_issues_count_only_failed_cancelled_and_ignored_items_and_limit_examp
         (issues.failed, issues.interrupted, issues.skipped),
         (1, 4, 1)
     );
-    assert_eq!(issues.examples.len(), 3);
+    assert_eq!(issues.examples.len(), 5);
     assert_eq!(issues.examples[0].1, E_ACCESSDENIED);
+    let mut children = TransferIssues::default();
+    for i in 0..ISSUE_LIMIT + 7 {
+        children.post(path, &path.join(i.to_string()), E_ACCESSDENIED);
+    }
+    assert_eq!(children.omitted, 7);
+    issues.append(children);
+    assert_eq!(issues.examples.len(), ISSUE_LIMIT);
+    assert_eq!(issues.examples[5].0, path.join("0"));
+    assert_eq!(issues.child_errors, ISSUE_LIMIT + 7);
+    assert_eq!(issues.omitted, 12);
+    issues.record(path, E_ACCESSDENIED);
+    assert_eq!(issues.omitted, 13);
+    assert_eq!(
+        (issues.failed, issues.interrupted, issues.skipped),
+        (2, 4, 1)
+    );
 }
 
 #[test]
