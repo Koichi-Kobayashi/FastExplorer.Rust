@@ -831,3 +831,14 @@ SVGの形式または画像サイズを確認してください。|Check the SVG
 割り当て済みのネットワークドライブはありません|No network drives are mapped.|没有已映射的网络驱动器。|No hay unidades de red asignadas.|Keine Netzlaufwerke sind verbunden.|Aucun lecteur réseau n’est mappé.|연결된 네트워크 드라이브가 없습니다.|कोई नेटवर्क ड्राइव मैप नहीं है।
 ホームに表示しない|Hide from Home|不在主页显示|Ocultar en Inicio|Auf der Startseite ausblenden|Masquer sur la page d’accueil|홈에서 숨기기|होम से छिपाएँ
 空き領域は容量を取得できた固定ドライブにのみ表示します。|Free space is shown only for fixed drives with available capacity information.|仅在能获取容量信息的固定驱动器上显示可用空间。|El espacio libre solo se muestra en unidades fijas con información de capacidad disponible.|Freier Speicherplatz wird nur für Festlaufwerke mit verfügbaren Kapazitätsangaben angezeigt.|L’espace libre s’affiche uniquement pour les lecteurs fixes dont la capacité est connue.|용량을 확인할 수 있는 고정 드라이브에만 여유 공간을 표시합니다.|खाली स्थान केवल उन स्थिर ड्राइव के लिए दिखाया जाता है जिनकी क्षमता उपलब्ध है।
+セキュリティ|Security|安全|Seguridad|Sicherheit|Sécurité|보안|सुरक्षा
+アクセス制御エントリを表示します。実効権限の判定は行いません。|These are access control entries. Effective permissions are not calculated.|此处显示访问控制项，不计算有效权限。|Se muestran las entradas de control de acceso. No se calculan los permisos efectivos.|Hier stehen die Zugriffssteuerungseinträge. Effektive Berechtigungen werden nicht berechnet.|Les entrées de contrôle d’accès sont affichées. Les autorisations effectives ne sont pas calculées.|액세스 제어 항목을 표시합니다. 유효 권한은 계산하지 않습니다.|पहुँच नियंत्रण प्रविष्टियाँ दिखाई गई हैं। प्रभावी अनुमतियों की गणना नहीं होती।
+アクセス許可の取得がタイムアウトしました|Reading permissions timed out.|读取权限超时。|Se agotó el tiempo de espera al leer los permisos.|Zeitüberschreitung beim Lesen der Berechtigungen.|Délai de lecture des autorisations dépassé.|권한을 읽는 시간이 초과되었습니다.|अनुमतियाँ पढ़ने का समय समाप्त हो गया।
+DACL がありません|No DACL is present|没有 DACL|No hay DACL|Keine DACL vorhanden|Aucune DACL|DACL이 없습니다|DACL मौजूद नहीं है
+DACL は空です|The DACL is empty|DACL 为空|La DACL está vacía|Die DACL ist leer|La DACL est vide|DACL이 비어 있습니다|DACL खाली है
+継承|Inherited|继承|Heredada|Geerbt|Héritée|상속됨|इनहेरिट की गई
+明示|Explicit|显式|Explícita|Explizit|Explicite|명시적|स्पष्ट
+許可|Allow|允许|Permitir|Zulassen|Autoriser|허용|अनुमति
+拒否|Deny|拒绝|Denegar|Verweigern|Refuser|거부|अस्वीकृत
+継承先のみ|Inherit only|仅继承|Solo herencia|Nur vererben|Héritage uniquement|상속 대상에만 적용|केवल इनहेरिट करें
+属性を保存|Save attributes|保存属性|Guardar atributos|Attribute speichern|Enregistrer les attributs|특성 저장|विशेषताएँ सहेजें

@@ -1,7 +1,9 @@
 //! 単一項目のプロパティ。内容を読まず、同じハンドルで属性の照合と更新を行う。
+mod security;
 use crate::language::tr;
 use crate::{app::Message, dates, journal::Version, worker::Workers};
 use eframe::egui;
+pub use security::Permissions;
 use std::{
     fs::{File, OpenOptions},
     io,
@@ -41,6 +43,10 @@ fn open(path: &Path, writing: bool) -> io::Result<File> {
 }
 
 impl Info {
+    fn editable(self) -> bool {
+        self.version.is_some() && self.parent.is_some()
+    }
+
     fn read(path: &Path) -> io::Result<Self> {
         let file = open(path, false)?;
         let m = file.metadata()?;
@@ -54,13 +60,16 @@ impl Info {
     }
 
     fn apply(&self, path: &Path, requested: u32) -> io::Result<()> {
+        let changed =
+            || io::Error::other("対象か保存場所が変わりました。プロパティを開き直してください。");
+        let (parent, expected) = path.parent().zip(self.parent).ok_or_else(changed)?;
+        // 隣の項目の追加で変わる親の更新時刻は比較しない。親のID・作成日時・属性を
+        // 照合し、属性を書き終えるまで親の名前変更と削除を防ぐ。
+        let _parent = crate::journal::guard_directory(parent, expected).map_err(|_| changed())?;
         let file = open(path, true)?;
         let now = Version::inspect(&file)?;
-        let parent = path.parent().and_then(|p| Version::read(p).ok());
-        if self.version != Some(now) || self.parent.is_none() || self.parent != parent {
-            return Err(io::Error::other(
-                "対象か保存場所が変わりました。プロパティを開き直してください。",
-            ));
+        if self.version != Some(now) {
+            return Err(changed());
         }
         let flags = (now.attrs & !(EDITABLE | FILE_ATTRIBUTE_NORMAL.0)) | (requested & EDITABLE);
         // 時刻の0は変更しない指定。画面に出していない属性はそのまま残す。
@@ -89,6 +98,14 @@ pub enum Action {
     Close,
     Windows,
     Save,
+    Security,
+}
+
+#[derive(PartialEq)]
+enum Page {
+    General,
+    Details,
+    Security,
 }
 
 pub struct Dialog {
@@ -98,7 +115,17 @@ pub struct Dialog {
     data: Option<Info>,
     flags: u32,
     error: String,
-    details: bool,
+    page: Page,
+    security_task: Option<crate::worker::Task>,
+    security: Option<Result<Permissions, String>>,
+}
+
+impl Drop for Dialog {
+    fn drop(&mut self) {
+        if let Some(task) = self.security_task.take() {
+            task.cancel();
+        }
+    }
 }
 
 impl Dialog {
@@ -122,15 +149,21 @@ impl Dialog {
             data: None,
             flags: 0,
             error: String::new(),
-            details: false,
+            page: Page::General,
+            security_task: None,
+            security: None,
         }
     }
 
     pub fn save(&mut self, ctx: &Workers) {
         let Some(info) = self.data else { return };
-        if self.saving || (info.attributes ^ self.flags) & EDITABLE == 0 {
+        if self.saving || !info.editable() || (info.attributes ^ self.flags) & EDITABLE == 0 {
             return;
         }
+        if let Some(task) = self.security_task.take() {
+            task.cancel();
+        }
+        self.page = Page::General;
         self.saving = true;
         self.error.clear();
         self.token = Arc::new(());
@@ -182,8 +215,9 @@ impl Dialog {
             )
             .on_hover_text(name.as_ref());
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.details, false, tr("全般"));
-                ui.selectable_value(&mut self.details, true, tr("詳細"));
+                ui.selectable_value(&mut self.page, Page::General, tr("全般"));
+                ui.selectable_value(&mut self.page, Page::Details, tr("詳細"));
+                ui.selectable_value(&mut self.page, Page::Security, tr("セキュリティ"));
             });
             ui.separator();
             // 遅れて届くメタデータやタブ切り替えで、見出しとボタンを上下させない。
@@ -200,7 +234,25 @@ impl Dialog {
                             .on_hover_text(value);
                     });
                 };
-                if self.details {
+                if self.page == Page::Security {
+                    if let Some(result) = &self.security {
+                        match result {
+                            Ok(permissions) => permissions.show(ui),
+                            Err(error) => {
+                                ui.colored_label(ui.visuals().error_fg_color, error);
+                            }
+                        }
+                    } else if data.version.is_none() {
+                        ui.weak(tr(
+                            "アクセス許可などの詳細は「Windows のプロパティ…」で確認できます。",
+                        ));
+                    } else {
+                        ui.label(tr("情報を読み込んでいます…"));
+                        if !self.saving && self.security_task.is_none() {
+                            action = Some(Action::Security);
+                        }
+                    }
+                } else if self.page == Page::Details {
                     let clock = dates::Clock::new(dates::Format::Universal);
                     for (label, time) in [tr("作成日時"), tr("更新日時"), tr("アクセス日時")]
                         .into_iter()
@@ -234,8 +286,8 @@ impl Dialog {
                         line(ui, tr("サイズ"), &size);
                     }
                 }
-                if !self.details {
-                    let editable = data.version.is_some() && data.parent.is_some();
+                if self.page == Page::General {
+                    let editable = data.editable();
                     ui.separator();
                     ui.add_enabled_ui(editable && !self.saving, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -273,17 +325,17 @@ impl Dialog {
                         if ui.button(tr("閉じる")).clicked() {
                             action = Some(Action::Close);
                         }
-                        let changed = self
-                            .data
-                            .is_some_and(|d| (d.attributes ^ self.flags) & EDITABLE != 0);
+                        let changed = self.data.is_some_and(|d| {
+                            d.editable() && (d.attributes ^ self.flags) & EDITABLE != 0
+                        });
                         if ui
                             .add_enabled(
                                 changed,
-                                egui::Button::new(if self.saving {
+                                egui::Button::new(tr(if self.saving {
                                     "保存中…"
                                 } else {
                                     "属性を保存"
-                                }),
+                                })),
                             )
                             .clicked()
                         {
@@ -304,6 +356,33 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sibling_changes_are_allowed_but_replaced_parent_is_not() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().join("元");
+        let child = parent.join("対象");
+        std::fs::create_dir_all(&child)?;
+        let before = Info::read(&child)?;
+        std::fs::write(parent.join("隣"), b"neighbor")?;
+        before.apply(&child, before.attributes | FILE_ATTRIBUTE_HIDDEN.0)?;
+        let hidden = Info::read(&child)?;
+        assert_ne!(hidden.attributes & FILE_ATTRIBUTE_HIDDEN.0, 0);
+        hidden.apply(&child, before.attributes)?;
+        let before = Info::read(&child)?;
+        let other = temp.path().join("移動後");
+        std::fs::rename(&parent, &other)?;
+        std::fs::create_dir(&parent)?;
+        std::fs::rename(other.join("対象"), &child)?;
+        assert!(before.apply(&child, FILE_ATTRIBUTE_HIDDEN.0).is_err());
+        assert_eq!(Info::read(&child)?.attributes & FILE_ATTRIBUTE_HIDDEN.0, 0);
+        let no_parent = Info {
+            parent: None,
+            ..before
+        };
+        assert!(!no_parent.editable());
+        Ok(())
+    }
 
     #[test]
     fn edit_only_requested_attributes_and_reject_same_name_replacement() -> io::Result<()> {

@@ -273,6 +273,7 @@ pub enum Message {
     ArchiveOptions(bool),
     PropertyAction(crate::properties::Action),
     PropertyReady(Arc<()>, Result<crate::properties::Info, String>),
+    SecurityReady(Arc<()>, Result<crate::properties::Permissions, String>),
     PreviewReady(u64, Arc<crate::preview::Content>),
     Icons(Arc<Vec<(IconKey, Option<egui::ColorImage>)>>),
     Overlay(u64, Arc<crate::overlay::Pictures>, bool),
@@ -2277,6 +2278,7 @@ impl Explorer {
                 | Message::WindowReady(..)
                 | Message::DragReady(..)
                 | Message::PropertyReady(..)
+                | Message::SecurityReady(..)
                 | Message::SortFolders(..)
                 | Message::ClassicReady(..)
                 | Message::RowMenuReady(..)
@@ -3555,6 +3557,7 @@ impl Explorer {
                 match action {
                     Action::Close => self.properties = None,
                     Action::Save => dialog.save(context),
+                    Action::Security => dialog.load_security(context),
                     Action::Windows => {
                         let path = dialog.path.clone();
                         self.properties = None;
@@ -3569,6 +3572,13 @@ impl Explorer {
                             context,
                         );
                     }
+                }
+            }
+            Message::SecurityReady(token, result) => {
+                if let Some(dialog) = &mut self.properties
+                    && Arc::ptr_eq(&token, &dialog.token)
+                {
+                    dialog.finish_security(result);
                 }
             }
             Message::PropertyReady(token, result) => {
@@ -5006,6 +5016,45 @@ mod tests {
                 screen: view::Screen::default(),
             },
         )
+    }
+
+    #[test]
+    fn property_dialog_close_preserves_the_selected_paths_and_ignores_stale_security()
+    -> io::Result<()> {
+        use crate::properties::Action as PropertyAction;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("資料1.txt");
+        std::fs::write(&path, b"sample")?;
+        let (mut app, screen) = list_screen(2);
+        let ctx = Workers::new(screen.ctx.clone());
+        app.current().history.visit(temp.path().to_owned());
+        app.current().select(1, false, false);
+        app.update(Message::Keyboard(crate::keyboard::Key::Properties), &ctx);
+        let dialog = app.properties.as_ref().unwrap();
+        assert_eq!(dialog.path, path);
+        let stale = dialog.token.clone();
+        app.update(Message::PropertyAction(PropertyAction::Close), &ctx);
+        assert_eq!(app.current().single_path(), Some(path));
+        app.current().select(0, true, false);
+        let selected = || temp.path().to_owned();
+        let paths = app.current().selected_paths(selected()).collect();
+        assert_eq!(paths.len(), 2);
+        // 余白の場合は現在のフォルダー。シェルには選択を変えずに同じ2件を渡せる。
+        app.update(Message::Action(Action::Properties), &ctx);
+        assert_eq!(app.properties.as_ref().unwrap().path, temp.path());
+        app.update(Message::SecurityReady(stale, Err("別の項目".into())), &ctx);
+        let dialog = app.properties.as_ref().unwrap();
+        assert!(!dialog.has_security_result());
+        let current = dialog.token.clone();
+        app.update(
+            Message::SecurityReady(current, Err("取得失敗".into())),
+            &ctx,
+        );
+        assert!(app.properties.as_ref().unwrap().has_security_result());
+        app.update(Message::PropertyAction(PropertyAction::Close), &ctx);
+        assert!(app.properties.is_none());
+        assert_eq!(app.current().selected_paths(selected()).collect(), paths);
+        Ok(())
     }
 
     struct TestScreen {
