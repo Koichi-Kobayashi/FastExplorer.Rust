@@ -6,6 +6,7 @@ mod outcome;
 mod overwrite;
 mod seven;
 mod volumes;
+mod zip_parallel;
 use crate::app::SelectedPaths;
 use fast_explorer::shell::{publish_unique, validate_name};
 use input::{Folders, Input};
@@ -85,6 +86,8 @@ pub struct Job {
     language: crate::language::Language,
     password: zeroize::Zeroizing<String>,
     part_size: u64,
+    zip_threads: u32,
+    zip_active: std::sync::atomic::AtomicU32,
     seven: seven::Settings,
     extraction: extraction::Settings,
     output: outcome::Published,
@@ -112,6 +115,8 @@ impl Job {
             language: crate::language::current(),
             password: Default::default(),
             part_size: 0,
+            zip_threads: 0,
+            zip_active: 1.into(),
             seven: Default::default(),
             extraction: Default::default(),
             output: Default::default(),
@@ -149,7 +154,7 @@ impl Job {
     }
     pub(crate) fn compression_threads(&self) -> Option<u32> {
         match self.mode {
-            Mode::Zip(level) if level > 0 => Some(1),
+            Mode::Zip(level) if level > 0 => Some(self.zip_active.load(Relaxed)),
             Mode::Seven(level) if level > 0 => Some(self.seven.threads.max(1)),
             _ => None,
         }
@@ -349,33 +354,7 @@ impl Job {
 
     fn compress(&self, files: Vec<Input>, output: &Path, level: i64) -> io::Result<()> {
         let mut archive = ZipWriter::new(BufWriter::new(File::create_new(output)?));
-        let options = if level == 0 {
-            FileOptions::<()>::default().compression_method(CompressionMethod::Stored)
-        } else {
-            FileOptions::<()>::default()
-                .compression_method(CompressionMethod::Deflated)
-                .compression_level(Some(level))
-        };
-        let mut buf = vec![0; 128 * 1024];
-        let mut folders = Folders::default();
-        for input in files {
-            self.check()?;
-            self.processing(&input.name);
-            let options =
-                options.last_modified_time(zip_time(input.version.modified).unwrap_or_default());
-            if let Some(file) = folders.open(&input)? {
-                let len = input.version.size;
-                let mut options = options.large_file(len >= u64::from(u32::MAX));
-                if !self.password.is_empty() {
-                    options = options.with_aes_encryption(zip::AesMode::Aes256, &self.password);
-                }
-                archive.start_file(input.name, options)?;
-                self.copy(file, &mut archive, len, &mut buf)?;
-            } else {
-                archive.add_directory(input.name, options)?;
-            }
-            self.done.fetch_add(1, Relaxed);
-        }
+        zip_parallel::write(self, &mut archive, files, level)?;
         let mut writer = archive.finish()?;
         writer.flush()?;
         drop(writer);

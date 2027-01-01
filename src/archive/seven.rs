@@ -42,25 +42,36 @@ pub(super) fn thread_limit(available: usize) -> u32 {
 
 impl Settings {
     // 見積もりと実際の圧縮で辞書・単語サイズと入力の分割単位を揃える。
-    pub(super) fn encoder(&self, level: u32) -> (lzma_rust2::LzmaOptions, u64) {
+    pub(super) fn encoder(&self, level: u32, encrypted: bool) -> (lzma_rust2::LzmaOptions, u64) {
         let mut options = lzma_rust2::LzmaOptions::with_preset(level);
         let preset_dictionary = options.dict_size;
-        options.dict_size = match self.dictionary {
-            0 if level < 3 => 1,
-            0 => 8,
-            value => value,
-        } << 20;
-        if self.word > 0 {
-            options.nice_len = self.word;
-        }
+        // WPF の ArchiveCreation.WriteSevenZip と同様に、通常の自動モードだけ
+        // レベルに対応する既定値を使う。暗号化・並列時の辞書を意図せず増やさない。
+        let (dictionary, word) = if self.threads == 0 && !encrypted {
+            match level {
+                0..=1 => (1, 16),
+                2..=3 => (2, 24),
+                4..=5 => (8, 32),
+                6..=7 => (16, 48),
+                _ => (32, 64),
+            }
+        } else {
+            (if level < 3 { 1 } else { 8 }, options.nice_len)
+        };
+        options.dict_size = (if self.dictionary == 0 {
+            dictionary
+        } else {
+            self.dictionary
+        }) << 20;
+        options.nice_len = if self.word == 0 { word } else { self.word };
         // sevenz-rust2 0.30 の from_level_mt は set_dictionary_size より先に
         // プリセットの辞書サイズを下限にしてチャンクサイズを決定する。
         let chunk = (u64::from(options.dict_size) * 2).max(u64::from(preset_dictionary));
         (options, chunk)
     }
 
-    pub(super) fn estimated_bytes(&self, level: u32) -> u64 {
-        let (options, chunk) = self.encoder(level);
+    pub(super) fn estimated_bytes(&self, level: u32, encrypted: bool) -> u64 {
+        let (options, chunk) = self.encoder(level, encrypted);
         // 自動 (0) は従来どおり単一エンコーダー。暗号化の有無で方式は変わらない。
         let workers = u64::from(thread_limit(self.threads as usize));
         let encoders = u64::from(options.get_memory_usage()) * 1024 * workers;
@@ -105,7 +116,7 @@ impl Job {
         if level == 0 {
             methods.push(sevenz_rust2::EncoderMethod::COPY.into());
         } else {
-            let (options, chunk) = self.seven.encoder(level);
+            let (options, chunk) = self.seven.encoder(level, !self.password.is_empty());
             let mut lzma = if self.seven.threads > 1 {
                 Lzma2Options::from_level_mt(level, self.seven.threads, chunk)
             } else {
@@ -210,15 +221,26 @@ mod tests {
     }
 
     #[test]
-    fn automatic_and_single_thread_use_the_encoder_estimate_without_extra_chunks() {
+    fn automatic_7z_matches_wpf_dictionary_and_word_without_increasing_encrypted_jobs() {
         let mut settings = Settings::default();
-        for (level, dictionary) in [(1, 1), (3, 8), (5, 8), (7, 8), (9, 8)] {
-            let mut expected = lzma_rust2::LzmaOptions::with_preset(level);
-            expected.dict_size = dictionary << 20;
-            let bytes = u64::from(expected.get_memory_usage()) * 1024;
-            for threads in [0, 1] {
+        for (level, dictionary, word) in
+            [(1, 1, 16), (3, 2, 24), (5, 8, 32), (7, 16, 48), (9, 32, 64)]
+        {
+            for (threads, encrypted) in [(0, false), (0, true), (1, false)] {
                 settings.threads = threads;
-                assert_eq!(settings.estimated_bytes(level), bytes);
+                let (encoder, _) = settings.encoder(level, encrypted);
+                if threads == 0 && !encrypted {
+                    assert_eq!(encoder.dict_size, dictionary << 20);
+                    assert_eq!(encoder.nice_len, word);
+                } else {
+                    assert_eq!(encoder.dict_size, (if level < 3 { 1 } else { 8 }) << 20);
+                    assert_eq!(
+                        encoder.nice_len,
+                        lzma_rust2::LzmaOptions::with_preset(level).nice_len
+                    );
+                }
+                let bytes = u64::from(encoder.get_memory_usage()) * 1024;
+                assert_eq!(settings.estimated_bytes(level, encrypted), bytes);
             }
         }
     }
@@ -235,12 +257,15 @@ mod tests {
             let chunk = u64::from(expected.dict_size).max(4 << 20);
             expected.dict_size = 2 << 20;
             expected.nice_len = 48;
-            let (actual, size) = settings.encoder(level);
+            let (actual, size) = settings.encoder(level, false);
             assert_eq!(actual.dict_size, expected.dict_size);
             assert_eq!(actual.nice_len, expected.nice_len);
             assert_eq!(size, chunk);
             let bytes = u64::from(expected.get_memory_usage()) * 1024;
-            assert_eq!(settings.estimated_bytes(level), bytes * 3 + chunk * 5);
+            assert_eq!(
+                settings.estimated_bytes(level, false),
+                bytes * 3 + chunk * 5
+            );
         }
     }
 }

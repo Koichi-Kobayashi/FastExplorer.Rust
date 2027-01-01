@@ -234,11 +234,11 @@ fn row_submenu(
                 // WPF と同じく設定、標準のZIP、標準の7zの順。従来の即時圧縮も残す。
                 sub.add(
                     tr("圧縮の設定・パスワード…"),
-                    RowCommand::ArchiveOptions(Mode::Zip(6)),
+                    RowCommand::ArchiveOptions(Mode::Zip(3)),
                 )?;
                 sub.add(
                     &archive_label(archive_base, ".zip"),
-                    RowCommand::Archive(Mode::Zip(6)),
+                    RowCommand::Archive(Mode::Zip(3)),
                 )?;
                 sub.add(
                     &archive_label(archive_base, ".7z"),
@@ -1003,8 +1003,8 @@ mod tests {
             assert!(matches!(
                 menu.commands.as_slice(),
                 [
-                    RowCommand::ArchiveOptions(Mode::Zip(6)),
-                    RowCommand::Archive(Mode::Zip(6)),
+                    RowCommand::ArchiveOptions(Mode::Zip(3)),
+                    RowCommand::Archive(Mode::Zip(3)),
                     RowCommand::Archive(Mode::Seven(5)),
                     RowCommand::Archive(Mode::Zip(1)),
                     RowCommand::Archive(Mode::Zip(9)),

@@ -13,19 +13,33 @@ fn external_7zip_roundtrips_zip_and_seven_with_unicode_directories() -> io::Resu
     )
     .join(r"7-Zip\7z.exe");
     assert!(seven.is_absolute() && seven.is_file(), "7z.exe が必要です");
+    // 同じバイトの反復だと展開率100倍を超え、無人試験で安全確認の入力待ちになる。
+    // 連番を使ってファイルごとに異なる内容を生成する。
+    let sample = |i: u32| {
+        (0..20 * 1024u32)
+            .flat_map(|n| (n * 5 + i).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
     let original = "日本語の資料\r\n".repeat(100);
-    for (mode, format) in [(Mode::Zip(6), "zip"), (Mode::Seven(5), "7z")] {
+    for (mode, format) in [(Mode::Zip(3), "zip"), (Mode::Seven(5), "7z")] {
         let root = tempfile::tempdir()?;
         let dir = root.path();
         let data = dir.join("書庫テスト");
         fs::create_dir_all(data.join("空の場所"))?;
         fs::write(data.join("照合📁.txt"), &original)?;
         fs::write(data.join("空.txt"), [])?;
+        // 列挙順に依存せず、ZIP の並列対象が連続するケースも 7-Zip で照合する。
+        for i in 0..5 {
+            fs::write(data.join(format!("並列{i}.dat")), sample(i))?;
+        }
         let verify = |path: &Path| -> io::Result<()> {
             let folder = path.join("書庫テスト");
             assert!(folder.join("空の場所").is_dir());
             assert!(fs::read(folder.join("空.txt"))?.is_empty());
             assert_eq!(fs::read_to_string(folder.join("照合📁.txt"))?, original);
+            for i in 0..5 {
+                assert_eq!(fs::read(folder.join(format!("並列{i}.dat")))?, sample(i));
+            }
             Ok(())
         };
         let run = |command: &mut Command| -> io::Result<()> {
@@ -51,6 +65,8 @@ fn external_7zip_roundtrips_zip_and_seven_with_unicode_directories() -> io::Resu
             write.arg("-mcu=on");
         }
         run(write.arg(&from_seven).arg("書庫テスト"))?;
+        let size = original.len() + 5 * 80 * 1024;
+        assert!(fs::metadata(dir.join(&from_seven))?.len() * 100 >= size as u64);
         let dest = tempfile::tempdir_in(dir)?;
         Job::new(Mode::Here).process_to(&[dir.join(from_seven)], dest.path())?;
         verify(dest.path())?;

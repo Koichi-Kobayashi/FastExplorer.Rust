@@ -7,10 +7,13 @@ use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTAT
 use zeroize::Zeroizing;
 
 const SEVEN_LEVELS: [u32; 6] = [0, 1, 3, 5, 7, 9];
-const ZIP_LEVELS: [i64; 6] = [0, 1, 3, 6, 8, 9];
+// WPF の ZipLevel と同様に、低と標準はどちらも Deflate レベル 3。
+const ZIP_LEVELS: [i64; 6] = [0, 1, 3, 3, 7, 9];
+const ZIP_HINT: &str =
+    "Deflate レベル {0}。4 MiB以下のファイルを並列圧縮します（自動は64 KiB以上、最大4スレッド）。";
 const MIB: u64 = 1024 * 1024;
 
-// 7z の設定を表示したときだけ取得する。描画のたびに OS へ問い合わせない。
+// 圧縮の設定を表示したときだけ取得する。描画のたびに OS へ問い合わせない。
 struct Resources {
     threads: Vec<u32>,
     sampled: Instant,
@@ -70,6 +73,7 @@ pub struct Options {
     name: String,
     default_name: Option<std::ffi::OsString>,
     split: u32,
+    zip_threads: u32,
     seven: super::seven::Settings,
     resources: Option<Resources>,
     choose_destination: bool,
@@ -88,6 +92,7 @@ impl Options {
             name: String::new(),
             default_name: None,
             split: 0,
+            zip_threads: 0,
             seven: Default::default(),
             resources: None,
             choose_destination: false,
@@ -156,6 +161,8 @@ impl Options {
             job.part_size = u64::from(self.split) * MIB;
             if matches!(self.mode, Mode::Seven(_)) {
                 job.seven = self.seven;
+            } else if self.level > 0 {
+                job.zip_threads = self.zip_threads;
             }
         } else {
             job.extraction.choose_destination = !self.single && self.choose_destination;
@@ -179,7 +186,7 @@ impl Options {
             });
             ui.horizontal(|ui| {
                 ui.label(tr("形式"));
-                ui.selectable_value(&mut self.mode, Mode::Zip(6), "ZIP");
+                ui.selectable_value(&mut self.mode, Mode::Zip(3), "ZIP");
                 ui.selectable_value(&mut self.mode, Mode::Seven(5), "7z");
             });
             ui.horizontal_wrapped(|ui| {
@@ -206,10 +213,22 @@ impl Options {
             if self.level == 0 {
                 ui.weak(tr("無圧縮では辞書と圧縮用スレッドを使用しません。"));
             } else if let Mode::Zip(level) = self.effective_mode() {
-                ui.weak(crate::language::fill(
-                    "ZIPはDeflateで圧縮します。レベル {0}、1スレッド固定です。",
-                    level,
-                ));
+                let resources = self.resources.get_or_insert_with(Resources::new);
+                let count = resources
+                    .threads
+                    .len()
+                    .min(super::zip_parallel::MAX_THREADS as usize + 1);
+                ui.horizontal_wrapped(|ui| {
+                    choice(
+                        ui,
+                        "スレッド",
+                        &mut self.zip_threads,
+                        &resources.threads[..count],
+                        "自動",
+                        "",
+                    );
+                });
+                ui.weak(crate::language::fill(ZIP_HINT, level));
             } else {
                 let resources = self.resources.get_or_insert_with(Resources::new);
                 ui.horizontal_wrapped(|ui| {
@@ -239,7 +258,8 @@ impl Options {
                     );
                 });
                 let level = SEVEN_LEVELS[self.level];
-                let (encoder, _) = self.seven.encoder(level);
+                let encrypted = !self.password.is_empty();
+                let (encoder, _) = self.seven.encoder(level, encrypted);
                 ui.weak(format!(
                     "LZMA2 · {} {} MiB · {} {} · {} {}",
                     tr("辞書"),
@@ -252,7 +272,7 @@ impl Options {
                 if self.seven.threads == 0 {
                     ui.weak(tr("自動では暗号化の有無にかかわらず1スレッドです。"));
                 }
-                resources.show_memory(ui, self.seven.estimated_bytes(level));
+                resources.show_memory(ui, self.seven.estimated_bytes(level, encrypted));
             }
             if let Err(error) = self.check_name() {
                 ui.colored_label(ui.visuals().error_fg_color, tr(&error.to_string()));
@@ -401,23 +421,20 @@ mod tests {
 
     #[test]
     fn compression_display_uses_the_writer_level_and_actual_threads() {
-        for (index, expected) in [0, 1, 3, 6, 8, 9].into_iter().enumerate() {
+        for (index, expected) in [0, 1, 3, 3, 7, 9].into_iter().enumerate() {
             let mut dialog = Options::new(Mode::Zip(6), true);
             dialog.level = index;
+            dialog.zip_threads = 2;
             // 7zから切り替えた場合にZIPへスレッド指定を持ち込まない。
             dialog.seven.threads = 3;
             assert!(dialog.effective_mode() == Mode::Zip(expected));
             let job = dialog.into_job().unwrap();
             assert!(job.mode == Mode::Zip(expected));
             assert_eq!(job.seven.threads, 0);
+            assert_eq!(job.zip_threads, if index == 0 { 0 } else { 2 });
         }
         for (mode, index, threads, expected) in [
-            (
-                Mode::Zip(6),
-                3,
-                0,
-                "ZIPはDeflateで圧縮します。レベル 6、1スレッド固定です。",
-            ),
+            (Mode::Zip(6), 3, 0, "Deflate レベル 3。"),
             (
                 Mode::Seven(5),
                 0,
@@ -577,11 +594,13 @@ mod tests {
         options.level = 4;
         options.seven.threads = 3;
         options.seven.dictionary = 4;
-        let estimate = options.seven.estimated_bytes(SEVEN_LEVELS[options.level]);
+        let estimate = options
+            .seven
+            .estimated_bytes(SEVEN_LEVELS[options.level], false);
         let job = options.into_job().unwrap();
         assert!(job.mode == Mode::Seven(7));
         assert_eq!(job.seven.threads, 3);
-        assert_eq!(job.seven.estimated_bytes(7), estimate);
+        assert_eq!(job.seven.estimated_bytes(7, false), estimate);
     }
 
     #[test]
