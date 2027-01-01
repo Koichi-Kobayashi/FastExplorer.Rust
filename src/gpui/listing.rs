@@ -92,6 +92,8 @@ pub(super) fn render_image(mut bitmap: image::RgbaImage) -> Arc<RenderImage> {
 
 #[derive(Default)]
 pub struct Icons {
+    // uniform_list の高さ測定用の行を除いた、直近の描画範囲。
+    visible_rows: Range<usize>,
     cache: HashMap<IconKey, Option<Arc<Image>>>,
     loading: bool,
     process: Arc<Mutex<Option<Process>>>,
@@ -437,6 +439,67 @@ impl Explorer {
         })
     }
 
+    fn detail_text(
+        &self,
+        col: Column,
+        entry: &Entry,
+        row: usize,
+        dates: &mut VisibleDates,
+    ) -> String {
+        match col {
+            Column::Name => entry.name.to_string_lossy().into_owned(),
+            Column::Size => entries::display_size(entry),
+            Column::Kind => entry.kind().to_owned(),
+            Column::Modified => dates.format(entry.modified),
+            Column::Created => dates.format(entry.created),
+            Column::Tags => self.row_tags(row),
+            Column::Cloud => String::new(),
+        }
+    }
+
+    // 列境界のダブルクリック時だけ実際のフォントで測る。全件走査や追加の Shell 取得は行わない。
+    pub(super) fn fit_column(&mut self, column: Column, window: &gpui::Window) {
+        let mut style = window.text_style();
+        style.font_family = "Yu Gothic UI".into();
+        let measure = |text: String, size| {
+            let run = style.to_run(text.len());
+            f32::from(
+                window
+                    .text_system()
+                    .shape_line(text.into(), px(size), &[run], None)
+                    .width,
+            )
+        };
+        let mut dates = VisibleDates {
+            clock: Clock::new(self.columns.options.dates),
+            next: None,
+        };
+        let header = measure(crate::language::column_title(column).into(), 13.) + 36.;
+        let width = fitted_width(header, self.icons.visible_rows.clone(), |row| {
+            let Some(entry) = self.tab().entry(row) else {
+                return 0.;
+            };
+            if column == Column::Cloud {
+                return self.icons.pictures.get(&entry.name).map_or(0., |item| {
+                    item.strip.as_ref().map_or(SIZE, |strip| strip.width())
+                        + if item.status.shared() { STEP } else { 0. }
+                        + 4.
+                });
+            }
+            let icon = if column == Column::Name {
+                self.columns.icon_size() + 7.
+            } else {
+                0.
+            };
+            measure(
+                self.detail_text(column, entry, row, &mut dates),
+                self.columns.font_size(),
+            ) + icon
+                + 20.
+        });
+        self.columns.set_width(column, width);
+    }
+
     fn build_row(
         &self,
         i: usize,
@@ -533,18 +596,11 @@ impl Explorer {
                 };
             }
             for (col, width) in columns {
-                let value = match col {
-                    Column::Size => entries::display_size(entry),
-                    Column::Kind => entry.kind().to_owned(),
-                    Column::Modified => dates.format(entry.modified),
-                    Column::Created => dates.format(entry.created),
-                    Column::Tags => self.row_tags(i),
-                    Column::Cloud => {
-                        row = row.child(self.cloud_status(i, entry, width, p));
-                        continue;
-                    }
-                    Column::Name => continue,
-                };
+                if col == Column::Cloud {
+                    row = row.child(self.cloud_status(i, entry, width, p));
+                    continue;
+                }
+                let value = self.detail_text(col, entry, i, dates);
                 row = row.child(
                     self.detail_cell(width, p)
                         .when(col == Column::Size, |d| d.justify_end())
@@ -621,6 +677,7 @@ impl Explorer {
         };
         let measured = range.start == 0 && range.len() == 1 && self.tab().lines() > columns;
         if !measured {
+            self.icons.visible_rows = entries.clone();
             self.request_icons(&entries, cx);
             self.overlays(&entries, cx);
         }
@@ -1065,6 +1122,10 @@ impl Marquee {
     }
 }
 
+fn fitted_width(header: f32, visible: Range<usize>, measure: impl FnMut(usize) -> f32) -> f32 {
+    visible.map(measure).fold(header, f32::max).ceil()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1075,6 +1136,22 @@ mod tests {
         let rgba = image::RgbaImage::from_pixel(1, 1, image::Rgba([25, 66, 133, 128]));
         let texture = render_image(rgba);
         assert_eq!(texture.as_bytes(0).unwrap(), &[133, 66, 25, 128]);
+    }
+
+    #[test]
+    fn double_click_measures_only_visible_rows_and_reserves_the_header() {
+        let mut count = 0;
+        let width = fitted_width(86., 72_134..72_154, |row| {
+            count += 1;
+            match row {
+                0 | 99_999 => 2000.,
+                72_139 => 174.5,
+                _ => 50.,
+            }
+        });
+        assert_eq!(width, 175.);
+        assert_eq!(count, 20);
+        assert_eq!(fitted_width(86., 0..0, |_| unreachable!()), 86.);
     }
 
     #[test]

@@ -299,16 +299,20 @@ impl Columns {
         });
     }
 
+    pub(super) fn set_width(&mut self, column: Column, width: f32) {
+        let i = column as usize;
+        if self.widths.len() >= MAX_FOLDERS && !self.widths.contains_key(&self.folder) {
+            self.widths.pop_first();
+        }
+        self.widths.entry(self.folder).or_default()[i] =
+            (width.round() as u16).clamp(MIN_WIDTHS[i], 10_000);
+    }
+
     pub fn drag_to(&mut self, x: Pixels) -> bool {
         let Some(drag) = self.drag else { return false };
         let dx = f32::from(x - drag.x);
         if let Some(width) = drag.width {
-            let i = drag.column as usize;
-            let adjusted = ((f32::from(width) + dx).round() as u16).clamp(MIN_WIDTHS[i], 10_000);
-            if self.widths.len() >= MAX_FOLDERS && !self.widths.contains_key(&self.folder) {
-                self.widths.pop_first();
-            }
-            self.widths.entry(self.folder).or_default()[i] = adjusted;
+            self.set_width(drag.column, f32::from(width) + dx);
         } else if dx.abs() >= 4. {
             let bounds = self.bounds.borrow();
             let target = bounds
@@ -431,11 +435,9 @@ impl Explorer {
                                 cx.stop_propagation();
                                 this.focus_list(window, cx);
                                 if e.click_count == 2 {
-                                    if let Some(widths) =
-                                        this.columns.widths.get_mut(&this.columns.folder)
-                                    {
-                                        widths[column as usize] = 0;
-                                    }
+                                    this.columns.drag = None;
+                                    this.fit_column(column, window);
+                                    cx.notify();
                                 } else {
                                     this.columns.begin(column, e.position.x, true);
                                 }
@@ -621,6 +623,24 @@ mod tests {
         restored.update_location(Path::new(r"C:\other"), false);
         assert_eq!(restored.columns().next().unwrap().1, 0.);
         assert!(!restored.shown(Column::Cloud));
+    }
+
+    #[test]
+    fn fit_updates_only_the_selected_folder_and_does_not_sort() {
+        let mut c = Columns::from_json(&json!({}));
+        c.update_location(Path::new(r"C:\写真"), false);
+        c.set_width(Column::Name, 345.);
+        c.set_width(Column::Size, 180.);
+        assert_eq!(c.finish_drag(true), None);
+        let mut restored = Columns::from_json(&c.to_json());
+        restored.update_location(Path::new(r"C:\other"), false);
+        assert_eq!(restored.columns().next().unwrap().1, 0.);
+        restored.update_location(Path::new(r"C:\写真"), false);
+        assert_eq!(restored.columns().next().unwrap().1, 345.);
+        assert_eq!(
+            restored.columns().find(|c| c.0 == Column::Size).unwrap().1,
+            180.
+        );
     }
 
     #[test]
