@@ -51,21 +51,22 @@ impl Thumb {
 #[derive(Default)]
 struct Interaction {
     grab: Cell<Option<f32>>,
-    animation: Cell<Option<(Instant, f32)>>,
+    animation: Cell<Option<(Instant, bool, f32)>>,
 }
 
 impl Interaction {
-    fn highlight(&self, active: bool, instant: bool) -> f32 {
+    fn highlight(&self, active: bool, instant: bool, now: Instant) -> f32 {
         let goal: f32 = if active { 1. } else { 0. };
-        let now = Instant::now();
         let t = match self.animation.get() {
-            Some((last, value)) if !instant => {
+            // 画面が静止していた時間をホバーのアニメーションに含めない。
+            Some((_, before, value)) if !instant && before != active => value,
+            Some((last, _, value)) if !instant => {
                 let step = now.duration_since(last).as_secs_f32() / 0.12;
                 goal.clamp(value - step, value + step)
             }
             _ => goal,
         };
-        self.animation.set(Some((now, t)));
+        self.animation.set(Some((now, active, t)));
         t
     }
 }
@@ -104,10 +105,13 @@ impl Vertical {
                 };
                 let hovering = hit.is_hovered(window);
                 let dragging = bar.interaction.grab.get().is_some();
-                let t = bar
-                    .interaction
-                    .highlight(hovering || dragging, dragging || cx.reduce_motion());
-                if t > 0. && t < 1. {
+                let active = hovering || dragging;
+                let t = bar.interaction.highlight(
+                    active,
+                    dragging || cx.reduce_motion(),
+                    Instant::now(),
+                );
+                if (active && t < 1.) || (!active && t > 0.) {
                     window.request_animation_frame();
                 }
                 let width = NORMAL + t * (EXPANDED - NORMAL);
@@ -197,6 +201,20 @@ impl Vertical {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_idle_window_animates_from_the_current_width_on_hover() {
+        let hover = Interaction::default();
+        let start = Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        assert_eq!(hover.highlight(false, false, start), 0.);
+        assert_eq!(hover.highlight(true, false, at(2000)), 0.);
+        let halfway = hover.highlight(true, false, at(2060));
+        assert!((halfway - 0.5).abs() < 0.001);
+        assert_eq!(hover.highlight(false, false, at(2070)), halfway);
+        assert_eq!(hover.highlight(false, false, at(2190)), 0.);
+        assert_eq!(hover.highlight(true, true, at(2200)), 1.);
+    }
 
     #[test]
     fn hides_if_content_fits_and_clamps_after_resize() {
