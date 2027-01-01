@@ -639,16 +639,23 @@ fn save_hint(ui: &mut Ui, bounds: Rect, p: Palette) {
     if bounds.width() < 16. {
         return;
     }
-    let mut hint = child(ui, bounds.shrink2(vec2(0., 6.)), "settings-save-hint");
-    hint.spacing_mut().item_spacing.y = 0.;
     let save = tr(SAVE_DRAFT);
     let cancel = tr(DISCARD_DRAFT);
     let text = format!("{save}\n{cancel}");
-    for message in [save, cancel] {
-        hint.add(
-            egui::Label::new(egui::RichText::new(message).size(12.).color(p.muted)).truncate(),
+    // フォントとDPIによって行の高さが変わる。実際に描く2行の中心をボタンの中心に揃える。
+    let lines = [save, cancel].map(|message| {
+        egui::WidgetText::from(egui::RichText::new(message).size(12.).color(p.muted)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            bounds.width(),
+            egui::TextStyle::Body,
         )
-        .on_hover_text(&text);
+    });
+    let height = lines.iter().map(|line| line.size().y).sum::<f32>();
+    let top = (bounds.center().y - height / 2.).max(bounds.top());
+    let mut hint = child(ui, bounds.with_min_y(top), "settings-save-hint");
+    for line in lines {
+        hint.add(egui::Label::new(line)).on_hover_text(&text);
     }
 }
 
@@ -1016,6 +1023,57 @@ fn guide(ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_hint_is_centered_between_buttons_at_each_dpi() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut app = Explorer::create(None);
+        let mut dialog = Dialog::new(app.preferences, Default::default());
+        for scale in [1., 1.25, 1.5, 2.] {
+            ctx.set_pixels_per_point(scale);
+            for width in [780., 1220.] {
+                let screen = rect(0., 0., width, 950.);
+                for pass in 0..3 {
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            apply_theme(ui, &app);
+                            dialog.show(ui, &mut app, &mut Vec::new());
+                        },
+                    );
+                    output.textures_delta.clear();
+                    if pass < 2 {
+                        continue;
+                    }
+                    let line = |prefix: &str| {
+                        output
+                            .shapes
+                            .iter()
+                            .find_map(|s| match &s.shape {
+                                egui::Shape::Text(t) if t.galley.text().starts_with(prefix) => {
+                                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| panic!("{scale} {width} {prefix}"))
+                    };
+                    let footer = line("既定値に戻す").center().y;
+                    let a = line("閉じる・");
+                    let b = line("Esc・");
+                    assert!(
+                        (a.union(b).center().y - footer).abs() <= 1.,
+                        "{scale} {width} {a:?} {b:?} {footer}"
+                    );
+                    assert_eq!(a.left(), b.left());
+                    assert!(a.bottom() <= b.top() + 1.);
+                }
+            }
+        }
+    }
 
     #[test]
     fn color_choice_preserves_system_tracking_when_already_light() {
