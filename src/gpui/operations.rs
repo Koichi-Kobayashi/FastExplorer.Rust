@@ -520,7 +520,7 @@ impl Explorer {
         .detach();
     }
 
-    fn reload_folders(&mut self, folders: &HashSet<PathBuf>, cx: &mut Context<Self>) {
+    pub(super) fn reload_folders(&mut self, folders: &HashSet<PathBuf>, cx: &mut Context<Self>) {
         for page in &mut self.pages {
             if folders.contains(page.tab.path())
                 && let Some(job) = page.tab.request(Action::Refresh)

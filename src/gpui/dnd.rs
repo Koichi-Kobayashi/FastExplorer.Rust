@@ -1,4 +1,4 @@
-//! 内部と外部からのドロップは確認後に転送する。Alt で開始した外向きのドラッグだけ
+//! 内部と外部からのドロップは確認後に転送する。ウィンドウ外に出たときに初めて
 //! Windows Shell に引き渡す。どちらもクリップボードには触れない。
 use super::{Explorer, model::Tab, operations::Command, view::Palette};
 use crate::language::{item_count, tr};
@@ -14,16 +14,12 @@ use std::{
     sync::{Arc, Weak},
     time::Duration,
 };
-use windows::Win32::{
-    System::Ole::DROPEFFECT_COPY,
-    UI::{
-        Input::KeyboardAndMouse::{
-            GetActiveWindow, GetAsyncKeyState, GetCapture, ReleaseCapture, VK_ESCAPE, VK_LBUTTON,
-            VK_RBUTTON,
-        },
-        Shell::SHDoDragDrop,
-        WindowsAndMessaging::{GetForegroundWindow, GetSystemMetrics, SM_SWAPBUTTON},
+use windows::Win32::UI::{
+    Input::KeyboardAndMouse::{
+        GetActiveWindow, GetAsyncKeyState, GetCapture, ReleaseCapture, VK_ESCAPE, VK_LBUTTON,
+        VK_RBUTTON,
     },
+    WindowsAndMessaging::{GetForegroundWindow, GetSystemMetrics, SM_SWAPBUTTON},
 };
 
 thread_local! {
@@ -34,18 +30,25 @@ thread_local! {
 // 画面の行を組み立てるたびに選択集合を列挙しない。ドラッグ開始時だけスナップショットを作る。
 // 所有権を取り出すのはドロップ先の一度だけ。キャンセルならそのまま破棄される。
 #[derive(Default)]
-struct FileDrag {
-    paths: RefCell<Vec<PathBuf>>,
+pub(super) struct FileDrag {
+    source: Cell<Option<Source>>,
+    paths: RefCell<Arc<Vec<PathBuf>>>,
     hover: RefCell<Hover>,
-    ticket: Cell<Option<Arc<()>>>,
+    ticket: RefCell<Option<Arc<()>>>,
 }
 
 impl FileDrag {
-    fn external_ticket(&self) -> Weak<()> {
-        let ticket = Arc::new(());
-        let weak = Arc::downgrade(&ticket);
-        self.ticket.set(Some(ticket));
-        weak
+    // 外へ出た一回につき一度だけ準備する。戻った時点で直前の処理を失効させる。
+    fn outbound(&self, outside: bool) -> Option<Weak<()>> {
+        let mut slot = self.ticket.borrow_mut();
+        if !outside {
+            slot.take();
+            return None;
+        }
+        if slot.is_some() {
+            return None;
+        }
+        Some(Arc::downgrade(slot.insert(Arc::new(()))))
     }
 }
 
@@ -145,8 +148,11 @@ impl Payload<'_> {
         }
         match self {
             Self::Internal(drag) => {
+                if drag.source.get().is_some_and(|s| s.external_only) {
+                    return None;
+                }
                 let action = internal_intent(modifiers)?;
-                let paths = drag.paths.take();
+                let paths = Arc::unwrap_or_clone(drag.paths.take());
                 allowed(&paths, folder).then_some((paths, action))
             }
             // Windows 版 GPUI は送信元に DROPEFFECT_COPY を返す。
@@ -253,11 +259,9 @@ fn exportable(paths: &[PathBuf]) -> bool {
             .all(|p| p.file_name().is_some() && file_path(p))
 }
 
-// GPUI Windows は OLE を UI スレッドで初期化済み。通常版の Shell データを使い、
-// 外部アプリにはコピーだけを許可する。戻り値を見て移動元を削除する処理は行わない。
-fn shell_copy(prepared: &Prepared) -> windows::core::Result<()> {
-    let data = prepared.drag_data()?;
-    // データ取得中にユーザーがボタンを放したり、別のウィンドウに移った場合も中止。
+// OLE を呼ぶ前に GPUI のキャプチャを解放する。移動を許可するのは、外に出る
+// ときに Shift が押されていた場合だけ。実際に行う処理は Windows と受取側が決める。
+fn shell_export(prepared: &Prepared, moving: bool) -> windows::core::Result<bool> {
     unsafe {
         let owner = GetActiveWindow();
         let button = if GetSystemMetrics(SM_SWAPBUTTON) == 0 {
@@ -271,13 +275,49 @@ fn shell_copy(prepared: &Prepared) -> windows::core::Result<()> {
             || GetAsyncKeyState(i32::from(button.0)) >= 0
             || GetAsyncKeyState(i32::from(VK_ESCAPE.0)) < 0
         {
-            return Ok(());
+            return Ok(false);
         }
         ReleaseCapture()?;
-        SENDING.set(true);
-        let result = SHDoDragDrop(Some(owner), &data, None, DROPEFFECT_COPY);
-        SENDING.set(false);
-        result.map(|_| ())
+    }
+    // 通常版と同じ Shell データと移動完了の判定を使用。送信側で元ファイルを削除しない。
+    SENDING.set(true);
+    let result = if moving {
+        prepared.drag()
+    } else {
+        prepared.drag_copy().map(|_| false)
+    };
+    SENDING.set(false);
+    result
+}
+
+fn outside(window: &Window) -> bool {
+    !Bounds::new(Point::default(), window.viewport_size()).contains(&window.mouse_position())
+}
+
+#[derive(Clone, Copy)]
+struct Source {
+    pane: gpui::EntityId,
+    tab: u64,
+    listing: usize,
+    row: usize,
+    external_only: bool,
+}
+
+impl Source {
+    fn matches(self, tab: &Tab, paths: &[PathBuf]) -> bool {
+        self.tab == tab.id
+            && !tab.loading
+            && self.listing == tab.listing_id()
+            && !paths.is_empty()
+            && snapshot(tab, self.row) == paths
+    }
+
+    fn export(self, modifiers: Modifiers) -> Option<Intent> {
+        if self.external_only {
+            Some(Intent::Copy)
+        } else {
+            internal_intent(modifiers)
+        }
     }
 }
 
@@ -288,76 +328,99 @@ impl Explorer {
             && self.tab().history.special().is_none()
     }
 
-    fn export_drag(
-        &self,
-        paths: Vec<PathBuf>,
-        ticket: Weak<()>,
+    pub(super) fn file_drag_move(
+        &mut self,
+        event: &gpui::DragMoveEvent<FileDrag>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let handle = window.window_handle();
-        let id = self.tab().id;
-        let (entries, visible) = self.tab().visible_snapshot();
+        if let Some(drag) = event.dragged_item().downcast_ref::<FileDrag>() {
+            self.try_export(drag, window, cx);
+        }
+    }
+
+    fn try_export(&self, drag: &FileDrag, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(source) = drag.source.get().filter(|s| s.pane == cx.entity_id()) else {
+            return;
+        };
+        let intent = source.export(window.modifiers());
+        let Some(ticket) = drag.outbound(outside(window) && intent.is_some()) else {
+            return;
+        };
+        // 画面内のドラッグでは Shell を呼ばない。準備中に戻っても内部ドロップ用の
+        // データは残す。ドラッグ中に別タブが開いても元のタブの項目だけを扱う。
+        let Some(tab) = self
+            .pages
+            .iter()
+            .map(|p| &p.tab)
+            .find(|t| t.id == source.tab)
+        else {
+            return;
+        };
+        let (entries, visible) = tab.visible_snapshot();
+        let paths = drag.paths.borrow().clone();
         let cancel = ticket.clone();
         let task = cx.background_spawn(async move {
-            let prepared = Prepared::prepare(&paths, || cancel.strong_count() == 0);
+            let prepared = (exportable(&paths) && fits_hdrop(&paths, MAX_HDROP))
+                .then(|| Prepared::prepare(&paths, || cancel.strong_count() == 0));
             (paths, prepared)
         });
+        let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let (paths, prepared) = task.await;
-            // Esc やボタン解放でドロップ元が破棄されると、この操作のチケットだけが失効する。
-            // すぐに別のドラッグが始まっても、そのドラッグを奪わない。
-            loop {
-                if ticket.strong_count() == 0 {
+            if ticket.strong_count() == 0 {
+                return;
+            }
+            let ready = handle.update(cx, |_, window, cx| {
+                if !cx.has_active_drag() || !outside(window) {
+                    return false;
+                }
+                let current_intent = source.export(window.modifiers());
+                let valid = this
+                    .update(cx, |app, cx| {
+                        app.end_selection(false, cx);
+                        window.is_window_active()
+                            && app.tab_accepts_drop()
+                            && app.pages.iter().any(|page| {
+                                let tab = &page.tab;
+                                if tab.id != source.tab {
+                                    return false;
+                                }
+                                let (now, order) = tab.visible_snapshot();
+                                Arc::ptr_eq(&entries, &now)
+                                    && Arc::ptr_eq(&visible, &order)
+                                    && source.matches(tab, &paths)
+                            })
+                    })
+                    .unwrap_or(false);
+                cx.stop_active_drag(window) && valid && current_intent == intent
+            });
+            if !matches!(ready, Ok(true)) {
+                return;
+            }
+            // OLE のメッセージループから再入するため、App / Window の借用は上で終了。
+            let Some(prepared) = prepared else { return };
+            let result =
+                prepared.and_then(|data| shell_export(&data, intent == Some(Intent::Move)));
+            let _ = this.update(cx, |app, cx| {
+                let Some(page) = app.pages.iter_mut().find(|p| p.tab.id == source.tab) else {
                     return;
+                };
+                match result {
+                    Ok(true) => {
+                        let folder = page.tab.path().to_owned();
+                        app.reload_folders(&[folder].into(), cx);
+                    }
+                    Ok(false) => return,
+                    Err(error) => {
+                        page.tab.error = Some(format!(
+                            "{} ({error})",
+                            tr("ドラッグを準備できませんでした")
+                        ));
+                    }
                 }
-                let ready = handle.update(cx, |_, window, cx| {
-                    if !cx.has_active_drag() {
-                        return None;
-                    }
-                    let active = window.is_window_active();
-                    if active
-                        && prepared.is_ok()
-                        && Bounds::new(Point::default(), window.viewport_size())
-                            .contains(&window.mouse_position())
-                    {
-                        return Some(false);
-                    }
-                    let valid = this
-                        .update(cx, |app, cx| {
-                            app.end_selection(false, cx);
-                            let tab = app.tab();
-                            let (current, order) = tab.visible_snapshot();
-                            active
-                                && app.accepts_file_drop()
-                                && tab.id == id
-                                && Arc::ptr_eq(&entries, &current)
-                                && Arc::ptr_eq(&visible, &order)
-                                && app.selected_paths() == paths
-                        })
-                        .unwrap_or(false);
-                    (cx.stop_active_drag(window) && valid).then_some(true)
-                });
-                match ready {
-                    Ok(Some(true)) => break,
-                    Ok(Some(false)) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(16))
-                            .await
-                    }
-                    _ => return,
-                }
-            }
-            // OLE から GPUI へ再入するため、Window / App の可変借用を解放してから呼ぶ。
-            if let Err(error) = prepared.and_then(|data| shell_copy(&data)) {
-                let _ = this.update(cx, |app, cx| {
-                    if app.tab().id == id {
-                        app.pages[app.active].tab.error =
-                            Some(format!("外部へのドラッグを開始できませんでした。{error}"));
-                        cx.notify();
-                    }
-                });
-            }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -386,15 +449,19 @@ impl Explorer {
                     }
                     let paths = snapshot(tab, row);
                     let count = paths.len();
-                    if external {
-                        // 外部用のドラッグには内部転送用パスを入れない。準備中の解放はキャンセル。
-                        if !tab.selected(row) || !exportable(&paths) {
-                            return 0;
-                        }
-                        this.export_drag(paths, drag.external_ticket(), window, cx);
-                    } else {
-                        drag.paths.replace(paths);
+                    if count == 0 {
+                        return 0;
                     }
+                    drag.source.set(Some(Source {
+                        pane: cx.entity_id(),
+                        tab: id,
+                        listing,
+                        row,
+                        external_only: external,
+                    }));
+                    drag.paths.replace(Arc::new(paths));
+                    // 最初の移動で既にウィンドウ外の場合、次の MouseMove を待たない。
+                    this.try_export(drag, window, cx);
                     count
                 })
                 .unwrap_or_default();
@@ -443,7 +510,8 @@ impl Explorer {
                     let inside = bounds.contains(&event.event.position)
                         && this.tab_strip().contains(&event.event.position)
                         && this.tab().id != id
-                        && !drag.paths.borrow().is_empty();
+                        && !drag.paths.borrow().is_empty()
+                        && !drag.source.get().is_some_and(|s| s.external_only);
                     let Some(timer) = drag.hover.borrow_mut().track(target, inside) else {
                         return;
                     };
@@ -605,7 +673,7 @@ mod tests {
                 ..Default::default()
             };
             let drag = FileDrag::default();
-            drag.paths.replace(paths.to_vec());
+            drag.paths.replace(Arc::new(paths.to_vec()));
             let expected = match bits {
                 0 | 1 => Some(Intent::Copy),
                 2 => Some(Intent::Move),
@@ -665,17 +733,59 @@ mod tests {
     }
 
     #[test]
-    fn external_drag_has_no_internal_payload_and_a_cancelled_ticket_stays_invalid() {
-        let first = FileDrag::default();
-        let ticket = first.external_ticket();
-        assert!(first.paths.take().is_empty());
-        assert!(ticket.upgrade().is_some());
-        drop(first);
-        let next = FileDrag::default();
-        let current = next.external_ticket();
-        assert!(ticket.upgrade().is_none());
-        assert!(current.upgrade().is_some());
-        assert!(next.paths.take().is_empty());
+    fn returning_inside_cancels_only_the_previous_export_and_keeps_internal_paths() {
+        let drag = FileDrag::default();
+        drag.paths
+            .replace(Arc::new(vec![PathBuf::from(r"C:\元\資料.txt")]));
+        assert!(drag.outbound(false).is_none());
+        let first = drag.outbound(true).unwrap();
+        assert!(drag.outbound(true).is_none());
+        assert!(first.upgrade().is_some());
+        assert!(drag.outbound(false).is_none());
+        let second = drag.outbound(true).unwrap();
+        assert!(first.upgrade().is_none());
+        assert!(second.upgrade().is_some());
+        assert_eq!(drag.paths.borrow().len(), 1);
+        drop(drag);
+        assert!(second.upgrade().is_none());
+    }
+
+    #[test]
+    fn external_only_cannot_fall_back_to_an_internal_drop_or_move() {
+        let source = Source {
+            pane: gpui::EntityId::from(1),
+            tab: 1,
+            listing: 3,
+            row: 2,
+            external_only: true,
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(source.export(shift), Some(Intent::Copy));
+        let drag = FileDrag::default();
+        drag.source.set(Some(source));
+        drag.paths
+            .replace(Arc::new(vec![PathBuf::from(r"C:\元\資料.txt")]));
+        assert!(
+            Payload::Internal(&drag)
+                .accept(Path::new(r"D:\先"), shift)
+                .is_none()
+        );
+        let normal = Source {
+            external_only: false,
+            ..source
+        };
+        assert_eq!(normal.export(shift), Some(Intent::Move));
+        assert_eq!(normal.export(Modifiers::default()), Some(Intent::Copy));
+        assert_eq!(
+            normal.export(Modifiers {
+                control: true,
+                ..shift
+            }),
+            None
+        );
     }
 
     #[test]
@@ -732,9 +842,21 @@ mod tests {
         tab.select(0, false, false);
         tab.select(1, true, false);
         let drag = FileDrag::default();
-        drag.paths.replace(snapshot(&tab, 0));
+        drag.paths.replace(Arc::new(snapshot(&tab, 0)));
         assert_eq!(snapshot(&tab, 2).len(), 1);
+        let source = Source {
+            pane: gpui::EntityId::from(1),
+            tab: tab.id,
+            listing: tab.listing_id(),
+            row: 0,
+            external_only: false,
+        };
+        assert!(source.matches(&tab, &drag.paths.borrow()));
+        let other = Source { row: 2, ..source };
+        let one = snapshot(&tab, 2);
+        assert!(other.matches(&tab, &one));
         tab.clear_selection();
+        assert!(!source.matches(&tab, &drag.paths.borrow()));
         assert_eq!(drag.paths.take().len(), 2);
         assert!(drag.paths.take().is_empty());
         Ok(())

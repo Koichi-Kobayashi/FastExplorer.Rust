@@ -687,6 +687,7 @@ impl Render for Explorer {
             .line_height(px(19.))
             .text_color(rgb(p.text))
             .on_key_down(cx.listener(Self::key))
+            .on_drag_move(cx.listener(Self::file_drag_move))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|this, _, window, cx| {
