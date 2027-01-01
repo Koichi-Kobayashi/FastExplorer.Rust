@@ -152,6 +152,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shell_numbers_never_impersonate_worker_diagnostics_or_sharing() {
+        // 124 は値が提供されなかったときの内部コード。Shell が数値 124 を
+        // 実際に返した場合や共有ビット相当の値を返した場合は、未知として扱う。
+        for shared in [false, true] {
+            let flag = if shared { 128 } else { 0 };
+            let absent = Status::resolve(Ok(PROPVARIANT::default()), None, shared);
+            assert_eq!(absent.0, 124 | flag);
+            for number in (11..=255u32).chain([256, 257, u32::MAX]) {
+                let status = Status::resolve(Ok(number.into()), Some(2), shared);
+                assert_eq!(status.0, 127 | flag, "{number}");
+                assert_ne!(status.detail(), absent.detail());
+                assert!(status.sync_code().is_none());
+            }
+            for number in 0..=10u32 {
+                let status = Status::resolve(Ok(number.into()), None, shared);
+                assert_eq!(status.0, number as u8 | flag);
+                assert_eq!(
+                    status.sync_code(),
+                    matches!(number, 1..=3 | 6..=9).then_some(number as usize)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn property_outcomes_keep_failure_absence_and_sync_error_separate() {
         use windows::Win32::Foundation::E_FAIL;
         for shared in [true, false] {
