@@ -123,7 +123,7 @@ impl Dialog {
         Effect::Changed {
             folders,
             record: Default::default(),
-            replaced_moves: Vec::new(),
+            extra_moves: Vec::new(),
             note: note.into(),
             select: Some((self.path, false)),
         }

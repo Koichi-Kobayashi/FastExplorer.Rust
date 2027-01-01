@@ -1,4 +1,4 @@
-//! 固定ディスク上の同名フォルダー1対に限る。通常の「両方保持」は従来どおり。
+//! 固定ディスク上の同名フォルダー1対をコピー・移動する。通常の「両方保持」は従来どおり。
 //! 結合を選んでから子を確認し、認識できない木を Shell の暗黙の結合へ渡さない。
 use super::*;
 use crate::{interop::file::upper, journal::guard_directory};
@@ -12,7 +12,7 @@ pub(super) struct Plan {
 }
 
 const UNSAFE: &str = "結合する項目を確認できないため中止しました。";
-const LIMIT: &str = "結合の確認上限を超えました。小分けにコピーしてください。";
+const LIMIT: &str = "結合の確認上限を超えました。小分けに転送してください。";
 
 impl Plan {
     pub(super) fn inspect(source: &Path, folder: &Path, conflict: &Conflict) -> Option<Self> {
@@ -49,13 +49,17 @@ impl Plan {
             .iter()
             .filter(|row| row.choice == Choice::Skip)
             .count();
+        let verb = if paste.cut { "移動" } else { "コピー" };
         let mut description = format!(
-            "{}\n→ {}\n\nコピー {} 件　スキップ {} 件",
+            "{}\n→ {}\n\n{verb} {} 件　スキップ {} 件",
             self.source.display(),
             self.target.display(),
             paste.paths.len() - skipped,
             skipped
         );
+        if paste.cut {
+            description.push_str("\n結合後に空になった移動元のフォルダーだけを整理します。");
+        }
         if paste.replacements != 0 {
             description.push_str(&format!(
                 "\n{}\n{}",
@@ -67,7 +71,7 @@ impl Plan {
             ));
             ("ファイルの上書き確認", description, "上書きする")
         } else {
-            ("フォルダーの結合", description, "コピー")
+            ("フォルダーの結合", description, verb)
         }
     }
 
@@ -112,7 +116,7 @@ impl Plan {
 
 impl Paste {
     pub(super) fn can_merge(&self) -> bool {
-        !self.cut && self.choosing() && self.merge.as_ref().is_some_and(|m| !m.active)
+        self.choosing() && self.merge.as_ref().is_some_and(|m| !m.active)
     }
 
     pub(super) fn merging(&self) -> bool {
@@ -138,7 +142,7 @@ impl Paste {
         if plan.layout.delegated().len() != 0 {
             return Err(LIMIT.into());
         }
-        if files.is_empty() {
+        if files.is_empty() && !self.cut {
             return Ok(Effect::Notice("コピーする項目はありません".into()));
         }
         let mut parents = ParentCache::default();
@@ -164,14 +168,14 @@ impl Paste {
                     return Err(UNSAFE.into());
                 }
                 let row = Conflict::inspect(self.paths.len(), &source, &target, true, &mut parents);
-                if !existing.insert(row.to.ok_or(UNSAFE)?) {
+                if (self.cut && row.parents.is_none()) || !existing.insert(row.to.ok_or(UNSAFE)?) {
                     return Err(UNSAFE.into());
                 }
                 self.conflicts.push(row);
             }
             self.paths.push(source);
         }
-        plan.layout.validate(Mode::Copy)?;
+        plan.layout.validate(Mode::for_cut(self.cut))?;
         plan.active = true;
         self.pending = self.conflicts.len();
         self.phase = if self.pending == 0 {
@@ -183,11 +187,12 @@ impl Paste {
     }
 
     pub(super) fn execute_merge(self) -> Result {
-        if self.cut || self.phase != Phase::Ready || self.pending != 0 {
+        if self.phase != Phase::Ready || self.pending != 0 {
             return Err(UNSAFE.into());
         }
         let plan = self.merge.filter(|m| m.active).ok_or(UNSAFE)?;
-        plan.layout.validate(Mode::Copy)?;
+        let mode = Mode::for_cut(self.cut);
+        plan.layout.validate(mode)?;
         let sources = self.sources;
         let check: shell::SourceCheck = Arc::new(move |path| {
             sources.get(path).is_some_and(|entry| {
@@ -206,11 +211,19 @@ impl Paste {
         let mut guards = Guards::default();
         let mut rows = self.conflicts.into_iter().peekable();
         let mut folders = HashSet::from([self.folder.clone(), plan.target.clone()]);
+        if self.cut {
+            folders.insert(plan.source.clone());
+            folders.insert(plan.source.parent().ok_or(UNSAFE)?.to_owned());
+        }
+        let empty_tree = self.cut && self.paths.is_empty();
         let (mut fresh, mut both, mut replace) = (Vec::new(), Vec::new(), Vec::new());
         let mut skipped = 0;
         for (index, path) in self.paths.into_iter().enumerate() {
             let target = plan.destination(&path)?;
             folders.insert(target.parent().ok_or(UNSAFE)?.to_owned());
+            if self.cut {
+                folders.insert(path.parent().ok_or(UNSAFE)?.to_owned());
+            }
             if !check(&path) {
                 return Err(UNSAFE.into());
             }
@@ -224,7 +237,7 @@ impl Paste {
                         let proof = row.proof.ok_or(UNSAFE)?;
                         replace.push(
                             proof
-                                .lock(&path, &target, false)
+                                .lock(&path, &target, self.cut)
                                 .map_err(|e| format!("{UNSAFE} {e}"))?,
                         );
                     }
@@ -239,12 +252,15 @@ impl Paste {
         if rows.next().is_some() || replace.len() != self.replacements {
             return Err(UNSAFE.into());
         }
-        if fresh.is_empty() && both.is_empty() && replace.is_empty() {
+        // 競合照合用の親ハンドルを解放する。送出と整理の直前に共通処理が再度固定する。
+        drop(guards);
+        if !empty_tree && fresh.is_empty() && both.is_empty() && replace.is_empty() {
             return Ok(Effect::Notice(format!("{skipped} 件をスキップしました")));
         }
         // 置換対象を全件ロックし終えてから書き出し、途中失敗でも公開済みの履歴だけ残す。
         let mut done = merge::Completed {
             check_source: Some(check),
+            track_moves: self.cut,
             ..Default::default()
         };
         let outcome = (|| {
@@ -252,15 +268,43 @@ impl Paste {
                 done.replace(item, &self.folder, &plan.layout.progress)?;
             }
             plan.layout
-                .transfer(&fresh, &self.folder, false, false, &mut done)?;
+                .transfer(&fresh, &self.folder, self.cut, false, &mut done)?;
             plan.layout
-                .transfer(&both, &self.folder, false, true, &mut done)
+                .transfer(&both, &self.folder, self.cut, true, &mut done)?;
+            // 元の空フォルダーを子から親の順に整理する。移動中の追加やスキップで
+            // 中身が残った階層は維持し、復元できるものだけを履歴へ追加する。
+            if self.cut {
+                plan.layout.finish_move(mode, &mut done)?;
+                if skipped == 0
+                    && done.confirmed == fresh.len() + both.len() + self.replacements
+                    && let Some(sequence) = self.sequence
+                    && done.removed.iter().any(|step| step.from == plan.source)
+                    && matches!(plan.source.symlink_metadata(), Err(e) if e.kind()==ErrorKind::NotFound)
+                {
+                    shell::complete_cut(sequence);
+                }
+            }
+            Ok::<(), String>(())
         })();
+        // 途中まで成功した場合も履歴を確定する。空の親はファイルの件数に含めない。
+        let removed = done.removed.len();
+        done.finish_history();
         let mut note = completed(
-            "コピー",
+            if self.cut { "移動" } else { "コピー" },
             done.confirmed,
-            done.confirmed.saturating_sub(done.history.len()),
+            done.confirmed
+                .saturating_sub(done.history.len().saturating_sub(removed)),
         );
+        if removed > 0 {
+            note.push_str(&format!(
+                " / 空の移動元フォルダーを {removed} 件整理しました"
+            ));
+        }
+        if self.cut
+            && !matches!(plan.source.symlink_metadata(),Err(e) if e.kind()==ErrorKind::NotFound)
+        {
+            note.push_str(" / 移動元のフォルダーが残っています");
+        }
         if skipped != 0 {
             note.push_str(&format!(" / {skipped} 件スキップ"));
         }
@@ -270,9 +314,9 @@ impl Paste {
         Ok(Effect::Changed {
             folders,
             record: Arc::new(done.history),
-            replaced_moves: Vec::new(),
+            extra_moves: done.tag_paths,
             note,
-            select: (done.confirmed > 0).then_some((plan.target, false)),
+            select: (done.confirmed > 0 || removed > 0).then_some((plan.target, false)),
         })
     }
 }
@@ -281,6 +325,191 @@ impl Paste {
 mod tests {
     use super::*;
     use std::fs;
+
+    // Windows が継承した権限を検証し、Undo 時に同じ権限の親を作り直せる場所を使う。
+    fn move_pair() -> io::Result<(tempfile::TempDir, PathBuf, PathBuf)> {
+        let root = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
+        let from = root.path().join("元/資料");
+        let to = root.path().join("先/資料");
+        for dir in [&from, &to] {
+            fs::create_dir_all(dir.join("月別"))?;
+        }
+        Ok((root, from, to))
+    }
+
+    fn move_plan(from: &Path, to: &Path) -> Box<Paste> {
+        let plan = paste(from, to, true);
+        assert!(plan.can_merge());
+        let Effect::Ask(Question::Transfer(plan)) = plan.review_merge().unwrap() else {
+            panic!("空のフォルダーでも移動前の確認が必要です")
+        };
+        plan
+    }
+
+    #[test]
+    fn move_merge_replays_nested_files_and_only_the_removed_parents() -> io::Result<()> {
+        for empty in [true, false] {
+            let (_root, from, to) = move_pair()?;
+            let child = "月別/品質😀.txt";
+            fs::write(to.join("既存.txt"), b"keep")?;
+            if !empty {
+                fs::write(from.join(child), b"move")?;
+            }
+            let mut plan = move_plan(&from, &to);
+            assert_eq!(plan.question().2, "移動");
+            assert!(from.is_dir());
+            assert!(plan.advance());
+            let Effect::Changed {
+                record,
+                extra_moves,
+                note,
+                folders,
+                select,
+            } = plan.execute().unwrap()
+            else {
+                panic!("結合結果が必要です");
+            };
+            assert!(!from.try_exists()?, "{note}");
+            assert_eq!(record.len(), if empty { 2 } else { 3 }, "{note}");
+            assert!(extra_moves.contains(&(from.clone(), to.clone())));
+            assert_eq!(select, Some((to.clone(), false)));
+            assert!(
+                folders.contains(from.parent().unwrap()) && folders.contains(to.parent().unwrap())
+            );
+            let mut history = crate::journal::History::default();
+            let count = record.len();
+            history.record(record);
+            for redo in [false, true] {
+                let report = history.job(redo).unwrap()();
+                assert_eq!(report.done.len(), count, "{}", report.note());
+                history.finish(redo, &report);
+                assert_eq!(from.join("月別").is_dir(), !redo);
+                assert_eq!(fs::read(to.join("既存.txt"))?, b"keep");
+                if !empty {
+                    assert_eq!(to.join(child).exists(), redo);
+                    assert_eq!(from.join(child).exists(), !redo);
+                    assert_eq!(
+                        fs::read(if redo {
+                            to.join(child)
+                        } else {
+                            from.join(child)
+                        })?,
+                        b"move"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn move_merge_preserves_skipped_items_and_does_not_silently_overwrite() -> io::Result<()> {
+        let (_root, from, to) = move_pair()?;
+        let child = "月別/競合.txt";
+        fs::write(from.join(child), b"remain")?;
+        fs::write(to.join(child), b"keep")?;
+        fs::write(from.join("新規.txt"), b"move")?;
+        let mut plan = move_plan(&from, &to);
+        assert!(plan.choosing());
+        plan.choose(None, Choice::Skip);
+        assert!(!plan.advance());
+        assert!(plan.advance());
+        let Effect::Changed { record, note, .. } = plan.execute().unwrap() else {
+            panic!("移動結果が必要です")
+        };
+        assert!(note.contains("スキップ"), "{note}");
+        assert_eq!(record.len(), 1, "{note}");
+        assert_eq!(fs::read(to.join("新規.txt"))?, b"move");
+        assert_eq!(fs::read(from.join(child))?, b"remain");
+        assert_eq!(fs::read(to.join(child))?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn move_merge_maps_renamed_children_before_parents_and_excludes_replacements_from_undo()
+    -> io::Result<()> {
+        let (_root, from, to) = move_pair()?;
+        let name = "月別/両方.txt";
+        let replace = "置換.txt";
+        for file in [name, replace] {
+            fs::write(from.join(file), b"incoming")?;
+            fs::write(to.join(file), b"old")?;
+        }
+        let mut plan = move_plan(&from, &to);
+        for i in 0..plan.conflicts.len() {
+            let path = &plan.paths[plan.conflicts[i].index];
+            let choice = if path.ends_with(name) {
+                Choice::Both
+            } else {
+                Choice::Replace
+            };
+            plan.choose(Some(i), choice);
+        }
+        assert!(!plan.advance());
+        assert_eq!(plan.replacements, 1);
+        assert_eq!(fs::read(to.join(replace))?, b"old");
+        assert!(plan.advance());
+        let Effect::Changed {
+            record,
+            extra_moves,
+            note,
+            ..
+        } = plan.execute().unwrap()
+        else {
+            panic!("移動結果が必要です")
+        };
+        assert_eq!(fs::read(to.join(replace))?, b"incoming");
+        assert_eq!(fs::read(to.join(name))?, b"old");
+        assert_eq!(
+            record.iter().filter(|s| s.moves_tags()).count(),
+            1,
+            "{note}"
+        );
+        assert!(!from.exists(), "{note}");
+        let mut lib = crate::gui::profile::Library::load(
+            &serde_json::json!({"Tags":{"作業":[from,from.join(name),from.join(replace)]}}),
+        );
+        assert!(lib.follow_transfer(&record, true, &extra_moves));
+        let paths = &lib.tags["作業"];
+        assert_eq!(paths[0], to);
+        assert_ne!(paths[1], to.join(name));
+        assert_eq!(fs::read(&paths[1])?, b"incoming");
+        assert_eq!(paths[2], to.join(replace));
+        let mut history = crate::journal::History::default();
+        history.record(record);
+        let report = history.job(false).unwrap()();
+        assert_eq!(report.done.len(), 3, "{}", report.note());
+        assert!(lib.follow_tag_moves(&report.done, false));
+        assert_eq!(lib.tags["作業"][1], from.join(name));
+        assert!(!from.join(replace).exists());
+        assert_eq!(fs::read(to.join(replace))?, b"incoming");
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_or_stale_merge_cannot_move_unchanged_siblings() -> io::Result<()> {
+        let (_root, from, to) = move_pair()?;
+        fs::write(from.join("通常.txt"), b"stay")?;
+        let source = from.join("月別/競合.txt");
+        let existing = to.join("月別/競合.txt");
+        fs::write(&source, b"source")?;
+        fs::write(&existing, b"original")?;
+        let mut plan = move_plan(&from, &to);
+        plan.choose(None, Choice::Replace);
+        assert!(!plan.advance());
+        assert!(plan.execute().is_err());
+        let mut plan = move_plan(&from, &to);
+        plan.choose(None, Choice::Replace);
+        assert!(!plan.advance());
+        assert!(plan.advance());
+        fs::write(&existing, b"external modification")?;
+        assert!(plan.execute().is_err());
+        assert_eq!(fs::read(&existing)?, b"external modification");
+        assert_eq!(fs::read(&source)?, b"source");
+        assert_eq!(fs::read(from.join("通常.txt"))?, b"stay");
+        assert!(!to.join("通常.txt").exists());
+        Ok(())
+    }
 
     fn pair() -> io::Result<(tempfile::TempDir, PathBuf, PathBuf)> {
         let root = tempfile::tempdir()?;
@@ -332,14 +561,14 @@ mod tests {
         let Effect::Changed {
             record,
             select,
-            replaced_moves,
+            extra_moves,
             ..
         } = plan.execute().unwrap()
         else {
             panic!("コピー完了")
         };
         assert_eq!(select, Some((to.clone(), false)));
-        assert!(replaced_moves.is_empty());
+        assert!(extra_moves.is_empty());
         assert_eq!(record.len(), 1);
         assert!(record.iter().all(|step| !step.moves_tags()));
         let mut history = crate::journal::History::default();
@@ -360,7 +589,7 @@ mod tests {
     {
         let (_root, from, to) = pair()?;
         fs::write(from.join("月別/新規.txt"), b"source")?;
-        assert!(!paste(&from, &to, true).can_merge());
+        assert!(paste(&from, &to, true).can_merge());
         let plan = expanded(&from, &to);
         assert!(plan.execute().is_err());
         let mut plan = expanded(&from, &to);
@@ -398,7 +627,7 @@ mod tests {
         assert!(plan.advance());
         let Effect::Changed {
             record,
-            replaced_moves,
+            extra_moves,
             note,
             ..
         } = plan.execute().unwrap()
@@ -407,7 +636,7 @@ mod tests {
         };
         assert_eq!(record.len(), 1, "{note}");
         assert!(record.iter().all(|step| !step.moves_tags()));
-        assert!(replaced_moves.is_empty());
+        assert!(extra_moves.is_empty());
         assert_eq!(fs::read(to.join("月別/B.txt"))?, b"incoming");
         assert_eq!(fs::read(to.join("A.txt"))?, b"existing");
         assert_eq!(fs::read(from.join("月別/B.txt"))?, b"incoming");

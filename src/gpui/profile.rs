@@ -113,7 +113,7 @@ fn favorite(v: &Value) -> Option<&Path> {
     values::location(v).filter(|path| !path.as_os_str().is_empty())
 }
 
-const MAX_TABS: usize = 4096;
+pub(super) const MAX_TABS: usize = 4096;
 
 fn session_warning(data: &Value, filename: &str) -> Option<String> {
     let mut issue = None;
@@ -481,13 +481,25 @@ impl Library {
     /// ファイル ID の照合に成功した履歴だけを渡す。取り消しでは移動方向が逆になる。
     /// GPUI 専用のタグはパスで紐付くので、フォルダーなら配下の相対位置も維持する。
     pub(super) fn follow_tag_moves(&mut self, steps: &[Step], forward: bool) -> bool {
-        if self.tags.is_empty() {
+        self.follow_transfer(steps, forward, &[])
+    }
+
+    // 結合した親と「両方保持」で改名した子の移動を一緒に解決する。
+    // 親のパスを先に書き換えると、子の実際の移動先が見つからなくなる。
+    pub(super) fn follow_transfer(
+        &mut self,
+        steps: &[Step],
+        forward: bool,
+        extra: &[(PathBuf, PathBuf)],
+    ) -> bool {
+        if self.tags.is_empty() || (steps.is_empty() && extra.is_empty()) {
             return false;
         }
         let moves: HashMap<_, _> = steps
             .iter()
             .filter(|s| s.moves_tags())
             .map(|s| s.paths(forward))
+            .chain(extra.iter().map(|(a, b)| (a.as_path(), b.as_path())))
             .filter(|(from, to)| from != to && to.to_str().is_some())
             .collect();
         if moves.is_empty() {

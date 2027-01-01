@@ -100,8 +100,8 @@ enum Effect {
     Changed {
         folders: HashSet<PathBuf>,
         record: Group,
-        // 置換を伴う移動はタグだけ追随させ、取り消し履歴には入れない。
-        replaced_moves: Vec<Step>,
+        // 置換や結合後の親など、通常の移動履歴に残らない項目もタグを追随させる。
+        extra_moves: Vec<(PathBuf, PathBuf)>,
         note: String,
         select: Option<(PathBuf, bool)>,
     },
@@ -216,7 +216,7 @@ impl Explorer {
                 Ok(Effect::Changed {
                     folders: HashSet::from([parent]),
                     record: Step::created(&path, file),
-                    replaced_moves: Vec::new(),
+                    extra_moves: Vec::new(),
                     note: format!("「{name}」を作成しました"),
                     select: Some((path, false)),
                 })
@@ -319,7 +319,7 @@ impl Explorer {
                     Ok(Effect::Changed {
                         folders: HashSet::from([folder]),
                         record: Step::created(&path, file),
-                        replaced_moves: Vec::new(),
+                        extra_moves: Vec::new(),
                         note: format!("「{}」を作成しました", name.to_string_lossy()),
                         select: Some((path, true)),
                     })
@@ -466,16 +466,13 @@ impl Explorer {
                     Ok(Effect::Changed {
                         folders,
                         record,
-                        replaced_moves,
+                        extra_moves,
                         note,
                         select,
                     }) => {
                         let changed_tags = {
                             let mut library = this.library.borrow_mut();
-                            let replaced = !replaced_moves.is_empty()
-                                && library.follow_tag_moves(&replaced_moves, true);
-                            (!record.is_empty() && library.follow_tag_moves(&record, true))
-                                || replaced
+                            library.follow_transfer(&record, true, &extra_moves)
                         };
                         if changed_tags {
                             this.sync_appearance(cx);
@@ -810,7 +807,7 @@ fn rename(path: PathBuf, name: String, hint: journal::rename::Hint) -> Result {
     Ok(Effect::Changed {
         folders: HashSet::from([folder]),
         record,
-        replaced_moves: Vec::new(),
+        extra_moves: Vec::new(),
         note: format!("「{name}」に名前を変更しました"),
         select: Some((target, false)),
     })
@@ -851,7 +848,7 @@ impl Question {
                 Ok(Effect::Changed {
                     folders,
                     record: done.record,
-                    replaced_moves: Vec::new(),
+                    extra_moves: Vec::new(),
                     note,
                     select: None,
                 })
@@ -869,7 +866,7 @@ impl Question {
                 Ok(Effect::Changed {
                     folders: HashSet::from([selected.folder]),
                     record: Group::default(),
-                    replaced_moves: Vec::new(),
+                    extra_moves: Vec::new(),
                     note,
                     select: None,
                 })

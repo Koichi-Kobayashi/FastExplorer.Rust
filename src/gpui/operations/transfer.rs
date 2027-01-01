@@ -18,17 +18,21 @@ use std::{
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY};
 
 mod dialog;
-mod folder_copy;
-#[expect(dead_code, reason = "移動・追加比較は通常版だけで使用")]
+mod folder_merge;
+#[expect(dead_code, reason = "追加比較やShellへの委譲は通常版だけで使用")]
 mod merge;
 
 #[derive(Clone, Copy)]
 enum Mode {
     Copy,
+    Move,
 }
 impl Mode {
+    fn for_cut(cut: bool) -> Self {
+        if cut { Self::Move } else { Self::Copy }
+    }
     fn moves(self, _source: &Path, _target: &Path) -> bool {
-        false
+        matches!(self, Self::Move)
     }
 }
 
@@ -93,7 +97,7 @@ impl Conflict {
             (_, None) => Access::Both("転送元に同名の項目があります"),
             (Some(a), Some(b)) if a == b => Access::Both("元の項目と同じです"),
             (Some(a), Some(b)) if (a.attrs | b.attrs) & FILE_ATTRIBUTE_DIRECTORY.0 != 0 => {
-                Access::Both("フォルダーの置換や結合はできません")
+                Access::Both("フォルダーは置換できません")
             }
             (_, Some(b)) if b.attrs & FILE_ATTRIBUTE_READONLY.0 != 0 => {
                 Access::Both("転送先は読み取り専用です")
@@ -223,7 +227,7 @@ fn check_moves<T: Eq, P>(
 }
 
 pub(super) struct Paste {
-    merge: Option<Box<folder_copy::Plan>>,
+    merge: Option<Box<folder_merge::Plan>>,
     paths: Vec<PathBuf>,
     folder: PathBuf,
     cut: bool,
@@ -357,8 +361,8 @@ impl Paste {
         } else {
             None
         };
-        let merge = if !cut && paths.len() == 1 && pending == 1 {
-            folder_copy::Plan::inspect(&paths[0], &folder, &conflicts[0]).map(Box::new)
+        let merge = if paths.len() == 1 && pending == 1 {
+            folder_merge::Plan::inspect(&paths[0], &folder, &conflicts[0]).map(Box::new)
         } else {
             None
         };
@@ -574,7 +578,7 @@ impl Paste {
         }
         let mut changed = HashSet::new();
         let mut steps = Vec::new();
-        let mut replaced_moves = Vec::new();
+        let mut extra_moves = Vec::new();
         let progress = Arc::new(shell::TransferProgress::default());
         let mut receipt = shell::Receipt {
             check_source: Some(check_source),
@@ -593,7 +597,7 @@ impl Paste {
                 if self.cut
                     && let Some(step) = movement
                 {
-                    replaced_moves.push(step);
+                    extra_moves.push((step.from, step.to));
                 }
                 backup.discard().map_err(|e| e.to_string())?;
             }
@@ -652,7 +656,7 @@ impl Paste {
         Ok(Effect::Changed {
             folders,
             record: Arc::new(steps),
-            replaced_moves,
+            extra_moves,
             note,
             select,
         })
@@ -818,16 +822,16 @@ mod tests {
         assert!(plan.advance());
         let Effect::Changed {
             record,
-            replaced_moves,
+            extra_moves,
             ..
         } = plan.execute().unwrap()
         else {
             panic!("置換が実行されませんでした");
         };
         assert!(record.is_empty());
-        assert_eq!(replaced_moves.len(), 1);
-        assert_eq!(replaced_moves[0].from, a);
-        assert_eq!(replaced_moves[0].to, dest.join("置換.txt"));
+        assert_eq!(extra_moves.len(), 1);
+        assert_eq!(extra_moves[0].0, a);
+        assert_eq!(extra_moves[0].1, dest.join("置換.txt"));
         assert!(!a.exists());
         assert_eq!(fs::read(b).unwrap(), b"new");
         assert_eq!(fs::read(dest.join("置換.txt")).unwrap(), b"new");
