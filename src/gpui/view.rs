@@ -1,6 +1,9 @@
 //! 画面の配置と配色。ファイル列挙や選択処理はモデル側にまとめる。
-use super::{Explorer, model::Action, split::Divider};
-use crate::language::tr;
+use super::{
+    Explorer, model::Action, sidebar::drive_name, split::Divider, tabs::tab_location,
+    toolbar::with_hint,
+};
+use crate::language::{status_size, tr};
 use fast_explorer::{navigation, shell::Place};
 use gpui::{
     Context, Div, ElementId, MouseButton, NavigationDirection, Stateful, Window, WindowAppearance,
@@ -108,6 +111,18 @@ pub(super) fn place_icon(place: &Place) -> &'static str {
     }
 }
 
+// クイックアクセスの既知フォルダーは固定文言。クラウド名やユーザーが設定した
+// ボリューム名が辞書のキーと一致しても、別の名前で表示しない。
+fn home_label(place: &Place, quick: bool) -> String {
+    if !quick {
+        drive_name(place)
+    } else if place.cloud {
+        place.label.clone()
+    } else {
+        tr(&place.label).to_owned()
+    }
+}
+
 impl Explorer {
     fn title(&self, p: Palette, window: &Window, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
@@ -147,29 +162,39 @@ impl Explorer {
         };
         bar = bar
             .child(history)
-            .child(button("commands", "\u{e756}", p).on_click(cx.listener(
-                |this, _, window, cx| {
-                    if this.layout.shown
-                        && this.layout.right_active
-                        && let Some(right) = &this.layout.right
-                    {
-                        right.update(cx, |pane, cx| pane.commands_panel(window, cx));
-                    } else {
-                        this.commands_panel(window, cx)
-                    }
-                },
-            )))
             .child(
-                button("split", "\u{e89f}", p)
-                    .when(self.layout.shown, |d| d.bg(rgb(p.select)))
-                    .on_click(cx.listener(|this, _, window, cx| this.split(window, cx))),
+                with_hint(button("commands", "\u{e756}", p), tr("コマンドを入力"), p).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        if this.layout.shown
+                            && this.layout.right_active
+                            && let Some(right) = &this.layout.right
+                        {
+                            right.update(cx, |pane, cx| pane.commands_panel(window, cx));
+                        } else {
+                            this.commands_panel(window, cx)
+                        }
+                    }),
+                ),
             )
             .child(
-                button("settings", "\u{e713}", p)
+                with_hint(
+                    button("split", "\u{e89f}", p),
+                    tr(if self.layout.shown {
+                        "分割を解除"
+                    } else {
+                        "左右分割"
+                    }),
+                    p,
+                )
+                .when(self.layout.shown, |d| d.bg(rgb(p.select)))
+                .on_click(cx.listener(|this, _, window, cx| this.split(window, cx))),
+            )
+            .child(
+                with_hint(button("settings", "\u{e713}", p), tr("設定"), p)
                     .on_click(cx.listener(|this, _, window, cx| this.settings(window, cx))),
             );
-        for (index, (area, icon)) in [
-            (WindowControlArea::Min, "\u{e921}"),
+        for (index, (area, icon, label)) in [
+            (WindowControlArea::Min, "\u{e921}", "最小化"),
             (
                 WindowControlArea::Max,
                 if window.is_maximized() {
@@ -177,8 +202,13 @@ impl Explorer {
                 } else {
                     "\u{e922}"
                 },
+                if window.is_maximized() {
+                    "元のサイズに戻す"
+                } else {
+                    "最大化"
+                },
             ),
-            (WindowControlArea::Close, "\u{e8bb}"),
+            (WindowControlArea::Close, "\u{e8bb}", "閉じる"),
         ]
         .into_iter()
         .enumerate()
@@ -187,6 +217,8 @@ impl Explorer {
             bar = bar.child(
                 div()
                     .id(("caption", index))
+                    .role(gpui::Role::Button)
+                    .aria_label(tr(label))
                     .window_control_area(area)
                     .flex()
                     .justify_center()
@@ -235,10 +267,12 @@ impl Explorer {
             .flex()
             .items_center()
             .child(
-                button("home", "\u{e80f}", p).on_click(cx.listener(|this, _, window, cx| {
-                    this.focus_list(window, cx);
-                    this.go(Action::Visit(PathBuf::new()), cx);
-                })),
+                with_hint(button("home", "\u{e80f}", p), tr("ホーム"), p).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.focus_list(window, cx);
+                        this.go(Action::Visit(PathBuf::new()), cx);
+                    },
+                )),
             );
         if self.tab().history.is_home() {
             trail = trail.child(div().pl(px(8.)).child(tr("ホーム")));
@@ -248,7 +282,7 @@ impl Explorer {
         let path = self.tab().path();
         let crumbs = if self.tab().history.special().is_some() {
             vec![navigation::Breadcrumb {
-                label: navigation::location_name(path).into_owned(),
+                label: tab_location(path),
                 path: path.to_owned(),
             }]
         } else {
@@ -292,7 +326,7 @@ impl Explorer {
             ),
         )
         .child(
-            button("edit", "\u{e70f}", p)
+            with_hint(button("edit", "\u{e70f}", p), tr("パスを入力"), p)
                 .on_click(cx.listener(|this, _, window, cx| this.edit(true, window, cx))),
         )
     }
@@ -380,7 +414,7 @@ impl Explorer {
                                     })
                                     .text_color(rgb(p.accent)),
                             )
-                            .child(div().truncate().child(item.label.clone())),
+                            .child(div().truncate().child(home_label(item, section == 0))),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.focus_list(window, cx);
@@ -404,9 +438,10 @@ impl Explorer {
                                 ),
                         )
                         .child(div().text_xs().text_color(rgb(p.sub)).child(format!(
-                            "空き {:.1} GB / {:.1} GB",
-                            free as f64 / 1073741824.,
-                            total as f64 / 1073741824.
+                            "{} {} / {}",
+                            tr("空き領域"),
+                            status_size(free.into()),
+                            status_size(total.into())
                         )));
                 }
                 cards = cards.child(card);
@@ -454,9 +489,9 @@ impl Explorer {
         } else if let Some(err) = &tab.error {
             err.clone()
         } else if tab.loading {
-            "読み込み中…".into()
+            tr("読み込み中…").into()
         } else if tab.history.is_home() {
-            "ホーム".into()
+            tr("ホーム").into()
         } else if count > 0 {
             format!(
                 "{}　　 {}",
@@ -478,7 +513,7 @@ impl Explorer {
             .gap(px(12.))
             .text_color(rgb(p.sub))
             .child(div().flex_1().truncate().child(status))
-            .when(!tab.filter.is_empty(), |d| d.child("絞り込み中"))
+            .when(!tab.filter.is_empty(), |d| d.child(tr("絞り込み中…")))
     }
 
     pub fn scrollbar(&self, p: Palette, cx: &mut Context<Self>) -> Div {

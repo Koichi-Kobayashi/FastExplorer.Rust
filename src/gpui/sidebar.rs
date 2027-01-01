@@ -127,7 +127,7 @@ impl Tree {
 
 fn folders(path: &Path, cancel: &AtomicBool) -> Names {
     let mut entries = entries::enumerate(path, Method::Basic, || cancel.load(Ordering::Relaxed))
-        .map_err(|e| format!("読み込めません · {e}"))?;
+        .map_err(|e| format!("{} · {e}", tr("読み込みに失敗しました")))?;
     entries.retain(|row| row.directory);
     if cancel.load(Ordering::Relaxed) {
         return Ok(Vec::new());
@@ -162,7 +162,7 @@ fn pin_name(path: &Path, name: &str, places: &[Place]) -> String {
     }
 }
 
-fn drive_name(drive: &Place) -> String {
+pub(super) fn drive_name(drive: &Place) -> String {
     if drive.capacity.is_some() && drive.label.ends_with(':') {
         fill("ローカルディスク ({0})", &drive.label)
     } else {
@@ -460,7 +460,11 @@ impl Explorer {
         if let Some(token) = self.tree.toggle(&path, index) {
             let worker = token.clone();
             let folder = path.clone();
-            let task = cx.background_spawn(async move { folders(&folder, &worker) });
+            let language = crate::language::current();
+            let task =
+                cx.background_spawn(
+                    async move { language.with_active(|| folders(&folder, &worker)) },
+                );
             cx.spawn(async move |this, cx| {
                 let names = task.await;
                 let _ = this.update(cx, |this, cx| {
@@ -541,14 +545,14 @@ impl Explorer {
                     .when(wide, |d| d.child(label(name.clone())));
                 Self::sidebar_visit(row, path.clone(), cx)
             }
-            Row::Favorites => self
-                .library_button(p, cx)
-                .flex_1()
-                .h(px(36.))
-                .pl(px(11.))
-                .gap(px(11.))
-                .text_size(px(14.))
-                .tooltip(move |_, cx| cx.new(|_| Hint(tr("お気に入り").into(), p)).into()),
+            Row::Favorites => {
+                super::toolbar::with_hint(self.library_button(p, cx), tr("お気に入り"), p)
+                    .flex_1()
+                    .h(px(36.))
+                    .pl(px(11.))
+                    .gap(px(11.))
+                    .text_size(px(14.))
+            }
             Row::Group(group) => {
                 let group = *group;
                 let (name, icon) = group.title();
@@ -736,18 +740,16 @@ impl Explorer {
             .ml(px(4.))
             .mr(px(8.))
             .bg(rgb(p.line));
-        let toggle = button("menu", "\u{e700}", p)
-            .w(px(40.))
-            .h(px(36.))
-            .tooltip(move |_, cx| {
-                cx.new(|_| Hint(tr("ナビゲーションペイン").into(), p))
-                    .into()
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.tree.popup = None;
-                this.sidebar = !this.sidebar;
-                cx.notify();
-            }));
+        let toggle =
+            super::toolbar::with_hint(button("menu", "\u{e700}", p), tr("ナビゲーションペイン"), p)
+                .w(px(40.))
+                .h(px(36.))
+                .aria_expanded(self.sidebar)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.tree.popup = None;
+                    this.sidebar = !this.sidebar;
+                    cx.notify();
+                }));
         let mut sidebar = div()
             .flex()
             .flex_col()
@@ -860,6 +862,23 @@ mod tests {
             network: false,
             cloud: false,
             capacity: None,
+        }
+    }
+
+    #[test]
+    fn known_place_names_change_language_but_custom_labels_stay_intact() {
+        let places = [place("ダウンロード", r"D:\Downloads")];
+        let mut drive = place("ホーム", r"C:\");
+        drive.capacity = Some((1, 2));
+        for lang in crate::language::Language::all().skip(1) {
+            lang.with_active(|| {
+                assert_eq!(
+                    pin_name(&places[0].path, "Downloads", &places),
+                    tr("ダウンロード")
+                );
+                assert_eq!(pin_name(&places[0].path, "ホーム", &places), "ホーム");
+                assert_eq!(drive_name(&drive), "ホーム");
+            });
         }
     }
 

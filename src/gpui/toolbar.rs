@@ -53,8 +53,9 @@ impl Tool {
             Standard(Split) if active => tr("分割を解除"),
             Standard(Favorite) if active => tr("お気に入りから削除"),
             Standard(b) => b.label(),
-            Vertical => tr("縦タブ"),
-            Hidden => tr("隠しファイル"),
+            Vertical if active => tr("横タブに切り替え"),
+            Vertical => tr("縦タブに切り替え"),
+            Hidden => tr("隠しファイルの表示を切り替え"),
             Customize => tr("設定"),
         }
     }
@@ -107,6 +108,13 @@ impl Render for Hint {
             .text_size(px(13.))
             .child(self.0)
     }
+}
+
+// 表示中の言語で解決した同じボタン名をヒントとアクセシビリティの双方で使う。
+pub(super) fn with_hint(item: Stateful<Div>, label: &'static str, p: Palette) -> Stateful<Div> {
+    item.role(gpui::Role::Button)
+        .aria_label(label)
+        .tooltip(move |_, cx| cx.new(|_| Hint(label, p)).into())
 }
 
 impl Explorer {
@@ -206,9 +214,7 @@ impl Explorer {
                 .gap(px(10.))
                 .child(div().truncate().child(label))
         } else {
-            item.w(px(32.))
-                .justify_center()
-                .tooltip(move |_, cx| cx.new(|_| Hint(label, p)).into())
+            with_hint(item.w(px(32.)).justify_center(), label, p)
         }
     }
 
@@ -310,8 +316,7 @@ impl Explorer {
                     .child(glyph("\u{e721}").text_size(px(12.)).text_color(rgb(p.sub))),
             );
         }
-        let more = button("toolbar-more", "\u{e712}", p)
-            .tooltip(move |_, cx| cx.new(|_| Hint(tr("その他の操作"), p)).into())
+        let more = with_hint(button("toolbar-more", "\u{e712}", p), tr("その他の操作"), p)
             .when(folder, |d| {
                 d.on_mouse_down(MouseButton::Right, cx.listener(Self::toolbar_file_menu))
             })
@@ -387,15 +392,16 @@ impl Explorer {
                             this.edit_general(cx, |g| g.toolbar_buttons.0[i].1 = !on);
                         })),
                 );
-            for (id, icon, to) in [
-                ("toolbar-up", "\u{e74a}", i.checked_sub(1)),
+            for (id, icon, to, label) in [
+                ("toolbar-up", "\u{e74a}", i.checked_sub(1), "上へ"),
                 (
                     "toolbar-down",
                     "\u{e74b}",
                     (i + 1 < items.len()).then_some(i + 1),
+                    "下へ",
                 ),
             ] {
-                let arrow = button((id, i), icon, p);
+                let arrow = with_hint(button((id, i), icon, p), tr(label), p);
                 row = row.child(if let Some(j) = to {
                     arrow.on_click(cx.listener(move |this, _, _, cx| {
                         this.edit_general(cx, |g| g.toolbar_buttons.0.swap(i, j));
@@ -425,6 +431,25 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_hints_follow_language_and_describe_the_result() {
+        for language in crate::language::Language::all().skip(1) {
+            language.with_active(|| {
+                assert_eq!(Vertical.label(false), tr("縦タブに切り替え"));
+                assert_eq!(Vertical.label(true), tr("横タブに切り替え"));
+                assert_eq!(Standard(Split).label(true), tr("分割を解除"));
+                for tool in [Vertical, Hidden, Standard(Favorite), Standard(Split)] {
+                    for active in [false, true] {
+                        assert_ne!(
+                            tool.label(active),
+                            crate::language::Language::default().with_active(|| tool.label(active))
+                        );
+                    }
+                }
+            });
+        }
+    }
 
     #[test]
     fn narrow_panes_keep_filter_and_more_and_preserve_custom_order() {

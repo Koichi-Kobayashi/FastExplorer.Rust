@@ -6,7 +6,7 @@ use super::{
     view::{Palette, glyph},
 };
 use crate::{
-    language::{fill, item_count, selected_count, tr},
+    language::{self, Language, fill, item_count, selected_count, tr},
     network::Browser,
 };
 use fast_explorer::shell::NetworkItem;
@@ -215,7 +215,11 @@ impl Special {
         if let Some(Source::Bin(source)) = &self.source
             && source.skipped > 0
         {
-            status.push_str(&format!("　取得できなかった項目 {} 件", source.skipped));
+            status.push('　');
+            status.push_str(&fill(
+                "詳細を取得できなかった{0}件を除外しました。",
+                source.skipped,
+            ));
         }
         status
     }
@@ -291,6 +295,7 @@ impl Update {
 
 // Shell の COM 初期化は STA が必要。ワーカーが使う COM の状態に依存しない専用スレッドで呼ぶ。
 fn recycle_work(
+    language: Language,
     prompt: Option<(Prompt, Arc<Snapshot>)>,
     query: &str,
     cancel: Arc<AtomicBool>,
@@ -299,6 +304,8 @@ fn recycle_work(
     std::thread::Builder::new()
         .name("gpui-recycle".into())
         .spawn(move || {
+            // 表示言語はスレッドごとの設定。この処理専用の STA にも引き継ぐ。
+            language.activate();
             let mut targets = Vec::new();
             let mut error = None;
             if let Some((prompt, snapshot)) = &prompt {
@@ -307,9 +314,9 @@ fn recycle_work(
                     .iter()
                     .map(|&i| snapshot.rows.get(i))
                     .collect::<Option<Vec<_>>>()
-                    .ok_or("選択内容を確認してください。")?;
+                    .ok_or_else(|| tr("選択内容を確認してください"))?;
                 if targets.is_empty() {
-                    return Err("選択内容を確認してください。".into());
+                    return Err(tr("選択内容を確認してください").into());
                 }
                 // apply が Shell を再列挙して全件の PIDL・削除日時・元の場所を再照合する。
                 // 受付後の処理は画面遷移で中断せず、再表示だけをキャンセルする。
@@ -318,11 +325,14 @@ fn recycle_work(
             if cancel.load(Ordering::Relaxed) {
                 return Err(String::new());
             }
-            let snapshot = Arc::new(
-                recycle::list(|| cancel.load(Ordering::Relaxed)).map_err(|e| {
-                    format!("ごみ箱を再取得できません。F5 で更新してください。 {e}")
-                })?,
-            );
+            let snapshot = Arc::new(recycle::list(|| cancel.load(Ordering::Relaxed)).map_err(
+                |e| {
+                    format!(
+                        "{} {e}",
+                        tr("ごみ箱を再取得できません。F5 で更新してください。")
+                    )
+                },
+            )?);
             let mut result = Update::new(Source::Bin(snapshot.clone()), &query, &cancel);
             if !targets.is_empty() {
                 // Windows 側のキャンセルや一部スキップを成功とみなさない。
@@ -336,25 +346,33 @@ fn recycle_work(
                 result.selection.cursor = result.selection.rows.first().copied();
                 result.selection.anchor = result.selection.cursor;
                 result.message = format!(
-                    "対象 {} 件　再取得後も残っている項目 {} 件",
-                    targets.len(),
-                    remaining.len()
+                    "{}　{}",
+                    fill("対象 {0} 件", targets.len()),
+                    fill("再取得後も残っている項目 {0} 件", remaining.len())
                 );
                 if snapshot.skipped > 0 {
-                    result
-                        .message
-                        .push_str("　一部の項目を読み取れず、結果を確認できません。");
+                    result.message.push('　');
+                    result.message.push_str(tr(
+                        "一部の項目を読み取れなかったため、結果を確認できない場合があります。",
+                    ));
                 }
                 if let Some(error) = error {
-                    result.message =
-                        format!("操作を完了できませんでした。 {error}　{}", result.message)
+                    result.message = format!(
+                        "{} {error}　{}",
+                        tr("操作を完了できませんでした。"),
+                        result.message
+                    )
                 }
             }
             Ok(result)
         })
         .map_err(|e| e.to_string())?
         .join()
-        .map_err(|_| "ごみ箱の処理が中断されました。F5 で更新してください。".to_owned())?
+        .map_err(|_| {
+            language.with_active(|| {
+                tr("ごみ箱の処理を完了できませんでした。更新してください。").to_owned()
+            })
+        })?
 }
 
 impl Explorer {
@@ -386,15 +404,16 @@ impl Explorer {
         let token = self.special.begin();
         let check = token.clone();
         let executor = cx.background_executor().clone();
+        let language = language::current();
         let work = cx.background_spawn(async move {
             if let Some(source) = source {
                 return Ok(Update::new(source, &query, &check));
             }
             match kind {
-                Virtual::Tag => {
-                    Err("このタグは GPUI 版に登録されていません。タブは保持されます。".into())
-                }
-                Virtual::RecycleBin => recycle_work(None, &query, check),
+                Virtual::Tag => Err(language.with_active(|| {
+                    tr("このタグは GPUI 版に登録されていません。タブは保持されます。").into()
+                })),
+                Virtual::RecycleBin => recycle_work(language, None, &query, check),
                 Virtual::Network | Virtual::Server => {
                     // Browser は shell::network_items を専用プロセスで実行する。
                     // 検索中の別タブとは要求を共用し、応答のないサーバーは期限切れにする。
@@ -403,7 +422,9 @@ impl Explorer {
                         if check.load(Ordering::Relaxed) {
                             return Err(String::new());
                         }
-                        if let Some((rows, error)) = browser.poll() {
+                        // poll は失敗理由を呼び出し側の言語で組み立てる。await 中には
+                        // ワーカーを別の処理が使えるよう、言語の切り替えを呼び出し内に限定。
+                        if let Some((rows, error)) = language.with_active(|| browser.poll()) {
                             let items = rows
                                 .iter()
                                 .filter_map(|row| match row {
@@ -455,8 +476,10 @@ impl Explorer {
         let check = token.clone();
         let query = self.special.filter.clone();
         self.special.applying = true;
-        let work = cx
-            .background_spawn(async move { recycle_work(Some((prompt, snapshot)), &query, check) });
+        let language = language::current();
+        let work = cx.background_spawn(async move {
+            recycle_work(language, Some((prompt, snapshot)), &query, check)
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -737,7 +760,7 @@ impl Explorer {
                     if restore {
                         "復元する"
                     } else {
-                        "完全に削除"
+                        "完全に削除する"
                     },
                     true,
                 ),
@@ -853,7 +876,7 @@ impl Explorer {
             } else if kind == Virtual::Tag {
                 "このタグに登録された項目はありません。"
             } else {
-                "ネットワーク上の項目が見つかりません。"
+                "利用できるネットワーク項目がありません。"
             };
             return root.child(div().p(px(16.)).text_color(rgb(p.sub)).child(tr(empty)));
         }
@@ -919,6 +942,53 @@ mod tests {
         assert!(selection.targets(&visible[..3]).is_none());
         selection.all(visible.len());
         assert_eq!(selection.targets(&visible), Some(visible.to_vec()));
+    }
+
+    #[test]
+    fn recycle_status_and_empty_locations_follow_the_ui_language() {
+        let view = Special {
+            source: Some(Source::Bin(Arc::new(Snapshot {
+                skipped: 3,
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+        for lang in Language::all().skip(1) {
+            lang.with_active(|| {
+                for key in [
+                    "このフォルダーは空です",
+                    "ごみ箱は空です",
+                    "このタグに登録された項目はありません。",
+                    "このタグは GPUI 版に登録されていません。タブは保持されます。",
+                    "ごみ箱を再取得できません。F5 で更新してください。",
+                    "再取得後も残っている項目 {0} 件",
+                    "利用できるネットワーク項目がありません。",
+                ] {
+                    assert_ne!(tr(key), key);
+                }
+                assert!(
+                    view.status()
+                        .contains(&fill("詳細を取得できなかった{0}件を除外しました。", 3))
+                );
+                assert!(fill("再取得後も残っている項目 {0} 件", 7).contains('7'));
+            });
+        }
+    }
+
+    #[test]
+    fn stale_recycle_selection_reports_in_requested_language_before_shell_access() {
+        // 空のスナップショットに存在しない行を指定し、Shell には渡さない。
+        let lang = Language::parse("en-US");
+        let stale = Prompt {
+            command: Command::Restore,
+            targets: vec![0],
+            accept: false,
+        };
+        let result = recycle_work(lang, Some((stale, Arc::default())), "", Arc::default());
+        assert_eq!(
+            result.err().as_deref(),
+            Some(lang.with_active(|| tr("選択内容を確認してください")))
+        );
     }
 
     #[test]

@@ -92,7 +92,8 @@ impl Explorer {
             return;
         }
         let Some(path) = completion::resolve(self.tab().history.current(), value) else {
-            self.pages[self.active].tab.error = Some("絶対パスを入力してください".into());
+            self.pages[self.active].tab.error =
+                Some(crate::language::tr("有効なパスを入力してください").into());
             cx.notify();
             return;
         };

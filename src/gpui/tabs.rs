@@ -7,6 +7,7 @@ use super::{
     Explorer, Page,
     input::{InputEvent, TextInput},
     model::Action,
+    toolbar::with_hint,
     view::{Palette, glyph},
 };
 use crate::language::{fill, tr};
@@ -977,11 +978,16 @@ fn icon_button(id: impl Into<gpui::ElementId>, code: &'static str, p: Palette) -
 impl Explorer {
     pub(super) fn tab_history_controls(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let mut bar = div().flex().items_center().gap(px(2.));
-        for (id, code, direction) in [
-            ("tab-back", "\u{e72b}", Direction::Back),
-            ("tab-forward", "\u{e72a}", Direction::Forward),
+        for (id, code, direction, label) in [
+            ("tab-back", "\u{e72b}", Direction::Back, "前に選択したタブ"),
+            (
+                "tab-forward",
+                "\u{e72a}",
+                Direction::Forward,
+                "次に選択したタブ",
+            ),
         ] {
-            let button = icon_button(id, code, p);
+            let button = with_hint(icon_button(id, code, p), tr(label), p);
             bar = bar.child(if self.tab_ui.history.peek(direction).is_some() {
                 button.on_click(cx.listener(move |this, _, window, cx| {
                     this.switch_history(direction, window, cx)
@@ -990,7 +996,11 @@ impl Explorer {
                 button.opacity(0.4)
             });
         }
-        let button = icon_button("closed-tabs", "\u{e81c}", p);
+        let button = with_hint(
+            icon_button("closed-tabs", "\u{e81c}", p),
+            tr("閉じたタブの履歴（Ctrl+Shift+T）"),
+            p,
+        );
         bar.child(if self.tab_ui.closed.is_empty() {
             button.opacity(0.4)
         } else {
@@ -1156,27 +1166,35 @@ impl Explorer {
                 None => "\u{e8b7}",
             };
             let button = if tab.locked {
-                icon_button(("unlock", id), "\u{e72e}", p)
-                    .size(px(21.))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if let Some(i) = index(&this.pages, id) {
-                            this.pages[i].tab.locked = false;
-                            this.tab_ui.redirects.remove(&id);
-                            this.normalize_pages();
-                            this.reveal_tab();
-                            cx.notify();
-                        }
-                    }))
+                with_hint(
+                    icon_button(("unlock", id), "\u{e72e}", p),
+                    tr("タブのロックを解除"),
+                    p,
+                )
+                .size(px(21.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(i) = index(&this.pages, id) {
+                        this.pages[i].tab.locked = false;
+                        this.tab_ui.redirects.remove(&id);
+                        this.normalize_pages();
+                        this.reveal_tab();
+                        cx.notify();
+                    }
+                }))
             } else {
-                icon_button(("close", id), "\u{e711}", p)
-                    .size(px(21.))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        if let Some(i) = index(&this.pages, id) {
-                            this.close(i, window, cx);
-                        }
-                    }))
+                with_hint(
+                    icon_button(("close", id), "\u{e711}", p),
+                    tr("タブを閉じる"),
+                    p,
+                )
+                .size(px(21.))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(i) = index(&this.pages, id) {
+                        this.close(i, window, cx);
+                    }
+                }))
             };
             let row = self
                 .tab_row(Unit::Tab(id), text.clone(), active, p, cx)
@@ -1227,7 +1245,7 @@ impl Explorer {
 }
 
 // 仮想フォルダーの既定名だけを翻訳し、同名の実フォルダーやタグの名前は保持する。
-fn tab_location(path: &std::path::Path) -> String {
+pub(super) fn tab_location(path: &std::path::Path) -> String {
     if path.as_os_str().is_empty() {
         return tr("ホーム").into();
     }
