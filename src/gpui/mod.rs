@@ -17,6 +17,7 @@ mod prefix;
 mod preview;
 mod probe;
 mod profile;
+mod scrollbar;
 #[path = "../type_ahead/search.rs"]
 mod search;
 mod sidebar;

@@ -109,6 +109,7 @@ impl Explorer {
     pub(super) fn help(
         &self,
         panel: Stateful<Div>,
+        scroll: &crate::gui::scrollbar::Vertical,
         guide: bool,
         p: Palette,
         cx: &mut Context<Self>,
@@ -122,8 +123,7 @@ impl Explorer {
             ))
             .flex()
             .flex_col()
-            .min_h_0()
-            .overflow_y_scroll();
+            .min_h_0();
         if let Some((heading, text)) = chapter.and_then(|i| book.chapters(guide).nth(i)) {
             body = body.child(
                 div()
@@ -154,6 +154,9 @@ impl Explorer {
                         .child(glyph("\u{e76c}").text_color(rgb(p.sub)).text_size(px(10.)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.panels.chapter = Some(i);
+                            if let Some(dialog) = this.panels.settings.as_mut() {
+                                dialog.reset_scroll();
+                            }
                             cx.notify();
                         })),
                 );
@@ -170,13 +173,15 @@ impl Explorer {
                         |this, _, w, cx| {
                             if this.panels.chapter.take().is_none() {
                                 this.settings_home(w, cx);
+                            } else if let Some(dialog) = this.panels.settings.as_mut() {
+                                dialog.reset_scroll();
                             }
                             cx.notify();
                         },
                     )))
                     .child(div().flex_1().text_color(rgb(p.sub)).child(book.notice)),
             )
-            .child(body)
+            .child(scroll.wrap(body, p))
     }
 }
 

@@ -1,6 +1,8 @@
 //! 通常版と同じく左側でページを切り替え、右側の本文だけをスクロールする。
 //! 設定の下書きはウィンドウで一つ。タグとお気に入りは既存の編集画面を共用する。
-use super::super::{background::Background, columns::Options, general::General, split};
+use super::super::{
+    background::Background, columns::Options, general::General, scrollbar::Vertical, split,
+};
 use super::{Explorer, Language, Palette, Panel, button, glyph, line, tr};
 use crate::{
     dates::Format,
@@ -87,9 +89,15 @@ pub(super) struct Dialog {
     page: Section,
     languages: bool,
     customize: bool,
+    nav: Vertical,
+    body: Vertical,
 }
 
 impl Dialog {
+    pub(super) fn reset_scroll(&mut self) {
+        self.body = Vertical::default();
+    }
+
     fn reset(&mut self) {
         // 読み込み済みのタグやお気に入り、保存済みの列幅、タブ自体は消さない。
         self.draft = Draft::default();
@@ -267,6 +275,9 @@ impl Explorer {
 
     fn choose_page(&mut self, page: Section, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(dialog) = &mut self.panels.settings {
+            if page != dialog.page || self.panels.chapter.is_some() {
+                dialog.reset_scroll();
+            }
             dialog.page = page;
             dialog.languages = false;
             self.show_panel(page.panel(), window, cx);
@@ -604,12 +615,7 @@ impl Explorer {
             ))
     }
 
-    fn settings_content(
-        &self,
-        dialog: &Dialog,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    fn settings_content(&self, dialog: &Dialog, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let section = dialog.page;
         let draft = &dialog.draft;
         let g = draft.general;
@@ -661,15 +667,19 @@ impl Explorer {
                 .child(self.menu_options(g.menu, p, cx)),
             Tags | Favorites => {
                 let panel = section.panel();
-                return self.panel_input(body, panel, p).child(
-                    div()
-                        .id("settings-library")
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(self.edit_library(panel, p, cx)),
-                );
+                let items = div()
+                    .id("settings-library")
+                    .child(self.edit_library(panel, p, cx));
+                return self
+                    .panel_input(body, panel, p)
+                    .child(dialog.body.wrap(items, p))
+                    .into_any_element();
             }
-            Guide | Changes => return self.help(body, section == Guide, p, cx),
+            Guide | Changes => {
+                return self
+                    .help(body, &dialog.body, section == Guide, p, cx)
+                    .into_any_element();
+            }
             About => group()
                 .child(
                     div()
@@ -687,7 +697,7 @@ impl Explorer {
                         .on_click(cx.listener(|this, _, w, cx| this.choose_page(Changes, w, cx))),
                 ),
         };
-        body.overflow_y_scroll().child(fields)
+        dialog.body.wrap(body.child(fields), p).into_any_element()
     }
 
     pub(super) fn settings_overlay(
@@ -731,13 +741,10 @@ impl Explorer {
             );
         let mut nav = div()
             .id("settings-nav")
-            .w(px(nav_width))
-            .flex_none()
             .flex()
             .flex_col()
             .p(px(4.))
-            .gap(px(2.))
-            .overflow_y_scroll();
+            .gap(px(2.));
         for section in Section::ALL {
             let (icon, title) = section.info();
             let active = section == dialog.page;
@@ -767,6 +774,11 @@ impl Explorer {
                     .on_click(cx.listener(move |this, _, w, cx| this.choose_page(section, w, cx))),
             );
         }
+        let nav = div()
+            .flex()
+            .w(px(nav_width))
+            .flex_none()
+            .child(dialog.nav.wrap(nav, p));
         let mut footer = div()
             .flex()
             .flex_none()
