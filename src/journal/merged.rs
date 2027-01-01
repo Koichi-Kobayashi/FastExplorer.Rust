@@ -84,13 +84,7 @@ pub(crate) fn create_directory(path: &Path) -> io::Result<File> {
 #[derive(PartialEq, Eq)]
 pub(super) struct Access(Vec<u32>);
 
-// 所有者とグループは DACL の継承だけでは再現できない。元の親を取り除く前に
-// 新規作成時の既定値と比べる。実際に復元するときもセキュリティ記述子全体を照合する。
-// 呼び出し元が Windows から取得した有効な SID を、呼び出し中は保持すること。
-unsafe fn matches_creator(owner: PSID, group: PSID) -> windows::core::Result<bool> {
-    if owner.0.is_null() || group.0.is_null() {
-        return Ok(false);
-    }
+fn creator_token() -> windows::core::Result<OwnedHandle> {
     unsafe {
         let mut token = HANDLE::default();
         match OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) {
@@ -100,7 +94,20 @@ unsafe fn matches_creator(owner: PSID, group: PSID) -> windows::core::Result<boo
             }
             Err(e) => return Err(e),
         }
-        let _token = OwnedHandle::from_raw_handle(token.0);
+        Ok(OwnedHandle::from_raw_handle(token.0))
+    }
+}
+
+// 所有者とグループは DACL の継承だけでは再現できない。元の親を取り除く前に
+// 新規作成時の既定値と比べる。実際に復元するときもセキュリティ記述子全体を照合する。
+// 呼び出し元が Windows から取得した有効な SID を、呼び出し中は保持すること。
+unsafe fn matches_creator(owner: PSID, group: PSID) -> windows::core::Result<bool> {
+    if owner.0.is_null() || group.0.is_null() {
+        return Ok(false);
+    }
+    unsafe {
+        let _token = creator_token()?;
+        let token = HANDLE(_token.as_raw_handle());
         // 構造体と SID をポインター境界の同じバッファで受け取る。次の取得前に比較する。
         let mut buf = [0usize; 32];
         let mut len = 0;
@@ -127,7 +134,7 @@ unsafe fn matches_creator(owner: PSID, group: PSID) -> windows::core::Result<boo
 }
 
 impl Access {
-    fn read(file: &File) -> io::Result<Option<Self>> {
+    fn descriptor(file: &File) -> io::Result<Vec<u32>> {
         let flags =
             OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
         let handle = HANDLE(file.as_raw_handle());
@@ -136,11 +143,19 @@ impl Access {
         unsafe {
             let _ = GetKernelObjectSecurity(handle, flags.0, None, 0, &mut required);
             if required == 0 || required > 128 * 1024 {
-                return Ok(None);
+                return Err(changed());
             }
             let mut data = vec![0u32; (required as usize).div_ceil(4)];
             let sd = PSECURITY_DESCRIPTOR(data.as_mut_ptr().cast());
             GetKernelObjectSecurity(handle, flags.0, Some(sd), required, &mut required)?;
+            Ok(data)
+        }
+    }
+
+    fn read(file: &File) -> io::Result<Option<Self>> {
+        let mut data = Self::descriptor(file)?;
+        unsafe {
+            let sd = PSECURITY_DESCRIPTOR(data.as_mut_ptr().cast());
             let mut control = 0;
             GetSecurityDescriptorControl(sd, &mut control, &mut 0)?;
             let mut present = Default::default();
@@ -171,6 +186,75 @@ impl Access {
         }
     }
 
+    // 同一ドライブの別の親から移動したフォルダーには、以前の継承規則が
+    // 「継承済み」のまま残る場合がある。現行の親から再作成できるかを
+    // Windows にメモリ上で計算させる。ディスク上の権限は変更しない。
+    fn inheritable_at(&self, path: &Path) -> io::Result<bool> {
+        use windows::Win32::Security::{
+            CreatePrivateObjectSecurityEx, DestroyPrivateObjectSecurity, GENERIC_MAPPING,
+            SEF_DACL_AUTO_INHERIT,
+        };
+        let parent = OpenOptions::new()
+            .access_mode(READ_CONTROL.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path.parent().ok_or_else(changed)?)?;
+        let mut data = Self::descriptor(&parent)?;
+        let token = creator_token()?;
+        let mapping = GENERIC_MAPPING {
+            GenericRead: FILE_GENERIC_READ.0,
+            GenericWrite: FILE_GENERIC_WRITE.0,
+            GenericExecute: FILE_GENERIC_EXECUTE.0,
+            GenericAll: FILE_ALL_ACCESS.0,
+        };
+        struct Child(PSECURITY_DESCRIPTOR);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyPrivateObjectSecurity(&raw mut self.0);
+                }
+            }
+        }
+        // どちらもWindowsが作った有効な記述子。ACLの未使用領域を除き、
+        // 各ACEの種類・順序・継承フラグ・対象・権限をそのまま照合する。
+        unsafe {
+            let mut child = PSECURITY_DESCRIPTOR::default();
+            CreatePrivateObjectSecurityEx(
+                Some(PSECURITY_DESCRIPTOR(data.as_mut_ptr().cast())),
+                None,
+                &mut child,
+                None,
+                true,
+                SEF_DACL_AUTO_INHERIT,
+                Some(HANDLE(token.as_raw_handle())),
+                &mapping,
+            )?;
+            let child = Child(child);
+            let mut a = std::ptr::null_mut();
+            let mut b = std::ptr::null_mut();
+            let original = PSECURITY_DESCRIPTOR(self.0.as_ptr().cast_mut().cast());
+            let mut present = Default::default();
+            GetSecurityDescriptorDacl(original, &mut present, &mut a, &mut Default::default())?;
+            GetSecurityDescriptorDacl(child.0, &mut present, &mut b, &mut Default::default())?;
+            if a.is_null() || b.is_null() || (*a).AceCount != (*b).AceCount {
+                return Ok(false);
+            }
+            for index in 0..u32::from((*a).AceCount) {
+                let mut left = std::ptr::null_mut();
+                let mut right = std::ptr::null_mut();
+                GetAce(a, index, &mut left)?;
+                GetAce(b, index, &mut right)?;
+                let len = (*left.cast::<ACE_HEADER>()).AceSize;
+                if (*right.cast::<ACE_HEADER>()).AceSize != len
+                    || std::slice::from_raw_parts(left.cast::<u8>(), len.into())
+                        != std::slice::from_raw_parts(right.cast::<u8>(), len.into())
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn verify(&self, file: &File) -> io::Result<()> {
         if Self::read(file)?.as_ref() != Some(self) {
             return Err(io::Error::other("結合元フォルダーのアクセス権が異なります"));
@@ -191,7 +275,8 @@ pub(crate) fn check_shell_merge_source(path: &Path, expected: Version) -> io::Re
         return Err(changed());
     }
     directory_streams(&directory)?;
-    if Access::read(&directory)?.is_none() {
+    if !Access::read(&directory)?.is_some_and(|access| access.inheritable_at(path).unwrap_or(false))
+    {
         return Err(io::Error::other(
             "結合元のアクセス権を復元できないため、Windows での結合を中止しました",
         ));
@@ -238,6 +323,9 @@ impl Step {
         let Some(access) = Access::read(&directory)? else {
             return Ok(None);
         };
+        if !access.inheritable_at(path).unwrap_or(false) {
+            return Ok(None);
+        }
         step.kind = Kind::RemovedFolder(Arc::new(access));
         dispose(&directory)?;
         Ok(Some(step))
@@ -247,6 +335,9 @@ impl Step {
         if redo {
             let directory = open_source(&self.to, self.version)?;
             access.verify(&directory)?;
+            if !access.inheritable_at(&self.to)? {
+                return Err(changed());
+            }
             dispose(&directory)?;
             return Ok(self.clone());
         }
@@ -439,6 +530,72 @@ mod tests {
             assert!(path.is_dir());
             restored.execute(true, &mut Guards::default())?;
             assert!(!path.try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "scripts/Test-MergedPermissions.ps1 で異なる継承元を用意する"]
+    fn moved_inherited_acl_survives_merge_and_undo() -> io::Result<()> {
+        use crate::{app::Message, transfer::Plan};
+        let protected = tempfile::tempdir_in(
+            std::env::var_os("FAST_EXPLORER_TEST_INHERITANCE")
+                .ok_or_else(|| io::Error::other("専用の継承元が必要です"))?,
+        )?;
+        let normal = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
+        // 以前の親の権限を維持している場合と、現在の親から継承した場合の両方を実際に結合する。
+        for moved in [true, false] {
+            let local = tempfile::tempdir_in(normal.path())?;
+            let source = local.path().join("資料");
+            let original = if moved {
+                protected.path().join("別の親")
+            } else {
+                source.clone()
+            };
+            fs::create_dir(&original)?;
+            if moved {
+                fs::rename(&original, &source)?;
+            }
+            let saved = Version::read(&source)?;
+            let acl = Access::read(&open_source(&source, saved)?)?.ok_or_else(changed)?;
+            assert_eq!(acl.inheritable_at(&source)?, !moved);
+            assert_eq!(check_shell_merge_source(&source, saved).is_ok(), !moved);
+            let destination = local.path().join("先");
+            let target = destination.join("資料");
+            let sub = source.join("下位");
+            fs::create_dir_all(target.join("下位"))?;
+            fs::create_dir(&sub)?;
+            let input = sub.join("移動.txt");
+            let output = target.join("下位").join("移動.txt");
+            fs::write(&input, "今回の内容")?;
+            let keep = target.join("既存.txt");
+            fs::write(&keep, "保護")?;
+            let plan = Plan::new(vec![source.clone()], destination, true, None);
+            let Message::DropDone(done) = plan.start(true) else {
+                panic!("転送結果がありません")
+            };
+            assert!(done.result.is_ok(), "{:?}", done.result);
+            let mut history = done.history.clone();
+            assert_eq!(history.len(), if moved { 2 } else { 3 });
+            for redo in [false, true, false] {
+                if !redo {
+                    assert_eq!(source.try_exists()?, moved);
+                    assert_eq!(fs::read_to_string(&output)?, "今回の内容");
+                }
+                let report = replay(&history, redo);
+                assert_eq!(report.done.len(), history.len(), "{}", report.note());
+                history = report.done;
+                if !redo {
+                    let now = Version::read(&source)?;
+                    if moved {
+                        assert!(saved.same_directory(now));
+                    }
+                    acl.verify(&open_source(&source, now)?)?;
+                    assert_eq!(fs::read_to_string(&input)?, "今回の内容");
+                    assert!(!output.try_exists()?);
+                }
+                assert_eq!(fs::read_to_string(&keep)?, "保護");
+            }
         }
         Ok(())
     }

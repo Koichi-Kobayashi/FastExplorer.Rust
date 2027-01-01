@@ -33,7 +33,11 @@ try {
         $security.SetSecurityDescriptorSddlForm("D:PAI(A;OICI;FA;;;$sid)", [Security.AccessControl.AccessControlSections]::Access)
         [IO.FileSystemAclExtensions]::SetAccessControl($dir, $security)
         $env:FAST_EXPLORER_TEST_INHERITANCE = $special
-        cargo test --locked --bin FastExplorer -j 3 -- --ignored --exact journal::merged::tests::merged_parent_checks_two_real_inheritance_sources transfer::merge::guard_tests::delegated_merge_keeps_protected_descendants_before_and_after_review --nocapture --test-threads=1
+        cargo test --locked --bin FastExplorer -j 3 -- --ignored --exact `
+            journal::merged::tests::merged_parent_checks_two_real_inheritance_sources `
+            journal::merged::tests::moved_inherited_acl_survives_merge_and_undo `
+            transfer::merge::guard_tests::delegated_merge_keeps_protected_descendants_before_and_after_review `
+            --nocapture --test-threads=1
         if ($LASTEXITCODE) { throw '異なる継承元での復元テストが失敗しました。' }
     } finally {
         $source.Refresh()
