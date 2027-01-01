@@ -938,16 +938,20 @@ impl SelectionTotals {
         // 全件を探し直さず残った1件の番号をそのまま使える。
         self.index_xor ^= index;
         if !entry.directory {
-            let archive = usize::from(
-                matches!(entry.extension(), "ZIP" | "7Z")
-                    || (entry.extension() == "001"
-                        && Path::new(&entry.name)
-                            .file_stem()
-                            .and_then(|stem| Path::new(stem).extension())
-                            .is_some_and(|ext| {
-                                ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("7z")
-                            })),
-            );
+            // メニュー表示時にネットワークやクラウドのファイルは開かない。
+            // 空 ZIP の終端レコードと 7z の固定ヘッダーに足りるかだけを先に確認。
+            // 分割書庫はヘッダー自体が次の片に続く場合がある。
+            let archive = usize::from(match entry.extension() {
+                "ZIP" => entry.size >= 22,
+                "7Z" => entry.size >= sevenz_rust2::SIGNATURE_HEADER_SIZE,
+                "001" if entry.size > 0 => Path::new(&entry.name)
+                    .file_stem()
+                    .and_then(|stem| Path::new(stem).extension())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("7z")
+                    }),
+                _ => false,
+            });
             if add {
                 self.archives += archive;
                 self.files += 1;
@@ -6480,14 +6484,36 @@ mod tests {
     }
 
     #[test]
+    fn archive_candidates_require_minimum_size_but_allow_headers_split_across_volumes() {
+        for (name, size, candidate) in [
+            ("a.zip", 21, false),
+            ("a.zip", 22, true),
+            ("b.7Z", 31, false),
+            ("b.7Z", 32, true),
+            ("c.zip.001", 0, false),
+            ("c.ZIP.001", 1, true),
+            ("d.7z.001", 1, true),
+            ("d.7z.002", 32, false),
+            ("e.txt.001", 32, false),
+        ] {
+            let mut totals = SelectionTotals::default();
+            let entry = Entry::new(name.into(), 0, size, 0);
+            totals.change(0, &entry, true);
+            assert_eq!(totals.archives, usize::from(candidate), "{name} {size}");
+            totals.change(0, &entry, false);
+            assert_eq!(totals.archives, 0);
+        }
+    }
+
+    #[test]
     fn archive_menu_uses_selection_totals_and_cancel_keeps_selection() {
         let (mut app, screen) = list_screen(4);
         let workers = Workers::new(screen.ctx.clone());
         let tab = app.current();
         tab.entries = Arc::new(vec![
             Entry::new("folder.zip".into(), 0x10, 0, 0),
-            Entry::new("a.zip".into(), 0, 1, 0),
-            Entry::new("b.7Z".into(), 0, 1, 0),
+            Entry::new("a.zip".into(), 0, 22, 0),
+            Entry::new("b.7Z".into(), 0, 32, 0),
         ]);
         tab.set_order(&Arc::new(ListOrder::new(
             &tab.entries,

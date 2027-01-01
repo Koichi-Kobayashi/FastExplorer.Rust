@@ -134,7 +134,7 @@ pub(super) struct Reader {
     current: File,
 }
 
-fn open_part(path: &Path) -> io::Result<File> {
+fn open_part(path: &Path) -> io::Result<(File, u64)> {
     let file = File::options()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
@@ -143,19 +143,20 @@ fn open_part(path: &Path) -> io::Result<File> {
     if !m.is_file() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || m.len() == 0 {
         return Err(io::Error::other("分割書庫に空のファイルやリンクがあります"));
     }
-    Ok(file)
+    Ok((file, m.len()))
 }
 
 impl Reader {
     pub(super) fn open(path: &Path, job: &Job) -> io::Result<Self> {
         let base = archive_path(path);
         let split = base != path;
-        let current = if split {
+        let (current, mut length) = if split {
             open_part(path)?
         } else {
-            File::open(path)?
+            let file = File::open(path)?;
+            let length = file.metadata()?.len();
+            (file, length)
         };
-        let mut length = current.metadata()?.len();
         let part_size = length.max(1);
         if split {
             for i in 2..=MAX_PARTS + 1 {
@@ -163,11 +164,10 @@ impl Reader {
                 if !possible_next_part(&base, i) {
                     break;
                 }
-                let file = match open_part(&numbered(&base, i)) {
+                let (_, n) = match open_part(&numbered(&base, i)) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => break,
                     result => result?,
                 };
-                let n = file.metadata()?.len();
                 if i > MAX_PARTS || n > part_size || !length.is_multiple_of(part_size) {
                     return Err(io::Error::other("分割サイズまたはファイル数が不正です"));
                 }
@@ -189,6 +189,21 @@ impl Reader {
     pub(super) fn len(&self) -> u64 {
         self.length
     }
+
+    fn select(&mut self, index: u64) -> io::Result<()> {
+        if self.index != index {
+            let (file, size) = open_part(&numbered(&self.base, index))?;
+            // 分割片を開き直した際も、当初の位置計算が有効か同じハンドルで検査する。
+            // 末尾の一部だけを参照する場合でも、差し替わった長さを見逃さない。
+            let expected = (self.length - self.part_size * (index - 1)).min(self.part_size);
+            if size != expected {
+                return Err(io::Error::other("分割サイズまたはファイル数が不正です"));
+            }
+            self.current = file;
+            self.index = index;
+        }
+        Ok(())
+    }
 }
 
 impl Read for Reader {
@@ -197,10 +212,7 @@ impl Read for Reader {
             return Ok(0);
         }
         let index = self.cursor / self.part_size + 1;
-        if self.index != index {
-            self.current = open_part(&numbered(&self.base, index))?;
-            self.index = index;
-        }
+        self.select(index)?;
         let left = (self.length - self.cursor).min(self.part_size - self.cursor % self.part_size);
         let n = left.min(buf.len() as u64) as usize;
         let got = self.current.read(&mut buf[..n])?;
@@ -226,10 +238,7 @@ impl Seek for Reader {
         .ok_or_else(|| io::Error::other("書庫内の位置が不正です"))?;
         if position < self.length {
             let index = position / self.part_size + 1;
-            if self.index != index {
-                self.current = open_part(&numbered(&self.base, index))?;
-                self.index = index;
-            }
+            self.select(index)?;
             self.current
                 .seek(SeekFrom::Start(position % self.part_size))?;
         }
@@ -241,6 +250,85 @@ impl Seek for Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopened_part_must_keep_its_original_size_for_seek_and_read() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().join("資料.zip");
+        let first = numbered(&base, 1);
+        let last = numbered(&base, 2);
+        fs::write(&first, b"1234")?;
+        fs::write(&last, b"56")?;
+        let mut reader = Reader::open(&first, &Job::new(Mode::Here))?;
+        fs::write(&last, b"567")?;
+        assert!(reader.seek(SeekFrom::Start(4)).is_err());
+        let mut bytes = [0; 4];
+        reader.read_exact(&mut bytes)?;
+        assert_eq!(&bytes, b"1234");
+        assert!(reader.read_exact(&mut bytes[..1]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_split_zip_and_7z_publish_only_after_both_validate() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let source = root.join("中身.txt");
+        fs::write(&source, b"contents")?;
+        let mut archives = Vec::new();
+        for (mode, name) in [(Mode::Zip(0), "先頭"), (Mode::Seven(0), "次")] {
+            let mut pack = Job::new(mode);
+            pack.stem = Some(name.into());
+            pack.part_size = 16;
+            archives.push(root.join(pack.process(vec![source.clone()])?));
+        }
+        let dest = tempfile::tempdir()?;
+        Job::new(Mode::Extract).process_to(&archives, dest.path())?;
+        for name in ["先頭", "次"] {
+            assert_eq!(
+                fs::read(dest.path().join(name).join("中身.txt"))?,
+                b"contents"
+            );
+        }
+        for _ in 0..2 {
+            let mut selection = archives.clone();
+            let second = &archives[1];
+            let bad = root.join(if archive_path(second).extension().unwrap() == "zip" {
+                "破損.zip.001"
+            } else {
+                "破損.7z.001"
+            });
+            selection[1] = bad.clone();
+            // 先頭片だけの破損と、空の後続片は異なる箇所で失敗する。
+            for with_empty_part in [false, true] {
+                fs::write(&bad, fs::read(second)?)?;
+                if with_empty_part {
+                    fs::write(numbered(&archive_path(&bad), 2), [])?;
+                }
+                let dest = tempfile::tempdir()?;
+                let job = Job::new(Mode::Extract);
+                let error = job
+                    .process_to(&selection, dest.path())
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains(&format!(
+                        "{} (2 / 2)",
+                        bad.file_name().unwrap().to_string_lossy()
+                    )),
+                    "{error}"
+                );
+                assert!(error.contains(&crate::language::fill(
+                    "出力前に中止しました。未出力 {0} 件",
+                    2
+                )));
+                assert!(job.output_report().is_none());
+                assert_eq!(fs::read_dir(dest.path())?.count(), 0);
+            }
+            archives.reverse();
+        }
+        Ok(())
+    }
 
     #[test]
     fn late_part_collision_and_cancel_roll_back_only_our_volumes() -> io::Result<()> {

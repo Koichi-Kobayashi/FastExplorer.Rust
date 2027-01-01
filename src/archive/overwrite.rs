@@ -358,18 +358,21 @@ impl Plan {
                 .collect::<io::Result<Vec<_>>>()?;
             job.check()?;
             job.finishing.store(true, Relaxed);
-            return Batch::run(|batch| {
-                for item in ready {
-                    let target = item.target.clone();
-                    item.apply(batch).map_err(|e| {
-                        io::Error::other(format!(
-                            "{}  {e}",
-                            fill("展開を中止しました。{0}", target.display())
-                        ))
-                    })?;
-                }
-                Ok(())
-            });
+            return Batch::run_reporting(
+                |batch| {
+                    for item in ready {
+                        let target = item.target.clone();
+                        item.apply(batch).map_err(|e| {
+                            io::Error::other(format!(
+                                "{}  {e}",
+                                fill("展開を中止しました。{0}", target.display())
+                            ))
+                        })?;
+                    }
+                    Ok(())
+                },
+                |remaining| job.report_remaining(remaining),
+            );
         }
         // 上書き対象がなければ、従来どおり最上位をまとめて移動する。
         job.finishing.store(true, Relaxed);
@@ -658,18 +661,27 @@ mod tests {
         fs::write(&target, "old data")?;
         fs::write(&staged, "new data")?;
         let old = Version::read(&target)?;
-        let error = Batch::run(|batch| {
-            batch.file(
-                &staged,
-                target.clone(),
-                Some((confirmed(&target)?, Version::read(&staged)?)),
-            )?;
-            batch.directory(tree.clone())?;
-            fs::write(tree.join("external"), "created outside")?;
-            Err(io::Error::other("テスト用の中断"))
-        })
+        let job = Job::new(Mode::Here);
+        let error = Batch::run_reporting(
+            |batch| {
+                batch.file(
+                    &staged,
+                    target.clone(),
+                    Some((confirmed(&target)?, Version::read(&staged)?)),
+                )?;
+                batch.directory(tree.clone())?;
+                fs::write(tree.join("external"), "created outside")?;
+                Err(io::Error::other("テスト用の中断"))
+            },
+            |remaining| {
+                assert_eq!(remaining.examples, [(tree.clone(), None)]);
+                assert_eq!(remaining.omitted, 0);
+                job.report_remaining(remaining);
+            },
+        )
         .unwrap_err()
         .to_string();
+        assert!(job.output_report().is_some());
         assert!(
             error.contains("テスト用の中断") && error.contains("tree"),
             "{error}"

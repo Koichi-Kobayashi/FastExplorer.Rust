@@ -79,6 +79,24 @@ impl Batch {
 }
 
 impl Job {
+    pub(super) fn report_remaining(&self, remaining: crate::journal::publication::Remaining) {
+        let rows = remaining
+            .examples
+            .into_iter()
+            .map(|(target, backup)| {
+                let detail = match backup {
+                    Some(path) => fill("元の内容の退避先　{0}", path.display()),
+                    None => tr("展開の取り消し後も項目が残っています。").to_owned(),
+                };
+                (target.display().to_string(), detail)
+            })
+            .collect();
+        let _ = self
+            .output
+            .report
+            .set(IssueReport::extracted(rows, remaining.omitted));
+    }
+
     pub(super) fn merged_only(&self) {
         let _ = self.output.selection.set(Selection::MergedOnly);
     }
