@@ -170,7 +170,7 @@ impl Explorer {
             return;
         }
         self.cancel_edit();
-        let tab = self.current();
+        let tab = &mut self.tabs[self.active];
         if tab.id != id
             || tab.order_revision != revision
             || tab.filtering()
@@ -189,12 +189,35 @@ impl Explorer {
         let paths = tab.selected_paths(folder.into());
         let token = Arc::new(());
         let reply = token.clone();
-        let failed = Message::RowMenuReady(token.clone(), Err("選択内容を確認してください".into()));
-        let work = move |task: Task| Message::RowMenuReady(reply, capture(&paths, &task));
-        let task = if let Some(limit) = network_load::limit(folder) {
+        let limit = network_load::limit(folder);
+        let candidates = paths.only_archives();
+        let check_header = candidates
+            && limit.is_none()
+            && !self
+                .places
+                .0
+                .iter()
+                .any(|place| place.contains_cloud_path(folder));
+        let failed = Message::RowMenuReady(
+            token.clone(),
+            Err("選択内容を確認してください".into()),
+            candidates,
+        );
+        let work = move |task: Task| {
+            let plan = capture(&paths, &task);
+            // 対象照合済みのパスを使い、右クリックのために選択行を再走査しない。
+            // 予備判定に失敗しても、削除など別のメニューには影響させない。
+            let invalid = check_header
+                && plan.as_ref().is_ok_and(|plan| {
+                    crate::archive::invalid_header(plan.paths(), || task.is_cancelled())
+                });
+            Message::RowMenuReady(reply, plan, candidates && !invalid)
+        };
+        let task = if let Some(limit) = limit {
             let timeout = Message::RowMenuReady(
                 token.clone(),
                 Err("ネットワークへの接続がタイムアウトしました。".into()),
+                candidates,
             );
             context.submit_share(limit, work, failed, timeout)
         } else {
@@ -340,14 +363,68 @@ mod tests {
 
     // Windowsのメニューを表示せず、表示直前と選択後の受け渡しを検証する。
     fn menu_reply(workers: &Workers) -> (Arc<()>, Captured) {
+        let (token, plan, _) = row_reply(workers);
+        (token, plan)
+    }
+
+    fn row_reply(workers: &Workers) -> (Arc<()>, Captured, bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             assert!(Instant::now() < deadline);
-            if let Some(Message::RowMenuReady(token, result)) = workers.next() {
-                return (token, result);
+            if let Some(Message::RowMenuReady(token, result, can_extract)) = workers.next() {
+                return (token, result, can_extract);
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn row_menu_checks_mixed_archives_without_changing_delete_or_probing_cloud() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path();
+        let workers = Workers::new(egui::Context::default());
+        let mut app = menu_app(parent);
+        let tab = app.current();
+        tab.entries = Arc::new(vec![
+            Entry::new("empty.zip".into(), 0, 22, 0),
+            Entry::new("other.7z".into(), 0, 32, 0),
+        ]);
+        tab.order = Arc::new(ListOrder::new(
+            &tab.entries,
+            Arc::new(vec![0, 1]),
+            Sort::default(),
+            String::new(),
+            || false,
+        ));
+        tab.select_all();
+        let mut empty = [0; 22];
+        empty[..4].copy_from_slice(b"PK\x05\x06");
+        fs::write(parent.join("empty.zip"), empty)?;
+        let mut seven = [0; 32];
+        seven[..6].copy_from_slice(b"7z\xbc\xaf\x27\x1c");
+        fs::write(parent.join("other.7z"), seven)?;
+        let check = |app: &mut Explorer, expected| {
+            request_menu(app, &workers, 0);
+            let (token, plan, can_extract) = row_reply(&workers);
+            assert!(app.take_row_menu(&token).is_some());
+            assert_eq!(plan.unwrap().paths().len(), 2);
+            assert_eq!(can_extract, expected);
+        };
+        check(&mut app, true);
+        fs::write(parent.join("other.7z"), [b'x'; 32])?;
+        check(&mut app, false);
+        app.places = Arc::new((
+            vec![Place {
+                label: "OneDrive".into(),
+                path: parent.into(),
+                cloud: true,
+                network: false,
+                capacity: None,
+            }],
+            vec![],
+        ));
+        check(&mut app, true);
+        Ok(())
     }
 
     #[test]

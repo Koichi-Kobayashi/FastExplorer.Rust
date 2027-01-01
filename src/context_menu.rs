@@ -291,13 +291,14 @@ fn row_submenu(
 pub fn choose(
     point: POINT,
     directory: bool,
-    single: bool,
+    can_extract: bool,
     prefs: Preferences,
     tags: &crate::tags::Tags,
     path: Option<&Path>,
     paths: crate::app::SelectedPaths,
 ) -> Result<Option<RowCommand>> {
     let mut menu = PopupMenu::new()?;
+    let single = path.is_some();
     let items = entries(directory, single);
     let mut shell = None;
     let mut apps = path
@@ -316,7 +317,7 @@ pub fn choose(
         }
         if matches!(item, Item::Delete) {
             let mut groups = vec![Item::Tag, Item::Compress];
-            if !directory && paths.only_archives() {
+            if !directory && can_extract {
                 groups.push(Item::Extract);
             }
             let selection =

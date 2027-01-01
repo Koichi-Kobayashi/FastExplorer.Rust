@@ -255,7 +255,7 @@ pub enum Message {
     Cancel,
     Action(Action),
     RowMenu(u64, u64, usize, POINT),
-    RowMenuReady(Arc<()>, Result<Arc<crate::journal::RecyclePlan>, String>),
+    RowMenuReady(Arc<()>, Result<Arc<crate::journal::RecyclePlan>, String>, bool),
     OperationDone(u64, Generation, bool, Arc<OperationResult>),
     RenameRejected(
         u64,
@@ -3249,7 +3249,7 @@ impl Explorer {
             Message::RowMenu(id, revision, index, point) => {
                 self.prepare_row_menu(id, revision, index, point, context);
             }
-            Message::RowMenuReady(token, plan) => {
+            Message::RowMenuReady(token, plan, can_extract) => {
                 let Some((index, point, prompt)) = self.take_row_menu(&token) else {
                     return;
                 };
@@ -3264,7 +3264,7 @@ impl Explorer {
                 match context_menu::choose(
                     point,
                     tab.entries[index].directory,
-                    single,
+                    can_extract,
                     prefs,
                     &tags,
                     path.as_deref(),

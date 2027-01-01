@@ -4,6 +4,7 @@ mod input;
 mod options;
 mod outcome;
 mod overwrite;
+mod preflight;
 mod seven;
 mod volumes;
 mod zip_parallel;
@@ -11,6 +12,7 @@ use crate::app::SelectedPaths;
 use fast_explorer::shell::{publish_unique, validate_name};
 use input::{Folders, Input};
 pub use options::Options;
+pub(crate) use preflight::invalid_header;
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
