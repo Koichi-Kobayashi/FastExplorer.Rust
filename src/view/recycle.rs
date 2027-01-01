@@ -10,6 +10,7 @@ use fast_explorer::shell::recycle::{self, Command, Snapshot};
 use std::{collections::BTreeSet, sync::Arc};
 
 mod drag;
+mod header;
 mod marquee;
 mod refresh;
 mod search;
@@ -34,6 +35,8 @@ pub struct Dialog {
     // Shiftで伸縮しても起点は固定し、移動した先の行だけを更新する。
     cursor: Option<usize>,
     offset: f32,
+    // WPF と同じく、仮想パスの手動リサイズは現在のタブの間だけ有効。
+    widths: [f32; 6],
     // 支援技術から位置の変更が届いた次のフレームだけ通常のスクロール位置を上書きする。
     requested_offset: [Option<f32>; 2],
     pending: Option<Task>,
@@ -441,6 +444,7 @@ impl Dialog {
         palette: Palette,
         out: &mut Vec<Message>,
         focus: &mut delete::Focus,
+        settings: &columns::Settings,
     ) -> isize {
         self.poll_drag(ui, out);
         let size = ui.available_size();
@@ -480,14 +484,7 @@ impl Dialog {
             ));
         });
 
-        let columns = [
-            (Field::Name, tr("名前"), "column-key/name"),
-            (Field::Origin, tr("元の場所"), "column-key/original"),
-            (Field::Deleted, tr("削除日時"), "column-key/deleted"),
-            (Field::Size, tr("サイズ"), "column-key/size"),
-            (Field::Kind, tr("種類"), "column-key/type"),
-            (Field::Modified, tr("更新日時"), "column-key/modified"),
-        ];
+        let columns = header::Columns::new(settings, &self.widths);
         let accessible = ui.ctx().has_accesskit_node(ui.unique_id());
         let mut horizontal = ScrollArea::horizontal().id_salt("bin-columns");
         if let Some(x) = self.requested_offset[0].take() {
@@ -502,35 +499,39 @@ impl Dialog {
                     node.set_multiselectable();
                     node.set_size_of_set(self.data.rows.len());
                     node.set_row_count(self.data.rows.len());
-                    node.set_column_count(columns.len());
+                    node.set_column_count(columns.visible.len());
                 });
             }
-            let width = (size.x - 18.).max(786.);
+            let width = (size.x - 18.).max(columns.width);
             ui.set_min_width(width);
-            let bounds = |line: Rect| {
-                let flexible = width - 452.;
-                let mut x = line.left();
-                [flexible * 0.46, flexible * 0.54, 144., 88., 76., 144.].map(|w| {
-                    let cell = rect(x + 5., line.top(), w - 10., line.height());
-                    x += w;
-                    cell
-                })
-            };
             let (_, header) = ui.allocate_space(vec2(width, 25.));
             let sort = self.order.sort.unwrap_or_default();
 
             let header_ui = child(ui, header, "column-headers");
             if accessible {
-                accessibility::column_headers(&header_ui, header, columns.len());
+                accessibility::column_headers(&header_ui, header, columns.visible.len());
             }
-            for (number, (r, (field, name, key))) in
-                bounds(header).into_iter().zip(columns).enumerate()
-            {
+            for (number, column) in columns.visible.iter().enumerate() {
+                let r = column.cell(header);
+                let field = column.field;
+                let (name, key) = column.caption;
                 let enabled = idle && !self.stale;
                 let id = ui.scope_id().with(("bin-column", field));
                 if enabled || accessible {
                     let response = if enabled {
-                        hit(&header_ui, r, id, name)
+                        let response = header_ui.interact(r, id, Sense::click_and_drag());
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+                        });
+                        columns.interact(
+                            &header_ui,
+                            column,
+                            &response,
+                            &mut self.widths,
+                            palette,
+                            out,
+                        );
+                        response
                     } else {
                         let response = header_ui.interact(r, id, Sense::hover());
                         response.widget_info(|| {
@@ -602,12 +603,11 @@ impl Dialog {
             focus.body = Some(area);
             let result = rows.show_rows(ui, 24., self.data.rows.len(), |ui, range| {
                 let origin = ui.max_rect().min.to_vec2() - vec2(0., range.start as f32 * step);
-                let preview = self.band(ui, area, origin, step, (width - 452.) * 0.46);
+                let preview = self.band(ui, area, origin, step, columns.visible[0].width);
                 for position in range {
                     let i = self.order.row(position, self.explorer_order);
                     let (_, line) = ui.allocate_space(vec2(width, 24.));
-                    let cells = bounds(line);
-                    let name = cells[0];
+                    let name = columns.visible[0].cell(line);
                     // 再取得後に同じ行番号が別の項目を指しても、押した行とは区別する。
                     let id = ui
                         .scope_id()
@@ -681,7 +681,7 @@ impl Dialog {
                             format!("row-key/recycle/{}", id.value()),
                             position,
                             selected,
-                            Some(columns.len()),
+                            Some(columns.visible.len()),
                         ))
                     } else {
                         None
@@ -697,9 +697,11 @@ impl Dialog {
                         palette.text,
                         14.,
                     );
-                    for (number, ((cell, (field, caption, key)), value)) in
-                        cells.into_iter().zip(columns).zip(values).enumerate()
-                    {
+                    for (number, column) in columns.visible.iter().enumerate() {
+                        let cell = column.cell(line);
+                        let field = column.field;
+                        let (caption, key) = column.caption;
+                        let value = values[field as usize];
                         let text = if field == Field::Name {
                             cell.with_min_x(cell.left() + 22.)
                         } else {

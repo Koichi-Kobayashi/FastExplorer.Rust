@@ -1001,7 +1001,7 @@ impl Screen {
             pane.push_id(tab.id, |ui| {
                 if let Some(bin) = &mut tab.bin {
                     self.stride = 0;
-                    self.page = bin.list(ui, p, &mut out, &mut self.delete_focus);
+                    self.page = bin.list(ui, p, &mut out, &mut self.delete_focus, &app.columns);
                 }
                 if let Some(network) = &mut tab.network {
                     home::network(ui, network, &mut out);

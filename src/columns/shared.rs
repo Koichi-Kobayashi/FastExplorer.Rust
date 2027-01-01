@@ -42,6 +42,7 @@ impl Settings {
             index(c).unwrap_or(u64::MAX).saturating_add(2)
         });
         self.layout.tag_path = PathColumn::read(rows, self.layout, index);
+        self.layout.bin = bin::ExtraColumns::read(rows, index);
         for c in COLUMNS {
             let Some(row) = rows
                 .iter()
@@ -128,12 +129,14 @@ pub fn save_layout(root: &Path, previous: Layout, change: Change) -> io::Result<
                 ));
             }
         };
-        if tag_path::update(&mut rows, current.layout, change) {
+        if bin::update(&mut rows, current.layout, change)
+            || tag_path::update(&mut rows, current.layout, change)
+        {
             // 幅と可視性だけの変更なら、通常列や未対応の列には一切触れない。
             d["DetailsColumns"] = Value::Array(rows);
             return Ok(());
         }
-        // WPF 専用の列（元の場所など）の番号と重ならないようにする。
+        // 仮想フォルダー専用列や未知の列の番号と重ならないようにする。
         let reserved: Vec<_> = rows
             .iter()
             .filter(|row| row["Id"].as_str().and_then(column).is_none())

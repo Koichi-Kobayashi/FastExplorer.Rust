@@ -55,6 +55,7 @@ impl List {
                 }
                 Message::Pane(_)
                 | Message::Columns(Change::TagPath(_))
+                | Message::Columns(Change::BinMove(..))
                 | Message::Switch(_)
                 | Message::Group(_)
                 | Message::EditText(_) => {}
@@ -72,6 +73,21 @@ impl List {
             target_node: node,
             data,
         })]);
+        self.draw(vec![])
+    }
+
+    fn drag_header(&mut self, y: f32, start: f32, end: f32) -> TreeUpdate {
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let start = egui::pos2(start, y);
+        let end = egui::pos2(end, y);
+        self.draw(vec![egui::Event::PointerMoved(start), pointer(start, true)]);
+        self.draw(vec![egui::Event::PointerMoved(end)]);
+        self.draw(vec![pointer(end, false)]);
         self.draw(vec![])
     }
 }
@@ -428,25 +444,11 @@ fn tag_path_reorder_resize_and_toggle_are_reflected_in_the_visible_grid() {
     let full = column(&tree, "column-key/path");
     let size = column(&tree, "column-key/size");
     let center = (full.y0 + full.y1) as f32 / 2.;
-    let mut drag = |start: f32, end: f32| {
-        let pointer = |pos, pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let start = egui::pos2(start, center);
-        let end = egui::pos2(end, center);
-        list.draw(vec![egui::Event::PointerMoved(start), pointer(start, true)]);
-        list.draw(vec![egui::Event::PointerMoved(end)]);
-        list.draw(vec![pointer(end, false)]);
-        list.draw(vec![])
-    };
-    let moved = drag(full.x0 as f32 + 42., size.x0 as f32 + 22.);
+    let moved = list.drag_header(center, full.x0 as f32 + 42., size.x0 as f32 + 22.);
     let moved = column(&moved, "column-key/path");
     assert!(moved.x0 > full.x0);
     let edge = moved.x1 as f32 + 4.;
-    let resized = drag(edge, edge - 50.);
+    let resized = list.drag_header(center, edge, edge - 50.);
     let narrower = column(&resized, "column-key/path");
     assert!((moved.x1 - narrower.x1 - 50.).abs() < 1.);
     for visible in [false, true] {
@@ -462,6 +464,65 @@ fn tag_path_reorder_resize_and_toggle_are_reflected_in_the_visible_grid() {
             visible
         );
     }
+}
+
+#[test]
+fn recycle_grid_uses_shared_order_visibility_and_tab_local_resizes() {
+    use crate::columns::BinField;
+    let mut list = List::new(0);
+    list.app
+        .columns
+        .apply_shared(&serde_json::json!({"DetailsColumns":[
+            {"Id":"Name","DisplayIndex":0,"Width":160},
+            {"Id":"OriginalPath","DisplayIndex":1,"Width":210},
+            {"Id":"DeletedDate","DisplayIndex":2,"Width":140},
+            {"Id":"Size","DisplayIndex":3},
+            {"Id":"Extension","DisplayIndex":4,"IsVisible":false},
+            {"Id":"LastModified","DisplayIndex":5}
+        ]}));
+    let tab = &mut list.app.tabs[0];
+    tab.history.visit(fast_explorer::navigation::BIN.into());
+    let mut row = fast_explorer::shell::recycle::Row::default();
+    row.name = "確認.txt".into();
+    row.origin = r"C:\元の場所".into();
+    tab.bin = Some(Box::new(crate::view::recycle::Dialog::with_rows(vec![row])));
+    list.draw(vec![]);
+    let tree = list.draw(vec![]);
+    let column = |tree: &TreeUpdate, key: &str| by_id(tree, key).1.bounds().unwrap();
+    let origin = column(&tree, "column-key/original");
+    let deleted = column(&tree, "column-key/deleted");
+    assert_eq!(deleted.x0 - origin.x0, 210.);
+    let y = (origin.y0 + origin.y1) as f32 / 2.;
+    let moved = list.drag_header(y, origin.x0 as f32 + 24., deleted.x0 as f32 + 28.);
+    let origin = column(&moved, "column-key/original");
+    let edge = origin.x1 as f32 + 5.;
+    let tree = list.drag_header(y, edge, edge - 20.);
+    let resized = column(&tree, "column-key/original");
+    assert!((origin.x1 - resized.x1 - 20.).abs() < 1.);
+    assert_eq!(list.app.columns.bin_width(BinField::Origin), 210.);
+    let item = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::ListItem && n.row_index() == Some(0))
+        .unwrap();
+    let key = item.1.author_id().unwrap();
+    for (i, field) in ["name", "deleted", "original", "size", "modified"]
+        .into_iter()
+        .enumerate()
+    {
+        let head = by_id(&tree, &format!("column-key/{field}"));
+        let cell = by_id(&tree, &format!("{key}/column-key/{field}"));
+        assert_eq!(position_and_total(&tree, head), (i + 1, 5));
+        assert_eq!(position_and_total(&tree, cell), (i + 1, 5));
+        assert_eq!(cell.1.bounds().unwrap().x0, head.1.bounds().unwrap().x0);
+    }
+    assert_eq!(
+        by_id(&tree, &format!("{key}/column-key/original"))
+            .1
+            .value(),
+        Some(r"C:\元の場所")
+    );
+    assert!(!list.app.modal_open() && !list.app.busy);
 }
 
 #[test]

@@ -1,8 +1,10 @@
 //! 詳細一覧の列設定。表示と順序は全タブで共有し、手動で変えた幅だけを場所別に記録する。
+mod bin;
 pub(crate) mod shared;
 mod tag_path;
 use crate::language::tr;
 use crate::settings::{self, Save, Store};
+pub use bin::Field as BinField;
 use fast_explorer::entries::Column;
 use std::{
     collections::HashMap,
@@ -71,6 +73,8 @@ pub fn folder_key(path: &Path) -> u64 {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Change {
+    BinVisible(BinField, bool),
+    BinMove(BinField, BinField),
     TagPath(PathChange),
     Show(Column, bool),
     Move {
@@ -87,6 +91,7 @@ pub enum Change {
 pub struct Layout {
     pub order: [Column; COLUMNS.len()],
     pub tag_path: PathColumn,
+    bin: bin::ExtraColumns,
     visible: u8,
     // この値は表示中のタブだけで使い、共有設定には保存しない。
     one_drive: bool,
@@ -97,6 +102,7 @@ impl Default for Layout {
         Self {
             order: DEFAULT_ORDER,
             tag_path: PathColumn::default(),
+            bin: bin::ExtraColumns::default(),
             visible: 0b01111 | (1 << Column::Tags as u8),
             one_drive: false,
         }
@@ -218,9 +224,14 @@ impl Settings {
 
     fn apply(&mut self, change: Change) {
         match change {
+            Change::BinVisible(field, visible) => self.layout.bin.show(field, visible),
+            Change::BinMove(from, to) => self.layout.move_bin_column(from, to),
             Change::TagPath(change) => {
                 self.layout.tag_path.apply(change);
                 self.layout.align_tag_path();
+                if matches!(change, PathChange::After(_)) {
+                    self.layout.remember_tag_slot();
+                }
             }
             Change::Show(c, show) if c != Column::Name => {
                 if c == Column::Cloud {
@@ -247,9 +258,12 @@ impl Settings {
             }
             Change::ResetLayout => {
                 let width = self.layout.tag_path.width;
+                let bin_widths = self.layout.bin.widths;
                 self.layout = Layout::default();
                 self.layout.tag_path.width = width;
+                self.layout.bin.widths = bin_widths;
                 self.layout.align_tag_path();
+                self.layout.remember_tag_slot();
             }
             Change::ResetWidths(key) => {
                 self.widths.remove(&key);
@@ -313,8 +327,11 @@ impl Settings {
     }
 
     pub fn save_change(path: &Path, change: Change) -> io::Result<()> {
-        // タグ専用列は WPF の DetailsColumns のみに保存する。旧形式は通常の7列だけ。
-        if matches!(change, Change::TagPath(_)) {
+        // 仮想フォルダー専用列は共有 JSON のみ。旧形式は通常の7列だけ。
+        if matches!(
+            change,
+            Change::TagPath(_) | Change::BinVisible(..) | Change::BinMove(..)
+        ) {
             return Ok(());
         }
         let _lock = settings::lock(path)?;

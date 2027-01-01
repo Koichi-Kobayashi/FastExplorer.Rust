@@ -6,15 +6,7 @@ use windows::{
     core::PCWSTR,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Field {
-    Name,
-    Origin,
-    Deleted,
-    Size,
-    Kind,
-    Modified,
-}
+pub use crate::columns::BinField as Field;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Sort {
