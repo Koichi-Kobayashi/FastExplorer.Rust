@@ -110,7 +110,7 @@ pub(super) fn favorite_name<'a>(f: &'a Favorite, places: &'a [Place]) -> &'a str
         None => {
             let Some(place) = places
                 .iter()
-                .find(|place| !place.cloud && place.path == f.path)
+                .find(|place| !place.cloud && same_folder(&place.path, &f.path))
             else {
                 return &f.name;
             };
@@ -124,6 +124,13 @@ pub(super) fn favorite_name<'a>(f: &'a Favorite, places: &'a [Place]) -> &'a str
     } else {
         &f.name
     }
+}
+
+// 既知の場所との比較だけに使う。タグキーの「/」と「\」は別物なので
+// ファイルシステム上のフォルダーと同じ正規化は行わない。
+pub(super) fn same_folder(left: &Path, right: &Path) -> bool {
+    fast_explorer::navigation::folder_suffix(left, right)
+        .is_some_and(|tail| tail.as_os_str().is_empty())
 }
 
 fn drive_name(drive: &Place) -> Cow<'_, str> {
@@ -336,7 +343,10 @@ fn group_row(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Ve
     if group == Group::Tags && response.secondary_clicked() {
         out.push(Message::ShowTags(None));
     }
+    let state = id.with("collapsed");
     if !app.pane {
+        // 手動でペインを開き直すと全グループを展開する。ドライブのツリーは保持する。
+        ui.data_mut(|data| data.remove::<bool>(state));
         let response = response.on_hover_text(name);
         egui::Popup::from_toggle_button_response(&response)
             .align(egui::RectAlign::RIGHT_START)
@@ -365,7 +375,6 @@ fn group_row(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Ve
     }
     // 初期状態は展開。子の表示状態だけを覚え、切り替えてもツリーの読み込み結果は捨てない。
     // clicked() も egui の状態を読む。書き込みロックを取る前に入力を確認する。
-    let state = id.with("collapsed");
     let mut collapsed = ui.data(|data| data.get_temp::<bool>(state).unwrap_or(false));
     if accessibility::toggle(&response, !collapsed, || {
         format!("NavigationGroup/{group:?}")
@@ -402,7 +411,7 @@ fn children(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Vec
     let start = ui.next_widget_position().y;
     match group {
         Group::Pinned | Group::Cloud => {
-            let mut folder = |name: &str, path: &Path, icon| {
+            let mut folder = |name: &str, path: &Path, icon, favorite: Option<&Favorite>| {
                 let line = next_line(ui);
                 if ui.is_rect_visible(line) {
                     // タグの区切り文字を Path のハッシュで同一視しない。
@@ -410,8 +419,10 @@ fn children(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Vec
                     let selected = current.is_some_and(|active| same_location(active, path));
                     let response = button(ui, p, line, id, name, selected);
                     item(ui, p, line, icon, name, 30.);
-                    if group == Group::Pinned && response.secondary_clicked() {
-                        out.push(Message::Favorites(Some(path.into())));
+                    if let Some(f) = favorite
+                        && let Some(action) = favorites::menu(&response, p, f, !app.pane)
+                    {
+                        out.push(action);
                     }
                     navigate(response.on_hover_text(path.to_string_lossy()), path, out);
                 }
@@ -424,11 +435,11 @@ fn children(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Vec
                         Some(Virtual::Tag) => '\u{e8ec}',
                         None => '\u{e8b7}',
                     };
-                    folder(favorite_name(f, &app.places.0), &f.path, icon);
+                    folder(favorite_name(f, &app.places.0), &f.path, icon, Some(f));
                 }
             } else {
                 for place in app.places.0.iter().filter(|place| place.cloud) {
-                    folder(&place.label, &place.path, '\u{e753}');
+                    folder(&place.label, &place.path, '\u{e753}', None);
                 }
             }
         }
@@ -608,6 +619,36 @@ fn tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopening_the_navigation_pane_expands_previously_folded_groups() {
+        let ctx = egui::Context::default();
+        crate::view::install_fonts(&ctx);
+        let mut app = Explorer::create(None);
+        let draw = |app: &Explorer| {
+            ctx.run_ui(Default::default(), |ui| {
+                for group in Group::ORDER {
+                    group_row(ui, app, Palette::new(false), group, &mut Vec::new());
+                }
+            })
+            .textures_delta
+            .clear();
+        };
+        let state = |group| Id::unique(("nav-group", group)).with("collapsed");
+        app.pane = true;
+        for group in Group::ORDER {
+            ctx.data_mut(|d| d.insert_temp(state(group), true));
+        }
+        draw(&app);
+        assert!(ctx.data(|d| d.get_temp::<bool>(state(Group::Pinned)).unwrap_or(false)));
+        app.pane = false;
+        draw(&app);
+        app.pane = true;
+        draw(&app);
+        for group in Group::ORDER {
+            assert!(!ctx.data(|d| d.get_temp::<bool>(state(group)).unwrap_or(false)));
+        }
+    }
 
     #[test]
     fn tag_buttons_navigate_manage_or_open_a_new_tab_using_the_original_key() -> std::io::Result<()>

@@ -12,17 +12,49 @@ struct Tile<'a> {
     capacity: Option<(u64, u64)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Quick,
+    Pc,
+    Network,
+    Recent,
+}
+
 fn section(
     ui: &mut Ui,
+    app: &Explorer,
     p: Palette,
-    title: &str,
+    kind: Section,
     items: Vec<Tile<'_>>,
-    quick: bool,
     out: &mut Vec<Message>,
 ) {
+    let title = match kind {
+        Section::Quick => tr("クイック アクセス"),
+        Section::Pc => "PC",
+        Section::Network => tr("ネットワークの場所"),
+        Section::Recent => tr("最近使用したファイル"),
+    };
+    let quick = kind == Section::Quick;
     egui::CollapsingHeader::new(egui::RichText::new(title).size(15.0).strong())
         .default_open(true)
         .show(ui, |ui| {
+            if kind == Section::Network {
+                // ネットワーク入口はドライブの割り当てがなくても常に1件ある。
+                ui.horizontal_wrapped(|ui| {
+                    if items.len() == 1 {
+                        ui.weak(tr("割り当て済みのネットワークドライブはありません"));
+                    }
+                    if ui
+                        .small_button(tr("ホームに表示しない"))
+                        .on_hover_text(tr("「設定」の「ホーム」で表示する項目を選べます。"))
+                        .clicked()
+                    {
+                        let mut prefs = app.preferences;
+                        prefs.hide_network = true;
+                        out.push(Message::Preferences(prefs, app.background.design()));
+                    }
+                });
+            }
             if items.is_empty() {
                 ui.weak(tr("項目はありません"));
                 return;
@@ -42,13 +74,21 @@ fn section(
                         if !ui.is_rect_visible(r) {
                             continue;
                         }
-                        let response = hit(
+                        let mut response = hit(
                             ui,
                             r,
                             ui.scope_id().with((title, item.path.as_os_str())),
                             item.name,
-                        )
-                        .on_hover_text(item.path.display().to_string());
+                        );
+                        if kind == Section::Pc && item.capacity.is_none() {
+                            response = response.on_hover_text(format!(
+                                "{}\n{}",
+                                item.path.display(),
+                                tr("空き領域は容量を取得できた固定ドライブにのみ表示します。")
+                            ));
+                        } else {
+                            response = response.on_hover_text(item.path.display().to_string());
+                        }
                         ui.painter().rect_filled(
                             r,
                             7,
@@ -438,6 +478,222 @@ fn network_context_menus_act_only_on_the_clicked_row_or_empty_space() {
     }
 }
 
+fn quick(app: &Explorer) -> Vec<Tile<'_>> {
+    let mut tiles = Vec::<Tile<'_>>::new();
+    // 標準フォルダーとごみ箱はピンの有無にかかわらず登録名を優先する。
+    // 任意のピンと未登録の既知フォルダーも、従来どおりホームから開けるようにする。
+    for f in &app.library.favorites {
+        let bin = virtual_place(&f.path) == Some(Virtual::RecycleBin);
+        let place = app
+            .places
+            .0
+            .iter()
+            .find(|p| sidebar::same_folder(&p.path, &f.path));
+        if !f.pinned && !bin && place.is_none() {
+            continue;
+        }
+        if bin
+            && tiles
+                .iter()
+                .any(|t| virtual_place(t.path) == Some(Virtual::RecycleBin))
+            || place.is_some() && tiles.iter().any(|t| sidebar::same_folder(t.path, &f.path))
+        {
+            continue;
+        }
+        tiles.push(Tile {
+            name: sidebar::favorite_name(f, &app.places.0),
+            path: &f.path,
+            icon: if bin {
+                '\u{e74d}'
+            } else {
+                place.map_or('\u{e718}', place_glyph)
+            },
+            file: false,
+            capacity: None,
+        });
+    }
+    if !tiles
+        .iter()
+        .any(|t| virtual_place(t.path) == Some(Virtual::RecycleBin))
+    {
+        tiles.push(Tile {
+            name: tr("ごみ箱"),
+            path: Path::new(fast_explorer::navigation::BIN),
+            icon: '\u{e74d}',
+            file: false,
+            capacity: None,
+        });
+    }
+    for place in &app.places.0 {
+        if !tiles
+            .iter()
+            .any(|t| sidebar::same_folder(t.path, &place.path))
+        {
+            tiles.push(Tile {
+                name: place_name(place),
+                path: &place.path,
+                icon: place_glyph(place),
+                file: false,
+                capacity: None,
+            });
+        }
+    }
+    for path in app.recent_folders() {
+        if !tiles.iter().any(|t| sidebar::same_folder(t.path, path)) {
+            tiles.push(Tile {
+                name: "",
+                path,
+                icon: '\u{e823}',
+                file: false,
+                capacity: None,
+            });
+        }
+    }
+    tiles
+}
+
+fn drives(app: &Explorer, network: bool) -> Vec<Tile<'_>> {
+    let mut tiles = Vec::new();
+    let icon = if network { '\u{e968}' } else { '\u{eda2}' };
+    if network {
+        tiles.push(Tile {
+            name: tr("ネットワーク"),
+            path: Path::new(fast_explorer::navigation::NETWORK),
+            icon,
+            file: false,
+            capacity: None,
+        });
+    }
+    for drive in app.places.1.iter().filter(|drive| drive.network == network) {
+        tiles.push(Tile {
+            name: &drive.label,
+            path: &drive.path,
+            icon,
+            file: false,
+            // 取得できなかった容量を「0バイト」として表示したり0で割ったりしない。
+            capacity: drive
+                .capacity
+                .filter(|&(free, total)| !network && total != 0 && free <= total),
+        });
+    }
+    tiles
+}
+
+#[test]
+fn quick_access_uses_registered_names_without_duplicate_standard_paths() {
+    use crate::library::{Favorite, Library};
+    use fast_explorer::shell::Place;
+    let mut app = Explorer::create(None);
+    app.places = std::sync::Arc::new((
+        vec![Place {
+            label: "ダウンロード".into(),
+            path: r"C:\User\Downloads".into(),
+            cloud: false,
+            capacity: None,
+            network: false,
+        }],
+        vec![],
+    ));
+    let mut standard = Favorite::new(Path::new(r"c:/user/downloads/"));
+    standard.name = "受信箱".into();
+    let mut pin = Favorite::new(Path::new(r"D:\資料"));
+    pin.pinned = true;
+    app.library = std::sync::Arc::new(Library {
+        favorites: vec![standard, pin, Favorite::new(Path::new(r"D:\未固定"))],
+        ..Default::default()
+    });
+    let tiles = quick(&app);
+    assert_eq!(tiles.len(), 3);
+    assert_eq!(tiles[0].name, "受信箱");
+    assert_eq!(tiles[1].path, Path::new(r"D:\資料"));
+    assert_eq!(virtual_place(tiles[2].path), Some(Virtual::RecycleBin));
+}
+
+#[test]
+fn home_drives_separate_network_and_unknown_capacity_and_hide_only_that_section() {
+    use fast_explorer::shell::Place;
+    let mut app = Explorer::create(None);
+    let drive = |name: &str, network, capacity| Place {
+        label: name.into(),
+        path: PathBuf::from(format!(r"{name}\")),
+        cloud: false,
+        network,
+        capacity,
+    };
+    app.places = std::sync::Arc::new((
+        vec![],
+        vec![
+            drive("C:", false, Some((20, 100))),
+            drive("D:", false, None),
+            drive("E:", false, Some((0, 0))),
+            drive("F:", false, Some((99, 1))),
+            drive("Z:", true, None),
+        ],
+    ));
+    assert_eq!(
+        drives(&app, false)
+            .iter()
+            .map(|d| d.capacity)
+            .collect::<Vec<_>>(),
+        [Some((20, 100)), None, None, None]
+    );
+    assert_eq!(drives(&app, true).len(), 2);
+    std::sync::Arc::get_mut(&mut app.places).unwrap().1.pop();
+    let ctx = egui::Context::default();
+    crate::view::install_fonts(&ctx);
+    let draw = |events| {
+        let mut out = Vec::new();
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect(0., 0., 800., 520.)),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                section(
+                    ui,
+                    &app,
+                    Palette::new(false),
+                    Section::Network,
+                    drives(&app, true),
+                    &mut out,
+                );
+            },
+        );
+        frame.textures_delta.clear();
+        (frame, out)
+    };
+    draw(vec![]);
+    let (frame, _) = draw(vec![]);
+    let locate = |label: &str| {
+        frame.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    };
+    assert!(locate("割り当て済みのネットワークドライブはありません").is_some());
+    let pos = locate("ホームに表示しない").unwrap();
+    let press = |pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Default::default(),
+    };
+    draw(vec![egui::Event::PointerMoved(pos)]);
+    draw(vec![press(true)]);
+    let (_, messages) = draw(vec![press(false)]);
+    let mut expected = app.preferences;
+    expected.hide_network = true;
+    assert!(
+        matches!(messages.as_slice(), [Message::Preferences(p, d)]
+        if *p == expected && *d == app.background.design()),
+        "click={pos:?}, commands={}",
+        messages.len()
+    );
+}
+
 pub fn draw(
     ui: &mut Ui,
     app: &Explorer,
@@ -460,88 +716,13 @@ pub fn draw(
                 ui.label(tr("「設定」の「ホーム」で表示する項目を選べます。"));
             }
             if !prefs.hide_quick {
-                let mut quick = Vec::new();
-                for f in app.library.favorites.iter().filter(|f| f.pinned) {
-                    quick.push(Tile {
-                        name: sidebar::favorite_name(f, &app.places.0),
-                        path: &f.path,
-                        icon: '\u{e718}',
-                        file: false,
-                        capacity: None,
-                    });
-                }
-                // サイドバーに固定の「ごみ箱」は置かず、ピン留めしていない場合もホームから開けるようにする。
-                let bin = Path::new(fast_explorer::navigation::BIN);
-                if !quick
-                    .iter()
-                    .any(|t| virtual_place(t.path) == Some(Virtual::RecycleBin))
-                {
-                    quick.push(Tile {
-                        name: tr("ごみ箱"),
-                        path: bin,
-                        icon: '\u{e74d}',
-                        file: false,
-                        capacity: None,
-                    });
-                }
-                for place in &app.places.0 {
-                    if !quick.iter().any(|t| t.path == place.path) {
-                        quick.push(Tile {
-                            name: place_name(place),
-                            path: &place.path,
-                            icon: place_glyph(place),
-                            file: false,
-                            capacity: None,
-                        });
-                    }
-                }
-                // ピン留め・既知のフォルダーは履歴の件数に含めない。
-                for path in app.recent_folders() {
-                    if !quick.iter().any(|t| t.path == path) {
-                        quick.push(Tile {
-                            name: "",
-                            path,
-                            icon: '\u{e823}',
-                            file: false,
-                            capacity: None,
-                        });
-                    }
-                }
-                section(ui, p, tr("クイック アクセス"), quick, true, out);
+                section(ui, app, p, Section::Quick, quick(app), out);
             }
-            for (network, title, icon) in [
-                (false, "PC", '\u{eda2}'),
-                (true, tr("ネットワークの場所"), '\u{e968}'),
-            ] {
-                if (network && prefs.hide_network) || (!network && prefs.hide_pc) {
-                    continue;
-                }
-                let mut drives: Vec<_> = app
-                    .places
-                    .1
-                    .iter()
-                    .filter(|drive| drive.network == network)
-                    .map(|place| Tile {
-                        name: &place.label,
-                        path: &place.path,
-                        icon,
-                        file: false,
-                        capacity: place.capacity,
-                    })
-                    .collect();
-                if network {
-                    drives.insert(
-                        0,
-                        Tile {
-                            name: tr("ネットワーク"),
-                            path: Path::new(fast_explorer::navigation::NETWORK),
-                            icon,
-                            file: false,
-                            capacity: None,
-                        },
-                    );
-                }
-                section(ui, p, title, drives, false, out);
+            if !prefs.hide_pc {
+                section(ui, app, p, Section::Pc, drives(app, false), out);
+            }
+            if !prefs.hide_network {
+                section(ui, app, p, Section::Network, drives(app, true), out);
             }
             if prefs.hide_recent {
                 return;
@@ -557,7 +738,7 @@ pub fn draw(
                     capacity: None,
                 })
                 .collect();
-            section(ui, p, tr("最近使用したファイル"), files, false, out);
+            section(ui, app, p, Section::Recent, files, out);
         });
     if super::transfer_status(ui, app, p, status) {
         return;

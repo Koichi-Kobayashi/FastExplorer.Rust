@@ -111,15 +111,21 @@ impl Library {
         self.favorites.iter().find(|f| same(&f.path, path))
     }
 
-    pub fn search(&self, query: &str) -> Vec<&Favorite> {
+    pub fn search<'a>(
+        &'a self,
+        query: &str,
+        display: impl Fn(&'a Favorite) -> &'a str,
+    ) -> Vec<&'a Favorite> {
         let key = query.trim().to_lowercase();
         let mut results: Vec<_> = self
             .favorites
             .iter()
-            .filter(|item| {
+            .filter(|&item| {
+                // 表示名の翻訳後も保存名・パスで探せる。空の検索では翻訳を行わない。
                 key.is_empty()
                     || item.name.to_lowercase().contains(&key)
                     || item.path.to_string_lossy().to_lowercase().contains(&key)
+                    || display(item).to_lowercase().contains(&key)
             })
             .collect();
         results.sort_by_key(|f| !f.pinned);
@@ -260,9 +266,9 @@ mod tests {
         b.name = "  見積 Backup  ".into();
         Library::save(&file, Edit::Save(b))?;
         let list = Library::read(&file)?;
-        assert_eq!(list.search("見積")[0].name, "見積 Backup");
-        assert_eq!(list.search(r"\data\"), vec![&a]);
-        assert_eq!(list.search("backup").len(), 1);
+        assert_eq!(list.search("見積", |f| &f.name)[0].name, "見積 Backup");
+        assert_eq!(list.search(r"\data\", |f| &f.name), vec![&a]);
+        assert_eq!(list.search("backup", |f| &f.name).len(), 1);
         assert_eq!(list.favorites.len(), 2);
         assert_eq!(
             Library::save(&file, Edit::Remove(dir.clone()))?.favorites,
