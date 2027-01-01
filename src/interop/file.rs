@@ -255,6 +255,54 @@ pub fn read(path: &Path, empty: Value) -> io::Result<Value> {
     }
 }
 
+fn write_guard(path: &Path) -> io::Result<Mutex> {
+    Mutex::acquire(
+        &format!(r"Local\FastExplorer.SettingsWrite.{}", identity(path)?),
+        2000,
+    )
+}
+
+#[derive(Debug)]
+pub struct Backup {
+    pub folder: std::path::PathBuf,
+    pub files: Vec<&'static str>,
+}
+
+/// 利用者が明示的に依頼したときだけ、ディスク上の共有 JSON を原本のまま退避する。
+/// 構文エラーや BOM もそのまま残す。DB、ロックファイル、未保存の下書きは含めない。
+pub fn backup(root: &Path) -> io::Result<Option<Backup>> {
+    let names = ["window_settings.json", "favorites.json"];
+    let _window = write_guard(&root.join(names[0]))?;
+    let _favorites = write_guard(&root.join(names[1]))?;
+    let mut files = Vec::new();
+    let mut directory = None;
+    for name in names {
+        let mut source = match fs::File::open(root.join(name)) {
+            Ok(f) if f.metadata()?.is_file() => f,
+            Ok(_) => return Err(invalid()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        // 既存の保存先には一切書き戻さず、途中で失敗したら今回の退避先だけを破棄する。
+        let dir = match &directory {
+            Some(dir) => dir,
+            None => directory.insert(
+                tempfile::Builder::new()
+                    .prefix("backup-")
+                    .tempdir_in(root)?,
+            ),
+        };
+        let mut dest = fs::File::create_new(dir.path().join(name))?;
+        io::copy(&mut source, &mut dest)?;
+        dest.sync_all()?;
+        files.push(name);
+    }
+    Ok(directory.map(|dir| Backup {
+        folder: dir.keep(),
+        files,
+    }))
+}
+
 pub fn update(
     path: &Path,
     empty: Value,
@@ -262,10 +310,7 @@ pub fn update(
 ) -> io::Result<Value> {
     let parent = path.parent().ok_or_else(invalid)?;
     fs::create_dir_all(parent)?;
-    let _guard = Mutex::acquire(
-        &format!(r"Local\FastExplorer.SettingsWrite.{}", identity(path)?),
-        2000,
-    )?;
+    let _guard = write_guard(path)?;
     // 前の所有者が途中で終了した場合も、ロックの内側で必ず再読込する。
     let mut current = read(path, empty)?;
     let before = current.clone();

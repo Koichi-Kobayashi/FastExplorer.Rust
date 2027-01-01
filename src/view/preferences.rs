@@ -1,4 +1,5 @@
 //! 言語は選択時に保存し、それ以外の表示設定は画面を閉じるときに全ページまとめて保存する。
+mod profile;
 mod restart;
 use super::*;
 use crate::preferences::{Density, Preferences, RecentFolderLimit};
@@ -14,6 +15,7 @@ pub struct Dialog {
     picker: crate::background::Picker,
     section: usize,
     tags: tags::Dialog,
+    profile: profile::Panel,
     gesture: Option<Gesture>,
     text_area: Option<Rect>,
     pending_selection: Vec<egui::Event>,
@@ -200,7 +202,7 @@ impl Dialog {
                         ui.set_opacity(opacity);
                     }
                 }
-                self.body(ui, &app.tags, out, p, dark)
+                self.body(ui, app, out, p, dark)
             });
         if before != self.draft.language && self.draft.language != app.preferences.language {
             self.save_language(app);
@@ -234,7 +236,7 @@ impl Dialog {
     fn body(
         &mut self,
         ui: &mut Ui,
-        tags: &std::sync::Arc<crate::tags::Tags>,
+        app: &Explorer,
         out: &mut Vec<Message>,
         p: Palette,
         dark: bool,
@@ -404,7 +406,7 @@ impl Dialog {
             .auto_shrink([false, false])
             .show(&mut page, |ui| {
                 ui.set_width((ui.available_width() - 5.).max(1.));
-                ui.push_id(section, |ui| self.render_section(ui, tags, out, p));
+                ui.push_id(section, |ui| self.render_section(ui, app, out, p));
             });
         ui.painter()
             .hline(footer.x_range(), footer.top(), (1., p.stroke));
@@ -460,13 +462,7 @@ impl Dialog {
         close
     }
 
-    fn render_section(
-        &mut self,
-        ui: &mut Ui,
-        tags: &std::sync::Arc<crate::tags::Tags>,
-        out: &mut Vec<Message>,
-        p: Palette,
-    ) {
+    fn render_section(&mut self, ui: &mut Ui, app: &Explorer, out: &mut Vec<Message>, p: Palette) {
         match self.section {
             0 => {
                 heading(ui, tr("言語"));
@@ -598,7 +594,7 @@ impl Dialog {
             }
             4 => menu_settings(ui, &mut self.draft),
             5 => {
-                self.tags.content(ui, tags, out, true);
+                self.tags.content(ui, &app.tags, out, true);
             }
             6 => guide(ui),
             7 => history(ui, p),
@@ -612,6 +608,7 @@ impl Dialog {
                 if ui.button(tr("更新履歴")).clicked() {
                     self.section = 7;
                 }
+                self.profile.show(ui, app);
             }
         }
     }

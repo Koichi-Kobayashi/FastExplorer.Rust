@@ -64,6 +64,7 @@ pub enum Save {
     Session(crate::session::Session),
     FinishSession(crate::session::Session, mpsc::Sender<io::Result<()>>),
     RepairSession(mpsc::Sender<io::Result<PathBuf>>),
+    Backup(mpsc::Sender<io::Result<Option<crate::interop::file::Backup>>>),
     ExportSession(crate::session::Session, mpsc::Sender<io::Result<PathBuf>>),
 }
 
@@ -75,6 +76,7 @@ impl Save {
             Self::Session(..)
                 | Self::FinishSession(..)
                 | Self::RepairSession(..)
+                | Self::Backup(..)
                 | Self::ExportSession(..)
                 | Self::Language(..)
                 | Self::Restart { .. }
@@ -99,8 +101,14 @@ pub enum ResultMessage {
     },
 }
 
+pub struct Locations {
+    pub local: PathBuf,
+    pub shared: PathBuf,
+}
+
 // 変更の書き込みは1本のスレッドで順番に実行する。終了時も最後の保存を待つ。
 pub struct Store {
+    pub locations: Locations,
     sender: Option<mpsc::Sender<Save>>,
     results: mpsc::Receiver<ResultMessage>,
     thread: Option<thread::JoinHandle<()>>,
@@ -125,6 +133,11 @@ impl Store {
         shared_dir: PathBuf,
     ) -> io::Result<Self> {
         let ctx = inbox.wake.clone();
+        // 診断画面にも実際に採用した保存先を渡す。再探索や環境変数の再評価はしない。
+        let locations = Locations {
+            local: dir.clone(),
+            shared: shared_dir.clone(),
+        };
         let path = dir.join("columns-v1.txt");
         let preferences = dir.join("preferences-v1.txt");
         let library = dir.join("library-v1.txt");
@@ -322,6 +335,10 @@ impl Store {
                             let _ = done.send(shared.persist_session(&state, &session));
                             ctx.request_repaint();
                         }
+                        Save::Backup(done) => {
+                            let _ = done.send(crate::interop::file::backup(&shared.root));
+                            ctx.request_repaint();
+                        }
                         Save::RepairSession(done) => {
                             let _ = done.send(shared.repair_session());
                             ctx.request_repaint();
@@ -433,6 +450,7 @@ impl Store {
                 }
             })?;
         Ok(Self {
+            locations,
             sender: Some(sender),
             results,
             thread: Some(thread),
@@ -453,6 +471,68 @@ impl Drop for Store {
             let _ = thread.join();
         }
     }
+}
+
+#[test]
+fn backup_preserves_both_shared_files_even_when_json_is_broken() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let local = root.path().join("Rust 専用");
+    let shared = root.path().join("共有");
+    fs::create_dir_all(&shared)?;
+    fs::create_dir_all(&local)?;
+    let window = "window_settings.json";
+    let favorites = "favorites.json";
+    fs::write(local.join(window), b"not the profile")?;
+    let first = b"\xef\xbb\xbf{\"TabPaths\":[";
+    let second = b"[{\"UnknownField\":0}]";
+    fs::write(shared.join(window), first)?;
+    fs::write(shared.join(favorites), second)?;
+    let store = Store::start_in(
+        crate::worker::Workers::prepare(),
+        false,
+        local.clone(),
+        shared.clone(),
+    )?;
+    assert_eq!(store.locations.local, local);
+    assert_eq!(store.locations.shared, shared);
+    let (tx, rx) = mpsc::channel();
+    assert!(store.save(Save::Backup(tx)));
+    let copy = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap()?
+        .unwrap();
+    drop(store);
+    assert_eq!(copy.files, [window, favorites]);
+    assert_eq!(copy.folder.parent(), Some(shared.as_path()));
+    assert_eq!(fs::read_dir(&copy.folder)?.count(), 2);
+    for path in [&copy.folder, &shared] {
+        assert_eq!(fs::read(path.join(window))?, first);
+        assert_eq!(fs::read(path.join(favorites))?, second);
+    }
+    assert_eq!(fs::read(local.join(window))?, b"not the profile");
+    Ok(())
+}
+
+#[test]
+fn backup_skips_absent_profiles_and_never_publishes_a_partial_copy() -> io::Result<()> {
+    use crate::interop::file::backup;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    assert!(backup(root)?.is_none());
+    assert_eq!(fs::read_dir(root)?.count(), 0);
+    let window = "window_settings.json";
+    fs::write(root.join(window), b"{}")?;
+    let original = backup(root)?.unwrap();
+    assert_eq!(original.files, [window]);
+    fs::write(root.join(window), b"{\"TabPaths\":[]}")?;
+    let next = backup(root)?.unwrap();
+    assert_ne!(original.folder, next.folder);
+    fs::create_dir(root.join("favorites.json"))?;
+    assert!(backup(root).is_err());
+    assert_eq!(fs::read_dir(root)?.count(), 4);
+    assert_eq!(fs::read(original.folder.join(window))?, b"{}");
+    assert_eq!(fs::read(next.folder.join(window))?, b"{\"TabPaths\":[]}");
+    Ok(())
 }
 
 #[test]

@@ -2197,6 +2197,10 @@ impl Explorer {
         }
     }
 
+    pub(crate) fn settings_locations(&self) -> Option<&crate::settings::Locations> {
+        self.store.as_deref().map(|store| &store.locations)
+    }
+
     pub fn queue_setting(&self, change: Save) {
         if let Some(store) = &self.store {
             store.save(change);
