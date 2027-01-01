@@ -96,19 +96,72 @@ impl Document {
                 .wrap(),
             );
         }
-        ScrollArea::vertical()
-            .id_salt(("text", generation, *page))
-            .show(ui, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(self.page(*page))
-                            .color(color)
-                            .size(14.0),
+        let mut scroll = ScrollArea::vertical().id_salt(("text", generation, *page));
+        let mut body = egui::WidgetText::from(
+            egui::RichText::new(self.page(*page))
+                .color(color)
+                .size(14.0),
+        );
+        let crossing = ui.make_persistent_id(("text-wheel", generation));
+        if count > 1 {
+            // 最後のページが短くても、本文領域全体で前のページへ戻れるようにする。
+            scroll = scroll.auto_shrink([false, false]);
+            if let Some((target, from_below)) =
+                ui.data_mut(|d| d.remove_temp::<(usize, bool)>(crossing))
+                && target == *page
+            {
+                // 前のページに戻るときは現在の幅で折り返した末尾から読む。
+                // 測った結果をそのまま描画し、長文の二重レイアウトを避ける。
+                let mut offset = 0.0;
+                if from_below {
+                    let galley = body.into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Wrap),
+                        ui.available_width(),
+                        egui::FontSelection::Default,
+                    );
+                    offset = (galley.size().y - ui.available_height()).max(0.0);
+                    body = galley.into();
+                }
+                scroll = scroll.vertical_scroll_offset(offset);
+            }
+        }
+        let area = scroll.show(ui, |ui| {
+            ui.add(egui::Label::new(body).wrap().selectable(false));
+        });
+        if count <= 1 || !ui.is_enabled() || !ui.rect_contains_pointer(area.inner_rect) {
+            return;
+        }
+        // 本文のスクロールで使い切れなかった入力だけをページ送りに使う。
+        // 端に着いた後の慣性や Ctrl＋ホイールで意図せず切り替えない。
+        let delta = ui.input(|input| {
+            let dy = input.smooth_scroll_delta().y;
+            input
+                .events
+                .iter()
+                .any(|event| {
+                    matches!(event,
+                        egui::Event::MouseWheel { delta, modifiers, source, .. }
+                        if modifiers.is_none() && *source != egui::MouseWheelSource::Momentum
+                            && delta.y * dy > 0.0
                     )
-                    .wrap()
-                    .selectable(false),
-                );
-            });
+                })
+                .then_some(dy)
+        });
+        let Some(delta) = delta else {
+            return;
+        };
+        let bottom = (area.content_size.y - area.inner_rect.height()).max(0.0);
+        if delta < 0.0 && area.state.clamped_offset().y >= bottom && *page + 1 < count {
+            *page += 1;
+        } else if delta > 0.0 && area.state.clamped_offset().y <= 0.0 && *page > 0 {
+            *page -= 1;
+        } else {
+            return;
+        }
+        ui.input_mut(|input| input.smooth_scroll_delta.y = 0.0);
+        ui.data_mut(|d| d.insert_temp(crossing, (*page, delta > 0.0)));
+        ui.ctx().request_repaint();
     }
 }
 
@@ -335,6 +388,62 @@ mod tests {
         assert!(doc.truncated);
         assert_eq!(doc.offsets, [0, PAGE]);
         assert_eq!(doc.page(0), &source[..PAGE]);
+    }
+
+    #[test]
+    fn wheel_crosses_only_at_the_body_edges_and_returns_to_the_previous_end() {
+        use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
+        let first = "first\n".repeat(20);
+        let doc = Document {
+            offsets: vec![0, first.len(), first.len() + 4],
+            body: first + "last",
+            truncated: false,
+        };
+        let ctx = egui::Context::default();
+        let mut page = 0;
+        let mut draw = |y, dy, enabled: bool| {
+            let mut events = vec![Event::PointerMoved(egui::pos2(60., y))];
+            if dy != 0.0 {
+                for phase in [TouchPhase::Start, TouchPhase::Move] {
+                    events.push(Event::MouseWheel {
+                        unit: MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, dy),
+                        modifiers: Modifiers::NONE,
+                        phase,
+                        source: MouseWheelSource::Unknown,
+                    });
+                }
+            }
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(300., 160.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if !enabled {
+                        ui.disable();
+                    }
+                    doc.show(ui, egui::Color32::BLACK, 3, &mut page);
+                },
+            );
+            frame.textures_delta.clear();
+            page
+        };
+        assert_eq!(draw(80., 0., true), 0);
+        assert_eq!(draw(80., 5., true), 0);
+        assert_eq!(draw(80., -1_000., true), 0); // まず本文の末尾へ。
+        assert_eq!(draw(12., -5., true), 0); // ページボタン上の操作。
+        assert_eq!(draw(80., -5., false), 0); // モーダルの背後。
+        assert_eq!(draw(80., -5., true), 1);
+        assert_eq!(draw(80., 0., true), 1);
+        assert_eq!(draw(80., -5., true), 1);
+        assert_eq!(draw(80., 5., true), 0); // 短い最終ページの余白から戻る。
+        assert_eq!(draw(80., 0., true), 0);
+        assert_eq!(draw(80., -5., true), 1); // 戻った先が末尾なのでそのまま進める。
     }
 
     #[test]

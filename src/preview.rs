@@ -226,6 +226,21 @@ pub fn decode(path: &Path, limit: u32) -> windows::core::Result<(egui::ColorImag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_wpf_text_extensions_and_rust_sources_open_in_the_preview()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let task = Task::default();
+        let ctx = egui::Context::default();
+        for ext in "TXT LOG JSON XML CSV MD CS CPP H HPP JS TS HTML CSS PY JAVA RB PHP SH BAT PS1 YML YAML INI CFG CONF RS TOML".split_ascii_whitespace() {
+            let file = tmp.path().join(format!("資料.{ext}"));
+            std::fs::write(&file, "試験😀\r\n")?;
+            assert!(matches!(load(&file, &task, &ctx)?, Content::Text(_)), "{ext}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn stale_result_is_ignored() {
         let mut preview = Preview {
