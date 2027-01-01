@@ -74,6 +74,21 @@ type Images<'a> = (
     Option<&'a Strip<egui::TextureHandle>>,
 );
 
+// プロバイダーの追加バッジは共有以外の印にも使われる。翻訳されたラベル
+// だけで種類を推測して消したり、Windows の共有フラグとまとめたりしない。
+fn provider_tip(labels: &str) -> String {
+    let source = tr("同期プロバイダーの追加情報");
+    let mut tip = String::from(source);
+    let mut seen = std::collections::HashSet::new();
+    for label in labels.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if seen.insert(label) {
+            tip.push('\n');
+            tip.push_str(label);
+        }
+    }
+    tip
+}
+
 pub(super) fn draw(
     ui: &Ui,
     p: Palette,
@@ -113,9 +128,12 @@ pub(super) fn draw(
         let area = main.union(extra);
         image(area, strip.image.id(), strip.count + 1);
         if hovered_row.is_some() {
-            let sync = state.detail().map_or("", |s| s.1);
-            let tip = format!("{sync}\n{}", strip.labels);
-            tooltip(area, "cloud-badges", tip.trim());
+            if let Some((_, tip)) = state.detail() {
+                tooltip(main, "cloud-sync", tip);
+            }
+            if ui.rect_contains_pointer(extra) {
+                tooltip(extra, "cloud-badges", &provider_tip(&strip.labels));
+            }
         }
     } else if let Some(area) = slots.sync {
         if let Some(id) = sync {
@@ -130,6 +148,7 @@ pub(super) fn draw(
                     2 | 3 => Color::from_rgb(32, 155, 79),
                     7 => Color::from_rgb(218, 64, 52),
                     8 => Color::from_rgb(208, 134, 14),
+                    124..=127 => p.muted,
                     _ => p.accent,
                 };
                 glyph(ui, area, ch, color, 15. * area.height() / SIZE);
@@ -138,8 +157,8 @@ pub(super) fn draw(
         }
         if let (Some(area), Some(strip)) = (slots.custom, strip) {
             image(area, strip.image.id(), strip.count);
-            if !strip.labels.is_empty() {
-                tooltip(area, "cloud-badges", &strip.labels);
+            if hovered_row.is_some() && ui.rect_contains_pointer(area) {
+                tooltip(area, "cloud-badges", &provider_tip(&strip.labels));
             }
         }
     }
@@ -154,6 +173,39 @@ pub(super) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_badges_and_windows_sharing_have_independent_hovers() {
+        let strip = Strip {
+            image: (),
+            count: 1,
+            labels: "共有中\n共有中".into(),
+            sync_last: false,
+            includes_sync: true,
+        };
+        assert_eq!(
+            provider_tip(&strip.labels),
+            "同期プロバイダーの追加情報\n共有中"
+        );
+        for windows_share in [true, false] {
+            for provider in [true, false] {
+                let state = Status(if windows_share { 130 } else { 2 });
+                let shown = slots(
+                    rect(0., 0., 60., 22.),
+                    1.,
+                    1.,
+                    state,
+                    provider.then_some(&strip),
+                );
+                assert_eq!(shown.shared.is_some(), windows_share);
+                assert_eq!(shown.custom.is_some(), provider);
+                assert_eq!(shown.sync.unwrap().width(), 16.);
+                if let (Some(custom), Some(shared)) = (shown.custom, shown.shared) {
+                    assert!(custom.right() < shared.left());
+                }
+            }
+        }
+    }
 
     #[test]
     fn dpi_and_list_zoom_independently_place_and_hide_badges() {

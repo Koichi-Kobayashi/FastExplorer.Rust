@@ -341,7 +341,7 @@ fn cloud_refresh(status: Status) -> Duration {
     // Shell 通知に依存しない通常の確認間隔は従来どおりにする。
     match status.0 & 127 {
         4..=6 | 10 => Duration::from_secs(2),
-        0 | 126 | 127 => Duration::from_secs(5),
+        0 | 124..=127 => Duration::from_secs(5),
         _ => CLOUD_REFRESH,
     }
 }
@@ -645,7 +645,17 @@ impl Cache {
                 sync_last: s.sync_last,
                 includes_sync: s.includes_sync,
             });
-            self.items.insert(*idx, (texture, *status, badges, now));
+            // ワーカーとの通信が失敗した最後の行だけ取得失敗。成功した行と
+            // まだ問い合わせていない行には、失敗や同期エラーを表示しない。
+            let state = if !ok
+                && self.source.is_some_and(|(_, _, cloud, _)| cloud)
+                && pictures.last().is_some_and(|(failed, _)| failed == idx)
+            {
+                Status::UNAVAILABLE
+            } else {
+                *status
+            };
+            self.items.insert(*idx, (texture, state, badges, now));
         }
     }
 }
@@ -832,7 +842,7 @@ mod tests {
     fn cloud_refresh_follows_pending_and_shared_status_without_a_file_change() {
         let mut cache = Cache::default();
         let ctx = egui::Context::default();
-        let codes = [1u8, 2, 3, 4, 5, 6, 10, 7, 8, 9, 0, 126, 127];
+        let codes = [1u8, 2, 3, 4, 5, 6, 10, 7, 8, 9, 0, 124, 125, 126, 127];
         let visible: Vec<_> = (0..codes.len()).collect();
         for shared in [0u8, 128] {
             let batch = codes
@@ -853,7 +863,7 @@ mod tests {
             assert_eq!(next, Some(Duration::from_secs(3)));
             assert_eq!(
                 cache.cloud_rows(&visible, at + Duration::from_secs(5), &mut None),
-                [3, 4, 5, 6, 10, 11, 12]
+                [3, 4, 5, 6, 10, 11, 12, 13, 14]
             );
             // 同じ一覧・同じ行で同期が完了した場合には、再び通常の間隔に戻る。
             cache.receive(
@@ -917,6 +927,11 @@ mod tests {
         assert!(cache.retry.is_some());
         assert_eq!(cache.items[&0].1.0, 3);
         assert_eq!(cache.items[&1].1.0, 0);
+        assert!(!cache.items.contains_key(&2));
+        cache.source = Some((0, Generation::default(), true, false));
+        cache.receive(0, &batch, ok, &ctx);
+        assert_eq!(cache.items[&0].1.0, 3);
+        assert_eq!(cache.items[&1].1.0, Status::UNAVAILABLE.0);
         assert!(!cache.items.contains_key(&2));
         batch.clear();
         assert!(fetch_rows(paths(2), &Task::default(), &mut batch, |_| Ok(

@@ -7,6 +7,10 @@ use std::path::Path;
 use windows::{
     Win32::{
         Storage::EnhancedStorage::{PKEY_IsShared, PKEY_StorageProviderState},
+        System::{
+            Com::StructuredStorage::PROPVARIANT,
+            Variant::{VT_EMPTY, VT_NULL},
+        },
         UI::Shell::{IShellItem2, SHCreateItemFromParsingName},
     },
     core::HSTRING,
@@ -28,6 +32,11 @@ pub struct Badges {
 }
 
 impl Status {
+    // 下位7ビットのうちShellの状態値と重ならない領域で、問い合わせ結果を分ける。
+    // 0 は状態なし。7 は同期そのもののエラーで、情報の取得失敗とは別。
+    const NOT_PROVIDED: u8 = 124;
+    pub(crate) const UNAVAILABLE: Self = Self(125);
+
     // 共有フラグは同期画像の種類に影響しない。Windows が「同期中」と同じ画像を
     // 返すアップロード待ち・ダウンロード待ち・同期待ちは、従来の矢印と時計で区別する。
     pub fn sync_code(self) -> Option<usize> {
@@ -40,26 +49,47 @@ impl Status {
         let result: windows::core::Result<IShellItem2> =
             unsafe { SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None) };
         let Ok(item) = result else {
-            return Default::default();
+            return (Self::UNAVAILABLE, Badges::default());
         };
-        let state = unsafe { item.GetProperty(&PKEY_StorageProviderState) }
-            .ok()
-            .and_then(|raw| native::number(&raw));
+        let state = unsafe { item.GetProperty(&PKEY_StorageProviderState) };
         let shared = unsafe { item.GetBool(&PKEY_IsShared) }.is_ok_and(|b| b.as_bool());
         let presentation = native::presentation(&item);
-        let display = state.or_else(|| presentation.as_ref().map(|p| p.0));
-        let facts = if matches!(display, Some(2 | 3)) {
+        let display = Self::resolve(state, presentation.as_ref().map(|p| p.0), shared);
+        let facts = if matches!(display.0 & 127, 2 | 3) {
             native::facts(path)
         } else {
             None
         };
-        let status = Self::from_shell(display, shared).checked(facts);
+        let status = display.checked(facts);
         // CFAPIと不整合な場合や、2種類の値が違う場合に独自バッジで状態を断定しない。
         let badges = presentation
             .filter(|(value, _)| *value == u32::from(status.0 & 127))
             .map(|p| p.1)
             .unwrap_or_default();
         (status, badges)
+    }
+
+    fn resolve(
+        state: windows::core::Result<PROPVARIANT>,
+        presentation: Option<u32>,
+        shared: bool,
+    ) -> Self {
+        // 有効なUIStatusがあれば従来どおり補完する。Shellの明示した0を
+        // ほかの値で置き換えたり、未知の数値を小さな整数に丸めたりしない。
+        let number = state
+            .as_ref()
+            .ok()
+            .and_then(native::number)
+            .or(presentation);
+        if number.is_some() {
+            return Self::from_shell(number, shared);
+        }
+        let code = match state {
+            Err(_) => Self::UNAVAILABLE.0,
+            Ok(raw) if matches!(raw.vt(), VT_EMPTY | VT_NULL) => Self::NOT_PROVIDED,
+            Ok(_) => 127,
+        };
+        Self(code | if shared { 128 } else { 0 })
     }
 
     fn checked(self, facts: Option<(bool, bool)>) -> Self {
@@ -101,6 +131,8 @@ impl Status {
             8 => ('\u{e7ba}', tr("警告")),
             9 => ('\u{e711}', tr("同期対象外")),
             10 => ('\u{e823}', tr("同期待ち")),
+            Self::NOT_PROVIDED => ('\u{e946}', tr("同期状態が提供されていません")),
+            125 => ('\u{e9ce}', tr("同期状態を取得できませんでした")),
             126 => ('\u{e7ba}', tr("同期状態とローカルの情報が一致しません")),
             _ => ('\u{e9ce}', tr("同期状態は不明です")),
         })
@@ -110,6 +142,69 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn property_outcomes_keep_failure_absence_and_sync_error_separate() {
+        use windows::Win32::Foundation::E_FAIL;
+        for shared in [true, false] {
+            for (property, fallback, expected) in [
+                (Err(E_FAIL.into()), None, 125),
+                (Ok(PROPVARIANT::default()), None, 124),
+                (Ok(PROPVARIANT::from("2")), None, 127),
+                (Ok(PROPVARIANT::from(257u32)), Some(3), 127),
+                (Ok(PROPVARIANT::from(7u32)), Some(3), 7),
+                (Ok(PROPVARIANT::from(0u32)), Some(1), 0),
+                (Err(E_FAIL.into()), Some(1), 1),
+                (Ok(PROPVARIANT::default()), Some(2), 2),
+            ] {
+                let status = Status::resolve(property, fallback, shared);
+                assert_eq!(status.0 & 127, expected);
+                assert_eq!(status.shared(), shared);
+                assert_eq!(status.detail().is_some(), expected != 0);
+                if expected > 10 {
+                    assert_eq!(status.sync_code(), None);
+                }
+            }
+        }
+        for language in crate::language::Language::all() {
+            language.with_active(|| {
+                let tips = [7, 124, 125, 126, 127].map(|v| Status(v).detail().unwrap().1);
+                assert_eq!(
+                    tips.into_iter()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len(),
+                    tips.len()
+                );
+                for tip in &tips[1..3] {
+                    assert_eq!(tip.starts_with("同期状態"), language.code() == "ja-JP");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn transient_pin_and_sync_facts_reject_only_contradictory_checks() {
+        for (code, pinned_synced, pinned_pending, unpinned_synced, unpinned_pending) in [
+            (1, 1, 1, 1, 1),
+            (2, 2, 126, 2, 126),
+            (3, 3, 126, 126, 126),
+            (6, 6, 6, 6, 6),
+            (7, 7, 7, 7, 7),
+        ] {
+            for shared in [0, 128] {
+                let s = Status(code | shared);
+                for (facts, expected) in [
+                    (None, code),
+                    (Some((true, true)), pinned_synced),
+                    (Some((true, false)), pinned_pending),
+                    (Some((false, true)), unpinned_synced),
+                    (Some((false, false)), unpinned_pending),
+                ] {
+                    assert_eq!(s.checked(facts).0, expected | shared);
+                }
+            }
+        }
+    }
 
     #[test]
     fn sharing_does_not_change_the_icon_and_pending_states_remain_distinct() {
