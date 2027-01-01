@@ -11,7 +11,7 @@
   <a href="CHANGELOG.hi.md">हिन्दी</a>
 </p>
 
-[README](README.es.md) · [Guía de uso](docs/guide.es.md) · [Progreso de la migración desde WPF](docs/feature-matrix.md)
+[README](README.es.md) · [Guía de uso](docs/guide.es.md) · [Progreso de la migración desde WPF](docs/feature-matrix.es.md)
 
 Estos son los principales cambios de la versión Rust, del más reciente al más antiguo. Las fechas indican hitos del desarrollo.
 
@@ -138,7 +138,7 @@ En la versión 0.2.0 se registraban hasta 32 operaciones por panel. En la 0.4.0,
 - Se corrigieron el desplazamiento del texto al editar una ruta y el recorte del borde izquierdo de los botones de opción en Configuración.
 - El icono de la aplicación es ahora una carpeta azul. También puede consultar la versión en las propiedades del ejecutable.
 
-El 23 de diciembre trasladamos la interfaz a egui y eframe. El 26 de diciembre ampliamos las opciones de selección y ajuste del ancho de columnas. [Resultados con una carpeta de 100 000 elementos](docs/performance.md)
+El 23 de diciembre trasladamos la interfaz a egui y eframe. El 26 de diciembre ampliamos las opciones de selección y ajuste del ancho de columnas. [Resultados con una carpeta de 100 000 elementos](docs/performance.es.md#100k)
 
 ## 0.1.0 — 2026-11-29
 

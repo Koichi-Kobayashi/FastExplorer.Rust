@@ -29,7 +29,7 @@
   <a href="#試してみる"><strong>ダウンロードとビルド</strong></a>　·　
   <a href="docs/guide.md">操作ガイド</a>　·　
   <a href="CHANGELOG.md">更新履歴</a>　·　
-  <a href="#10万件のフォルダーを開く">性能計測</a>　·　
+  <a href="docs/performance.md">性能計測</a>　·　
   <a href="docs/feature-matrix.md">WPF 版からの移植状況</a>
 </p>
 
@@ -86,7 +86,7 @@
 
 Windows 11 x64、Rust 版 `2ff73ad` の Release ビルド、詳細表示、タブ1枚、Shell アイコン有効。時間はウォーム起動5回の中央値です。描画ログは描画命令を組み立てた時点で記録します。画面に表示されるまでの時間や、操作可能になるまでの時間は含みません。
 
-本体の Working Set は中央値 **151.4 MiB** でした。最新の WPF 版との同条件での比較は未完了です。[測定条件・全結果・再現手順](docs/performance.md) · [設定共有前後の計測](docs/interoperability/report.md#性能測定)
+本体の Working Set は中央値 **151.4 MiB** でした。最新の WPF 版との同条件での比較は未完了です。[測定条件・全結果・再現手順](docs/performance.md#100k) · [設定共有前後の計測](docs/interoperability/report.md#性能測定)
 
 ## 試してみる
 

@@ -29,8 +29,8 @@
   <a href="#try-it"><strong>Download und Build</strong></a> ·
   <a href="docs/guide.de.md">Anleitung</a> ·
   <a href="CHANGELOG.de.md">Änderungen</a> ·
-  <a href="#benchmarks">Leistungsmessung</a> ·
-  <a href="docs/feature-matrix.md">Stand der WPF-Portierung</a>
+  <a href="docs/performance.de.md">Leistungsmessung</a> ·
+  <a href="docs/feature-matrix.de.md">Stand der WPF-Portierung</a>
 </p>
 
 > [!IMPORTANT]
@@ -38,7 +38,7 @@
 >
 > Beim regulären Start teilen sich beide Versionen Einstellungen, Favoriten, Tabs, Tags und Spaltenbreiten. Die veröffentlichte WPF-Version schützt noch nicht vor Konflikten bei gleichzeitigen Schreibzugriffen. Beenden Sie auch im Hintergrund laufende WPF-Instanzen und sichern Sie Ihre Einstellungen. Verwenden Sie beim ersten Start ein [separates Testprofil](#try-it).
 
-Die technischen Hinweise zu Leistung, Kompatibilität der Einstellungen und Stand der WPF-Portierung sind auf Japanisch.
+Die Spezifikation der gemeinsamen Daten und die ausführlichen Prüfberichte sind auf Japanisch verfügbar.
 
 ## Tabs nach Aufgabe gruppieren
 
@@ -92,7 +92,7 @@ Fast Explorer liest und sortiert die Einträge im Hintergrund und zeichnet nur d
 
 Gemessen unter Windows 11 x64 mit dem Release-Build der Rust-Version `2ff73ad`, einem Tab in der Detailansicht und aktivierten Shell-Symbolen. Die Zeiten sind die Mediane aus fünf Warmstarts. Der Protokolleintrag entsteht, sobald die Zeichenbefehle zusammengestellt sind. Die Zeit bis zur sichtbaren Ausgabe oder bis zum ersten möglichen Benutzereingriff ist darin nicht enthalten.
 
-Der Median des Arbeitssatzes (Working Set) des Hauptprozesses lag bei **151,4 MiB**. Ein Vergleich mit der aktuellen WPF-Version unter identischen Bedingungen steht noch aus. [Messbedingungen, Ergebnisse und Anleitung zum Nachmessen](docs/performance.md) · [Messungen vor und nach Einführung der gemeinsamen Einstellungen](docs/interoperability/report.md#性能測定)
+Der Median des Arbeitssatzes (Working Set) des Hauptprozesses lag bei **151,4 MiB**. Ein Vergleich mit der aktuellen WPF-Version unter identischen Bedingungen steht noch aus. [Messbedingungen, Ergebnisse und Anleitung zum Nachmessen](docs/performance.de.md#100k) · [Messungen vor und nach Einführung der gemeinsamen Einstellungen](docs/performance.de.md#shared-settings)
 
 <a id="try-it"></a>
 
@@ -161,6 +161,6 @@ Mit expliziter Zielplattform liegt die ausführbare Datei unter `target\x86_64-p
 
 Wir portieren die [WPF-Version von Fast Explorer](https://github.com/Koichi-Kobayashi/FastExplorer) nach Rust und behalten die vertraute Bedienung bei. Die Oberfläche nutzt [egui](https://docs.rs/egui/0.38.1/egui/) und [eframe](https://docs.rs/eframe/0.38.1/eframe/) mit OpenGL. Für Dateioperationen und Kontextmenüs arbeitet Fast Explorer mit der Windows-Shell zusammen.
 
-[Architektur und Roadmap](docs/architecture.md) · [Funktionsübersicht](docs/feature-matrix.md) · [Spezifikation der gemeinsamen Daten](docs/interoperability/README.md) · [Untersuchung zur früheren Windows-Reactor-Version](docs/reactor-limitations.md)
+[Architektur und Roadmap](docs/architecture.md) · [Funktionsübersicht](docs/feature-matrix.de.md) · [Spezifikation der gemeinsamen Daten](docs/interoperability/README.md) · [Untersuchung zur früheren Windows-Reactor-Version](docs/reactor-limitations.md)
 
 [MIT-Lizenz](LICENSE)

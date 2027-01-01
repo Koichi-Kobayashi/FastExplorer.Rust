@@ -29,14 +29,14 @@
   <a href="#try-it"><strong>다운로드 및 빌드</strong></a> ·
   <a href="docs/guide.ko.md">사용 가이드</a> ·
   <a href="CHANGELOG.ko.md">업데이트 내역</a> ·
-  <a href="#benchmarks">성능 측정</a> ·
-  <a href="docs/feature-matrix.md">WPF 버전 이식 현황</a>
+  <a href="docs/performance.ko.md">성능 측정</a> ·
+  <a href="docs/feature-matrix.ko.md">WPF 버전 이식 현황</a>
 </p>
 
 > [!IMPORTANT]
 > **WPF 버전 사용자 안내** 일반적인 방법으로 실행하면 Rust 버전과 WPF 버전이 설정, 즐겨찾기, 탭, 태그, 열 너비를 공유합니다. 이미 배포된 WPF 버전에는 동시 쓰기로 인한 충돌을 방지하는 기능이 없습니다. 백그라운드에서 대기 중인 WPF 버전을 포함해 두 버전을 모두 종료한 다음 설정과 데이터베이스를 백업하세요. 처음에는 [테스트용 설정으로 실행](#try-it)하는 것이 좋습니다.
 
-성능, 설정 호환성, WPF 버전 이식 현황에 관한 기술 문서는 일본어로 제공됩니다.
+공유 데이터 사양과 상세 감사 보고서는 일본어로 제공됩니다.
 
 ## 작업별로 탭 묶기
 
@@ -90,7 +90,7 @@
 
 Windows 11 x64에서 Rust 버전의 `2ff73ad` 커밋으로 만든 Release 빌드를 사용했습니다. 탭 하나를 자세히 보기로 열고 Shell 아이콘을 활성화했습니다. 표의 시간은 웜 스타트 5회의 중앙값입니다. 렌더링 로그는 그리기 명령 구성이 끝나는 시점에 기록합니다. 그 이후 화면에 실제로 표시되거나 사용자가 조작할 수 있을 때까지 걸리는 시간은 포함하지 않습니다.
 
-앱 프로세스의 작업 집합(Working Set) 중앙값은 **151.4 MiB**였습니다. 최신 WPF 버전과 동일한 조건에서의 비교는 아직 끝나지 않았습니다. [측정 조건, 전체 결과 및 재현 방법](docs/performance.md) · [설정 공유 도입 전후의 측정 결과](docs/interoperability/report.md#性能測定)
+앱 프로세스의 작업 집합(Working Set) 중앙값은 **151.4 MiB**였습니다. 최신 WPF 버전과 동일한 조건에서의 비교는 아직 끝나지 않았습니다. [측정 조건, 전체 결과 및 재현 방법](docs/performance.ko.md#100k) · [설정 공유 도입 전후의 측정 결과](docs/performance.ko.md#shared-settings)
 
 <a id="try-it"></a>
 
@@ -159,6 +159,6 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 
 [Fast Explorer WPF 버전](https://github.com/Koichi-Kobayashi/FastExplorer)의 조작 방식을 유지하면서 Rust로 이식하고 있습니다. 화면은 [egui](https://docs.rs/egui/0.38.1/egui/)와 [eframe](https://docs.rs/eframe/0.38.1/eframe/)의 OpenGL 렌더링을 사용하며 파일 작업과 마우스 오른쪽 버튼 메뉴는 Windows Shell과 연동합니다.
 
-[설계와 로드맵](docs/architecture.md) · [기능 목록](docs/feature-matrix.md) · [공유 데이터 사양](docs/interoperability/README.md) · [이전 Windows Reactor 버전 조사 기록](docs/reactor-limitations.md)
+[설계와 로드맵](docs/architecture.md) · [기능 목록](docs/feature-matrix.ko.md) · [공유 데이터 사양](docs/interoperability/README.md) · [이전 Windows Reactor 버전 조사 기록](docs/reactor-limitations.md)
 
 [MIT 라이선스](LICENSE)

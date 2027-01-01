@@ -11,7 +11,7 @@
   <a href="CHANGELOG.hi.md">हिन्दी</a>
 </p>
 
-[README](README.ko.md) · [사용 가이드](docs/guide.ko.md) · [WPF 버전 이식 현황](docs/feature-matrix.md)
+[README](README.ko.md) · [사용 가이드](docs/guide.ko.md) · [WPF 버전 이식 현황](docs/feature-matrix.ko.md)
 
 Rust 버전의 주요 변경 사항을 최신순으로 정리했습니다. 날짜는 개발 과정의 주요 시점을 나타냅니다.
 
@@ -138,7 +138,7 @@ Git 상태 표시는 Windows [셸 확장](docs/guide.ko.md#guide-overlays)에 �
 - 경로 편집 시 글자가 밀리는 문제와 설정에서 라디오 단추 왼쪽이 잘리는 문제를 수정했습니다.
 - 앱 아이콘을 파란색 폴더로 변경했습니다. 실행 파일 속성에서도 버전을 확인할 수 있습니다.
 
-12월 23일에 화면을 egui와 eframe으로 이전했고 12월 26일에는 목록 선택 및 열 너비 조절 기능을 확장했습니다. [항목 10만 개가 있는 폴더의 측정 결과](docs/performance.md)
+12월 23일에 화면을 egui와 eframe으로 이전했고 12월 26일에는 목록 선택 및 열 너비 조절 기능을 확장했습니다. [항목 10만 개가 있는 폴더의 측정 결과](docs/performance.ko.md#100k)
 
 ## 0.1.0 — 2026-11-29
 

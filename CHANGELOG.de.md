@@ -11,7 +11,7 @@
   <a href="CHANGELOG.hi.md">हिन्दी</a>
 </p>
 
-[README](README.de.md) · [Anleitung](docs/guide.de.md) · [Stand der WPF-Portierung](docs/feature-matrix.md)
+[README](README.de.md) · [Anleitung](docs/guide.de.md) · [Stand der WPF-Portierung](docs/feature-matrix.de.md)
 
 Die wichtigsten Änderungen der Rust-Version, beginnend mit der neuesten Version. Die Daten kennzeichnen Meilensteine der Entwicklung.
 
@@ -138,7 +138,7 @@ In Version 0.2.0 speicherte jeder Bereich bis zu 32 Vorgänge. In Version 0.4.0 
 - Der Text springt beim Bearbeiten eines Pfads nicht mehr. Optionsfelder in den Einstellungen werden links vollständig angezeigt.
 - Das App-Symbol ist jetzt ein blauer Ordner. Die Version steht auch in den Eigenschaften der ausführbaren Datei.
 
-Am 23. Dezember haben wir die Oberfläche auf egui und eframe umgestellt. Am 26. Dezember haben wir die Auswahl in der Dateiliste und die Anpassung der Spaltenbreite erweitert. [Messwerte für einen Ordner mit 100.000 Einträgen](docs/performance.md)
+Am 23. Dezember haben wir die Oberfläche auf egui und eframe umgestellt. Am 26. Dezember haben wir die Auswahl in der Dateiliste und die Anpassung der Spaltenbreite erweitert. [Messwerte für einen Ordner mit 100.000 Einträgen](docs/performance.de.md#100k)
 
 ## 0.1.0 — 2026-11-29
 

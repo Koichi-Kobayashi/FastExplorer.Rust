@@ -11,7 +11,7 @@
   <a href="CHANGELOG.hi.md">हिन्दी</a>
 </p>
 
-[README](README.fr.md) · [Guide d’utilisation](docs/guide.fr.md) · [Avancement du portage depuis WPF](docs/feature-matrix.md)
+[README](README.fr.md) · [Guide d’utilisation](docs/guide.fr.md) · [Avancement du portage depuis WPF](docs/feature-matrix.fr.md)
 
 Voici les principaux changements de la version Rust, du plus récent au plus ancien. Les dates correspondent aux étapes du développement.
 
@@ -138,7 +138,7 @@ Dans la version 0.2.0, chaque volet conservait jusqu’à 32 opérations. Dans l
 - Le texte ne se décale plus lors de la modification du chemin et les boutons radio ne sont plus coupés à gauche dans les paramètres.
 - L’icône de l’application est désormais un dossier bleu. La version figure aussi dans les propriétés de l’exécutable.
 
-Le 23 décembre, nous avons migré l’interface vers egui et eframe. Le 26 décembre, nous avons étendu les options de sélection et de réglage de la largeur des colonnes. [Mesures sur un dossier de 100 000 éléments](docs/performance.md)
+Le 23 décembre, nous avons migré l’interface vers egui et eframe. Le 26 décembre, nous avons étendu les options de sélection et de réglage de la largeur des colonnes. [Mesures sur un dossier de 100 000 éléments](docs/performance.fr.md#100k)
 
 ## 0.1.0 — 2026-11-29
 

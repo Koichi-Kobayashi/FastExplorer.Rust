@@ -11,7 +11,7 @@
   <a href="CHANGELOG.hi.md">हिन्दी</a>
 </p>
 
-[README](README.en.md) · [User guide](docs/guide.en.md) · [WPF porting progress](docs/feature-matrix.md)
+[README](README.en.md) · [User guide](docs/guide.en.md) · [WPF porting progress](docs/feature-matrix.en.md)
 
 Here are the main changes to the Rust version, newest first. Dates mark development milestones.
 
@@ -138,7 +138,7 @@ Version 0.2.0 kept up to 32 operations per pane. In 0.4.0 both panes share a his
 - Fixed text shifting when editing a path and radio buttons being clipped on the left in Settings.
 - The app icon is now a blue folder. You can also check the version in the executable’s properties.
 
-The UI moved to egui and eframe on December 23. On December 26, we expanded selection and column resizing in the file list. [Benchmark with 100,000 items](docs/performance.md)
+The UI moved to egui and eframe on December 23. On December 26, we expanded selection and column resizing in the file list. [Benchmark with 100,000 items](docs/performance.en.md#100k)
 
 ## 0.1.0 — 2026-11-29
 

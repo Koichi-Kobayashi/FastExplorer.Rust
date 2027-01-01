@@ -11,7 +11,7 @@
   <a href="CHANGELOG.hi.md">हिन्दी</a>
 </p>
 
-[README](README.zh-CN.md) · [使用指南](docs/guide.zh-CN.md) · [WPF 版移植进度](docs/feature-matrix.md)
+[README](README.zh-CN.md) · [使用指南](docs/guide.zh-CN.md) · [WPF 版移植进度](docs/feature-matrix.zh-CN.md)
 
 以下按时间倒序列出 Rust 版的主要变化。日期对应开发过程中的各个里程碑。
 
@@ -138,7 +138,7 @@ v0.2.0 中每个窗格最多保留 32 次操作。v0.4.0 中左右窗格共享�
 - 修复了编辑路径时文字偏移以及设置中单选按钮左侧被裁切的问题。
 - 应用图标改为蓝色文件夹。现在也可在可执行文件的属性中查看版本号。
 
-12 月 23 日将界面迁移到 egui 和 eframe，12 月 26 日改进了文件列表中的选择和列宽调整操作。[包含 10 万个项目的文件夹的测试结果](docs/performance.md)
+12 月 23 日将界面迁移到 egui 和 eframe，12 月 26 日改进了文件列表中的选择和列宽调整操作。[包含 10 万个项目的文件夹的测试结果](docs/performance.zh-CN.md#100k)
 
 ## 0.1.0 — 2026-11-29
 

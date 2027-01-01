@@ -29,14 +29,14 @@
   <a href="#try-it"><strong>Télécharger ou compiler</strong></a> ·
   <a href="docs/guide.fr.md">Guide d’utilisation</a> ·
   <a href="CHANGELOG.fr.md">Historique des versions</a> ·
-  <a href="#benchmarks">Performances</a> ·
-  <a href="docs/feature-matrix.md">Avancement du portage depuis WPF</a>
+  <a href="docs/performance.fr.md">Performances</a> ·
+  <a href="docs/feature-matrix.fr.md">Avancement du portage depuis WPF</a>
 </p>
 
 > [!IMPORTANT]
 > **Si vous utilisez la version WPF**, sachez qu’au démarrage normal, les deux versions partagent les paramètres, les favoris, les onglets, les étiquettes et les largeurs de colonnes. La version WPF publiée ne gère pas encore les conflits d’écriture simultanée. Quittez complètement la version WPF, même si elle est en veille en arrière-plan, et faites une copie de sauvegarde de vos paramètres. Pour vos premiers essais, [utilisez un profil de test](#try-it).
 
-Les notes techniques sur les performances, la compatibilité des paramètres et le portage depuis WPF sont en japonais.
+La spécification des données partagées et les rapports d’audit détaillés sont en japonais.
 
 ## Regroupez les onglets par projet
 
@@ -90,7 +90,7 @@ Fast Explorer énumère et trie les fichiers en arrière-plan et ne dessine que 
 
 Les essais ont été réalisés sous Windows 11 x64 avec une compilation Release de la version Rust `2ff73ad`, un seul onglet en mode Détails et les icônes du Shell activées. Les durées indiquées sont les médianes de cinq démarrages à chaud. L’entrée du journal est créée dès que les commandes de rendu sont prêtes. La mesure exclut le délai supplémentaire avant que l’interface s’affiche à l’écran ou que vous puissiez interagir avec elle.
 
-La quantité médiane de mémoire physique utilisée par le processus principal (jeu de travail) était de **151,4 Mio**. La comparaison avec la dernière version WPF dans les mêmes conditions reste à finaliser. [Conditions, résultats complets et procédure de reproduction](docs/performance.md) · [Mesures avant et après le partage des paramètres](docs/interoperability/report.md#性能測定)
+La quantité médiane de mémoire physique utilisée par le processus principal (jeu de travail) était de **151,4 Mio**. La comparaison avec la dernière version WPF dans les mêmes conditions reste à finaliser. [Conditions, résultats complets et procédure de reproduction](docs/performance.fr.md#100k) · [Mesures avant et après le partage des paramètres](docs/performance.fr.md#shared-settings)
 
 <a id="try-it"></a>
 
@@ -159,6 +159,6 @@ Si vous indiquez la cible, le fichier généré se trouve dans `target\x86_64-pc
 
 Nous portons [la version WPF de Fast Explorer](https://github.com/Koichi-Kobayashi/FastExplorer) vers Rust en conservant les habitudes de navigation de la version d’origine. L’interface utilise le rendu OpenGL d’[egui](https://docs.rs/egui/0.38.1/egui/) et d’[eframe](https://docs.rs/eframe/0.38.1/eframe/). Les opérations sur les fichiers et les menus contextuels s’intègrent au Shell Windows.
 
-[Architecture et feuille de route](docs/architecture.md) · [Liste des fonctionnalités](docs/feature-matrix.md) · [Spécification des données partagées](docs/interoperability/README.md) · [Étude de l’ancienne version sous Windows Reactor](docs/reactor-limitations.md)
+[Architecture et feuille de route](docs/architecture.md) · [Liste des fonctionnalités](docs/feature-matrix.fr.md) · [Spécification des données partagées](docs/interoperability/README.md) · [Étude de l’ancienne version sous Windows Reactor](docs/reactor-limitations.md)
 
 [Licence MIT](LICENSE)

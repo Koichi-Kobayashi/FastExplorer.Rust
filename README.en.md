@@ -29,14 +29,14 @@
   <a href="#try-it"><strong>Download or build</strong></a> ·
   <a href="docs/guide.en.md">User guide</a> ·
   <a href="CHANGELOG.en.md">Changelog</a> ·
-  <a href="#benchmarks">Benchmarks</a> ·
-  <a href="docs/feature-matrix.md">WPF porting progress</a>
+  <a href="docs/performance.en.md">Benchmarks</a> ·
+  <a href="docs/feature-matrix.en.md">WPF porting progress</a>
 </p>
 
 > [!IMPORTANT]
 > **If you use the WPF version**, the Rust app shares its settings, favorites, tabs, tags, and column widths with the WPF app by default. The published WPF version doesn’t yet guard against conflicting writes. Quit the WPF app completely, including any instance running in the background, and back up your settings. For your first run, [use a separate test profile](#try-it).
 
-The technical notes on performance, settings compatibility and the WPF port are in Japanese.
+The shared data specification and detailed audit reports are in Japanese.
 
 ## Group tabs by project
 
@@ -90,7 +90,7 @@ Fast Explorer scans and sorts files in the background and draws only the rows th
 
 We tested a Release build of the Rust app at commit `2ff73ad` on Windows 11 x64, with one tab in Details view and Shell icons enabled. Times are medians across five warm starts. The render log records when the app finishes preparing the drawing commands. It doesn’t measure when the window appears on screen or when it’s ready for input.
 
-The main process had a median working set of **151.4 MiB**. We haven’t yet completed a comparison with the latest WPF version under the same conditions. [Test setup, full results, and how to reproduce them](docs/performance.md) · [Measurements before and after enabling shared settings](docs/interoperability/report.md#性能測定)
+The main process had a median working set of **151.4 MiB**. We haven’t yet completed a comparison with the latest WPF version under the same conditions. [Test setup, full results, and how to reproduce them](docs/performance.en.md#100k) · [Measurements before and after enabling shared settings](docs/performance.en.md#shared-settings)
 
 <a id="try-it"></a>
 
@@ -159,6 +159,6 @@ Specifying the target puts the executable in `target\x86_64-pc-windows-msvc\rele
 
 We’re porting [Fast Explorer for WPF](https://github.com/Koichi-Kobayashi/FastExplorer) to Rust while keeping the controls familiar. The interface uses [egui](https://docs.rs/egui/0.38.1/egui/) and [eframe](https://docs.rs/eframe/0.38.1/eframe/) with OpenGL rendering. File operations and context menus integrate with the Windows Shell.
 
-[Architecture and roadmap](docs/architecture.md) · [Feature matrix](docs/feature-matrix.md) · [Shared data format](docs/interoperability/README.md) · [Notes on the earlier Windows Reactor version](docs/reactor-limitations.md)
+[Architecture and roadmap](docs/architecture.md) · [Feature matrix](docs/feature-matrix.en.md) · [Shared data format](docs/interoperability/README.md) · [Notes on the earlier Windows Reactor version](docs/reactor-limitations.md)
 
 [MIT License](LICENSE)

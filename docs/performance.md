@@ -1,6 +1,21 @@
 # 性能計測
 
-[WPF・Rust共通化前後の起動、設定、SQLiteの計測結果と制限](interoperability/report.md)を別に記録しています。
+<p align="center">
+  <strong>日本語</strong> &nbsp;·&nbsp;
+  <a href="performance.en.md">English</a> &nbsp;·&nbsp;
+  <a href="performance.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
+  <a href="performance.es.md">Español</a> &nbsp;·&nbsp;
+  <a href="performance.de.md">Deutsch</a> &nbsp;·&nbsp;
+  <a href="performance.fr.md">Français</a> &nbsp;·&nbsp;
+  <a href="performance.ko.md">한국어</a> &nbsp;·&nbsp;
+  <a href="performance.hi.md">हिन्दी</a>
+</p>
+
+[README](../README.md) · [操作ガイド](guide.md) · [更新履歴](../CHANGELOG.md) · [WPF 版からの移植状況](feature-matrix.md)
+
+[タブの復元](#restore-tabs) · [コピー履歴](#copy-history) · [10万件の一覧](#100k) · [旧Windows Reactor版](#reactor) · [監査後の計測](#after-audit)
+
+[WPF・Rust共通化前後の起動、設定、SQLiteの計測結果と制限](interoperability/report.md#性能測定)を別に記録しています。
 
 ## 2026-12-31　保存した並び順・絞り込みとウィンドウ位置の復元
 
@@ -40,6 +55,8 @@
 | 上限を超えるときに一度だけ更新順に並べる | 2.663 | 2.826 |
 
 `cargo test --release --bin FastExplorer columns::tests::measure_width_import -- --exact --ignored --nocapture --test-threads=1` で各6回測定しました。全回で保持した場所、各列の幅、更新順が一致しました。既存設定と共有設定に重複がある場合の挙動は別の回帰テストで確認しています。上限を超えない場合にはこの並べ替えを行いません。この結果を通常起動の短縮時間には換算できません。
+
+<a name="restore-tabs"></a>
 
 ## 2026-12-31　完全終了後のタブ復元
 
@@ -119,6 +136,8 @@ Rust版 `5724f63` 相当のRelease版（実行ファイル20,626,432バイト、
 
 標準設定のスクロール間隔は60 FPSの目安の16.7 msを超えました。UI処理時間の中央値は両条件でほぼ同じですが、次のフレームまでの時間には差があります。同期無効でもP95が16.7 msを超え、消費電力と描画品質への影響も未検証のため、通常起動時の設定は維持しました。測定範囲はアプリ内の処理とフレーム間隔で、入力機器やディスプレイまで含めた遅延は測っていません。
 
+<a name="copy-history"></a>
+
 ## 2026-12-27　コピー履歴の追加時間
 
 Rust版 `7469294` に計測テストを追加しました。Windows 11 x64、Release、ローカルの専用一時フォルダーを使用。両条件とも同じWindows Shellの一括コピーを呼び、Windowsの操作履歴には登録しません。「履歴あり」には作業フォルダーの準備、コピー後のハッシュ計算と親の照合、最終名への移動、作業フォルダーの整理が含まれます。履歴の時間差にはハッシュ計算以外の処理も含まれます。WPF版との比較や画面の応答時間の測定には使用できません。
@@ -141,6 +160,8 @@ Rust版 `7469294` に計測テストを追加しました。Windows 11 x64、Rel
 ```powershell
 cargo test --release --bin FastExplorer measure_copy_history -- --ignored --nocapture --test-threads=1
 ```
+
+<a name="100k"></a>
 
 ## 2026-12-27　移植後の10万件の再計測
 
@@ -194,6 +215,8 @@ Windows 11 x64の同じPC、同じテストフォルダー、同じウィンド�
 ```powershell
 pwsh -File scripts/Measure-Rust.ps1 -Folder $Folder -RestoreSession -Repeats 5
 ```
+
+<a name="sort-100k"></a>
 
 ## 名前列の昇順から降順への切り替え
 
@@ -406,11 +429,13 @@ cargo test --release --bin FastExplorer egui_virtualizes -- --nocapture
 
 ---
 
-# 旧Windows Reactor版の記録
+<a name="reactor"></a>
+
+## 旧Windows Reactor版の記録
 
 以下の実測値とUIの再現手順はGUI移行前のものです。現行版との比較には使用できません。ファイル生成と列挙単体のスクリプトは引き続き利用できます。
 
-## 実測環境
+### 実測環境
 
 - AMD Ryzen 7 5700U、16論理プロセッサ
 - Windows 11 26H1、ビルド 28000.3620、x64
@@ -418,7 +443,7 @@ cargo test --release --bin FastExplorer egui_virtualizes -- --nocapture
 - Windows Reactor 0.100.0。Windows App Runtime 2.xのインストール済みフレームワークを使用
 - ベンチマーク用のローカル一時フォルダーに固定のファイル名・サイズで生成したデータ
 
-## ファイル列挙の実測
+### ファイル列挙の実測
 
 2026年11月29日測定。フォルダーごとに4方式の実行順を巡回し、最初の巡回をウォームアップとして除外しました。各方式・各件数で9回計測しました。数値は **中央値 / P95（この回数では最大値）**、単位はmsです。列挙時間にはファイル名、属性、サイズ、更新日時を一覧モデルに収める時間が含まれます。ソート時間は一覧モデルから表示順を作る時間です。
 
@@ -431,13 +456,13 @@ cargo test --release --bin FastExplorer egui_virtualizes -- --nocapture
 
 試作では `FindFirstFileExW` に `FindExInfoBasic` と `FIND_FIRST_EX_LARGE_FETCH` を設定しました。10,000件ではこの方式の中央値とP95が最小でした。100,000件の中央値はフラグなしのBasicが最小で、P95はLarge Fetchが約18 ms短く、`read_dir` との差は約0.3 msでした。別のストレージやネットワーク共有で同じ傾向になるかは未検証です。
 
-## UIと起動の計測方法
+### UIと起動の計測方法
 
 `Measure-Startup.ps1` は同じ初期パスを渡し、ウォームアップ後にアプリの順番を交互に変えます。プロセス起動直前にストップウォッチを開始し、メインウィンドウを最初に観測した時点でWorking SetとPrivate Bytesを読み取ります。先頭ファイルが画面上のUI Automationツリーに現れた時点を一覧表示の指標とし、取得できなかった場合は空欄にします。CPU時間はアプリ本体のプロセスを対象とし、観測期間と論理CPU数で割った値を記録します。UI Automationのポーリングとプロバイダー処理の時間を含みます。
 
 `Test-ExplorerUi.ps1` は仮想化一覧の実現行数を数え、Windows UI Automationを使ってスクロール位置を変更します。タブを切り替えて戻る操作で元のオフセットも比較します。ここでのスクロール応答時間は画面状態を観測できるまでの時間です。フレーム時間には、描画イベントをトレースする別の計測が必要です。
 
-## 既存WPF版とのウォーム比較
+### 既存WPF版とのウォーム比較
 
 2026年11月29日。同一PCと同一の1,000件フォルダーで各7回。WPF版は既存リポジトリの `win-x64/msixpublish` にあった2026年11月26日ビルドのReleaseファイルを複製し、両アプリを同じ隔離セッションで起動しました。両方の初回実行を除外しています。アイコン列を表示した既定設定で比較しました。既存WPF版は表示範囲のファイル別Shellオーバーレイも取得し、Rust版は拡張子単位のアイコンを使用します。したがって数値は既定設定でのアプリ全体の比較であり、UIフレームワーク単体の差は分離できません。
 
@@ -469,7 +494,7 @@ Rust版はこの条件で初回ウィンドウの中央値が約69%短く、Work
 
 コールド起動、1,000,000件UI、クリーンな別PCでのランタイム導入は未計測です。WinUIのフレーム時間を取るためWPRの `XAMLActivity` を試しましたが、記録の開始が Windows のアクセス拒否 `0x80070005` で失敗しました。フレーム時間と60 FPS目標は未検証です。
 
-## Rust版の10万件UI
+### Rust版の10万件UI
 
 Release版をウォームアップ後に5回起動し、仮想化一覧が表示されたことを確認してから大きくスクロールし、別のタブを開いて戻りました。
 
@@ -483,7 +508,7 @@ Release版をウォームアップ後に5回起動し、仮想化一覧が表示
 
 スクロールとタブの値には、UI Automationを経由した操作とポーリング、ビューポートの行を再実現する処理が含まれます。タブ切り替えの50 ms目標はこの指標では未達でした。大きなスクロール操作の経過時間から毎フレームの時間は判断できません。
 
-## 再現
+### 再現
 
 ```powershell
 cargo build --release
@@ -503,6 +528,10 @@ $data = & .\scripts\New-BenchmarkData.ps1
 コールド測定は同じ条件で再起動し、ログイン後の待機時間をそろえて `-Cache Cold -Repeats 1 -First Rust` または `-First WPF` を実行し、どちらを先に実行するかを再起動ごとに入れ替えます。コールドで収集した複数のCSVから中央値とP95を集計します。
 
 実際のフレーム時間とCPUの帰属を確認する場合は、Windows Performance RecorderでGPU、DWM、CPUのETWイベントを記録し、Windows Performance Analyzerのタイムラインから同一スクロール区間を比較します。[Windows Performance Recorder](https://learn.microsoft.com/windows-hardware/test/wpt/windows-performance-recorder)
+
+---
+
+<a name="after-audit"></a>
 
 ## 監査後の変更による影響（2026-12-31）
 
