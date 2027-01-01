@@ -1770,9 +1770,12 @@ fn command_bar(
             out,
         );
     } else {
-        // 再起動後もタブごとの条件は残る。入力例と区別できるように、
+        // 名前の条件は再起動後も残る。種別はこのウィンドウでのみ保持する。
         // 確定済みの条件が効いている間も文字と枠を強調する。欄の寸法は変えない。
-        let active = !t.filter.trim().is_empty();
+        use crate::app::sections::Scope;
+        let scope = t.filter_scope();
+        let active = t.has_filter();
+        let show_clear = scope != Scope::All || !t.filter.is_empty();
         let (border, ink) = if active {
             (p.accent, p.text)
         } else {
@@ -1782,7 +1785,7 @@ fn command_bar(
         ui.painter()
             .rect_stroke(field, 5, (1.0, border), egui::StrokeKind::Inside);
         let mut text = filter_text(field);
-        if t.filter.is_empty() {
+        if !show_clear {
             glyph(
                 ui,
                 rect(text.right() - 18., text.top(), 18., text.height()),
@@ -1791,7 +1794,7 @@ fn command_bar(
                 13.,
             );
         }
-        if !t.filter.is_empty() {
+        if show_clear {
             text.max.x -= 25.0;
             if tool(
                 ui,
@@ -1806,7 +1809,13 @@ fn command_bar(
                 out.push(Message::ClearFilter);
             }
         }
-        let value = if t.filter.is_empty() {
+        let combined;
+        let value = if scope != Scope::All && !t.filter.is_empty() {
+            combined = format!("{}  {}", scope.label(), t.filter);
+            &combined
+        } else if scope != Scope::All {
+            scope.label()
+        } else if t.filter.is_empty() {
             if text.width() < 150. {
                 tr("検索")
             } else {
@@ -1821,9 +1830,21 @@ fn command_bar(
             node.set_author_id("FileListFilter");
             node.set_placeholder(tr("絞り込み（Ctrl+F）"));
         });
+        button.context_menu(|ui| {
+            for option in [Scope::All, Scope::Files, Scope::Folders] {
+                if ui
+                    .selectable_label(scope == option, option.label())
+                    .clicked()
+                {
+                    out.push(Message::FilterScope(option));
+                    ui.close();
+                }
+            }
+        });
         if button
             .on_hover_ui(|ui| {
                 ui.label(tr("絞り込み（Ctrl+F）"));
+                ui.weak(tr("右クリックでファイルとフォルダーを絞り込み"));
                 if active {
                     // 分割表示で末尾が見切れるときも、編集せずに条件を確認できる。
                     ui.add(egui::Label::new(value).wrap());
@@ -2977,7 +2998,7 @@ fn status_bar(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut Vec<Me
     } else if app.restoring_tab() {
         tr("閉じたタブを読み込み中…").into()
     } else {
-        let text = if t.filter.trim().is_empty() {
+        let text = if !t.has_filter() {
             crate::language::item_count(t.entries.len())
         } else {
             format!(

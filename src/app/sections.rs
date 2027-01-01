@@ -16,12 +16,46 @@ pub enum By {
     Date,
 }
 
+// 名前の条件と組み合わせられる、タブごとの表示対象。二つの種別を同時に指定しない。
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    #[default]
+    All,
+    Files,
+    Folders,
+}
+
+impl Scope {
+    pub fn label(self) -> &'static str {
+        crate::language::tr(match self {
+            Self::All => "ファイルとフォルダー",
+            Self::Files => "ファイルのみ",
+            Self::Folders => "フォルダーのみ",
+        })
+    }
+
+    pub(super) fn accepts(self, entry: &Entry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Files => !entry.directory,
+            Self::Folders => entry.directory,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
+    pub scope: Scope,
     pub by: By,
     pub downloads: bool,
     pub hide_hidden: bool,
     pub folded: std::collections::BTreeSet<String>,
+}
+
+impl Settings {
+    pub(super) fn includes(&self, entry: &Entry) -> bool {
+        (!self.hide_hidden || !entry.hidden) && self.scope.accepts(entry)
+    }
 }
 
 // WPF 版と同様、ダウンロードに入るときだけ更新日時の新しい順にする。
@@ -285,13 +319,13 @@ impl ListOrder {
         cancel: impl Fn() -> bool,
     ) {
         // /hidden では元の整列済み配列を保持する。絞り込みやグループ化と併用できる。
-        if settings.hide_hidden {
+        if settings.hide_hidden || settings.scope != Scope::All {
             let mut visible = Vec::with_capacity(self.visible.len());
             for &index in self.visible.iter() {
                 if cancel() {
                     return;
                 }
-                if !entries[index].hidden {
+                if settings.includes(&entries[index]) {
                     visible.push(index);
                 }
             }
@@ -452,7 +486,7 @@ mod tests {
                 by: By::Name,
                 folded: ["0-9".into()].into(),
                 downloads: false,
-                hide_hidden: false,
+                ..Default::default()
             },
             None,
             || false,

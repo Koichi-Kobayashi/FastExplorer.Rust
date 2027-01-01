@@ -224,6 +224,7 @@ pub enum Message {
         Option<Arc<filtered_selection::Restored>>,
     ),
     Filter,
+    FilterScope(sections::Scope),
     ClearFilter,
     Sort(Column),
     Row(u64, u64, usize, bool, bool, RowClick),
@@ -814,6 +815,7 @@ struct ClosedTab {
     history: History,
     sort: Sort,
     filter: String,
+    scope: sections::Scope,
 }
 
 #[derive(Default)]
@@ -863,6 +865,7 @@ impl ClosedTabs {
                 history: tab.history,
                 sort: tab.sort,
                 filter: tab.filter,
+                scope: tab.grouping.scope,
             },
         );
         if self.recent.len() > Self::LIMIT {
@@ -893,6 +896,7 @@ impl ClosedTabs {
         tab.density = entry.density;
         tab.restore_view(entry.view);
         tab.filter.clone_from(&entry.filter);
+        tab.grouping.scope = entry.scope;
         Some(&mut self.restoring.insert((closed_id, tab)).1)
     }
 
@@ -1197,6 +1201,7 @@ impl Tab {
             .then(|| self.grouping.clone());
         let details = self.mode == view::grid::Mode::Details;
         let hide_hidden = self.grouping.hide_hidden;
+        let scope = self.filter_scope();
         let address = matches!(target, Destination::Address(_));
         let reveal = matches!(target, Destination::Reveal(_));
         let renamed = matches!(target, Destination::Reveal(ItemChange::Renamed(..)));
@@ -1337,6 +1342,7 @@ impl Tab {
                         let mut grouping = grouping.unwrap_or_else(|| sections::Settings {
                             downloads,
                             hide_hidden,
+                            scope,
                             by: if !details {
                                 sections::By::None
                             } else {
@@ -1348,13 +1354,17 @@ impl Tab {
                             },
                             ..Default::default()
                         });
-                        if reselect.is_some_and(|index| entries[index].hidden)
+                        if let Some(index) = reselect
                             && (reveal || address_file)
                         {
-                            grouping.hide_hidden = false;
+                            if entries[index].hidden {
+                                grouping.hide_hidden = false;
+                            }
+                            if !grouping.scope.accepts(&entries[index]) {
+                                grouping.scope = sections::Scope::All;
+                            }
                         }
-                        let reselect =
-                            reselect.filter(|&i| !grouping.hide_hidden || !entries[i].hidden);
+                        let reselect = reselect.filter(|&i| grouping.includes(&entries[i]));
                         order.group(&entries, grouping, reselect, || token.is_cancelled());
                         let transferred = transferred
                             .or_else(|| {
@@ -1558,7 +1568,10 @@ impl Tab {
 
     fn set_order(&mut self, order: &Arc<ListOrder>) {
         self.reveal_position = None;
-        if self.order.filter != order.filter || self.order.grouping.by != order.grouping.by {
+        let changed = self.order.filter != order.filter
+            || self.order.grouping.scope != order.grouping.scope
+            || self.order.grouping.by != order.grouping.by;
+        if changed {
             self.clear_list_focus();
         }
         if self.order.filter != order.filter || self.order.grouping != order.grouping {
@@ -1566,7 +1579,7 @@ impl Tab {
             self.anchor = None;
             // 見出しの開閉だけなら、その見出しより上の行は変わらない。
             // 末尾を折りたたんだときはScrollAreaが新しい末尾まで補正する。
-            if self.order.filter != order.filter || self.order.grouping.by != order.grouping.by {
+            if changed {
                 self.offset = 0.0;
             }
             self.cursor = None;
@@ -1590,6 +1603,18 @@ impl Tab {
             self.select(first, false, false);
             self.reveal_position = Some(0);
         }
+    }
+
+    pub fn filter_scope(&self) -> sections::Scope {
+        if self.history.current().is_some() {
+            self.grouping.scope
+        } else {
+            sections::Scope::All
+        }
+    }
+
+    pub fn has_filter(&self) -> bool {
+        !self.filter.trim().is_empty() || self.filter_scope() != sections::Scope::All
     }
 
     pub fn filtering(&self) -> bool {
@@ -1654,8 +1679,11 @@ impl Tab {
         };
         let pending = Arc::new(request);
         let request = pending.clone();
-        let restore = (self.order.filter != request.filter
-            && self.order.grouping == request.grouping
+        let restore = ((self.order.filter != request.filter
+            || self.order.grouping.scope != request.grouping.scope)
+            && self.order.grouping.by == request.grouping.by
+            && self.order.grouping.hide_hidden == request.grouping.hide_hidden
+            && self.order.grouping.folded == request.grouping.folded
             && !self.select_first)
             .then(|| filtered_selection::Restored::prepare(self));
         let task = context.submit(
@@ -2803,12 +2831,15 @@ impl Explorer {
                     let paste = tab.take_pending_paste(ticket, result.as_ref());
                     let follow = self.rename_follow.before_load(tab, ticket);
                     let deferred = (tab.filter_during_load && tab.request.accepts(ticket))
-                        .then(|| (tab.filter.clone(), tab.select_first));
+                        .then(|| (tab.filter.clone(), tab.grouping.scope, tab.select_first));
                     let rename = tab.receive(ticket, &result);
-                    if let Some((text, first)) = deferred {
+                    if let Some((text, scope, first)) = deferred {
                         tab.filter_during_load = false;
-                        if tab.history.current().is_some() && tab.filter != text {
+                        if tab.history.current().is_some()
+                            && (tab.filter != text || tab.grouping.scope != scope)
+                        {
                             tab.filter = text;
+                            tab.grouping.scope = scope;
                             tab.select_first = first;
                             tab.request_order(context);
                         }
@@ -2885,11 +2916,20 @@ impl Explorer {
                     self.note.clear();
                 }
             }
-            Message::ClearFilter => {
+            Message::FilterScope(_) | Message::ClearFilter => {
                 self.cancel_edit();
                 let tab = self.current();
-                if !tab.filter.is_empty() {
-                    tab.filter.clear();
+                let scope = match message {
+                    Message::FilterScope(scope) if tab.history.current().is_some() => scope,
+                    Message::FilterScope(_) => return,
+                    _ => sections::Scope::All,
+                };
+                let clear = matches!(message, Message::ClearFilter) && !tab.filter.is_empty();
+                if clear || tab.grouping.scope != scope {
+                    if clear {
+                        tab.filter.clear();
+                    }
+                    tab.grouping.scope = scope;
                     if tab.loading {
                         tab.filter_during_load = true;
                     } else {

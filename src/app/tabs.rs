@@ -254,6 +254,7 @@ impl Explorer {
                 copy.mode = tab.mode;
                 copy.restore_view(tab.view_state());
                 copy.filter = tab.filter.clone();
+                copy.grouping.scope = tab.filter_scope();
                 copy.font_size = tab.font_size;
                 copy.density = tab.density;
                 copy.deferred = !copy.history.is_home();
@@ -433,6 +434,7 @@ mod tests {
             app.next_tab = 3;
             app.groups.get_mut(&1).unwrap().expanded = false;
             app.tabs[0].filter = "文書*".into();
+            app.tabs[0].grouping.scope = sections::Scope::Folders;
             app.tabs[0].sort.column = Column::Size;
             app.tabs[0].sort.descending = true;
             app.tab_command(0, TabCommand::Duplicate, &workers);
@@ -445,12 +447,15 @@ mod tests {
             assert_eq!(tab.group, Some(1));
             assert!(app.groups[&1].expanded && !tab.locked);
             assert_eq!(tab.filter, "文書*");
+            assert_eq!(tab.filter_scope(), sections::Scope::Folders);
             assert_eq!(tab.sort.column, Column::Size);
             assert!(tab.sort.descending);
             assert_eq!(tab.history.location(), app.tabs[0].history.location());
             assert!(tab.history.back().is_none());
             assert!(app.tabs[0].history.back().is_some());
             app.current().filter.clear();
+            app.current().grouping.scope = sections::Scope::All;
+            assert_eq!(app.tabs[0].filter_scope(), sections::Scope::Folders);
             assert_eq!(app.tabs[0].filter, "文書*");
         }
     }

@@ -161,6 +161,59 @@ fn first_listing_restores_and_clears_empty_filter_only_at_the_same_wpf_location(
 }
 
 #[test]
+fn filter_scope_combines_with_names_navigation_and_select_all() -> io::Result<()> {
+    use sections::Scope;
+    let root = tempfile::tempdir()?;
+    let child = root.path().join("資料📁");
+    fs::create_dir(&child)?;
+    for name in ["資料A.txt", "別の名前.txt"] {
+        fs::write(root.path().join(name), b"test")?;
+    }
+    let ctx = Workers::new(egui::Context::default());
+    let mut app = Explorer::create(None);
+    app.navigate(root.path().into(), &ctx);
+    wait(&mut app, &ctx);
+    app.update(Message::Filter, &ctx);
+    let id = app.edit.as_ref().unwrap().id;
+    app.update(Message::FilterText(id, "資料*".into()), &ctx);
+    app.update(Message::Submit, &ctx);
+    wait(&mut app, &ctx);
+    assert_eq!(app.current().order.visible.len(), 2);
+
+    app.update(Message::FilterScope(Scope::Folders), &ctx);
+    app.update(Message::FilterScope(Scope::Files), &ctx);
+    wait(&mut app, &ctx);
+    let tab = app.current();
+    assert_eq!(*tab.order.visible, [index(tab, "資料A.txt")]);
+    tab.select_all();
+    app.update(Message::FilterScope(Scope::All), &ctx);
+    wait(&mut app, &ctx);
+    assert_eq!(app.current().filter, "資料*");
+    assert_eq!(app.current().order.visible.len(), 2);
+    let tab = app.current();
+    assert_eq!(tab.single_index(), Some(index(tab, "資料A.txt")));
+
+    app.update(Message::Refresh, &ctx);
+    app.update(Message::FilterScope(Scope::Folders), &ctx);
+    wait(&mut app, &ctx);
+    let tab = app.current();
+    assert_eq!(*tab.order.visible, [index(tab, "資料📁")]);
+    assert!(tab.single_index().is_none());
+    app.navigate(child, &ctx);
+    wait(&mut app, &ctx);
+    assert_eq!(app.current().filter_scope(), Scope::Folders);
+    app.update(Message::Up, &ctx);
+    wait(&mut app, &ctx);
+    assert_eq!(app.current().order.visible.len(), 1);
+    app.update(Message::Filter, &ctx);
+    app.update(Message::Cancel, &ctx);
+    wait(&mut app, &ctx);
+    assert!(!app.current().has_filter());
+    assert_eq!(app.current().order.visible.len(), 3);
+    Ok(())
+}
+
+#[test]
 fn filter_entered_during_load_and_rename_out_of_results_keep_last_query() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     let folder = root.path();

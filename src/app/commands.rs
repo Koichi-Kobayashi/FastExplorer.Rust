@@ -705,6 +705,9 @@ impl Explorer {
             "filter" | "find" => {
                 let tab = self.current();
                 if tab.history.current().is_some() && !tab.loading {
+                    if args.is_empty() {
+                        tab.grouping.scope = sections::Scope::All;
+                    }
                     tab.filter = args.into();
                     tab.request_order(ctx);
                 }

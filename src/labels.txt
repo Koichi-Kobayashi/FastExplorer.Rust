@@ -42,6 +42,10 @@ ZIP（速度優先）|ZIP · Fastest|ZIP · 最快|ZIP · Más rápido|ZIP · Am
 このデバイスで使用可能|Locally available|本地可用|Disponible localmente|Lokal verfügbar|Disponible localement|로컬에서 사용 가능|स्थानीय रूप से उपलब्ध
 このデバイス上で常に保持する|Always available on this device|始终在此设备上可用|Siempre disponible en este dispositivo|Immer auf diesem Gerät verfügbar|Toujours disponible sur cet appareil|이 장치에서 항상 사용 가능|इस डिवाइस पर हमेशा उपलब्ध
 このフォルダーの列幅を元に戻す|Reset column widths for this folder|重置此文件夹的列宽|Restablecer anchos en esta carpeta|Spaltenbreiten für diesen Ordner zurücksetzen|Réinitialiser la largeur des colonnes de ce dossier|이 폴더의 열 너비 초기화|इस फ़ोल्डर की स्तंभ चौड़ाई रीसेट करें
+ファイルとフォルダー|Files and folders|文件和文件夹|Archivos y carpetas|Dateien und Ordner|Fichiers et dossiers|파일 및 폴더|फ़ाइलें और फ़ोल्डर
+ファイルのみ|Files only|仅文件|Solo archivos|Nur Dateien|Fichiers uniquement|파일만|केवल फ़ाइलें
+フォルダーのみ|Folders only|仅文件夹|Solo carpetas|Nur Ordner|Dossiers uniquement|폴더만|केवल फ़ोल्डर
+右クリックでファイルとフォルダーを絞り込み|Right-click to filter by files or folders|右键单击可按文件或文件夹筛选|Clic derecho para filtrar por archivos o carpetas|Rechtsklick zum Filtern nach Dateien oder Ordnern|Clic droit pour filtrer les fichiers ou les dossiers|마우스 오른쪽 단추로 클릭하여 파일 또는 폴더 필터링|फ़ाइलें या फ़ोल्डर फ़िल्टर करने के लिए राइट-क्लिक करें
 この一覧を絞り込む|Filter this list|筛选此列表|Filtrar esta lista|Liste filtern|Filtrer cette liste|이 목록 필터링|इस सूची को फ़िल्टर करें
 これより上のタブを閉じる|Close tabs above|关闭上方标签页|Cerrar pestañas superiores|Tabs darüber schließen|Fermer les onglets au-dessus|위쪽 탭 닫기|ऊपर के टैब बंद करें
 これより下のタブを閉じる|Close tabs below|关闭下方标签页|Cerrar pestañas inferiores|Tabs darunter schließen|Fermer les onglets en dessous|아래쪽 탭 닫기|नीचे के टैब बंद करें
