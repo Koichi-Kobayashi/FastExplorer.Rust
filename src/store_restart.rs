@@ -134,6 +134,12 @@ impl Ticket {
         Ok(ticket)
     }
 
+    fn resume(dir: &Path, id: &str) -> io::Result<(Self, Snapshot)> {
+        let ticket = Self::lock(dir, id)?;
+        let state = ticket.read()?;
+        Ok((ticket, state))
+    }
+
     fn read(&self) -> io::Result<Snapshot> {
         let file = File::options()
             .read(true)
@@ -228,6 +234,50 @@ impl Ticket {
         }
         Ok(())
     }
+
+    fn maintain(
+        self,
+        mut old: Option<Self>,
+        receiver: mpsc::Receiver<Snapshot>,
+        retry_after: Duration,
+        mut register: impl FnMut(&Self) -> io::Result<()>,
+    ) -> Self {
+        let mut latest = None;
+        let mut retry = false;
+        let mut collected = false;
+        let renew = LIFETIME / 2;
+        let mut written = Instant::now();
+        loop {
+            // トレイ格納後は描画されず、次の通知が来ない場合がある。失敗時にも
+            // 最後に要求された状態を保ち、以前の表示状態で上書きしない。
+            let wait = if retry { retry_after } else { renew };
+            match receiver.recv_timeout(wait) {
+                Ok(state) => {
+                    if !retry
+                        && latest.as_ref() == Some(&state)
+                        && written.elapsed() < renew
+                        && self.path.is_file()
+                    {
+                        continue;
+                    }
+                    latest = Some(state);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            let Some(state) = &latest else { continue };
+            retry = self.publish(state, &mut old, &mut register).is_err();
+            if !retry {
+                written = Instant::now();
+                // 初回の保存・登録までを優先。通常起動やUIスレッドでは走査しない。
+                if !collected && let Some(dir) = self.path.parent() {
+                    collected = true;
+                    let _ = collect_expired(dir);
+                }
+            }
+        }
+        self
+    }
 }
 
 fn expired(meta: &fs::Metadata) -> bool {
@@ -316,53 +366,28 @@ impl Restart {
         if fs::symlink_metadata(&dir)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut old = id.map(|id| Ticket::lock(&dir, id)).transpose()?;
-        let state = old.as_ref().map(Ticket::read).transpose()?;
+        let (old, state) = id.map(|id| Ticket::resume(&dir, id)).transpose()?.unzip();
         let ticket = Ticket::new(&dir)?;
         let (sender, receiver) = mpsc::channel::<Snapshot>();
         let worker = thread::Builder::new()
             .name("store-restart".into())
-            .spawn(move || {
-                let mut last = None;
-                let mut collected = false;
-                // トレイに入ったままでも、稼働中の窓の券は期限切れにしない。
-                let renew = LIFETIME / 2;
-                let mut written = Instant::now();
-                loop {
-                    let state = match receiver.recv_timeout(renew) {
-                        Ok(state) => state,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            let Some(state) = last.take() else { continue };
-                            state
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    };
-                    if last.as_ref() == Some(&state)
-                        && written.elapsed() < renew
-                        && ticket.path.is_file()
-                    {
-                        continue;
-                    }
-                    if ticket.publish(&state, &mut old, Ticket::register).is_ok() {
-                        last = Some(state);
-                        written = Instant::now();
-                        // 初回の保存・登録までを優先。通常起動やUIスレッドでは走査しない。
-                        if !collected {
-                            collected = true;
-                            let _ = collect_expired(&dir);
-                        }
-                    }
-                }
-                ticket
-            })?;
+            .spawn(move || ticket.maintain(old, receiver, INTERVAL, Ticket::register))?;
+        Ok(Self::from_snapshot(state, sender, Some(worker)))
+    }
+
+    fn from_snapshot(
+        state: Option<Snapshot>,
+        sender: mpsc::Sender<Snapshot>,
+        worker: Option<thread::JoinHandle<Ticket>>,
+    ) -> (Self, Option<Session>) {
         let restart = Self {
             sender: Some(sender),
-            worker: Some(worker),
+            worker,
             next: Instant::now(),
             resume_tray: state.as_ref().is_some_and(|s| s.resident),
             was_primary: state.as_ref().is_some_and(|s| s.primary),
         };
-        Ok((restart, state.map(|s| s.session)))
+        (restart, state.map(|s| s.session))
     }
 
     pub fn take_resident(&mut self) -> bool {
