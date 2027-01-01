@@ -22,6 +22,22 @@ mod folder_merge;
 #[expect(dead_code, reason = "追加比較やShellへの委譲は通常版だけで使用")]
 mod merge;
 
+fn transfer_note(cut: bool, count: usize, unrecorded: usize) -> String {
+    let message = if cut {
+        "{0} 件を移動しました"
+    } else {
+        "{0} 件をコピーしました"
+    };
+    completed(message, count, unrecorded)
+}
+
+fn append_skipped(note: &mut String, skipped: usize) {
+    if skipped > 0 {
+        note.push_str(" / ");
+        note.push_str(&fill("{0} 件をスキップしました", skipped));
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Mode {
     Copy,
@@ -277,15 +293,15 @@ impl Paste {
         origin: Origin,
     ) -> Result {
         if paths.is_empty() {
-            return Err("転送できる項目がありません".into());
+            return Err(tr("転送できる項目がありません").into());
         }
         if !folder.is_absolute() || !folder.is_dir() {
-            return Err("転送先のフォルダーが見つかりません".into());
+            return Err(tr("転送先のフォルダーが見つかりません").into());
         }
         let location = if origin == Origin::Drop {
             Some(
                 DropLocation::capture(&folder, &paths, || false)
-                    .map_err(|e| format!("ドロップ先を確認できません。{e}"))?,
+                    .map_err(|e| fill("ドロップ先を確認できません。{0}", e))?,
             )
         } else {
             None
@@ -297,7 +313,7 @@ impl Paste {
             let name = path
                 .file_name()
                 .filter(|n| path.is_absolute() && !n.as_encoded_bytes().contains(&b':'))
-                .ok_or("転送元のパスを確認できません")?;
+                .ok_or_else(|| tr("転送元のパスを確認できません"))?;
             let key = name.to_ascii_lowercase();
             if !names.insert(key.clone()) {
                 duplicates.insert(key);
@@ -316,7 +332,7 @@ impl Paste {
             if origin == Origin::Drop
                 && matches!(source, std::collections::hash_map::Entry::Occupied(_))
             {
-                return Err("同じ項目が複数回指定されたため、ドロップを中止しました。".into());
+                return Err(tr("同じ項目が複数回指定されたため、ドロップを中止しました。").into());
             }
             source.or_insert_with(|| TransferSource::capture(path, &mut parents));
             let name = path.file_name().ok_or("項目名を取得できません")?;
@@ -327,7 +343,7 @@ impl Paste {
                     &destination,
                 )
             {
-                return Err("元のフォルダーやその配下には転送できません".into());
+                return Err(tr("元のフォルダーやその配下には転送できません").into());
             }
             if cut
                 && let Some(parent) = path.parent()
@@ -338,7 +354,7 @@ impl Paste {
                     .as_os_str()
                     .eq_ignore_ascii_case(destination.as_os_str())
             {
-                return Err("移動元と移動先が同じフォルダーです".into());
+                return Err(tr("移動元と移動先が同じフォルダーです").into());
             }
             let target = folder.join(name);
             let exists = match target.symlink_metadata() {
@@ -556,7 +572,7 @@ impl Paste {
             normal.push(path);
         }
         if normal.is_empty() && replace.is_empty() {
-            return Ok(Effect::Notice(format!("{skipped} 件をスキップしました")));
+            return Ok(Effect::Notice(fill("{0} 件をスキップしました", skipped)));
         }
         let folder = self.folder;
         let mut folders = HashSet::from([folder.clone()]);
@@ -671,16 +687,14 @@ impl Paste {
             Ok::<(), String>(())
         })();
         let mut note = match result {
-            Err(error) => format!("{} 件完了 / {error}", changed.len()),
-            Ok(()) => completed(
-                if self.cut { "移動" } else { "コピー" },
+            Err(error) => format!("{} / {error}", fill("{0} 件完了", changed.len())),
+            Ok(()) => transfer_note(
+                self.cut,
                 changed.len(),
                 changed.len().saturating_sub(steps.len()),
             ),
         };
-        if skipped > 0 {
-            note.push_str(&format!(" / {skipped} 件スキップ"));
-        }
+        append_skipped(&mut note, skipped);
         let select = if changed.len() == 1 {
             changed
                 .into_iter()
@@ -771,6 +785,38 @@ mod tests {
             } else {
                 Phase::Choose
             },
+        }
+    }
+
+    #[test]
+    fn transfer_worker_uses_request_language_and_keeps_counts_and_error_details() {
+        use crate::language::{self, Language};
+        let before = language::current();
+        for lang in Language::all() {
+            lang.with_active(|| {
+                let mut note = transfer_note(false, 13, 2);
+                append_skipped(&mut note, 7);
+                let moved = transfer_note(true, 13, 0);
+                assert!(note.contains("13") && note.contains('2') && note.contains('7'));
+                assert!(!note.contains("{0}") && moved.contains("13"));
+                assert_ne!(moved, transfer_note(false, 13, 0));
+                let detail = "資料😀{0}.txt";
+                assert!(fill("ドロップ先を確認できません。{0}", detail).contains(detail));
+                let Err(message) = Paste::prepare(vec![], PathBuf::new(), false, Origin::Drop)
+                else {
+                    panic!("空の転送は拒否する")
+                };
+                assert_eq!(message, tr("転送できる項目がありません"));
+                if lang != Language::default() {
+                    assert!(!note.contains("件") && !moved.contains("件"));
+                    assert_ne!(message, "転送できる項目がありません");
+                    assert_ne!(
+                        tr("移動元のフォルダーが残っています"),
+                        "移動元のフォルダーが残っています"
+                    );
+                }
+            });
+            assert_eq!(language::current(), before);
         }
     }
 

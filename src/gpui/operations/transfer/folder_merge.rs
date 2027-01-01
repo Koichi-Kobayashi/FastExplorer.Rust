@@ -257,7 +257,7 @@ impl Paste {
         // 競合照合用の親ハンドルを解放する。送出と整理の直前に共通処理が再度固定する。
         drop(guards);
         if !empty_tree && fresh.is_empty() && both.is_empty() && replace.is_empty() {
-            return Ok(Effect::Notice(format!("{skipped} 件をスキップしました")));
+            return Ok(Effect::Notice(fill("{0} 件をスキップしました", skipped)));
         }
         // 置換対象を全件ロックし終えてから書き出し、途中失敗でも公開済みの履歴だけ残す。
         let mut done = merge::Completed {
@@ -291,25 +291,23 @@ impl Paste {
         // 途中まで成功した場合も履歴を確定する。空の親はファイルの件数に含めない。
         let removed = done.removed.len();
         done.finish_history();
-        let mut note = completed(
-            if self.cut { "移動" } else { "コピー" },
+        let mut note = transfer_note(
+            self.cut,
             done.confirmed,
             done.confirmed
                 .saturating_sub(done.history.len().saturating_sub(removed)),
         );
         if removed > 0 {
-            note.push_str(&format!(
-                " / 空の移動元フォルダーを {removed} 件整理しました"
-            ));
+            note.push_str(" / ");
+            note.push_str(&fill("空の移動元フォルダーを {0} 件整理しました", removed));
         }
         if self.cut
             && !matches!(plan.source.symlink_metadata(),Err(e) if e.kind()==ErrorKind::NotFound)
         {
-            note.push_str(" / 移動元のフォルダーが残っています");
+            note.push_str(" / ");
+            note.push_str(tr("移動元のフォルダーが残っています"));
         }
-        if skipped != 0 {
-            note.push_str(&format!(" / {skipped} 件スキップ"));
-        }
+        append_skipped(&mut note, skipped);
         if let Err(error) = outcome {
             note.push_str(&format!(" / {error}"));
         }

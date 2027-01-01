@@ -466,7 +466,9 @@ impl Explorer {
         self.ops.sequence = self.ops.sequence.wrapping_add(1);
         self.ops.status = Some(tr("処理中…").into());
         cx.notify();
-        let task = cx.background_spawn(async move { job() });
+        // ワーカーは複数の操作に再利用される。開始元の表示言語を処理中だけ引き継ぐ。
+        let language = crate::language::current();
+        let task = cx.background_spawn(async move { language.with_active(job) });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -482,7 +484,8 @@ impl Explorer {
                             this.ops.question = Some(question);
                             this.ops.confirm = false;
                         } else {
-                            this.ops.status = Some("表示先が変わったため操作を中止しました".into());
+                            this.ops.status =
+                                Some(tr("表示先が変わったため操作を中止しました").into());
                         }
                     }
                     Ok(Effect::Changed {
@@ -898,7 +901,7 @@ impl Question {
                 let done = plan.execute();
                 let note = done.failure.unwrap_or_else(|| {
                     completed(
-                        "ごみ箱に移動",
+                        "{0} 件をごみ箱に移動しました",
                         done.record.len() + done.unrecorded,
                         done.unrecorded,
                     )
@@ -934,10 +937,10 @@ impl Question {
     }
 }
 
-fn completed(verb: &str, count: usize, unrecorded: usize) -> String {
-    let mut note = format!("{count} 件を{verb}しました");
+fn completed(message: &str, count: usize, unrecorded: usize) -> String {
+    let mut note = fill(message, count);
     if unrecorded != 0 {
-        note.push_str(&format!("（{unrecorded} 件は元に戻せません）"));
+        note.push_str(&fill("（{0} 件は元に戻せません）", unrecorded));
     }
     note
 }
@@ -1046,7 +1049,10 @@ mod tests {
 
     #[test]
     fn partial_history_is_not_reported_as_fully_undoable() {
-        assert_eq!(completed("コピー", 3, 0), "3 件をコピーしました");
-        assert!(completed("移動", 4, 2).contains("2 件は元に戻せません"));
+        assert_eq!(
+            completed("{0} 件をコピーしました", 3, 0),
+            "3 件をコピーしました"
+        );
+        assert!(completed("{0} 件を移動しました", 4, 2).contains("2 件は元に戻せません"));
     }
 }
