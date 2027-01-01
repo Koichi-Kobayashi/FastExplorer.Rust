@@ -351,17 +351,17 @@ impl Explorer {
         root
     }
 
-    pub(super) fn toolbar_options(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let mut root = div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(3.))
-            .child(tr("操作バーのボタンをカスタマイズ"));
+    pub(super) fn toolbar_options(
+        &self,
+        toolbar: &Toolbar,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut root = div().flex_none().flex().flex_col().gap(px(3.));
         root = root.child(div().text_color(rgb(p.sub)).child(tr(
             "チェックを外した操作や、幅に収まらない操作は「…」に入ります。",
         )));
-        let items = &self.general.toolbar_buttons.0;
+        let items = &toolbar.0;
         for (i, &(b, on)) in items.iter().enumerate() {
             let mut row =
                 div().flex().items_center().gap(px(5.)).child(
@@ -384,8 +384,7 @@ impl Explorer {
                         .child(Standard(b).icon(false))
                         .child(div().truncate().child(b.label()))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.general.toolbar_buttons.0[i].1 = !on;
-                            this.sync_appearance(cx);
+                            this.edit_general(cx, |g| g.toolbar_buttons.0[i].1 = !on);
                         })),
                 );
             for (id, icon, to) in [
@@ -399,8 +398,7 @@ impl Explorer {
                 let arrow = button((id, i), icon, p);
                 row = row.child(if let Some(j) = to {
                     arrow.on_click(cx.listener(move |this, _, _, cx| {
-                        this.general.toolbar_buttons.0.swap(i, j);
-                        this.sync_appearance(cx);
+                        this.edit_general(cx, |g| g.toolbar_buttons.0.swap(i, j));
                     }))
                 } else {
                     arrow.opacity(0.3)
@@ -418,8 +416,7 @@ impl Explorer {
                 .hover(|s| s.bg(rgb(p.hover)))
                 .child(tr("操作バーを既定に戻す"))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.general.toolbar_buttons = Toolbar::default();
-                    this.sync_appearance(cx);
+                    this.edit_general(cx, |g| g.toolbar_buttons = Toolbar::default());
                 })),
         )
     }

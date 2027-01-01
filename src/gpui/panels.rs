@@ -5,6 +5,8 @@ mod commands;
 mod help;
 #[path = "menu.rs"]
 mod menu;
+#[path = "settings.rs"]
+mod settings;
 use super::{
     Explorer,
     input::{InputEvent, TextInput},
@@ -15,7 +17,6 @@ use super::{
 use crate::{
     archive::Mode,
     language::{Language, tr},
-    preferences::colors::COLORS,
 };
 use fast_explorer::{
     navigation,
@@ -52,7 +53,7 @@ impl Panel {
 }
 
 pub struct Panels {
-    section: usize,
+    settings: Option<Box<settings::Dialog>>,
     chapter: Option<usize>,
     rename_tag: Option<String>,
     remove_tag: Option<String>,
@@ -161,7 +162,7 @@ impl Panels {
         )
         .detach();
         Self {
-            section: 0,
+            settings: None,
             chapter: None,
             rename_tag: None,
             remove_tag: None,
@@ -174,6 +175,7 @@ impl Panels {
         }
     }
     pub fn clear_transient(&mut self) {
+        self.settings = None;
         self.note = None;
         self.prefix.reset();
         self.current = None;
@@ -365,13 +367,11 @@ impl Explorer {
             }
         });
     }
-    pub fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_panel(Panel::Settings, window, cx)
-    }
     pub fn commands_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_panel(Panel::Commands, window, cx)
     }
     fn close_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.panels.settings = None;
         self.panels.current = None;
         self.focus_list(w, cx)
     }
@@ -553,6 +553,9 @@ impl Explorer {
         let key = event.keystroke.key.as_str();
         let m = event.keystroke.modifiers;
         if self.panels.current.is_some() {
+            if self.settings_key(event, cx) {
+                return true;
+            }
             if key == "escape" {
                 self.close_panel(window, cx);
             }
@@ -748,89 +751,46 @@ impl Explorer {
         }
         body
     }
-    fn settings_view(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        match self.panels.section {
-            1 => return self.general_options(p, cx),
-            2 => return self.list_options(p, cx),
-            3 => return self.background_options(p, cx),
-            4 => return self.toolbar_options(p, cx),
-            5 => return self.menu_options(p, cx),
-            _ => {}
+    fn panel_input(&self, mut panel: Stateful<Div>, current: Panel, p: Palette) -> Stateful<Div> {
+        if matches!(current, Panel::Commands | Panel::Favorites | Panel::Tags) {
+            let help = match current {
+                Panel::Tags if self.panels.rename_tag.is_some() => {
+                    "新しいタグ名を入力して Enter で確定"
+                }
+                Panel::Tags => "名前を入力して Enter で作成・割り当て。＋ で選択項目への付け外し",
+                Panel::Favorites => {
+                    "絞り込み、または表示名を入力して Enter で現在のフォルダーを登録"
+                }
+                _ => "操作名または絶対パスを入力。/ でコマンド一覧",
+            };
+            panel = panel
+                .child(div().text_color(rgb(p.sub)).child(tr(help)))
+                .child(
+                    div()
+                        .flex_none()
+                        .p(px(6.))
+                        .border_1()
+                        .rounded(px(4.))
+                        .border_color(rgb(p.accent))
+                        .child(self.panels.search.clone()),
+                );
         }
-        let mut body = div().flex().flex_col().gap(px(10.)).child(tr("テーマ"));
-        let mut choices = div().flex().gap(px(8.));
-        for (i, (label, dark)) in [
-            ("システムに合わせる", None),
-            ("ライト", Some(false)),
-            ("ダーク", Some(true)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            choices = choices.child(
-                line(i, tr(label), p)
-                    .when(self.dark == dark, |d| d.bg(rgb(p.select)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.dark = dark;
-                        this.sync_appearance(cx);
-                    })),
-            );
+        if let Some(note) = &self.panels.note {
+            panel = panel.child(div().text_color(rgb(p.accent)).child(note.clone()));
         }
-        body = body.child(choices).child(tr("テーマカラー"));
-        let mut colors = div().flex().flex_wrap().gap(px(6.));
-        for (i, c) in COLORS.iter().copied().enumerate() {
-            colors = colors.child(
-                div()
-                    .id(("color", i))
-                    .cursor_pointer()
-                    .size(px(28.))
-                    .rounded(px(8.))
-                    .bg(rgb(c.main.0))
-                    .border_2()
-                    .border_color(rgb(if self.scheme == c { p.accent } else { p.line }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.scheme = c;
-                        this.sync_appearance(cx)
-                    })),
-            );
-        }
-        body = body
-            .child(colors)
-            .child(self.scheme.display_name())
-            .child(tr("言語"));
-        let mut langs = div().flex().flex_wrap().gap(px(4.));
-        for (i, lang) in Language::all().enumerate() {
-            langs = langs.child(
-                line(100 + i, lang.name(), p)
-                    .when(lang == crate::language::current(), |d| d.bg(rgb(p.select)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        lang.activate();
-                        this.sync_appearance(cx);
-                    })),
-            );
-        }
-        body = body.child(langs);
-        for (i, (label, panel)) in [
-            ("お気に入り", Panel::Favorites),
-            ("タグ", Panel::Tags),
-            ("操作ガイド", Panel::Guide),
-            ("更新履歴", Panel::Changes),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            body = body.child(
-                line(i + 500, tr(label), p)
-                    .on_click(cx.listener(move |this, _, w, cx| this.show_panel(panel, w, cx))),
-            );
-        }
-        body.child(format!(
-            "Fast Explorer  {} · GPUI",
-            env!("CARGO_PKG_VERSION")
-        ))
+        panel
     }
-    pub fn panel_overlay(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+
+    pub fn panel_overlay(
+        &self,
+        p: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let current = self.panels.current?;
+        if let Some(dialog) = self.panels.settings.as_deref() {
+            return Some(self.settings_overlay(dialog, window, cx));
+        }
         let mut panel = div()
             .id("panel-content")
             .flex()
@@ -844,7 +804,7 @@ impl Explorer {
             .p(px(14.))
             .gap(px(8.));
         let mut content = div()
-            .id(("options", self.panels.section))
+            .id("options")
             .flex()
             .flex_col()
             .min_h_0()
@@ -862,63 +822,7 @@ impl Explorer {
                     ),
             );
         }
-        if current == Panel::Settings {
-            let mut row = div()
-                .flex()
-                .flex_none()
-                .flex_wrap()
-                .gap(px(5.))
-                .pb(px(6.))
-                .border_b_1()
-                .border_color(rgb(p.line));
-            for (i, label) in [
-                "外観",
-                "全般",
-                "一覧とタブ",
-                "背景画像",
-                "操作バー",
-                "右クリックメニュー",
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                row = row.child(
-                    line(i + 9100, tr(label), p)
-                        .when(self.panels.section == i, |d| {
-                            d.bg(rgb(p.select)).text_color(rgb(p.accent))
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.panels.section = i;
-                            cx.notify();
-                        })),
-                );
-            }
-            panel = panel.child(row);
-        }
-        if matches!(current, Panel::Commands | Panel::Favorites | Panel::Tags) {
-            let help = match current {
-                Panel::Tags if self.panels.rename_tag.is_some() => {
-                    "新しいタグ名を入力して Enter で確定"
-                }
-                Panel::Tags => "名前を入力して Enter で作成・割り当て。＋ で選択項目への付け外し",
-                Panel::Favorites => {
-                    "絞り込み、または表示名を入力して Enter で現在のフォルダーを登録"
-                }
-                _ => "操作名または絶対パスを入力。/ でコマンド一覧",
-            };
-            panel = panel.child(div().text_color(rgb(p.sub)).child(help)).child(
-                div()
-                    .flex_none()
-                    .p(px(6.))
-                    .border_1()
-                    .rounded(px(4.))
-                    .border_color(rgb(p.accent))
-                    .child(self.panels.search.clone()),
-            );
-        }
-        if let Some(note) = &self.panels.note {
-            panel = panel.child(div().text_color(rgb(p.accent)).child(note.clone()));
-        }
+        panel = self.panel_input(panel, current, p);
         match current {
             Panel::Commands
                 if self
@@ -947,17 +851,12 @@ impl Explorer {
                     );
                 }
             }
-            Panel::Settings => content = content.child(self.settings_view(p, cx)),
-            Panel::Guide | Panel::Changes => {
-                panel = self.help(panel, current == Panel::Guide, p, cx);
-            }
+            Panel::Settings | Panel::Guide | Panel::Changes => return None,
             Panel::Favorites | Panel::Tags => {
                 content = content.child(self.edit_library(current, p, cx))
             }
         }
-        if !matches!(current, Panel::Guide | Panel::Changes) {
-            panel = panel.child(content);
-        }
+        panel = panel.child(content);
         if let Panel::Menu(position, _) = current {
             return Some(
                 deferred(

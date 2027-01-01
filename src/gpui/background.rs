@@ -138,6 +138,24 @@ struct State {
 pub struct Background(Rc<RefCell<State>>);
 
 impl Background {
+    // 設定用の下書きには画像や読み込みジョブを複製しない。
+    pub(super) fn draft(&self) -> Self {
+        let shared = self.0.borrow();
+        Self(Rc::new(RefCell::new(State {
+            design: shared.design.clone(),
+            error: shared.error.clone(),
+            ..Default::default()
+        })))
+    }
+
+    pub(super) fn apply(&self, draft: &Self) {
+        self.0.borrow_mut().design = draft.0.borrow().design.clone();
+    }
+
+    pub(super) fn toggle_border(&self) {
+        self.0.borrow_mut().design.border ^= true;
+    }
+
     pub fn read_shared(&self, data: &Value) {
         self.0.borrow_mut().design.read_shared(data);
     }
@@ -262,13 +280,15 @@ impl Explorer {
     }
 
     fn pick_background(&mut self, cx: &mut Context<Self>) {
-        let mut state = self.background.0.borrow_mut();
+        let draft = self.settings_image();
+        let mut state = draft.0.borrow_mut();
         if state.picking {
             return;
         }
         state.picking = true;
         state.error = None;
         drop(state);
+        let weak = Rc::downgrade(&draft.0);
         let owner = Owner::current();
         let task = cx.background_spawn(async move {
             owner
@@ -277,17 +297,20 @@ impl Explorer {
         });
         cx.spawn(async move |this, cx| {
             let selected = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.background.0.borrow_mut().picking = false;
+            // 参照中に下書きが破棄されたら、別の設定画面へ結果を持ち越さない。
+            let Some(draft) = weak.upgrade().map(Background) else {
+                return;
+            };
+            let _ = this.update(cx, |_, cx| {
+                draft.0.borrow_mut().picking = false;
                 match selected {
                     Ok(Some(path)) => match path.into_os_string().into_string() {
-                        Ok(value) => this.background.set_path(value, cx),
+                        Ok(value) => draft.set_path(value, cx),
                         Err(_) => {
-                            this.background.0.borrow_mut().error =
-                                Some(tr("画像パスを保存できません").into())
+                            draft.0.borrow_mut().error = Some(tr("画像パスを保存できません").into())
                         }
                     },
-                    Err(error) => this.background.0.borrow_mut().error = Some(error),
+                    Err(error) => draft.0.borrow_mut().error = Some(error),
                     Ok(None) => {}
                 }
                 cx.notify();
@@ -297,8 +320,13 @@ impl Explorer {
         cx.notify();
     }
 
-    pub fn background_options(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let mut state = self.background.0.borrow_mut();
+    pub fn background_options(
+        &self,
+        draft: &Background,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut state = draft.0.borrow_mut();
         let design = state.design.clone();
         let field = state
             .editor
@@ -312,7 +340,7 @@ impl Explorer {
                 cx.subscribe(&input, |this, field, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Submit) {
                         let path = field.read(cx).text().to_owned();
-                        this.background.set_path(path, cx);
+                        this.settings_image().set_path(path, cx);
                     }
                 })
                 .detach();
@@ -320,43 +348,44 @@ impl Explorer {
             })
             .clone();
         let slider = state.slider.clone();
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap(px(6.))
-            .child(tr("背景画像"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(p.line))
-                            .px(px(6.))
-                            .h(px(28.))
-                            .child(field.clone()),
-                    )
-                    .child(choice(0, "適用", false, p).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            let path = field.read(cx).text().to_owned();
-                            this.background.set_path(path, cx);
-                        },
-                    )))
-                    .child(
-                        choice(1, "参照…", false, p)
-                            .when(state.picking, |d| d.opacity(0.5))
-                            .on_click(cx.listener(|this, _, _, cx| this.pick_background(cx))),
-                    )
-                    .child(choice(2, "解除", false, p).on_click(
-                        cx.listener(|this, _, _, cx| this.background.set_path(String::new(), cx)),
-                    )),
-            );
+        let mut list =
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(px(6.))
+                .child(tr("背景画像"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(p.line))
+                                .px(px(6.))
+                                .h(px(28.))
+                                .child(field.clone()),
+                        )
+                        .child(choice(0, "適用", false, p).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                let path = field.read(cx).text().to_owned();
+                                this.settings_image().set_path(path, cx);
+                            },
+                        )))
+                        .child(
+                            choice(1, "参照…", false, p)
+                                .when(state.picking, |d| d.opacity(0.5))
+                                .on_click(cx.listener(|this, _, _, cx| this.pick_background(cx))),
+                        )
+                        .child(choice(2, "解除", false, p).on_click(cx.listener(
+                            |this, _, _, cx| this.settings_image().set_path(String::new(), cx),
+                        ))),
+                );
         if let Some(error) = &state.error {
             list = list.child(
                 div()
@@ -388,31 +417,32 @@ impl Explorer {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                    this.background.0.borrow_mut().sliding = true;
-                    this.background.slide(e.position.x);
-                    cx.refresh_windows();
+                    this.settings_image().0.borrow_mut().sliding = true;
+                    this.settings_image().slide(e.position.x);
+                    cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                if e.dragging() && this.background.0.borrow().sliding {
-                    this.background.slide(e.position.x);
-                    cx.refresh_windows();
+                if e.dragging() && this.settings_image().0.borrow().sliding {
+                    this.settings_image().slide(e.position.x);
+                    cx.notify();
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.background.0.borrow_mut().sliding = false),
+                cx.listener(|this, _, _, _| this.settings_image().0.borrow_mut().sliding = false),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.background.0.borrow_mut().sliding = false),
+                cx.listener(|this, _, _, _| this.settings_image().0.borrow_mut().sliding = false),
             );
         let step = |id, label, delta: i8| {
             choice(id, label, false, p).on_click(cx.listener(move |this, _, _, cx| {
-                let mut state = this.background.0.borrow_mut();
+                let bg = this.settings_image();
+                let mut state = bg.0.borrow_mut();
                 state.design.opacity = state.design.opacity.saturating_add_signed(delta).min(100);
                 drop(state);
-                cx.refresh_windows();
+                cx.notify();
             }))
         };
         list = list.child(
@@ -430,8 +460,8 @@ impl Explorer {
         for (i, &(mode, label)) in MODES.iter().enumerate() {
             modes = modes.child(choice(i + 5, label, design.mode == mode, p).on_click(
                 cx.listener(move |this, _, _, cx| {
-                    this.background.0.borrow_mut().design.mode = mode;
-                    cx.refresh_windows();
+                    this.settings_image().0.borrow_mut().design.mode = mode;
+                    cx.notify();
                 }),
             ));
         }
@@ -446,31 +476,19 @@ impl Explorer {
                 choice(i + 10, label, active == value, p)
                     .when(i == 3, |d| d.ml(px(12.)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let mut state = this.background.0.borrow_mut();
+                        let bg = this.settings_image();
+                        let mut state = bg.0.borrow_mut();
                         if i < 3 {
                             state.design.x = value;
                         } else {
                             state.design.y = value;
                         }
                         drop(state);
-                        cx.refresh_windows();
+                        cx.notify();
                     })),
             );
         }
-        list.child(modes).child(axes).child(
-            choice(
-                16,
-                "複数のウィンドウを開いたときに識別枠を表示",
-                design.border,
-                p,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                let mut state = this.background.0.borrow_mut();
-                state.design.border = !state.design.border;
-                drop(state);
-                cx.refresh_windows();
-            })),
-        )
+        list.child(modes).child(axes)
     }
 }
 

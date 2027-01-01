@@ -53,14 +53,22 @@ impl Run {
     }
 }
 impl Explorer {
-    pub(super) fn menu_options(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    pub(super) fn menu_options(
+        &self,
+        menu: crate::preferences::menu::Favorites,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut body = div()
             .flex()
             .flex_col()
             .flex_none()
             .gap(px(4.))
-            .child("よく使う操作を右クリックメニューの先頭に表示");
-        let favorite = self.general.menu.items().collect::<Vec<_>>();
+            .child(super::tr("よく使う操作"))
+            .child(div().text_color(rgb(p.sub)).child(super::tr(
+                "右クリックした場所で使える操作だけを表示します。",
+            )));
+        let favorite = menu.items().collect::<Vec<_>>();
         for (i, item) in favorite
             .iter()
             .copied()
@@ -83,21 +91,35 @@ impl Explorer {
                             .flex_1()
                             .when(enabled, |d| d.bg(rgb(p.select)))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if enabled {
-                                    this.general.menu.remove(i)
-                                } else {
-                                    this.general.menu.add(item)
-                                }
-                                this.sync_appearance(cx);
+                                this.edit_general(cx, |g| {
+                                    if enabled {
+                                        g.menu.remove(i)
+                                    } else {
+                                        g.menu.add(item)
+                                    }
+                                });
                             })),
                     )
-                    .when(enabled && i > 0, |d| {
-                        d.child(button(("menu-up", i), "\u{e74a}", p).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.general.menu.move_up(i);
-                                this.sync_appearance(cx);
-                            },
-                        )))
+                    .when(enabled, |d| {
+                        let mut row = d;
+                        for (name, icon, pos) in [
+                            ("menu-up", "\u{e74a}", (i > 0).then_some(i)),
+                            (
+                                "menu-down",
+                                "\u{e74b}",
+                                (i + 1 < favorite.len()).then_some(i + 1),
+                            ),
+                        ] {
+                            let arrow = button((name, i), icon, p);
+                            row = row.child(if let Some(index) = pos {
+                                arrow.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.edit_general(cx, |g| g.menu.move_up(index));
+                                }))
+                            } else {
+                                arrow.opacity(0.35)
+                            });
+                        }
+                        row
                     }),
             );
         }

@@ -8,6 +8,7 @@ use std::{path::PathBuf, time::Instant};
 
 pub(super) enum Event {
     Command(String),
+    Settings,
     Focus,
     FocusLeft,
     Hide,
@@ -64,6 +65,7 @@ impl Explorer {
         cx.subscribe_in(&right, window, |this, right, event, window, cx| {
             match *event {
                 Event::Command(ref input) => this.slash_left(input, window, cx),
+                Event::Settings => this.settings(window, cx),
                 Event::FocusLeft => {
                     this.layout.right_active = false;
                     this.focus_list(window, cx);

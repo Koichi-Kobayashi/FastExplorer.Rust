@@ -1,6 +1,6 @@
 //! リポジトリの翻訳済み文書を埋め込む。通常版の仕様を GPUI の説明と混同しないよう
 //! 案内を常時表示し、目次で選んだ章だけを画面に組み立てる。
-use super::{Explorer, Language, Palette, Panel, button, glyph, line};
+use super::{Explorer, Language, Palette, button, glyph, line};
 use gpui::{Context, Div, Stateful, div, prelude::*, px, rgb};
 
 struct Book {
@@ -169,7 +169,7 @@ impl Explorer {
                     .child(button("help-back", "\u{e72b}", p).on_click(cx.listener(
                         |this, _, w, cx| {
                             if this.panels.chapter.take().is_none() {
-                                this.show_panel(Panel::Settings, w, cx);
+                                this.settings_home(w, cx);
                             }
                             cx.notify();
                         },

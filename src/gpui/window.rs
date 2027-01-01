@@ -34,9 +34,15 @@ impl Explorer {
     pub(super) fn install_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_identity(window, true);
         let weak = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            weak.update(cx, |this, cx| !this.any_pane_blocked(cx))
-                .unwrap_or(true)
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| {
+                // 設定中の Alt+F4 はダイアログだけに届ける。
+                if this.accept_settings(window, cx) {
+                    return false;
+                }
+                !this.any_pane_blocked(cx)
+            })
+            .unwrap_or(true)
         });
         cx.observe_window_activation(window, |this, window, cx| {
             let old = this.identity.visible_number();

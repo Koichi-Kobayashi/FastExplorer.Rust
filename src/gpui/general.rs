@@ -1,12 +1,6 @@
 //! 両ペインで共有する設定。ジェスチャーの途中経過だけは個別に持つ。
-use super::{
-    Explorer,
-    model::Action,
-    profile::flag,
-    view::{Palette, glyph},
-};
-use crate::language::tr;
-use gpui::{Context, Div, ScrollDelta, ScrollEvent, div, prelude::*, px, rgb};
+use super::{Explorer, model::Action, profile::flag};
+use gpui::{Context, ScrollDelta, ScrollEvent, px};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -142,65 +136,6 @@ impl Explorer {
         }
         cx.stop_propagation();
         true
-    }
-    pub(super) fn general_options(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        type Toggle = fn(&mut General) -> &mut bool;
-        let toggles: [(&str, Toggle); 10] = [
-            ("戻るボタンでフォルダーの履歴を戻る", |g| {
-                &mut g.mouse_history
-            }),
-            ("タッチパッドで戻る・進む", |g| &mut g.swipe),
-            ("サイドバーの余白クリックで開閉", |g| {
-                &mut g.toggle_blank
-            }),
-            ("コマンドバーを表示", |g| &mut g.toolbar),
-            ("名前列のみで行を選択", |g| &mut g.name_only),
-            ("縦タブを選択中のタブの後ろに追加", |g| {
-                &mut g.after
-            }),
-            ("クイック アクセス", |g| &mut g.quick),
-            ("ネットワークの場所", |g| &mut g.network),
-            ("最近使用したファイル", |g| &mut g.recent),
-            ("Windows の右クリックメニューを利用", |g| {
-                &mut g.legacy
-            }),
-        ];
-        let mut root = div().flex_none().flex().flex_col().gap(px(5.));
-        for (i, (label, field)) in toggles.into_iter().enumerate() {
-            if i == 0 || i == 6 {
-                root = root.child(div().mt(px(6.)).child(tr(if i == 0 {
-                    "全般"
-                } else {
-                    "ホーム"
-                })));
-            }
-            let mut snapshot = self.general;
-            let on = *field(&mut snapshot);
-            root =
-                root.child(
-                    div()
-                        .id(("setting", i))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(9.))
-                        .px(px(6.))
-                        .h(px(29.))
-                        .rounded_md()
-                        .hover(|s| s.bg(rgb(p.hover)))
-                        .child(
-                            glyph(if on { "\u{e73a}" } else { "\u{e739}" })
-                                .text_color(rgb(if on { p.accent } else { p.sub })),
-                        )
-                        .child(tr(label))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let flag = field(&mut this.general);
-                            *flag = !*flag;
-                            this.sync_appearance(cx);
-                        })),
-                );
-        }
-        root
     }
 }
 

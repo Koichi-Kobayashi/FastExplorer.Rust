@@ -1,9 +1,9 @@
 //! 全体設定とタブ単位の設定を分離する。列幅や日時の形式を複製せず、
 //! タブを閉じて開き直したときも、倍率・アイコン表示はそのタブと一緒に移動する。
 use super::super::profile::{flag, num};
-use super::{Columns, Explorer, Palette, glyph, tr};
+use super::{Columns, tr};
 use crate::{dates::Format, preferences::Density};
-use gpui::{Context, Div, ScrollHandle, div, point, prelude::*, px, rgb};
+use gpui::{ScrollHandle, point, px};
 use serde_json::{Value, json};
 use std::{cell::Cell, rc::Rc};
 
@@ -266,82 +266,6 @@ impl Columns {
         }
         view.previous = Some(layout);
         style.0.set(view);
-    }
-}
-
-#[derive(Clone, Copy)]
-enum OptionChoice {
-    Density(Density),
-    Date(Format),
-    Horizontal,
-    Vertical,
-}
-
-impl Explorer {
-    pub fn list_options(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        use crate::preferences::Density::{Comfortable, Compact, Standard};
-        use OptionChoice::*;
-        let options = self.columns.options;
-        let mut list = div().flex().flex_col().gap(px(6.)).flex_none();
-        let mut row = div();
-        for (i, (label, choice)) in [
-            ("コンパクト", Density(Compact)),
-            ("標準", Density(Standard)),
-            ("ゆったり", Density(Comfortable)),
-            ("横罫線を表示", Horizontal),
-            ("縦罫線を表示", Vertical),
-            ("アプリ", Date(Format::App)),
-            ("システム", Date(Format::System)),
-            ("汎用（秒付き）", Date(Format::Universal)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if matches!(i, 0 | 3 | 5) {
-                if i != 0 {
-                    list = list.child(row);
-                }
-                if i != 3 {
-                    list = list.child(tr(if i == 0 {
-                        "詳細一覧"
-                    } else {
-                        "日時の表示形式"
-                    }));
-                }
-                row = div().flex().flex_wrap().gap(px(6.)).flex_none();
-            }
-            let checked = match choice {
-                Density(d) => options.density == d,
-                Date(d) => options.dates == d,
-                Horizontal => options.horizontal,
-                Vertical => options.vertical,
-            };
-            let tile = div()
-                .id(("view-option", i))
-                .flex()
-                .h(px(30.))
-                .gap(px(5.))
-                .items_center()
-                .cursor_pointer()
-                .px(px(8.))
-                .rounded_md()
-                .when(checked, |d| d.bg(rgb(p.select)))
-                .when(!checked, |d| d.bg(rgb(p.bar)).hover(|s| s.bg(rgb(p.hover))))
-                .child(glyph(if checked { "\u{e73e}" } else { "" }).text_color(rgb(p.accent)))
-                .child(tr(label))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let options = &mut this.columns.options;
-                    match choice {
-                        Density(d) => options.density = d,
-                        Date(d) => options.dates = d,
-                        Horizontal => options.horizontal ^= true,
-                        Vertical => options.vertical ^= true,
-                    }
-                    this.sync_appearance(cx);
-                }));
-            row = row.child(tile);
-        }
-        list.child(row)
     }
 }
 
