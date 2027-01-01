@@ -291,9 +291,15 @@ impl Paste {
         let mut targets = HashSet::new();
         let mut repeated = HashSet::new();
         for (index, path) in paths.iter().enumerate() {
-            sources
-                .entry(path.clone())
-                .or_insert_with(|| TransferSource::capture(path, &mut parents));
+            // 同じ項目が二重に通知されたドロップは、最初の一件も転送せずに中止する。
+            // ファイル名だけが同じ場合や別フォルダーの項目は従来どおり比較に進める。
+            let source = sources.entry(path.clone());
+            if origin == Origin::Drop
+                && matches!(source, std::collections::hash_map::Entry::Occupied(_))
+            {
+                return Err("同じ項目が複数回指定されたため、ドロップを中止しました。".into());
+            }
+            source.or_insert_with(|| TransferSource::capture(path, &mut parents));
             let name = path.file_name().ok_or("項目名を取得できません")?;
             let info = path.metadata().map_err(|e| e.to_string())?;
             if info.is_dir()
@@ -740,6 +746,37 @@ mod tests {
                 Phase::Choose
             },
         }
+    }
+
+    #[test]
+    fn drop_rejects_a_repeated_source_but_reviews_equal_names_from_distinct_folders()
+    -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let dest = root.path().join("転送先");
+        let other = root.path().join("別");
+        std::fs::create_dir(&dest)?;
+        std::fs::create_dir(&other)?;
+        let a = root.path().join("日程.txt");
+        let b = other.join("日程.txt");
+        std::fs::write(&a, b"one")?;
+        std::fs::write(&b, b"two")?;
+        assert!(
+            Paste::prepare(
+                vec![a.clone(), a.clone()],
+                dest.clone(),
+                false,
+                Origin::Drop
+            )
+            .is_err()
+        );
+        let Ok(Effect::Ask(Question::Transfer(plan))) =
+            Paste::prepare(vec![a, b], dest.clone(), false, Origin::Drop)
+        else {
+            panic!("同名の別ファイルは競合として比較する");
+        };
+        assert_eq!(plan.pending, 2);
+        assert!(std::fs::read_dir(dest)?.next().is_none());
+        Ok(())
     }
 
     #[test]

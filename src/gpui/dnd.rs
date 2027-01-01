@@ -4,10 +4,12 @@ use super::{Explorer, model::Tab, operations::Command, view::Palette};
 use crate::language::{item_count, tr};
 use fast_explorer::shell::menu::Prepared;
 use gpui::{
-    Bounds, Context, Div, ExternalPaths, Pixels, Point, Stateful, Window, div, prelude::*, px, rgb,
+    Bounds, Context, Div, ExternalPaths, Modifiers, Pixels, Point, Stateful, Window, div,
+    prelude::*, px, rgb,
 };
 use std::{
     cell::{Cell, RefCell},
+    os::windows::ffi::OsStrExt,
     path::{Component, Path, PathBuf, Prefix},
     sync::{Arc, Weak},
     time::Duration,
@@ -89,8 +91,70 @@ struct DragLabel {
     external: bool,
 }
 
-fn moving(ctrl: bool, shift: bool) -> bool {
-    shift && !ctrl
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Intent {
+    Copy,
+    Move,
+}
+
+// Alt を押して開始した外向きの操作はここに来ない。開始後の Alt や Ctrl+Shift は
+// リンクを意味するため、タブでも一覧でも勝手にコピーや移動へ変更しない。
+fn internal_intent(m: Modifiers) -> Option<Intent> {
+    match (m.alt, m.control, m.shift) {
+        (true, _, _) | (_, true, true) => None,
+        (_, _, true) => Some(Intent::Move),
+        _ => Some(Intent::Copy),
+    }
+}
+
+const MAX_HDROP: usize = 64 * 1024 * 1024;
+
+// 通常版 shell::drop_data と同じ上限。GPUI が既に展開したパスを受け取るため、
+// ここではアプリ側で複製する前に、DROPFILES 相当のサイズを検査する。
+// 20 バイトのヘッダー、各パス末尾の NUL、最後の追加 NUL を含める。
+fn fits_hdrop(paths: &[PathBuf], limit: usize) -> bool {
+    let Some(payload) = limit.checked_sub(20 + 2) else {
+        return false;
+    };
+    if paths.is_empty() || paths.len() > payload / 2 {
+        return false;
+    }
+    let units = payload / 2 - paths.len();
+    // まず UTF-16 単位数の上界で判定する。境界付近の日本語・絵文字だけ正確に数え直す。
+    paths
+        .iter()
+        .try_fold(units, |left, p| left.checked_sub(p.as_os_str().len()))
+        .is_some()
+        || paths
+            .iter()
+            .try_fold(units, |left, p| {
+                left.checked_sub(p.as_os_str().encode_wide().count())
+            })
+            .is_some()
+}
+
+enum Payload<'a> {
+    Internal(&'a FileDrag),
+    External(&'a [PathBuf]),
+}
+
+impl Payload<'_> {
+    fn accept(self, folder: &Path, modifiers: Modifiers) -> Option<(Vec<PathBuf>, Intent)> {
+        if SENDING.get() {
+            return None;
+        }
+        match self {
+            Self::Internal(drag) => {
+                let action = internal_intent(modifiers)?;
+                let paths = drag.paths.take();
+                allowed(&paths, folder).then_some((paths, action))
+            }
+            // Windows 版 GPUI は送信元に DROPEFFECT_COPY を返す。
+            // 送信元の移動許可を取得できないので、Shift を押していてもコピー専用。
+            Self::External(paths) => (fits_hdrop(paths, MAX_HDROP) && allowed(paths, folder))
+                .then(|| (paths.to_vec(), Intent::Copy)),
+        }
+    }
 }
 
 impl Render for DragLabel {
@@ -98,10 +162,12 @@ impl Render for DragLabel {
         let modifiers = window.modifiers();
         let action = if self.external {
             "外部へコピー"
-        } else if moving(modifiers.control, modifiers.shift) {
-            tr("移動")
         } else {
-            tr("コピー")
+            match internal_intent(modifiers) {
+                Some(Intent::Move) => tr("移動"),
+                Some(Intent::Copy) => tr("コピー"),
+                None => tr("ドロップ不可"),
+            }
         };
         let p = self.palette;
         div()
@@ -149,10 +215,15 @@ fn file_path(path: &Path) -> bool {
     let Some(Component::Prefix(prefix)) = parts.next() else {
         return false;
     };
-    if !matches!(
-        prefix.kind(),
-        Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _)
-    ) {
+    if prefix.as_os_str().as_encoded_bytes().contains(&0)
+        || !matches!(
+            prefix.kind(),
+            Prefix::Disk(_)
+                | Prefix::VerbatimDisk(_)
+                | Prefix::UNC(_, _)
+                | Prefix::VerbatimUNC(_, _)
+        )
+    {
         return false;
     }
     parts.all(|part| match part {
@@ -404,22 +475,11 @@ impl Explorer {
             )
             .on_drop(cx.listener(move |this, drag: &FileDrag, window, cx| {
                 cx.stop_propagation();
-                let m = window.modifiers();
-                if !(m.alt || m.control && m.shift) {
-                    this.receive_tab_drop(
-                        id,
-                        &internal,
-                        drag.paths.take(),
-                        moving(m.control, m.shift),
-                        window,
-                        cx,
-                    );
-                }
+                this.receive_tab_drop(id, &internal, Payload::Internal(drag), window, cx);
             }))
             .on_drop(cx.listener(move |this, files: &ExternalPaths, window, cx| {
                 cx.stop_propagation();
-                // 外部へ返す OLE の効果と同じく、ここもコピー専用。
-                this.receive_tab_drop(id, &external, files.paths().to_vec(), false, window, cx);
+                this.receive_tab_drop(id, &external, Payload::External(files.paths()), window, cx);
             }))
     }
 
@@ -427,8 +487,7 @@ impl Explorer {
         &mut self,
         id: u64,
         folder: &Path,
-        paths: Vec<PathBuf>,
-        moving: bool,
+        payload: Payload<'_>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -437,10 +496,10 @@ impl Explorer {
                 .pages
                 .iter()
                 .any(|page| tab_matches(&page.tab, id, folder))
-            && allowed(&paths, folder)
+            && let Some((paths, action)) = payload.accept(folder, window.modifiers())
         {
             // 実体の照合と同名の確認は一覧へのドロップと同じワーカーで行う。
-            self.confirm_drop(paths, folder.to_owned(), moving, window, cx);
+            self.confirm_drop(paths, folder.to_owned(), action == Intent::Move, window, cx);
         }
     }
 
@@ -463,31 +522,23 @@ impl Explorer {
             .drag_over::<FileDrag>(move |style, _, _, _| style.bg(highlight))
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(highlight))
             .on_drop(cx.listener(move |this, drag: &FileDrag, window, cx| {
-                let modifiers = window.modifiers();
-                this.receive_drop(
-                    row,
-                    drag.paths.take(),
-                    moving(modifiers.control, modifiers.shift),
-                    window,
-                    cx,
-                );
+                cx.stop_propagation();
+                this.receive_drop(row, Payload::Internal(drag), window, cx);
             }))
             .on_drop(cx.listener(move |this, files: &ExternalPaths, window, cx| {
-                // Windows 版 GPUI の IDropTarget は送信元に DROPEFFECT_COPY を返す。
-                // ここで移動すると送信元の想定と違ってしまうため、外部からは常にコピーする。
-                this.receive_drop(row, files.paths().to_vec(), false, window, cx);
+                cx.stop_propagation();
+                this.receive_drop(row, Payload::External(files.paths()), window, cx);
             }))
     }
 
     fn receive_drop(
         &mut self,
         row: Option<usize>,
-        paths: Vec<PathBuf>,
-        moving: bool,
+        payload: Payload<'_>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if SENDING.get() || !self.accepts_file_drop() {
+        if !self.accepts_file_drop() {
             return;
         }
         let tab = self.tab();
@@ -499,8 +550,8 @@ impl Explorer {
         } else {
             tab.path().to_owned()
         };
-        if allowed(&paths, &folder) {
-            self.confirm_drop(paths, folder, moving, window, cx);
+        if let Some((paths, action)) = payload.accept(&folder, window.modifiers()) {
+            self.confirm_drop(paths, folder, action == Intent::Move, window, cx);
         }
     }
 }
@@ -543,11 +594,74 @@ mod tests {
     }
 
     #[test]
-    fn only_explicit_shift_moves_an_internal_selection() {
-        assert!(moving(false, true));
-        assert!(!moving(false, false));
-        assert!(!moving(true, true));
-        assert!(!moving(true, false));
+    fn internal_tab_and_list_agree_on_copy_move_and_unsupported_links() {
+        let folder = Path::new(r"C:\先");
+        let paths = [PathBuf::from(r"C:\元\資料.txt")];
+        for bits in 0..8 {
+            let m = Modifiers {
+                control: bits & 1 != 0,
+                shift: bits & 2 != 0,
+                alt: bits & 4 != 0,
+                ..Default::default()
+            };
+            let drag = FileDrag::default();
+            drag.paths.replace(paths.to_vec());
+            let expected = match bits {
+                0 | 1 => Some(Intent::Copy),
+                2 => Some(Intent::Move),
+                _ => None,
+            };
+            assert_eq!(
+                Payload::Internal(&drag).accept(folder, m).map(|(_, a)| a),
+                expected
+            );
+            assert_eq!(
+                Payload::External(&paths).accept(folder, m).unwrap().1,
+                Intent::Copy
+            );
+        }
+    }
+
+    #[test]
+    fn hdrop_counts_utf16_separators_and_final_nul_without_opening_files() {
+        let paths = [
+            PathBuf::from(r"C:\元\資料😀.txt"),
+            PathBuf::from(r"\\server\share\別\資料😀.txt"),
+        ];
+        let expected = 20
+            + 2 * ("C:\\元\\資料😀.txt\0\\\\server\\share\\別\\資料😀.txt\0\0"
+                .encode_utf16()
+                .count());
+        assert!(fits_hdrop(&paths, expected));
+        assert!(!fits_hdrop(&paths, expected - 1));
+        assert!(!fits_hdrop(&paths, 0));
+        assert!(!fits_hdrop(&[], MAX_HDROP));
+        assert!(
+            Payload::External(&paths)
+                .accept(Path::new(r"D:\先"), Modifiers::default())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn external_drop_rejects_self_export_and_invalid_batches() {
+        let folder = Path::new(r"D:\先");
+        let good = PathBuf::from(r"\\?\C:\資料\受領済み.pdf");
+        let accept =
+            |paths: &[PathBuf]| Payload::External(paths).accept(folder, Modifiers::default());
+        SENDING.set(true);
+        let result = accept(std::slice::from_ref(&good));
+        SENDING.set(false);
+        assert!(result.is_none());
+        assert!(accept(std::slice::from_ref(&good)).is_some());
+        for bad in [
+            "tag:資料",
+            "network:",
+            r"\\.\PhysicalDrive0",
+            "\\\\server\0\\share\\a.txt",
+        ] {
+            assert!(accept(&[good.clone(), PathBuf::from(bad)]).is_none());
+        }
     }
 
     #[test]
