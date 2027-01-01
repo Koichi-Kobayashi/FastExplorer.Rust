@@ -32,6 +32,7 @@ impl Explorer {
             self.column_version = other.column_version;
             let previous = self.columns.layout;
             self.columns = other.columns.clone();
+            self.last_width_visit = None;
             for tab in &mut self.tabs {
                 tab.columns_changed(previous, self.columns.layout, ctx);
             }

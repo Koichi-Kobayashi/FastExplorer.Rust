@@ -742,6 +742,7 @@ impl Screen {
         app: &mut Explorer,
     ) -> (Vec<Message>, Option<divider::Grip>) {
         self.rename_field.set(None);
+        app.visit_widths();
         let mut out = Vec::new();
         let editing = app.edit.is_some() || !ui.is_enabled();
         let p = Palette::themed(ui.visuals().dark_mode, app.preferences.scheme);
@@ -1002,7 +1003,12 @@ impl Screen {
             list,
             tab.font_size,
             layout,
-            app.columns.widths(tab.folder_key),
+            app.columns.editing_widths(
+                tab.folder_key,
+                app.edit
+                    .as_ref()
+                    .is_some_and(|e| matches!(e.kind, EditKind::Rename(_))),
+            ),
             app.preferences.full_row,
         );
         let can_resize = details
@@ -1906,8 +1912,8 @@ impl Columns {
         let mut total = 6.0;
         for c in layout.order {
             let i = c as usize;
-            if layout.visible(c) && saved[i] != 0 {
-                width[i] = saved[i] as f32;
+            if layout.visible(c) && saved[i] != 0.0 {
+                width[i] = saved[i];
             }
             left[i] = total;
             total += width[i];
@@ -2036,9 +2042,7 @@ impl Columns {
         }
         if drag.resize {
             let i = drag.column as usize;
-            let width = (self.width[i] + delta)
-                .round()
-                .clamp(columns::minimum(drag.column) as f32, 10_000.0);
+            let width = (self.width[i] + delta).clamp(columns::MIN_WIDTH, 10_000.0);
             let change = width - self.width[i];
             let left = self.left[i];
             for x in &mut self.left {
@@ -2052,7 +2056,7 @@ impl Columns {
                 out.push(Message::Columns(Change::Width(
                     tab.folder_key,
                     drag.column,
-                    width as u16,
+                    width,
                 )));
             }
         } else if release.is_some()
@@ -2212,7 +2216,7 @@ fn fit_width(
     clock: &crate::dates::Clock,
     tags: &crate::tags::Tags,
     tagged: Option<&[crate::app::tag_view::Item]>,
-) -> u16 {
+) -> f32 {
     let measure = |text: String, size| {
         ui.painter()
             .layout_no_wrap(text, FontId::proportional(size), Color::WHITE)
@@ -2252,9 +2256,7 @@ fn fit_width(
         width = width.max(content);
     }
     // 8は列境界の操作領域、4は文字の末尾の余白。
-    (width + 12.0)
-        .ceil()
-        .clamp(columns::minimum(column) as f32, 10_000.0) as u16
+    (width + 12.0).ceil().clamp(columns::MIN_WIDTH, 10_000.0)
 }
 
 fn rename_length(name: &str, directory: bool) -> usize {
@@ -2617,7 +2619,7 @@ impl ListView<'_> {
                 }
             }
         }
-        let side = tab.icon_side();
+        let side = tab.icon_side().min(first.width());
         let icon = rect(first.left() + 1.0, line.center().y - side / 2.0, side, side);
         let (image_alpha, name_alpha) = icons.cut.opacity(tab.history.current(), entry);
         if let Some(id) = icons
@@ -2656,7 +2658,8 @@ impl ListView<'_> {
                 out,
             )));
         } else {
-            if !self.columns.layout.visible(Column::Tags)
+            if first.is_positive()
+                && !self.columns.layout.visible(Column::Tags)
                 && !self.tags.empty()
                 && let Some(parent) = tab.history.current()
             {
@@ -3429,6 +3432,12 @@ mod tests {
 
     #[test]
     fn quick_header_drag_changes_only_the_requested_column() {
+        for target in [310.0, 100.5, 12.0] {
+            check_name_drag(target);
+        }
+    }
+
+    fn check_name_drag(target: f32) {
         let ctx = egui::Context::default();
         let mut app = Explorer::create(None);
         let tab = &mut app.tabs[0];
@@ -3447,7 +3456,10 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         let input = egui::RawInput {
-            events: vec![button(start, true), button(start - vec2(80.0, 0.0), false)],
+            events: vec![
+                button(start, true),
+                button(start + vec2(target - width, 0.0), false),
+            ],
             ..Default::default()
         };
         let mut frame = ctx.run_ui(input, |ui| {
@@ -3455,16 +3467,14 @@ mod tests {
         });
         frame.textures_delta.clear();
         assert!(state.is_none());
+        let expected = target.max(24.0);
         assert!(
-            matches!(actions.as_slice(),[Message::Columns(Change::Width(42,Column::Name,w))] if *w == width as u16 - 80)
+            matches!(actions.as_slice(),[Message::Columns(Change::Width(42,Column::Name,w))] if *w == expected)
         );
-        assert_eq!(
-            columns.cell(area, Column::Name).width(),
-            name.width() - 80.0
-        );
+        assert_eq!(columns.cell(area, Column::Name).width(), expected - 8.0);
         assert_eq!(
             columns.cell(area, Column::Size).left(),
-            name.right() + 8.0 - 80.0
+            name.left() + expected
         );
         assert_eq!(columns.cell(area, Column::Size).width(), 92.0);
         assert_eq!(columns.cell(area, Column::Created).width(), 0.0);

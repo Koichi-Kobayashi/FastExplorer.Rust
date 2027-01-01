@@ -1,38 +1,23 @@
 //! タグ結果だけに存在する列を共通レイアウトに差し込む。
-//! 位置と幅はこの一覧だけで保持し、WPF 共用の通常列設定を変更しない。
+//! 確定時だけ共有設定に送る。操作中の一時的な幅は他のタブに伝えない。
 use super::*;
 use crate::app::tag_view::{FULL_PATH, Results};
+use crate::columns::{PathChange, PathColumn};
 
 #[derive(Default)]
 pub(crate) struct Interaction {
-    pub path: PathColumn,
+    pub(super) drag_width: Option<f32>,
     pub(super) marquee: marquee::Marquee,
     pub(super) drop_probe: Option<crate::file_drop::TabProbe>,
     pub(super) local_drag: Option<local_drag::Drag>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct PathColumn {
-    pub(super) width: f32,
-    after: Column,
-}
-
-impl Default for PathColumn {
-    fn default() -> Self {
-        Self {
-            width: 420.,
-            after: Column::Name,
-        }
-    }
-}
-
 impl PathColumn {
     pub(super) fn insert(self, cols: &mut Columns) {
-        let after = if cols.layout.visible(self.after) {
-            self.after
-        } else {
-            Column::Name
-        };
+        if !self.visible {
+            return;
+        }
+        let after = self.anchor(cols.layout);
         let index = after as usize;
         let start = cols.left[index] + cols.width[index];
         for left in &mut cols.left {
@@ -78,7 +63,7 @@ pub(in crate::view) fn path_header(
     can_resize: bool,
 ) -> Option<Message> {
     let table = &view.table;
-    let path = view.interaction.path;
+    let path = cols.layout.tag_path;
     let row = header.translate(vec2(-table.horizontal_offset, 0.));
     let cell = cols.cell(row, FULL_PATH);
     let id = ui.scope_id().with(("tag-full-path", table.id));
@@ -116,16 +101,25 @@ pub(in crate::view) fn path_header(
             (1., p.stroke)
         },
     );
+    let send = |change| Some(Message::Columns(Change::TagPath(change)));
+    let preview = view.interaction.drag_width.take();
     if can_resize {
-        let column = &mut view.interaction.path;
         if resize.dragged_by(egui::PointerButton::Primary) {
-            column.width = (column.width + resize.drag_delta().x).clamp(88., 10000.);
+            view.interaction.drag_width = Some(
+                (preview.unwrap_or(path.width) + resize.drag_delta().x)
+                    .clamp(columns::MIN_WIDTH, 10_000.),
+            );
+        } else if resize.drag_stopped_by(egui::PointerButton::Primary)
+            && let Some(width) = preview
+            && width != path.width
+        {
+            return send(PathChange::Width(width));
         } else if resize.double_clicked()
             && let Some(items) = &view.items
         {
             let font = FontId::proportional(table.font_size);
             // 一覧全件を UI スレッドで整形しない。通常列と同じく表示範囲だけを採寸する。
-            column.width = visible
+            let width = visible
                 .map(|pos| {
                     let value = &items[table.order.visible[pos]].path;
                     ui.painter()
@@ -137,6 +131,7 @@ pub(in crate::view) fn path_header(
                 .fold(88., f32::max)
                 .min(10000.)
                 .ceil();
+            return send(PathChange::Width(width));
         } else if (response.dragged() || response.drag_stopped())
             && let Some(pos) = response
                 .interact_pointer_pos()
@@ -146,7 +141,7 @@ pub(in crate::view) fn path_header(
             let x = cols.cell(row, after).right() + 4.;
             ui.painter().vline(x, row.y_range(), (2., p.accent));
             if response.drag_stopped_by(egui::PointerButton::Primary) {
-                column.after = after;
+                return send(PathChange::After(after));
             }
         }
     }

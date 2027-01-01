@@ -547,6 +547,7 @@ pub struct Explorer {
     pub pane_action: Option<PaneAction>,
     pub restored_split: Option<(crate::session::Split, Option<Box<Prefetch>>)>,
     column_version: u64,
+    last_width_visit: Option<(u64, u64)>,
     typing: TypeAhead,
     pub tabs: Vec<Tab>,
     pub active: usize,
@@ -1818,6 +1819,7 @@ impl Explorer {
             pane_action: None,
             restored_split: None,
             column_version: 0,
+            last_width_visit: None,
             save_session_on_close: false,
             can_repair_session: false,
             repair_requested: false,
@@ -1926,6 +1928,22 @@ impl Explorer {
         self.columns.layout.for_cloud(cloud)
     }
 
+    // タブや場所が変わった時だけ、実際に使う幅の参照日時を保存スレッドに渡す。
+    pub fn visit_widths(&mut self) {
+        let tab = &self.tabs[self.active];
+        let visit = (tab.id, tab.folder_key);
+        if self.last_width_visit == Some(visit) || tab.loading || self.columns_loading {
+            return;
+        }
+        self.last_width_visit = Some(visit);
+        if let Some(path) = tab.history.current()
+            && self.columns.visit(tab.folder_key)
+            && let Some(store) = &self.store
+        {
+            store.save(Save::VisitWidths(path.to_owned(), crate::interop::ticks()));
+        }
+    }
+
     fn apply_preferences(&mut self, prefs: Preferences, context: &Workers) {
         if self.preferences.hide_windows_history != prefs.hide_windows_history {
             self.recent_files.reset();
@@ -2001,6 +2019,7 @@ impl Explorer {
                 }
                 ResultMessage::Widths(rows) => {
                     self.columns.import_shared_widths(rows);
+                    self.last_width_visit = None;
                     self.column_version += 1;
                 }
                 ResultMessage::Columns(result) => {
@@ -2795,12 +2814,9 @@ impl Explorer {
                 if self.columns_loading || self.edit.is_some() {
                     return;
                 }
-                let key = self
-                    .active_tag_view()
-                    .map_or(self.tabs[self.active].folder_key, |view| {
-                        view.table.folder_key
-                    });
-                match context_menu::columns(point, self.current_layout(), key) {
+                let tag_key = self.active_tag_view().map(|view| view.table.folder_key);
+                let key = tag_key.unwrap_or(self.tabs[self.active].folder_key);
+                match context_menu::columns(point, self.current_layout(), key, tag_key.is_some()) {
                     Ok(Some(change)) => self.update(Message::Columns(change), context),
                     Ok(None) => {}
                     Err(e) => self.note = e.to_string(),
@@ -5628,7 +5644,8 @@ mod tests {
             tab.offset = first_row as f32 * tab.row_height();
             let long_name = format!("{}.txt", "長い名前の資料😀".repeat(6));
             Arc::get_mut(&mut tab.entries).unwrap()[50] = Entry::new(long_name.into(), 0, 1, 0);
-            app.columns.edit(Change::Width(42, Column::Name, 240), None);
+            app.columns
+                .edit(Change::Width(42, Column::Name, 240.0), None);
             screen.draw(&mut app, vec![]);
             // サイドバーの右端から、余白・名前列・境界の半幅を考慮してクリック位置を求める。
             let edge = view::PANE + 6.0 + 240.0 - 4.0;
@@ -5650,14 +5667,15 @@ mod tests {
             };
             *width
         };
-        assert!(fit(0) < 240);
-        assert!(fit(50) > 300);
+        assert!(fit(0) < 240.0);
+        assert!(fit(50) > 300.0);
     }
 
     #[test]
     fn last_row_is_fully_visible_above_the_horizontal_scrollbar() {
         let (mut app, mut screen) = list_screen(100);
-        app.columns.edit(Change::Width(0, Column::Size, 800), None);
+        app.columns
+            .edit(Change::Width(0, Column::Size, 800.0), None);
         app.current().offset = 10_000.;
         screen.draw(&mut app, vec![]);
         // 一覧下端は733。横バーの操作幅12と右端の余白5を引いた716が最終行の下端。
@@ -5680,8 +5698,10 @@ mod tests {
         // 下端が余白の場合と、行がバーの下まで続く場合の両方を確認する。
         for count in [6, 100] {
             let (mut app, mut screen) = list_screen(count);
-            app.columns.edit(Change::Width(0, Column::Name, 240), None);
-            app.columns.edit(Change::Width(0, Column::Size, 800), None);
+            app.columns
+                .edit(Change::Width(0, Column::Name, 240.0), None);
+            app.columns
+                .edit(Change::Width(0, Column::Size, 800.0), None);
             app.current().select_marquee(1..4, false, false);
             screen.draw(&mut app, vec![]);
             let drag = |x| egui::Event::PointerMoved(egui::pos2(x, 728.0));
@@ -5722,7 +5742,8 @@ mod tests {
     #[test]
     fn row_click_uses_current_name_boundary_and_rejects_unrelated_clicks() {
         let (mut app, mut screen) = list_screen(3);
-        app.columns.edit(Change::Width(0, Column::Name, 240), None);
+        app.columns
+            .edit(Change::Width(0, Column::Name, 240.0), None);
         screen.draw(&mut app, vec![]);
         let mut click = |x| {
             let messages = screen.draw(
@@ -6028,7 +6049,8 @@ mod tests {
         let workers = Workers::new(egui::Context::default());
         let (mut app, mut screen) = list_screen(3);
         app.preferences.full_row = true;
-        app.columns.edit(Change::Width(0, Column::Name, 240), None);
+        app.columns
+            .edit(Change::Width(0, Column::Name, 240.0), None);
         screen.draw(&mut app, vec![]);
         let click = |app: &mut Explorer, screen: &mut TestScreen, x| {
             let messages = screen.draw(

@@ -32,6 +32,46 @@ fn load(
 }
 
 #[test]
+fn tag_path_survives_pane_sync_tab_recreation_and_settings_restart() -> io::Result<()> {
+    use crate::columns::PathChange;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(root.join("window_settings.json"), "{}")?;
+    let workers = Workers::new(egui::Context::default());
+    let open = || load(root, Some("tag:品質".into()), false, &workers);
+    let mut app = open()?;
+    app.sync_tag_view(&workers);
+    let mut right = app.other_pane(&workers);
+    for change in [
+        PathChange::Width(297.25),
+        PathChange::After(Column::Kind),
+        PathChange::Visible(false),
+    ] {
+        app.update(Message::Columns(Change::TagPath(change)), &workers);
+    }
+    right.sync_settings(&app, &workers);
+    let expected = app.columns.layout.tag_path;
+    assert_eq!(right.columns.layout.tag_path, expected);
+    assert!(!expected.visible);
+    assert_eq!(expected.after, Column::Kind);
+    assert_eq!(expected.width, 297.25);
+    drop(right);
+    drop(app);
+    let mut reopened = open()?;
+    reopened.sync_tag_view(&workers);
+    assert_eq!(reopened.columns.layout.tag_path, expected);
+    reopened.current().history.visit(root.into());
+    reopened.sync_tag_view(&workers);
+    assert!(reopened.tag_view.is_none());
+    reopened.current().history.visit("tag:別のタグ".into());
+    reopened.sync_tag_view(&workers);
+    assert!(reopened.tag_view.is_some());
+    assert_eq!(reopened.columns.layout.tag_path, expected);
+    assert!(!root.join("folder_column_widths.db").exists());
+    Ok(())
+}
+
+#[test]
 fn startup_preserves_the_saved_filter_sort_and_view_in_the_first_listing() -> io::Result<()> {
     let workers = Workers::new(egui::Context::default());
     for explorer_order in [false, true] {

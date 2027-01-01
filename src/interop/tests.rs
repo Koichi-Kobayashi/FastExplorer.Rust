@@ -347,7 +347,7 @@ fn peer() {
             crate::columns::shared::save_width(
                 &root,
                 &folder,
-                crate::columns::Change::Width(0, fast_explorer::entries::Column::Name, 321),
+                crate::columns::Change::Width(0, fast_explorer::entries::Column::Name, 321.0),
                 ticks(),
             )
             .unwrap();

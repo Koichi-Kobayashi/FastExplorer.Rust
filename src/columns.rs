@@ -1,5 +1,6 @@
 //! 詳細一覧の列設定。表示と順序は全タブで共有し、手動で変えた幅だけを場所別に記録する。
 pub(crate) mod shared;
+mod tag_path;
 use crate::language::tr;
 use crate::settings::{self, Save, Store};
 use fast_explorer::entries::Column;
@@ -11,6 +12,7 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::Path,
 };
+pub use tag_path::{PathChange, PathColumn};
 
 // columns-v1.txt の列幅の保存順。表示順を変えても、この並びは変更しない。
 pub const COLUMNS: [Column; 7] = [
@@ -31,7 +33,7 @@ const DEFAULT_ORDER: [Column; COLUMNS.len()] = [
     Column::Created,
     Column::Tags,
 ];
-pub type Widths = [u16; COLUMNS.len()]; // 0 はウィンドウ幅に合わせて自動調整する。
+pub type Widths = [f32; COLUMNS.len()]; // 0 はウィンドウ幅に合わせて自動調整する。
 const LIMIT: usize = 10_000;
 // columns-v1.txt の最上位ビット。未指定の旧設定では状態列を既定で有効にする。
 const CLOUD_CONFIGURED: u8 = 1 << 7;
@@ -48,13 +50,7 @@ pub fn title(column: Column) -> &'static str {
     }
 }
 
-pub fn minimum(column: Column) -> u16 {
-    match column {
-        Column::Name => 120,
-        // インライン改名が重なる名前列以外は WPF と同じ縮小幅を許す。
-        _ => 24,
-    }
-}
+pub const MIN_WIDTH: f32 = 24.0;
 
 // 表示設定の照合用。パスそのものを保存せず、ネットワークにも問い合わせない。
 // この値はファイル操作やパスの同一性判定には使用しない。
@@ -73,15 +69,16 @@ pub fn folder_key(path: &Path) -> u64 {
     hash.finish()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Change {
+    TagPath(PathChange),
     Show(Column, bool),
     Move {
         from: Column,
         to: Column,
         one_drive: bool,
     },
-    Width(u64, Column, u16),
+    Width(u64, Column, f32),
     ResetWidths(u64),
     ResetLayout,
 }
@@ -89,6 +86,7 @@ pub enum Change {
 #[derive(Clone, Copy)]
 pub struct Layout {
     pub order: [Column; COLUMNS.len()],
+    pub tag_path: PathColumn,
     visible: u8,
     // この値は表示中のタブだけで使い、共有設定には保存しない。
     one_drive: bool,
@@ -98,6 +96,7 @@ impl Default for Layout {
     fn default() -> Self {
         Self {
             order: DEFAULT_ORDER,
+            tag_path: PathColumn::default(),
             visible: 0b01111 | (1 << Column::Tags as u8),
             one_drive: false,
         }
@@ -167,17 +166,39 @@ pub struct Settings {
     shared_widths: Widths,
     widths: HashMap<u64, (u64, Widths)>,
     sequence: u64,
+    // 起動時、共通JSONを渡してからSQLiteの読み込みが終わるまでの手操作だけを保持する。
+    pending_widths: Option<Vec<Change>>,
 }
 
 impl Settings {
     pub fn widths(&self, key: u64) -> Widths {
         let mut widths = self.local_widths(key);
         for (w, default) in widths.iter_mut().zip(self.shared_widths) {
-            if *w == 0 {
+            if *w == 0.0 {
                 *w = default;
             }
         }
         widths
+    }
+
+    // 名前列を狭く保存しても、改名中だけは文字の入力に必要な幅を確保する。
+    pub fn editing_widths(&self, key: u64, renaming: bool) -> Widths {
+        let mut widths = self.widths(key);
+        let name = &mut widths[Column::Name as usize];
+        if renaming && *name > 0.0 {
+            *name = name.max(120.0);
+        }
+        widths
+    }
+
+    // 頻繁に開くフォルダーを件数制限で追い出さない。幅のない場所は記録しない。
+    pub fn visit(&mut self, key: u64) -> bool {
+        let Some((order, _)) = self.widths.get_mut(&key) else {
+            return false;
+        };
+        self.sequence += 1;
+        *order = self.sequence;
+        true
     }
 
     // 共有幅を場所別の値に混ぜると、WPFで後から変えた共有幅を反映できなくなる。
@@ -197,6 +218,10 @@ impl Settings {
 
     fn apply(&mut self, change: Change) {
         match change {
+            Change::TagPath(change) => {
+                self.layout.tag_path.apply(change);
+                self.layout.align_tag_path();
+            }
             Change::Show(c, show) if c != Column::Name => {
                 if c == Column::Cloud {
                     self.layout.visible |= CLOUD_CONFIGURED;
@@ -217,15 +242,21 @@ impl Settings {
                 // 列を移動したタブの表示対象を使う。状態列をまたいで移動する場合も同じ。
                 let mut layout = self.layout.for_cloud(one_drive);
                 layout.move_column(from, to);
+                self.layout.keep_tag_slot(layout);
                 self.layout.order = layout.order;
             }
-            Change::ResetLayout => self.layout = Layout::default(),
+            Change::ResetLayout => {
+                let width = self.layout.tag_path.width;
+                self.layout = Layout::default();
+                self.layout.tag_path.width = width;
+                self.layout.align_tag_path();
+            }
             Change::ResetWidths(key) => {
                 self.widths.remove(&key);
             }
             Change::Width(key, column, width) => {
                 let mut widths = self.local_widths(key);
-                widths[column as usize] = width.clamp(minimum(column), 10_000);
+                widths[column as usize] = width.clamp(MIN_WIDTH, 10_000.0);
                 self.remember(key, widths);
             }
         }
@@ -270,8 +301,8 @@ impl Settings {
             };
             let mut widths = Widths::default();
             for c in COLUMNS {
-                if let Some(w) = fields.next().and_then(|v| v.parse::<u16>().ok())
-                    && (minimum(c)..=10_000).contains(&w)
+                if let Some(w) = fields.next().and_then(|v| v.parse::<f32>().ok())
+                    && (MIN_WIDTH..=10_000.0).contains(&w)
                 {
                     widths[c as usize] = w;
                 }
@@ -282,6 +313,10 @@ impl Settings {
     }
 
     pub fn save_change(path: &Path, change: Change) -> io::Result<()> {
+        // タグ専用列は WPF の DetailsColumns のみに保存する。旧形式は通常の7列だけ。
+        if matches!(change, Change::TagPath(_)) {
+            return Ok(());
+        }
         let _lock = settings::lock(path)?;
         let mut next = Self::read(path)?;
         next.apply(change);
@@ -308,8 +343,17 @@ impl Settings {
 }
 
 impl Settings {
+    pub fn begin_width_import(&mut self) {
+        self.pending_widths = Some(Vec::new());
+    }
+
     pub fn edit(&mut self, change: Change, store: Option<&Store>) {
         let previous = self.layout;
+        if let Some(pending) = &mut self.pending_widths
+            && matches!(change, Change::Width(..) | Change::ResetWidths(..))
+        {
+            pending.push(change);
+        }
         self.apply(change);
         if let Some(store) = store {
             store.save(Save::Columns(previous, change));
@@ -323,13 +367,32 @@ mod tests {
     use Column::*;
 
     #[test]
+    fn late_width_import_keeps_only_local_edits_and_resets() {
+        let mut s = Settings::default();
+        s.begin_width_import();
+        s.edit(Change::Width(1, Name, 101.25), None);
+        s.edit(Change::ResetWidths(2), None);
+        s.edit(Change::Width(2, Kind, 48.5), None);
+        let mut incoming = Widths::default();
+        incoming[Name as usize] = 100.5;
+        incoming[Size as usize] = 78.25;
+        s.import_shared_widths(vec![(1, incoming), (2, incoming), (3, incoming)]);
+        assert_eq!(s.widths(1)[Name as usize], 101.25);
+        assert_eq!(s.widths(1)[Size as usize], 78.25);
+        assert_eq!(s.widths(2)[Name as usize], 0.0);
+        assert_eq!(s.widths(2)[Kind as usize], 48.5);
+        assert_eq!(s.widths(3), incoming);
+        assert!(s.pending_widths.is_none());
+    }
+
+    #[test]
     fn startup_width_batch_preserves_updates_and_evicts_in_the_same_order() {
         let mut settings = Settings::default();
         for key in 0..LIMIT as u64 {
-            settings.remember(key, [120; COLUMNS.len()]);
+            settings.remember(key, [120.0; COLUMNS.len()]);
         }
         let mut name_only = Widths::default();
-        name_only[Name as usize] = 420;
+        name_only[Name as usize] = 420.0;
         // 先頭の場所を追い出し、次に古い場所を更新。最後に先頭の場所を再登録する。
         let rows = vec![(LIMIT as u64, name_only), (1, name_only), (0, name_only)];
         let mut reference = settings.clone();
@@ -340,8 +403,8 @@ mod tests {
         assert_eq!(settings.widths.len(), LIMIT);
         assert_eq!(settings.widths, reference.widths);
         assert_eq!(settings.sequence, reference.sequence);
-        assert_eq!(settings.widths(0)[Size as usize], 0);
-        assert_eq!(settings.widths(1)[Size as usize], 120);
+        assert_eq!(settings.widths(0)[Size as usize], 0.0);
+        assert_eq!(settings.widths(1)[Size as usize], 120.0);
         assert!(!settings.widths.contains_key(&2));
     }
 
@@ -350,10 +413,10 @@ mod tests {
     fn measure_width_import() {
         let mut base = Settings::default();
         for key in 0..LIMIT as u64 {
-            base.remember(key, [120; COLUMNS.len()]);
+            base.remember(key, [120.0; COLUMNS.len()]);
         }
         let rows: Vec<_> = (LIMIT as u64..2 * LIMIT as u64)
-            .map(|key| (key, [180; COLUMNS.len()]))
+            .map(|key| (key, [180.0; COLUMNS.len()]))
             .collect();
         for i in 0..=6 {
             let mut previous = base.clone();
@@ -402,22 +465,22 @@ mod tests {
             {"Id":"Size","Width":123}, {"Id":"CloudStatus","Width":56},
             {"Id":"Extension","Width":-1}, {"Id":"TagsText","IsVisible":false}
         ]}));
-        assert_eq!(s.widths(1)[Name as usize], 290);
-        assert_eq!(s.widths(1)[Size as usize], 45);
-        assert_eq!(s.widths(1)[Cloud as usize], 56);
-        assert_eq!(s.widths(1)[Kind as usize], 0);
+        assert_eq!(s.widths(1)[Name as usize], 290.0);
+        assert_eq!(s.widths(1)[Size as usize], 44.6);
+        assert_eq!(s.widths(1)[Cloud as usize], 56.0);
+        assert_eq!(s.widths(1)[Kind as usize], 0.0);
         assert!(!s.layout.visible(Tags));
-        s.apply(Change::Width(1, Kind, 25));
+        s.apply(Change::Width(1, Kind, 25.0));
         let mut db = Widths::default();
-        db[Name as usize] = 420;
+        db[Name as usize] = 420.0;
         s.import_widths(1, db);
         s.apply_shared(
             &json!({"DetailsColumns":[{"Id":"Name","Width":375},{"Id":"Size","Width":54}]}),
         );
-        assert_eq!(s.widths(1)[Size as usize], 54);
-        assert_eq!(s.widths(1)[Kind as usize], 25);
-        assert_eq!(s.widths(1)[Name as usize], 420);
-        assert_eq!(s.widths(2)[Name as usize], 375);
+        assert_eq!(s.widths(1)[Size as usize], 54.0);
+        assert_eq!(s.widths(1)[Kind as usize], 25.0);
+        assert_eq!(s.widths(1)[Name as usize], 420.0);
+        assert_eq!(s.widths(2)[Name as usize], 375.0);
         s.apply(Change::ResetWidths(1));
         assert_eq!(s.widths(1), s.widths(2));
     }
@@ -466,7 +529,7 @@ mod tests {
         fs::write(&path, "15 0 3 2 1 4 5 6\n42 300 110 90 140 180 96 120\n")?;
         let s = Settings::read(&path)?;
         assert_eq!(s.layout.order, COLUMNS);
-        assert_eq!(s.widths(42)[Cloud as usize], 96);
+        assert_eq!(s.widths(42)[Cloud as usize], 96.0);
         shared::save_layout(dir.path(), s.layout, Change::Show(Tags, true))?;
         let mut next = Settings::default();
         next.apply_shared(&serde_json::from_slice(&fs::read(
@@ -556,18 +619,18 @@ mod tests {
         let b = folder_key(Path::new(r"C:\テスト😀\B"));
         assert_eq!(a, folder_key(Path::new("c:/テスト😀/a/")));
         for change in [
-            Change::Width(a, Name, 340),
-            Change::Width(b, Name, 412),
-            Change::Width(a, Kind, 5),
+            Change::Width(a, Name, 100.5),
+            Change::Width(b, Name, 412.0),
+            Change::Width(a, Kind, 5.0),
             Layout::default().move_request(Kind, Size),
             Change::Show(Created, true),
         ] {
             Settings::save_change(&file, change)?;
         }
         let stored = Settings::read(&file)?;
-        assert_eq!(stored.widths(a)[Name as usize], 340);
-        assert_eq!(stored.widths(a)[Kind as usize], minimum(Kind));
-        assert_eq!(stored.widths(b)[Name as usize], 412);
+        assert_eq!(stored.widths(a)[Name as usize], 100.5);
+        assert_eq!(stored.widths(a)[Kind as usize], MIN_WIDTH);
+        assert_eq!(stored.widths(b)[Name as usize], 412.0);
         assert_eq!(
             stored.layout.order,
             [Name, Cloud, Kind, Size, Modified, Created, Tags]
@@ -583,7 +646,7 @@ mod tests {
         assert_eq!(invalid.widths(42), Widths::default());
         fs::write(&file, "15 0 1 2 3 4\n42 300 100 90 140 180\n")?;
         let mut old = Settings::read(&file)?;
-        assert_eq!(old.widths(42)[Name as usize], 300);
+        assert_eq!(old.widths(42)[Name as usize], 300.0);
         assert_eq!(
             old.layout.order,
             [Name, Cloud, Modified, Kind, Size, Created, Tags]

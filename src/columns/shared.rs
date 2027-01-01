@@ -4,7 +4,7 @@ use crate::interop::file::{self, invalid};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
-fn id(column: Column) -> Option<&'static str> {
+pub(super) fn id(column: Column) -> Option<&'static str> {
     match column {
         Column::Name => Some("Name"),
         Column::Size => Some("Size"),
@@ -16,7 +16,7 @@ fn id(column: Column) -> Option<&'static str> {
     }
 }
 
-fn column(name: &str) -> Option<Column> {
+pub(super) fn column(name: &str) -> Option<Column> {
     COLUMNS.into_iter().find(|c| id(*c) == Some(name))
 }
 
@@ -41,6 +41,7 @@ impl Settings {
             }
             index(c).unwrap_or(u64::MAX).saturating_add(2)
         });
+        self.layout.tag_path = PathColumn::read(rows, self.layout, index);
         for c in COLUMNS {
             let Some(row) = rows
                 .iter()
@@ -54,7 +55,7 @@ impl Settings {
                 && w.is_finite()
                 && w > 0.0
             {
-                self.shared_widths[c as usize] = (w.round() as u16).clamp(minimum(c), 10_000);
+                self.shared_widths[c as usize] = (w as f32).clamp(MIN_WIDTH, 10_000.0);
             }
             if let Some(show) = crate::interop::boolean(&row["IsVisible"]) {
                 self.apply(Change::Show(c, show));
@@ -87,12 +88,16 @@ impl Settings {
             }
             self.import_widths(key, widths);
         }
+        // 先に編集された列だけを上書きし、未編集の列にはDBの値を適用する。
+        for change in self.pending_widths.take().unwrap_or_default() {
+            self.apply(change);
+        }
     }
 
     pub(super) fn import_widths(&mut self, key: u64, widths: Widths) {
         let mut target = self.local_widths(key);
         for (dest, w) in target.iter_mut().zip(widths) {
-            if w != 0 {
+            if w != 0.0 {
                 *dest = w;
             }
         }
@@ -123,6 +128,11 @@ pub fn save_layout(root: &Path, previous: Layout, change: Change) -> io::Result<
                 ));
             }
         };
+        if tag_path::update(&mut rows, current.layout, change) {
+            // 幅と可視性だけの変更なら、通常列や未対応の列には一切触れない。
+            d["DetailsColumns"] = Value::Array(rows);
+            return Ok(());
+        }
         // WPF 専用の列（元の場所など）の番号と重ならないようにする。
         let reserved: Vec<_> = rows
             .iter()
@@ -170,9 +180,14 @@ pub fn widths(root: &Path) -> io::Result<Vec<(u64, Widths)>> {
         return Ok(vec![]);
     }
     let db_file = open(root)?;
-    let mut query=db_file.prepare("SELECT folder,column_id,width FROM folder_column_widths ORDER BY accessed DESC LIMIT 90000").map_err(db)?;
+    let mut query = db_file
+        .prepare("SELECT folder,column_id,width FROM folder_column_widths ORDER BY accessed DESC,folder,column_id LIMIT 90000")
+        .map_err(db)?;
     let mut rows = query.query([]).map_err(db)?;
-    let mut out = HashMap::<u64, Widths>::new();
+    // 順序のない HashMap から戻すと起動直後に最近使った場所が追い出される。
+    // 各フォルダーの最初の行が MAX(accessed)。同順位は削除時と同じパス順で決める。
+    let mut positions = HashMap::<u64, usize>::new();
+    let mut out = Vec::<(u64, Widths)>::new();
     while let Some(row) = rows.next().map_err(db)? {
         let Some(c) = column(&row.get::<_, String>(1).map_err(db)?) else {
             continue;
@@ -180,17 +195,19 @@ pub fn widths(root: &Path) -> io::Result<Vec<(u64, Widths)>> {
         let path = row.get::<_, String>(0).map_err(db)?;
         let key = folder_key(Path::new(&path));
         let width: f64 = row.get(2).map_err(db)?;
-        if width > 0. && width <= 10000. && (out.len() < LIMIT || out.contains_key(&key)) {
-            out.entry(key).or_default()[c as usize] = (width.round() as u16).max(minimum(c));
+        if width > 0. && width <= 10000. && (out.len() < LIMIT || positions.contains_key(&key)) {
+            let index = *positions.entry(key).or_insert_with(|| {
+                out.push((key, Widths::default()));
+                out.len() - 1
+            });
+            out[index].1[c as usize] = (width as f32).max(MIN_WIDTH);
         }
     }
-    Ok(out.into_iter().collect())
+    out.reverse();
+    Ok(out)
 }
 
-pub fn save_width(root: &Path, path: &Path, change: Change, stamp: i64) -> io::Result<()> {
-    if !path.is_absolute() {
-        return Ok(());
-    }
+fn folder_name(path: &Path) -> io::Result<String> {
     let mut folder = file::upper(path.to_str().ok_or_else(invalid)?).replace('/', r"\");
     if let Some(unc) = folder.strip_prefix(r"\\?\UNC\") {
         folder = format!(r"\\{unc}");
@@ -200,16 +217,60 @@ pub fn save_width(root: &Path, path: &Path, change: Change, stamp: i64) -> io::R
     if folder.len() > 3 {
         folder.truncate(folder.trim_end_matches('\\').len());
     }
-    let mut c = open(root)?;
+    Ok(folder)
+}
+
+// 参照でDBを作成したり、幅の保存を待たせたりしない。変更日時には触れない。
+pub fn visit(root: &Path, path: &Path, stamp: i64) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Ok(());
+    }
+    let c = Connection::open_with_flags(
+        root.join("folder_column_widths.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(db)?;
+    c.busy_timeout(std::time::Duration::ZERO).map_err(db)?;
+    c.execute(
+        "UPDATE folder_column_widths SET accessed=?2 WHERE folder=?1 AND accessed<?2",
+        params![folder_name(path)?, stamp],
+    )
+    .map_err(db)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn save_width(root: &Path, path: &Path, change: Change, stamp: i64) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Ok(());
+    }
+    write(&mut open(root)?, &folder_name(path)?, change, stamp, None)
+}
+
+fn write(
+    c: &mut Connection,
+    folder: &str,
+    change: Change,
+    stamp: i64,
+    version: Option<i64>,
+) -> io::Result<()> {
     let tx = c
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(db)?;
+    if let Some(version) = version
+        && data_version(&tx)? != version
+    {
+        // 初回のロック中に別プロセスが削除・リセットした幅も復活させない。
+        return Err(io::Error::other(
+            "列幅の保存待ちの間にほかの接続がデータベースを変更しました",
+        ));
+    }
     match change {
         Change::Width(_, col, width) => {
             if let Some(id) = id(col) {
                 tx.execute("INSERT INTO folder_column_widths(folder,column_id,width,modified,accessed) VALUES(?1,?2,?3,?4,?4)
-             ON CONFLICT(folder,column_id) DO UPDATE SET width=excluded.width,modified=excluded.modified,accessed=excluded.accessed WHERE excluded.modified>=modified",
-                params![folder,id,width.clamp(minimum(col),10000) as f64,stamp]).map_err(db)?;
+             ON CONFLICT(folder,column_id) DO UPDATE SET width=excluded.width,modified=excluded.modified,accessed=MAX(accessed,excluded.accessed) WHERE excluded.modified>=modified",
+                params![folder,id,width.clamp(MIN_WIDTH,10_000.0) as f64,stamp]).map_err(db)?;
                 tx.execute("DELETE FROM folder_column_widths WHERE folder IN (SELECT folder FROM folder_column_widths GROUP BY folder ORDER BY MAX(accessed) DESC,folder LIMIT -1 OFFSET 10000)",[]).map_err(db)?;
             }
         }
@@ -224,6 +285,154 @@ pub fn save_width(root: &Path, path: &Path, change: Change, stamp: i64) -> io::R
     Ok(())
 }
 
+fn data_version(c: &Connection) -> io::Result<i64> {
+    c.pragma_query_value(None, "data_version", |row| row.get(0))
+        .map_err(db)
+}
+
+// SQLite の競合だけを一度再試行する。data_version は同じ接続でだけ比較できる。
+// 待機中はトランザクションを保持せず、設定スレッドはほかの保存を処理できる。
+pub struct Retry {
+    connection: Connection,
+    folder: String,
+    change: Change,
+    stamp: i64,
+    version: i64,
+    deadline: std::time::Instant,
+}
+
+impl Retry {
+    pub fn save(root: &Path, path: &Path, change: Change, stamp: i64) -> io::Result<Option<Self>> {
+        if !path.is_absolute() {
+            return Ok(None);
+        }
+        let folder = folder_name(path)?;
+        let mut connection = open(root)?;
+        let version = data_version(&connection)?;
+        if let Err(error) = write(&mut connection, &folder, change, stamp, None) {
+            use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+            let code = error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rusqlite::Error>())
+                .and_then(rusqlite::Error::sqlite_error_code);
+            if !matches!(code, Some(DatabaseBusy | DatabaseLocked)) {
+                return Err(error);
+            }
+            return Ok(Some(Self {
+                connection,
+                folder,
+                change,
+                stamp,
+                version,
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
+            }));
+        }
+        Ok(None)
+    }
+
+    pub fn remaining(&self) -> std::time::Duration {
+        self.deadline
+            .saturating_duration_since(std::time::Instant::now())
+    }
+
+    pub fn finish(mut self) -> io::Result<()> {
+        self.connection
+            .busy_timeout(std::time::Duration::ZERO)
+            .map_err(db)?;
+        write(
+            &mut self.connection,
+            &self.folder,
+            self.change,
+            self.stamp,
+            Some(self.version),
+        )
+    }
+}
+
+#[test]
+fn fractional_widths_and_visits_survive_reopen_and_the_folder_limit() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let folder = root.join("幅 例");
+    let key = folder_key(&folder);
+    let name = Column::Name as usize;
+    let change = |w| Change::Width(key, Column::Name, w);
+    // 参照だけではDBを作らない。WPFの実数幅を変更するまで保持する。
+    let _ = visit(root, &folder, 1);
+    assert!(!root.join("folder_column_widths.db").exists());
+    let c = open(root)?;
+    c.execute(
+        "INSERT INTO folder_column_widths VALUES(?1,'Name',100.5,1,1)",
+        [folder_name(&folder)?],
+    )
+    .map_err(db)?;
+    let mut settings = Settings::default();
+    settings.import_shared_widths(widths(root)?);
+    assert_eq!(settings.editing_widths(key, false)[name], 100.5);
+    assert_eq!(settings.editing_widths(key, true)[name], 120.0);
+    assert_eq!(settings.widths(key)[name], 100.5);
+    assert_eq!(settings.widths(key + 1)[name], 0.0);
+    visit(root, &folder, 50_000)?;
+    save_width(root, &folder, change(99.25), 2)?;
+    visit(root, &folder, 3)?;
+    let times: (i64, i64) = c
+        .query_row(
+            "SELECT modified, accessed FROM folder_column_widths",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(db)?;
+    assert_eq!(times, (2, 50_000));
+    // ファイルは増やさず、上限+1か所の記録をSQLite内だけで生成する。
+    c.execute(
+        r"WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<?1)
+          INSERT INTO folder_column_widths SELECT 'C:\F' || n, 'Name', 43.75, n, n FROM seq",
+        [LIMIT as i64],
+    )
+    .map_err(db)?;
+    let newest = root.join("新規");
+    save_width(
+        root,
+        &newest,
+        Change::Width(folder_key(&newest), Column::Name, 13.0),
+        60_000,
+    )?;
+    let mut reopened = Settings::default();
+    reopened.import_shared_widths(widths(root)?);
+    assert_eq!(reopened.widths.len(), LIMIT);
+    assert_eq!(reopened.widths(key)[name], 99.25);
+    assert_eq!(reopened.widths(folder_key(&newest))[name], MIN_WIDTH);
+    let id = |n| folder_key(Path::new(&format!(r"C:\F{n}")));
+    assert_eq!(reopened.widths(id(2))[name], 0.0);
+    assert_eq!(reopened.widths(id(3))[name], 43.75);
+    assert!(reopened.visit(id(3)));
+    reopened.apply(Change::Width(id(LIMIT + 1), Column::Size, 55.5));
+    assert_eq!(reopened.widths(id(3))[name], 43.75);
+    assert_eq!(reopened.widths(id(4))[name], 0.0);
+    Ok(())
+}
+
+#[test]
+fn busy_width_retry_saves_after_unlock_but_never_revives_a_peer_reset() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let folder = root.join("資料");
+    let change = Change::Width(folder_key(&folder), Column::Name, 100.5);
+    let peer = open(root)?;
+    peer.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
+    let wait = Retry::save(root, &folder, change, 1)?.expect("一時的な競合は再試行する");
+    peer.execute_batch("COMMIT").map_err(db)?;
+    wait.finish()?;
+    assert_eq!(widths(root)?[0].1[Column::Name as usize], 100.5);
+    peer.execute_batch("BEGIN IMMEDIATE; DELETE FROM folder_column_widths")
+        .map_err(db)?;
+    let wait = Retry::save(root, &folder, change, 2)?.expect("競合中");
+    peer.execute_batch("COMMIT").map_err(db)?;
+    assert!(wait.finish().is_err());
+    assert!(widths(root)?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn busy_widths_keep_the_short_timeout_and_reject_stale_saves() -> io::Result<()> {
     // タグの延長待機を列幅に持ち込まない。別接続が確定した幅は古い要求で戻さない。
@@ -231,7 +440,7 @@ fn busy_widths_keep_the_short_timeout_and_reject_stale_saves() -> io::Result<()>
     let root = temp.path();
     let folder = root.join("資料");
     let change = |width| Change::Width(folder_key(&folder), Column::Name, width);
-    save_width(root, &folder, change(240), 1)?;
+    save_width(root, &folder, change(240.0), 1)?;
     let peer = open(root)?;
     let timeout: i64 = peer
         .pragma_query_value(None, "busy_timeout", |row| row.get(0))
@@ -239,7 +448,7 @@ fn busy_widths_keep_the_short_timeout_and_reject_stale_saves() -> io::Result<()>
     assert_eq!(timeout, 2000);
     peer.execute_batch("BEGIN IMMEDIATE; UPDATE folder_column_widths SET width=360, modified=3")
         .map_err(db)?;
-    let err = save_width(root, &folder, change(280), 2).unwrap_err();
+    let err = save_width(root, &folder, change(280.0), 2).unwrap_err();
     assert_eq!(
         err.get_ref()
             .and_then(|e| e.downcast_ref::<rusqlite::Error>())
@@ -247,14 +456,14 @@ fn busy_widths_keep_the_short_timeout_and_reject_stale_saves() -> io::Result<()>
         Some(rusqlite::ErrorCode::DatabaseBusy)
     );
     peer.execute_batch("COMMIT").map_err(db)?;
-    save_width(root, &folder, change(280), 2)?;
-    let stored = || -> io::Result<u16> {
+    save_width(root, &folder, change(280.0), 2)?;
+    let stored = || -> io::Result<f32> {
         let rows = widths(root)?;
         assert_eq!(rows.len(), 1);
         Ok(rows[0].1[Column::Name as usize])
     };
-    assert_eq!(stored()?, 360);
-    save_width(root, &folder, change(400), 4)?;
-    assert_eq!(stored()?, 400);
+    assert_eq!(stored()?, 360.0);
+    save_width(root, &folder, change(400.0), 4)?;
+    assert_eq!(stored()?, 400.0);
     Ok(())
 }

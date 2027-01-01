@@ -1,6 +1,6 @@
 //! 列設定やお気に入りのファイル操作は共通のバックグラウンドスレッドで行う。
 use crate::{
-    columns::{Change, Settings},
+    columns::{Change, Settings, shared::Retry as WidthRetry},
     interop::initial_favorites::Pending,
     library::{Edit, Library},
 };
@@ -51,6 +51,7 @@ pub enum Save {
     Preferences(crate::preferences::Preferences, crate::background::Design),
     Columns(crate::columns::Layout, Change),
     Width(PathBuf, Change, i64),
+    VisitWidths(PathBuf, i64),
     Library(Edit),
     InitialPlaces(
         std::sync::Arc<(
@@ -141,6 +142,7 @@ impl Store {
                     Settings::default()
                 });
                 columns.apply_shared(&shared.data);
+                columns.begin_width_import();
                 let _ = tx.send(ResultMessage::Columns(Ok(columns)));
                 let prefs = shared.preferences(&preferences);
                 if let Err(e) = &prefs {
@@ -195,16 +197,19 @@ impl Store {
                     let _ = tx.send(ResultMessage::RestoreWarning(shared.warnings.join("\n")));
                     ctx.request_repaint();
                 }
-                match crate::columns::shared::widths(&shared.root) {
-                    Ok(widths) if !widths.is_empty() => {
-                        let _ = tx.send(ResultMessage::Widths(widths));
-                    }
-                    Err(e) => {
-                        // フォルダー固有の幅が読めない場合も、先に渡した共通設定を残す。
-                        let _ = tx.send(ResultMessage::Columns(Err(e)));
-                    }
-                    _ => {}
-                }
+                let report_width = |e: io::Error| {
+                    let _ = tx.send(ResultMessage::Columns(Err(io::Error::new(
+                        e.kind(),
+                        format!("folder_column_widths.db ({e})"),
+                    ))));
+                    ctx.request_repaint();
+                };
+                let widths = crate::columns::shared::widths(&shared.root).unwrap_or_else(|e| {
+                    // フォルダー固有の幅が読めない場合も、先に渡した共通設定を残す。
+                    report_width(e);
+                    Vec::new()
+                });
+                let _ = tx.send(ResultMessage::Widths(widths));
                 let mut tag_db = crate::tags::sqlite::Database::default();
                 let mut tag_stamp = Some(shared.stamp());
                 let _ = tx.send(ResultMessage::Tags(tag_db.startup(
@@ -215,11 +220,27 @@ impl Store {
                 ctx.request_repaint();
                 let mut initial: Option<Pending> = None;
                 let mut queued = std::collections::VecDeque::new();
+                let mut retry: Option<WidthRetry> = None;
                 loop {
                     let edit = queued.pop_front().or_else(|| match &mut initial {
                         Some(pending) => pending.next_edit(&edits),
-                        None => edits.recv().ok(),
+                        None => match &retry {
+                            Some(wait) => edits.recv_timeout(wait.remaining()).ok(),
+                            None => edits.recv().ok(),
+                        },
                     });
+                    // 次の列幅変更や終了時には待機を早め、古い編集が後から反映されるのを防ぐ。
+                    if let Some(wait) = retry.take_if(|r| {
+                        r.remaining().is_zero()
+                            || matches!(edit, None | Some(Save::Width(..) | Save::Restart { .. }))
+                    }) {
+                        if let Err(e) = wait.finish() {
+                            report_width(e);
+                        }
+                        if edit.is_none() {
+                            continue;
+                        }
+                    }
                     // ドライブ確認中も通常の設定変更は処理する。お気に入りの編集・再起動・
                     // 終了は待たせず、確認済みの分を同じ保存スレッドで先に確定する。
                     if matches!(
@@ -388,14 +409,15 @@ impl Store {
                             ctx.request_repaint();
                         }
                         Save::Width(folder, change, stamp) => {
-                            if let Err(e) = crate::columns::shared::save_width(
-                                &shared.root,
-                                &folder,
-                                change,
-                                stamp,
-                            ) {
-                                let _ = tx.send(ResultMessage::Columns(Err(e)));
-                                ctx.request_repaint();
+                            match WidthRetry::save(&shared.root, &folder, change, stamp) {
+                                Ok(wait) => retry = wait,
+                                Err(e) => report_width(e),
+                            }
+                        }
+                        Save::VisitWidths(folder, stamp) => {
+                            if retry.is_none() {
+                                // 保存済みの値が無ければ何もしない。参照順の更新だけで警告を出さない。
+                                let _ = crate::columns::shared::visit(&shared.root, &folder, stamp);
                             }
                         }
                         Save::Columns(previous, change) => {
@@ -431,4 +453,49 @@ impl Drop for Store {
             let _ = thread.join();
         }
     }
+}
+
+#[test]
+fn broken_width_db_names_the_file_and_keeps_common_widths() -> io::Result<()> {
+    use fast_explorer::entries::Column;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let bad = root.join("folder_column_widths.db");
+    fs::write(&bad, [0x55; 128])?;
+    fs::write(
+        root.join("window_settings.json"),
+        r#"{"DetailsColumns":[{"Id":"Name","Width":100.5}]}"#,
+    )?;
+    let store = Store::start_in(
+        crate::worker::Workers::prepare(),
+        false,
+        root.into(),
+        root.into(),
+    )?;
+    let mut columns = Settings::default();
+    let mut warned = false;
+    loop {
+        match store
+            .results
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+        {
+            ResultMessage::Columns(Ok(settings)) => columns = settings,
+            ResultMessage::Columns(Err(error)) => {
+                assert!(error.to_string().contains("folder_column_widths.db"));
+                warned = true;
+            }
+            ResultMessage::Widths(widths) => {
+                assert!(widths.is_empty());
+                columns.import_shared_widths(widths);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(warned);
+    assert_eq!(columns.widths(1)[Column::Name as usize], 100.5);
+    drop(store);
+    assert_eq!(fs::read(bad)?, [0x55; 128]);
+    Ok(())
 }

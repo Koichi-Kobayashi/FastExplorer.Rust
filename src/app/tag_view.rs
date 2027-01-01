@@ -560,7 +560,7 @@ impl Explorer {
             .unwrap_or_default();
         table.font_size = tab.font_size;
         table.explorer_order = tab.explorer_order;
-        let mut interaction = crate::view::tags::Interaction::default();
+        let interaction = crate::view::tags::Interaction::default();
         let mut after_rename = None;
         // F5 や別窓のタグ変更で同じ一覧を再構築する場合だけ表示順と位置を継承する。
         // 通常フォルダーへ戻った際の並び順や、古い行の選択を上書きしない。
@@ -572,7 +572,6 @@ impl Explorer {
             table.sort = old.table.sort;
             table.offset = old.table.offset;
             table.horizontal_offset = old.table.horizontal_offset;
-            interaction.path = old.interaction.path;
             if old.request == tab.request {
                 after_rename = old.take_rename_focus(&table);
             }

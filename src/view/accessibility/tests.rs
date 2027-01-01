@@ -52,6 +52,7 @@ impl List {
                     assert!(*control && !*shift && !click.name_cell);
                 }
                 Message::Pane(_)
+                | Message::Columns(Change::TagPath(_))
                 | Message::Switch(_)
                 | Message::Group(_)
                 | Message::EditText(_) => {}
@@ -195,7 +196,7 @@ fn cell_scroll_reveals_the_requested_column_without_moving_the_visible_row() {
     list.app.tabs[0].folder_key = 42;
     list.app
         .columns
-        .edit(Change::Width(42, Column::Name, 1800), None);
+        .edit(Change::Width(42, Column::Name, 1800.0), None);
     list.app.tabs[0].offset = list.app.tabs[0].row_height() * 4.;
     list.draw(vec![]);
     let tree = list.draw(vec![]);
@@ -365,6 +366,58 @@ fn tagged_results_expose_distinct_paths_and_virtual_scroll() {
         assert!(moved.nodes.len() < 1000);
         let item = by_id(&moved, &row_key(&path(index)));
         assert_eq!(position_and_total(&moved, item), (index + 1, 10_000));
+    }
+}
+
+#[test]
+fn tag_path_reorder_resize_and_toggle_are_reflected_in_the_visible_grid() {
+    use crate::columns::PathChange;
+    let mut list = List::new(0);
+    list.app.tabs[0].history.visit("tag:品質".into());
+    list.app.sync_tag_view(&list.workers);
+    list.app.tag_view.as_mut().unwrap().populate_for_test(
+        [std::path::PathBuf::from(r"C:\資料\確認.txt")].into_iter(),
+        &list.app.tags,
+    );
+    list.draw(vec![]);
+    let tree = list.draw(vec![]);
+    let column = |tree: &TreeUpdate, key: &str| by_id(tree, key).1.bounds().unwrap();
+    let full = column(&tree, "column-key/path");
+    let size = column(&tree, "column-key/size");
+    let center = (full.y0 + full.y1) as f32 / 2.;
+    let mut drag = |start: f32, end: f32| {
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let start = egui::pos2(start, center);
+        let end = egui::pos2(end, center);
+        list.draw(vec![egui::Event::PointerMoved(start), pointer(start, true)]);
+        list.draw(vec![egui::Event::PointerMoved(end)]);
+        list.draw(vec![pointer(end, false)]);
+        list.draw(vec![])
+    };
+    let moved = drag(full.x0 as f32 + 42., size.x0 as f32 + 22.);
+    let moved = column(&moved, "column-key/path");
+    assert!(moved.x0 > full.x0);
+    let edge = moved.x1 as f32 + 4.;
+    let resized = drag(edge, edge - 50.);
+    let narrower = column(&resized, "column-key/path");
+    assert!((moved.x1 - narrower.x1 - 50.).abs() < 1.);
+    for visible in [false, true] {
+        list.app.update(
+            Message::Columns(Change::TagPath(PathChange::Visible(visible))),
+            &list.workers,
+        );
+        let tree = list.draw(vec![]);
+        assert_eq!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.author_id() == Some("column-key/path")),
+            visible
+        );
     }
 }
 

@@ -106,17 +106,30 @@ pub(super) fn tab(
     let row = view.table.row_height();
     let (_, header) = ui.allocate_space(vec2(ui.available_width(), HEADER));
     let list = ui.available_rect_before_wrap();
+    let rename = edit.filter(|e| matches!(e.kind, EditKind::Rename(_)));
+    let mut path_column = settings.layout.tag_path;
+    if can_resize && path_column.visible {
+        if let Some(preview) = view.interaction.drag_width {
+            path_column.width = preview;
+        }
+    } else {
+        view.interaction.drag_width = None;
+    }
+    let reserve = if path_column.visible {
+        columns::PathColumn::default().width
+    } else {
+        0.
+    };
     let mut cols = Columns::new(
         // 自動幅の名前列から引くのは初期幅だけ。パスの幅変更が名前列の縮小に
         // 相殺されると、広いウィンドウでつまみがポインターに追従しなくなる。
-        list.with_max_x(list.right() - interaction::PathColumn::default().width),
+        list.with_max_x(list.right() - reserve),
         size,
         settings.layout.for_cloud(false),
-        settings.widths(view.table.folder_key),
+        settings.editing_widths(view.table.folder_key, rename.is_some()),
         preferences.full_row,
     );
-    view.interaction.path.insert(&mut cols);
-    let rename = edit.filter(|e| matches!(e.kind, EditKind::Rename(_)));
+    path_column.insert(&mut cols);
     if focus && rename.is_some() {
         // 列の並べ替え後も、横スクロールの先にある名前欄を表示する。
         view.table.horizontal_offset = (cols.left[Column::Name as usize] - 6.).max(0.);
@@ -246,7 +259,13 @@ pub(super) fn tab(
                 } else {
                     '\u{e8a5}'
                 };
-                glyph(ui, name.with_max_x(name.left() + 22.), icon, p.muted, 15.);
+                glyph(
+                    ui,
+                    name.with_max_x((name.left() + 22.).min(name.right())),
+                    icon,
+                    p.muted,
+                    15.,
+                );
                 let text = name.with_min_x(name.left() + 26.);
                 // 同じファイル名が複数の親にあるため、絶対パスで編集欄を決める。
                 if let Some(edit) =
@@ -265,7 +284,7 @@ pub(super) fn tab(
                     label(ui, text, &entry.name.to_string_lossy(), p.text, size);
                 }
                 let full_path = cols.cell(r, crate::app::tag_view::FULL_PATH);
-                if ui.is_rect_visible(full_path) {
+                if path_column.visible && ui.is_rect_visible(full_path) {
                     label(ui, full_path, &path.to_string_lossy(), p.muted, size);
                 }
                 for c in cols.layout.order {

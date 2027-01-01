@@ -480,23 +480,27 @@ pub fn view_mode(
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
-pub fn columns(point: POINT, layout: Layout, key: u64) -> Result<Option<Change>> {
+pub fn columns(point: POINT, layout: Layout, key: u64, tagged: bool) -> Result<Option<Change>> {
     let mut menu = PopupMenu::new()?;
+    let path = layout.tag_path;
+    let after = tagged.then(|| path.anchor(layout));
     for column in layout.order {
         let visible = layout.visible(column);
-        let mut flags = MF_STRING;
-        if visible {
-            flags |= MF_CHECKED;
-        }
         // 名前列は常に表示し、状態列は OneDrive 内でのみ切り替えられる。
-        if column == Column::Name || !layout.available(column) {
-            flags |= MF_GRAYED;
+        menu.option(
+            title(column),
+            Change::Show(column, !visible),
+            column != Column::Name && layout.available(column),
+            visible,
+        )?;
+        if after == Some(column) {
+            menu.option(
+                tr("フルパス"),
+                Change::TagPath(crate::columns::PathChange::Visible(!path.visible)),
+                true,
+                path.visible,
+            )?;
         }
-        let label = HSTRING::from(title(column));
-        unsafe {
-            AppendMenuW(menu.handle, flags, menu.commands.len() + 1, &label)?;
-        }
-        menu.commands.push(Change::Show(column, !visible));
     }
     unsafe {
         AppendMenuW(menu.handle, MF_SEPARATOR, 0, None)?;
