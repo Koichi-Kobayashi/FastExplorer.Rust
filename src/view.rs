@@ -433,6 +433,12 @@ pub struct Screen {
 }
 
 impl Screen {
+    #[cfg(test)]
+    pub(crate) fn list_body(&self) -> Rect {
+        // 描画した本文だけを返す。swipe_area と違い、縦横のバーは含まない。
+        self.delete_focus.body.expect("一覧を描画してから参照する")
+    }
+
     // eguiは画面を描く前にEscでフォーカスを外す。IMEの変換中だけは先に
     // Enter・Esc・Tabを取り除き、変換候補や確定文字はそのまま入力欄に渡す。
     pub fn edit_input(&self, input: &mut egui::RawInput) {

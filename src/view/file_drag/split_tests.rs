@@ -165,6 +165,51 @@ fn split_file_drag_uses_the_opposite_folder_row_list_and_tab_in_both_directions(
 }
 
 #[test]
+fn split_file_drag_scrolls_only_the_destination_body_until_release() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let locations = [temp.path().join("左"), temp.path().join("右")];
+    for source in [0, 1] {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let dest = 1 - source;
+        let mut panes = [Pane::new(&locations[0])?, Pane::new(&locations[1])?];
+        let tab = &mut panes[dest].app.tabs[0];
+        let entries = Arc::get_mut(&mut tab.entries).unwrap();
+        entries.extend((2..100).map(|i| Entry::new(format!("資料{i}.txt").into(), 0, 0, 0)));
+        Arc::get_mut(&mut tab.order).unwrap().visible = Arc::new((0..100).collect());
+        frame(&ctx, &mut panes, source, vec![]);
+        let from = panes[source].row(1);
+        let body = panes[dest].view.list_body();
+        let list = panes[dest].view.swipe_area.unwrap();
+        assert!(body.bottom() < list.bottom());
+        let bottom = pos2(body.center().x, body.bottom() - 1.);
+        let top = pos2(bottom.x, body.top() + 1.);
+        let bar = pos2(bottom.x, (list.bottom() + body.bottom()) / 2.);
+        let mut advance = |events| {
+            assert!(frame(&ctx, &mut panes, source, events).is_empty());
+            assert_eq!(panes[source].app.tabs[0].offset, 0.);
+            panes[dest].app.tabs[0].offset
+        };
+        let down = advance(start(from, bottom));
+        assert!(down > 0.);
+        assert_eq!(advance(vec![Event::PointerMoved(bar)]), down);
+        assert!(advance(vec![Event::PointerMoved(top)]) < down);
+        let before_release = advance(vec![Event::PointerMoved(bottom)]);
+        let messages = frame(
+            &ctx,
+            &mut panes,
+            source,
+            vec![button(bottom, false, Modifiers::CTRL)],
+        );
+        assert!(matches!(messages.as_slice(), [Message::DropFiles(t)]
+            if t.destination == locations[dest] && t.effect == Effect::Copy));
+        assert!(frame(&ctx, &mut panes, source, vec![]).is_empty());
+        assert_eq!(panes[dest].app.tabs[0].offset, before_release);
+    }
+    Ok(())
+}
+
+#[test]
 fn split_file_drag_cancels_on_escape_stale_source_or_changed_destination() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let ctx = egui::Context::default();

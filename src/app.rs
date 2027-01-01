@@ -5322,14 +5322,26 @@ mod tests {
 
     impl TestScreen {
         fn draw(&mut self, app: &mut Explorer, events: Vec<egui::Event>) -> Vec<Message> {
+            self.draw_at(app, egui::vec2(1160., 760.), 1., events)
+        }
+
+        fn draw_at(
+            &mut self,
+            app: &mut Explorer,
+            size: egui::Vec2,
+            scale: f32,
+            events: Vec<egui::Event>,
+        ) -> Vec<Message> {
             let mut input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1160.0, 760.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 events,
                 ..Default::default()
             };
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
             if app.edit.is_some() {
                 self.screen.edit_input(&mut input);
             }
@@ -5558,17 +5570,26 @@ mod tests {
         tab.history.visit(root.path().into());
         Arc::get_mut(&mut tab.entries).unwrap()[0] = Entry::new("受取".into(), 0x10, 0, 0);
         test.draw(&mut app, vec![]);
+        // 実際の列幅で横バーの有無が変わる。本文上の名前列から本文の端へ動かす。
+        let body = test.screen.list_body();
+        let row = app.current().row_height();
+        let x = body.left() + row;
+        let bottom = body.bottom() - 1.;
         test.draw(
             &mut app,
             vec![
-                pointer(251.0, 200.0, true, false),
-                egui::Event::PointerMoved(egui::pos2(260.0, 730.0)),
+                pointer(x, body.top() + 1.5 * row, true, false),
+                egui::Event::PointerMoved(egui::pos2(x, bottom)),
             ],
         );
         test.draw(&mut app, vec![]);
         assert!(app.current().offset > 0.0);
-        test.draw(&mut app, vec![pointer(260.0, 730.0, false, false)]);
+        let offset = app.current().offset;
+        test.draw(&mut app, vec![pointer(x, bottom, false, false)]);
+        test.draw(&mut app, vec![]);
+        assert_eq!(app.current().offset, offset);
         app.current().offset = 0.0;
+        let folder = egui::pos2(x, body.top() + 0.5 * row);
         let target = root.path().join("受取");
         std::fs::create_dir(&target).unwrap();
         for moving in [false, true] {
@@ -5579,12 +5600,7 @@ mod tests {
             };
             let file = root.path().join(name);
             std::fs::write(&file, b"original").unwrap();
-            test.screen.external = Some(file_drop::ole::test_drop(
-                egui::pos2(251.0, 166.0),
-                &file,
-                &target,
-                moving,
-            ));
+            test.screen.external = Some(file_drop::ole::test_drop(folder, &file, &target, moving));
             let messages = test.draw(&mut app, vec![]);
             let [Message::DropFiles(t)] = messages.as_slice() else {
                 panic!("外部ドロップ")
@@ -5600,12 +5616,86 @@ mod tests {
             assert_eq!(result.tag_paths.len(), usize::from(moving));
         }
         test.screen.external = Some(file_drop::ole::test_drop(
-            egui::pos2(251.0, 166.0),
+            folder,
             &root.path().join("コピー😀.txt"),
             &root.path().join("古い行"),
             true,
         ));
         assert!(test.draw(&mut app, vec![]).is_empty());
+    }
+
+    #[test]
+    fn file_drag_edges_follow_column_width_window_size_and_dpi() {
+        use egui::{Event::PointerMoved, pos2, vec2};
+        for scale in [1., 1.25, 1.5, 2.] {
+            let (mut app, mut test) = list_screen(100);
+            let workers = Workers::new(test.ctx.clone());
+            app.current().select_marquee(1..3, false, false);
+            // 列の拡大で横バーを出し、ウィンドウの拡大でふたたび消す。
+            for (size, width, horizontal) in [
+                (vec2(1440., 760.), 100., false),
+                (vec2(1440., 760.), 800., true),
+                (vec2(2080., 640.), 800., false),
+            ] {
+                app.columns
+                    .edit(Change::Width(0, Column::Size, width), None);
+                app.current().offset = 0.;
+                test.draw_at(&mut app, size, scale, vec![]);
+                assert_eq!(test.ctx.pixels_per_point(), scale);
+                let list = test.screen.swipe_area.unwrap();
+                let body = test.screen.list_body();
+                assert_eq!(body.bottom() < list.bottom(), horizontal);
+                assert!(body.right() < list.right());
+                let row = app.current().row_height();
+                let x = body.left() + row;
+                let bottom = pos2(x, body.bottom() - 1.);
+                let mut frame = |events| {
+                    let mut input = egui::RawInput {
+                        events,
+                        ..Default::default()
+                    };
+                    test.screen.shortcuts(&mut input, &test.ctx);
+                    for message in test.draw_at(&mut app, size, scale, input.events) {
+                        assert!(!matches!(message, Message::DropFiles(_)));
+                        app.update(message, &workers);
+                    }
+                    app.current().offset
+                };
+                frame(vec![
+                    pointer(x, body.top() + row * 1.5, true, false),
+                    PointerMoved(bottom),
+                ]);
+                let down = frame(vec![]);
+                assert!(down > 0.);
+                // 下端から横バー（またはステータスバー）および縦バーへ出たら停止。
+                for outside in [
+                    pos2(x, body.bottom() + 1.),
+                    pos2(body.right() + 1., bottom.y),
+                    body.center(),
+                ] {
+                    assert_eq!(frame(vec![PointerMoved(outside)]), down);
+                    assert_eq!(frame(vec![]), down);
+                }
+                assert!(frame(vec![PointerMoved(pos2(x, body.top() + 1.))]) < down);
+                frame(vec![PointerMoved(bottom)]);
+                let before_cancel = frame(vec![]);
+                assert!(before_cancel > 0.);
+                let escape = |pressed| egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                assert_eq!(frame(vec![escape(true)]), before_cancel);
+                assert_eq!(frame(vec![]), before_cancel);
+                assert_eq!(
+                    frame(vec![escape(false), pointer(x, bottom.y, false, false)]),
+                    before_cancel
+                );
+                assert_eq!(app.current().selection.count(100), 2);
+            }
+        }
     }
 
     #[test]

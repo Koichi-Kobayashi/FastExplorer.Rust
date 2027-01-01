@@ -215,14 +215,19 @@ impl Areas<'_> {
 }
 
 impl FileDrag {
-    pub fn scroll(&self, ui: &Ui, tab: &mut Tab, list: Rect, external: Option<Pos2>) {
+    pub fn scroll(&self, ui: &Ui, tab: &mut Tab, body: Rect, external: Option<Pos2>) {
         let pos = if self.press.is_some_and(|press| press.moved) {
-            ui.input(|i| i.pointer.latest_pos().filter(|_| i.pointer.primary_down()))
+            // 描画後の pointer() で押下状態を破棄する前に、取消フレームから停止する。
+            ui.input(|i| {
+                i.pointer.latest_pos().filter(|_| {
+                    i.pointer.primary_down() && i.focused && !i.key_pressed(egui::Key::Escape)
+                })
+            })
         } else {
             external
         };
-        if let Some(pos) = pos.filter(|pos| list.contains(*pos)) {
-            super::scroll_at_edge(ui, tab, list, pos.y);
+        if let Some(pos) = pos.filter(|pos| body.contains(*pos)) {
+            super::scroll_at_edge(ui, tab, body, pos.y);
         }
     }
 
@@ -372,11 +377,12 @@ impl FileDrag {
             (Some((source, press.index)), pos, modifiers, released)
         };
         // 現在のフォルダーへの転送が無効でも、端に近づけば別の行を探せる。
+        let body = areas.body;
         if !released
-            && areas.list.contains(pos)
-            && ((pos.y < areas.list.top() + 18.0 && tab.offset > 0.0)
-                || (pos.y >= areas.list.bottom() - 18.0
-                    && tab.offset + areas.list.height() < super::content_height(tab, areas.list)))
+            && body.contains(pos)
+            && ((pos.y < body.top() + 18.0 && tab.offset > 0.0)
+                || (pos.y >= body.bottom() - 18.0
+                    && tab.offset + body.height() < super::content_height(tab, body)))
         {
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
