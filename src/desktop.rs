@@ -152,6 +152,7 @@ pub struct Desktop {
     split: bool,
     right_active: bool,
     delete_held: bool,
+    space_held: bool,
     ratio: f32,
     resizing: bool,
     bounds: Option<[Rect; 2]>,
@@ -188,6 +189,7 @@ impl Desktop {
             split: false,
             right_active: false,
             delete_held: false,
+            space_held: false,
             ratio: 0.5,
             resizing: false,
             bounds: None,
@@ -622,19 +624,27 @@ impl eframe::App for Desktop {
             return;
         }
         // egui が repeat を判定する前に一覧のショートカットを取り出す。
-        // ダイアログを閉じても Delete を離すまでは次の削除を始めない。
+        // Delete で次の削除を始めたり、Space の長押しを仕分けの2打に数えたりしない。
         for event in &mut input.events {
             match event {
                 egui::Event::Key {
-                    key: egui::Key::Delete,
+                    key,
                     pressed,
                     repeat,
                     ..
                 } => {
-                    *repeat |= *pressed && self.delete_held;
-                    self.delete_held = *pressed;
+                    let held = match key {
+                        egui::Key::Delete => &mut self.delete_held,
+                        egui::Key::Space => &mut self.space_held,
+                        _ => continue,
+                    };
+                    *repeat |= *pressed && *held;
+                    *held = *pressed;
                 }
-                egui::Event::WindowFocused(false) => self.delete_held = false,
+                egui::Event::WindowFocused(false) => {
+                    self.delete_held = false;
+                    self.space_held = false;
+                }
                 egui::Event::WindowFocused(true) => self.invalidate_bins(),
                 _ => {}
             }

@@ -10,6 +10,59 @@ fn key(d: &mut Desktop, k: Key, modifiers: Modifiers) {
 }
 
 #[test]
+fn sort_space_requires_two_distinct_presses_before_egui_detects_repeat() {
+    let space = || press(Key::Space, Modifiers::NONE);
+    for release in [false, true] {
+        let mut d = split_desktop();
+        key(&mut d, Key::Home, Modifiers::NONE);
+        assert!(d.left.explorer.tabs[0].single_path().is_some());
+        let mut events = vec![space(), Event::Text(" ".into())];
+        if release {
+            let mut up = space();
+            if let Event::Key { pressed, .. } = &mut up {
+                *pressed = false;
+            }
+            events.push(up);
+        }
+        events.push(space());
+        draw(&mut d, events);
+        assert_eq!(d.left.explorer.sort_dialog.is_some(), release);
+        assert!(d.right.as_ref().unwrap().explorer.sort_dialog.is_none());
+    }
+}
+
+#[test]
+fn list_shortcuts_never_replace_the_current_editor_or_its_draft() {
+    for message in [Message::EditAddress, Message::Command, Message::Filter] {
+        let mut d = split_desktop();
+        let left = &mut d.left;
+        left.explorer.update(message, &left.workers);
+        draw(&mut d, vec![]);
+        draw(&mut d, vec![Event::Text("資料😀".into())]);
+        let before = &d.left.explorer;
+        let count = before.tabs.len();
+        let request = before.tabs[before.active].request;
+        let edit_id = before.edit.as_ref().unwrap().id;
+        // コマンド欄には入力時点で「/」がある。接頭辞を含む実際の下書きを比較する。
+        let original = before.edit.as_ref().unwrap().text.clone();
+        assert!(original.contains("資料😀"));
+        for (key, modifiers) in [
+            (Key::F5, Modifiers::NONE),
+            (Key::T, Modifiers::CTRL | Modifiers::SHIFT),
+            (Key::W, Modifiers::CTRL),
+        ] {
+            draw(&mut d, vec![press(key, modifiers)]);
+            let app = &d.left.explorer;
+            assert!(!d.right_active && app.tabs.len() == count);
+            assert!(app.tabs[app.active].request == request);
+            let draft = app.edit.as_ref().expect("入力欄を維持");
+            assert_eq!(draft.id, edit_id);
+            assert_eq!(draft.text, original, "{key:?}");
+        }
+    }
+}
+
+#[test]
 fn backspace_prefers_history_then_parent_without_losing_forward_entries() {
     let root = tempfile::tempdir().unwrap();
     let a = root.path().join("A");

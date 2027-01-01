@@ -48,7 +48,13 @@ impl Dialog {
         let token = dialog.token.clone();
         let favorites = app.library.clone();
         let places = app.places.clone();
-        let fallback = dialog.choices.clone();
+        // 確認処理が中断された場合も、未確認の保存先を確定候補として扱わない。
+        let fallback = dialog
+            .choices
+            .iter()
+            .filter(|c| c.create)
+            .cloned()
+            .collect();
         let language = crate::language::current();
         dialog.pending = Some(workers.submit(
             move |task| {
@@ -136,8 +142,14 @@ impl Dialog {
         choices
     }
 
-    fn transfer(&self) -> Option<Transfer> {
+    fn confirmed(&self) -> Option<&Candidate> {
         let dest = self.choices.get(self.selected?)?;
+        // 「今日だけ」は移動時に作る。既存フォルダーは存在を確認してから移動を許可する。
+        (dest.create || self.pending.is_none()).then_some(dest)
+    }
+
+    fn transfer(&self) -> Option<Transfer> {
+        let dest = self.confirmed()?;
         Some(Transfer {
             tab_probe: None,
             items: Items::Sort(self.source.clone(), dest.create),
@@ -156,7 +168,7 @@ impl Dialog {
             ui.horizontal(|ui| {
                 ui.heading(tr("ファイルの仕分け"));
                 if self.pending.is_some() {
-                    ui.weak("候補を確認中…");
+                    ui.weak(tr("候補を確認中…"));
                 }
             });
             ui.add(egui::Label::new(self.source.to_string_lossy().as_ref()).truncate())
@@ -212,12 +224,12 @@ impl Dialog {
             if let Some(choice) = self.selected.and_then(|i| self.choices.get(i)) {
                 ui.add(egui::Label::new(choice.path.to_string_lossy().as_ref()).truncate())
                     .on_hover_text(choice.path.display().to_string());
-            } else {
-                ui.weak("移動先を選択してください");
+            } else if !self.choices.is_empty() {
+                ui.weak(tr("移動先を選択してください"));
             }
             ui.horizontal(|ui| {
                 submit = ui
-                    .add_enabled(self.selected.is_some(), egui::Button::new(tr("移動")))
+                    .add_enabled(self.confirmed().is_some(), egui::Button::new(tr("移動")))
                     .clicked()
                     || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                 close = ui.button(tr("キャンセル")).clicked();
@@ -239,6 +251,46 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sort_drops_invalid_candidates_without_moving_to_the_next_row() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let parent = root.path().join("元");
+        let source = parent.join("仕分け対象");
+        let child = source.join("子");
+        let missing = root.path().join("存在しない場所");
+        let valid = root.path().join("有効");
+        std::fs::create_dir_all(&child)?;
+        std::fs::create_dir(&valid)?;
+        let mut app = Explorer::create(None);
+        let favorites = &mut Arc::get_mut(&mut app.library).unwrap().favorites;
+        for path in [&parent, &source, &child, &missing, &valid, &valid] {
+            favorites.push(crate::library::Favorite::new(path));
+        }
+        let mut dialog = Dialog::new(source.clone(), &app);
+        dialog.pending = Some(Task::default());
+        dialog.selected = Some(0);
+        assert_eq!(dialog.choices.len(), 2);
+        assert_eq!(dialog.choices[0].path, missing);
+        assert!(dialog.transfer().is_none());
+        let verified = Dialog::collect(&source, &app.library, &[], |p| p.is_dir());
+        let token = dialog.token.clone();
+        dialog.accept(&token, &verified);
+        assert_eq!(dialog.choices.len(), 1);
+        assert_eq!(dialog.choices[0].path, valid);
+        assert_eq!(dialog.selected, None);
+        assert!(dialog.transfer().is_none());
+        // 残りの候補も消えた場合には、選択や移動操作を残さない。
+        let mut empty = Dialog::new(source, &app);
+        empty.pending = Some(Task::default());
+        empty.selected = Some(0);
+        let token = empty.token.clone();
+        empty.accept(&token, &[]);
+        assert!(empty.choices.is_empty() && empty.selected.is_none());
+        assert!(empty.transfer().is_none());
+        Ok(())
+    }
+
     #[test]
     fn missing_favorites_are_replaced_without_changing_the_keyboard_target() -> std::io::Result<()>
     {
@@ -256,7 +308,8 @@ mod tests {
         let workers = Workers::new(egui::Context::default());
         let mut dialog = Dialog::open(root.join("項目"), &app, &workers);
         dialog.selected = Some(2);
-        let expected = dialog.transfer().unwrap().destination;
+        let expected = dialog.choices[2].path.clone();
+        assert!(dialog.transfer().is_none());
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             if let Some(Message::SortFolders(token, result)) = workers.next() {
@@ -330,6 +383,7 @@ mod tests {
         let mut dialog = Dialog::new(r"C:\資料\原稿.txt".into(), &app);
         assert_eq!(dialog.choices.len(), 1);
         assert!(dialog.transfer().is_none());
+        dialog.pending = Some(Task::default());
         dialog.selected = Some(0);
         let action = dialog.transfer().unwrap();
         assert!(action.destination.starts_with(r"C:\机"));

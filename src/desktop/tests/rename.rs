@@ -60,6 +60,25 @@ fn finish_change(pane: &mut Pane) {
 }
 
 #[test]
+fn invalid_rename_keeps_text_and_selection_until_corrected() {
+    for bad in ["CON.txt", "末尾.", "不正?名", &"📁".repeat(128)] {
+        let (root, mut d) = edit_first_folder(bad);
+        draw(&mut d, vec![press(Key::Enter, Modifiers::NONE)]);
+        draw(&mut d, vec![]);
+        let app = &mut d.left.explorer;
+        assert!(!app.busy && !app.note.is_empty());
+        assert_eq!(app.edit.as_ref().unwrap().text, bad);
+        assert_eq!(app.tabs[0].single_path(), Some(root.path().join("A")));
+        app.update(Message::EditText("修正済み".into()), &d.left.workers);
+        draw(&mut d, vec![press(Key::Enter, Modifiers::NONE)]);
+        finish_change(&mut d.left);
+        assert!(root.path().join("修正済み").is_dir());
+        assert!(!root.path().join("A").exists());
+        assert!(d.left.explorer.edit.is_none());
+    }
+}
+
+#[test]
 fn second_enter_after_commit_opens_only_the_renamed_folder_and_selects_its_first_row() {
     for same_frame in [false, true] {
         let (root, mut d) = edit_first_folder("  Z  ");

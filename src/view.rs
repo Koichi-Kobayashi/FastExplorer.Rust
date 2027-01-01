@@ -379,6 +379,12 @@ impl Screen {
     // eguiは画面を描く前にEscでフォーカスを外す。IMEの変換中だけは先に
     // Enter・Esc・Tabを取り除き、変換候補や確定文字はそのまま入力欄に渡す。
     pub fn edit_input(&self, input: &mut egui::RawInput) {
+        // egui は Ctrl+W を単語削除としても扱う。アプリの「タブを閉じる」を
+        // 編集中に押しても、タブと入力途中の文字の両方を残す。
+        input.events.retain(|event| {
+            !matches!(event, egui::Event::Key { key: egui::Key::W, modifiers, pressed: true, .. }
+                if modifiers.ctrl && !modifiers.alt && !modifiers.shift)
+        });
         if self.composing
             || input
                 .events
