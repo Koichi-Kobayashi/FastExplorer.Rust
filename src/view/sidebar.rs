@@ -438,7 +438,17 @@ fn children(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Vec
                     folder(favorite_name(f, &app.places.0), &f.path, icon, Some(f));
                 }
             } else {
-                for place in app.places.0.iter().filter(|place| place.cloud) {
+                let folders = app
+                    .places
+                    .0
+                    .iter()
+                    .filter(|place| place.cloud || place.is_photos_shortcut());
+                let volumes = app
+                    .places
+                    .1
+                    .iter()
+                    .filter(|place| place.google_drive_candidate());
+                for place in folders.chain(volumes) {
                     folder(&place.label, &place.path, '\u{e753}', None);
                 }
             }

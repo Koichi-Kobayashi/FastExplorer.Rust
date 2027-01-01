@@ -524,7 +524,12 @@ fn quick(app: &Explorer) -> Vec<Tile<'_>> {
             capacity: None,
         });
     }
-    for place in &app.places.0 {
+    for place in app
+        .places
+        .0
+        .iter()
+        .filter(|place| !place.is_photos_shortcut())
+    {
         if !tiles
             .iter()
             .any(|t| sidebar::same_folder(t.path, &place.path))

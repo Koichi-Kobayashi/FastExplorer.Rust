@@ -1,5 +1,6 @@
 //! Windowsとの連携処理。既知のフォルダー、既定アプリ、ファイル操作、クリップボードを扱う。
 
+mod cloud_places;
 pub mod drop_data;
 pub mod menu;
 mod network;
@@ -53,7 +54,7 @@ pub fn places() -> Vec<Place> {
         ("ミュージック", FOLDERID_Music),
         ("ビデオ", FOLDERID_Videos),
     ];
-    known
+    let mut places: Vec<_> = known
         .into_iter()
         .filter_map(|(label, id)| {
             known_path(&id).ok().map(|path| Place {
@@ -65,7 +66,9 @@ pub fn places() -> Vec<Place> {
             })
         })
         .chain(onedrive::detect())
-        .collect()
+        .collect();
+    cloud_places::add_photos(&mut places);
+    places
 }
 
 // ドライブ名も空き容量と同じワーカーで取得する。ラベル未設定ならドライブ文字を残す。
