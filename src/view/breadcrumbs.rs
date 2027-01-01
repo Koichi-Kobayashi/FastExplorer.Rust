@@ -4,6 +4,8 @@ use super::*;
 
 const SEPARATOR: f32 = 16.;
 const MORE: f32 = 22.;
+// WPFと同様に「…」も独立した階層として表示し、右隣にも区切りを1個確保する。
+const OVERFLOW: f32 = MORE + SEPARATOR;
 
 #[derive(Default)]
 pub(super) struct Layout {
@@ -32,11 +34,10 @@ impl Trail {
         let parent = last.saturating_sub(1);
         let mut total = self.parts.iter().map(|p| p.1).sum::<f32>() + SEPARATOR * last as f32;
         let mut first = 1;
-        // 省略ボタンは直後の項目と一体にして、区切りを二重に取らない。
         while first < parent && total > width {
             total -= desired(first) + SEPARATOR;
             if first == 1 {
-                total += MORE
+                total += OVERFLOW
             }
             first += 1;
         }
@@ -54,9 +55,9 @@ impl Trail {
         let root_min = root.min(48.);
         let with_parent = current + SEPARATOR + parent_min;
         if last > 1
-            && with_parent + SEPARATOR + root_min + if last > 2 { MORE } else { 0. } <= width
+            && with_parent + SEPARATOR + root_min + if last > 2 { OVERFLOW } else { 0. } <= width
         {
-            let budget = width - current - 2. * SEPARATOR - if last > 2 { MORE } else { 0. };
+            let budget = width - current - 2. * SEPARATOR - if last > 2 { OVERFLOW } else { 0. };
             let pw = desired(parent).min(budget - root_min);
             layout.shown.push((0, root.min(budget - pw)));
             if last > 2 {
@@ -64,25 +65,25 @@ impl Trail {
                 layout.more = true;
             }
             layout.shown.push((parent, pw));
-        } else if last > 0 && with_parent + if last > 1 { MORE } else { 0. } <= width {
+        } else if last > 0 && with_parent + if last > 1 { OVERFLOW } else { 0. } <= width {
             if last > 1 {
                 layout.hidden = 0..parent;
                 layout.more = true;
             }
             layout.shown.push((
                 parent,
-                desired(parent).min(width - SEPARATOR - current - if last > 1 { MORE } else { 0. }),
+                desired(parent)
+                    .min(width - SEPARATOR - current - if last > 1 { OVERFLOW } else { 0. }),
             ));
         } else {
             layout.hidden = 0..last;
-            // 狭いペインで長い名前だけが残る場合は従来の「…」を48 DIPまで維持する。
-            // 現在地が単独なら収まるとき、またはそれ以下の幅では右クリックへ退避。
+            // 現在地の最小幅は80 DIP。単独なら全文を表示できる場合も右クリックへ退避。
             layout.more = last > 0
-                && width >= MORE + current.min(48.)
-                && (current > width || width >= current + MORE);
+                && width >= OVERFLOW + current.min(80.)
+                && (current > width || width >= current + OVERFLOW);
             layout.shown.push((
                 last,
-                current.min(if layout.more { width - MORE } else { width }),
+                current.min(if layout.more { width - OVERFLOW } else { width }),
             ));
             return layout.hidden.end;
         }
@@ -171,6 +172,8 @@ impl Trail {
                 label(ui, address_text(b), "…", p.muted, 14.);
                 self.menu(&response, p, tab, out);
                 x += MORE;
+                glyph(ui, rect(x, y, SEPARATOR, 32.), '\u{e76c}', p.muted, 10.);
+                x += SEPARATOR;
             }
             let current = i + 1 == self.parts.len();
             let b = rect(x, y, w, 32.);
@@ -229,7 +232,7 @@ mod tests {
     fn deep_path_keeps_root_parent_and_leaf_and_restores_full_trail_on_resize() {
         let mut trail = Trail::default();
         trail.update(Path::new(r"C:\a\b\c\d\leaf"), 1., |_| 34.);
-        trail.visible(210.);
+        trail.visible(220.);
         assert_eq!(trail.layout.hidden, 1..4);
         assert_eq!(trail.layout.shown, [(0, 50.), (4, 50.), (5, 50.)]);
         assert!(trail.layout.more);
@@ -243,6 +246,30 @@ mod tests {
         trail.update(Path::new(r"D:\other"), 1., |_| 34.);
         trail.visible(500.);
         assert_eq!(trail.layout.shown, [(0, 50.), (1, 50.)]);
+    }
+
+    #[test]
+    fn overflow_reserves_a_separator_and_the_wpf_minimum_at_each_scale() {
+        let mut trail = Trail::default();
+        let path = Path::new(r"C:\親\途中\資料\末尾");
+        for scale in [1., 1.25, 1.5, 2.] {
+            // 幅はDIP。測り直し時に、前回の表示幅に対する省略結果を再利用しない。
+            trail.update(path, scale, |_| 144.);
+            trail.visible(117.);
+            assert_eq!(trail.layout.shown, [(4, 117.)]);
+            assert!(!trail.layout.more);
+            trail.visible(118.);
+            assert_eq!(trail.layout.shown, [(4, 80.)]);
+            assert!(trail.layout.more);
+            trail.visible(160.);
+            assert!(!trail.layout.more);
+            assert_eq!(trail.layout.shown, [(4, 160.)]);
+            trail.visible(278.);
+            assert_eq!(trail.layout.shown, [(3, 64.), (4, 160.)]);
+            trail.visible(342.);
+            assert_eq!(trail.layout.shown, [(0, 48.), (3, 64.), (4, 160.)]);
+            assert_eq!(trail.layout.hidden, 1..3);
+        }
     }
 
     #[test]
@@ -265,7 +292,7 @@ mod tests {
             assert_eq!(layout.shown.last().unwrap().0, 5);
             let total = layout.shown.iter().map(|v| v.1).sum::<f32>()
                 + SEPARATOR * (layout.shown.len() - 1) as f32
-                + if layout.more { MORE } else { 0. };
+                + if layout.more { OVERFLOW } else { 0. };
             assert!(total <= width as f32);
         }
     }

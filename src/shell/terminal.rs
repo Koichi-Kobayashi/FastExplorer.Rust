@@ -73,12 +73,14 @@ fn launch(
             FOLDERID_System,
             r"WindowsPowerShell\v1.0\powershell.exe",
         ),
+        // WPFの既定動作と同じくPowerShellがない場合はcmdを優先する。
+        // cmdも起動できなかった環境では従来のWindows Terminalも試す。
+        (Program::Cmd, FOLDERID_System, "cmd.exe"),
         (
             Program::Terminal,
             FOLDERID_LocalAppData,
             r"Microsoft\WindowsApps\wt.exe",
         ),
-        (Program::Cmd, FOLDERID_System, "cmd.exe"),
         (
             Program::Code,
             FOLDERID_LocalAppData,
@@ -94,7 +96,7 @@ fn launch(
     ];
     for (kind, id, relative) in candidates {
         let allowed = if program == Program::Default {
-            matches!(kind, Program::PowerShell | Program::Terminal)
+            matches!(kind, Program::PowerShell | Program::Cmd | Program::Terminal)
         } else {
             kind == program
         };
@@ -214,6 +216,65 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn default_tries_system_cmd_then_terminal_after_powershell_fails() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("集計 & %TEMP% (A)");
+        fs::create_dir(&path)?;
+        let system = root.path().join("system");
+        let local = root.path().join("local");
+        let folder = |id: &GUID| {
+            if *id == FOLDERID_System {
+                Some(system.clone())
+            } else if *id == FOLDERID_LocalAppData {
+                Some(local.clone())
+            } else {
+                None
+            }
+        };
+        let order = [
+            local.join(r"Microsoft\WindowsApps\pwsh.exe"),
+            system.join(r"WindowsPowerShell\v1.0\powershell.exe"),
+            system.join("cmd.exe"),
+            local.join(r"Microsoft\WindowsApps\wt.exe"),
+        ];
+        for (program, succeeds, count) in [
+            (Program::Default, Some(2), 3),
+            (Program::Default, Some(3), 4),
+            (Program::Default, None, 4),
+            (Program::PowerShell, None, 2),
+        ] {
+            let mut calls = 0;
+            let result = launch(program, &path, folder, |cmd| {
+                let i = calls;
+                calls += 1;
+                assert_eq!(cmd.get_program(), order[i]);
+                assert_eq!(cmd.get_current_dir(), Some(path.as_path()));
+                let args = cmd.get_args().collect::<Vec<_>>();
+                match i {
+                    2 => assert_eq!(args, ["/D", "/V:OFF"]),
+                    3 => assert_eq!(args, ["-d", "."]),
+                    _ => assert_eq!(args, ["-NoProfile"]),
+                }
+                if Some(i) == succeeds {
+                    Ok(())
+                } else if i == 0 {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Err(io::ErrorKind::NotFound.into())
+                }
+            });
+            assert_eq!(calls, count);
+            if succeeds.is_some() {
+                result?;
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn prefers_pwsh_and_never_interprets_the_directory_as_a_command() -> io::Result<()> {
         let root = tempfile::tempdir()?;

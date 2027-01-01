@@ -3195,7 +3195,7 @@ mod tests {
         let a = Path::new(r"C:\親\子\長い名前");
         t.update(a, 1., |_| 34.);
         assert_eq!(t.visible(52.), 3);
-        assert_eq!(t.visible(138.), 2);
+        assert_eq!(t.visible(154.), 2);
         assert_eq!(t.visible(248.), 0);
         for _ in 0..1000 {
             t.update(a, 1., |_| panic!("同一パスを再計測"));
@@ -3271,32 +3271,43 @@ mod tests {
     #[test]
     fn breadcrumb_overflow_lists_every_hidden_parent_and_navigates_only_on_choice() {
         for dark in [false, true] {
-            let ctx = egui::Context::default();
-            ctx.set_visuals(if dark {
-                egui::Visuals::dark()
-            } else {
-                egui::Visuals::light()
-            });
-            let mut app = Explorer::create(None);
-            app.tabs[0]
-                .history
-                .visit(r"C:\parent\child\parent\very-long-current-folder".into());
-            let mut trail = Trail::default();
-            let (scope, _) = address_frame(&ctx, &app, &mut trail, 180., None);
-            let start = trail.visible(90.);
-            assert_eq!(start, 4);
-            let id = scope.with(("ancestor", app.tabs[0].id, start));
-            let (_, opened) = address_frame(&ctx, &app, &mut trail, 180., Some(id));
-            assert!(opened.is_empty() && trail.menu_open);
-            address_frame(&ctx, &app, &mut trail, 180., None);
-            for index in 0..start {
-                assert!(ctx.read_response(id.with(index)).is_some());
+            for scale in [1., 1.25, 1.5, 2.] {
+                let ctx = egui::Context::default();
+                ctx.set_pixels_per_point(scale);
+                ctx.set_visuals(if dark {
+                    egui::Visuals::dark()
+                } else {
+                    egui::Visuals::light()
+                });
+                let mut app = Explorer::create(None);
+                app.tabs[0]
+                    .history
+                    .visit(r"C:\parent\child\parent\very-long-current-folder-資料".into());
+                let mut trail = Trail::default();
+                let width = 208.;
+                let (scope, _) = address_frame(&ctx, &app, &mut trail, width, None);
+                assert_eq!(trail.dpi, scale);
+                let start = trail.visible(width - 90.);
+                assert_eq!(start, 4);
+                let id = scope.with(("ancestor", app.tabs[0].id, start));
+                let leaf = scope.with(("crumb", start));
+                let button = ctx.read_response(id).unwrap().rect;
+                let current = ctx.read_response(leaf).unwrap().rect;
+                assert_eq!(current.left() - button.right(), 16.);
+                assert_eq!(current.width(), 80.);
+                let (_, opened) = address_frame(&ctx, &app, &mut trail, width, Some(id));
+                assert!(opened.is_empty() && trail.menu_open);
+                address_frame(&ctx, &app, &mut trail, width, None);
+                for index in 0..start {
+                    assert!(ctx.read_response(id.with(index)).is_some());
+                }
+                let (_, chosen) =
+                    address_frame(&ctx, &app, &mut trail, width, Some(id.with(1_usize)));
+                assert!(
+                    matches!(chosen.as_slice(), [Message::AddressAncestor(tab, path)] if *tab == app.tabs[0].id && path == Path::new(r"C:\parent"))
+                );
+                assert!(!trail.menu_open);
             }
-            let (_, chosen) = address_frame(&ctx, &app, &mut trail, 180., Some(id.with(1_usize)));
-            assert!(
-                matches!(chosen.as_slice(), [Message::AddressAncestor(tab, path)] if *tab == app.tabs[0].id && path == Path::new(r"C:\parent"))
-            );
-            assert!(!trail.menu_open);
         }
     }
 

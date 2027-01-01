@@ -1454,7 +1454,7 @@ impl Tab {
                 self.filter.clone_from(&self.order.filter);
                 self.grouping.clone_from(&self.order.grouping);
                 self.sort = self.order.sort;
-                self.error = Some(error.to_string());
+                self.error = Some(commands::load_error(Some(&pending), error));
             }
         }
         None

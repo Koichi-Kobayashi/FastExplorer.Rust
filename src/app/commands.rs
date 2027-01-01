@@ -202,12 +202,18 @@ fn expand_variables(value: &str) -> OsString {
 }
 
 fn resolve(base: Option<&Path>, value: &str) -> Option<PathBuf> {
-    let value = unquote(value);
-    if value.is_empty() {
-        return None;
-    }
+    use std::path::{Component, Prefix};
+    let value = value.trim();
+    // 補完中の開き引用符は paths で許す。確定時は閉じ忘れを別のパスとして扱わない。
+    let value = match value.strip_prefix('"') {
+        Some(rest) => rest.strip_suffix('"')?,
+        None => value,
+    };
     if fast_explorer::navigation::virtual_place(Path::new(value)).is_some() {
         return Some(value.into());
+    }
+    if value.is_empty() || value.contains('"') {
+        return None;
     }
     let path = PathBuf::from(expand_variables(value));
     if fast_explorer::navigation::virtual_place(&path).is_some() {
@@ -216,23 +222,45 @@ fn resolve(base: Option<&Path>, value: &str) -> Option<PathBuf> {
     let path = if path.is_absolute() {
         path
     } else {
-        let base = base?;
-        if let Some(value) = path.to_str()
-            && value.as_bytes().get(1) == Some(&b':')
-        {
-            if !base
-                .to_str()?
-                .get(..2)?
-                .eq_ignore_ascii_case(value.get(..2)?)
+        // プロセスの作業ディレクトリに依存させない。C:資料 は C ドライブの
+        // タブに限って相対指定として扱う。パス全体をUTF-8に変換しない。
+        let base = base.filter(|base| base.is_absolute())?;
+        let mut parts = path.components();
+        if let Some(Component::Prefix(from)) = parts.next() {
+            let Component::Prefix(to) = base.components().next()? else {
+                return None;
+            };
+            let Prefix::Disk(letter) = from.kind() else {
+                return None;
+            };
+            let (Prefix::Disk(active) | Prefix::VerbatimDisk(active)) = to.kind() else {
+                return None;
+            };
+            let relative = parts.as_path();
+            if !active.eq_ignore_ascii_case(&letter)
+                || matches!(relative.components().next(), Some(Component::Prefix(_)))
             {
                 return None;
             }
-            base.join(value.get(2..)?)
+            base.join(relative)
         } else {
             base.join(path)
         }
     };
     std::path::absolute(path).ok()
+}
+
+// 通常の移動や更新時のメッセージは保ち、入力からの移動だけ修正方法を先に表示する。
+pub(super) fn load_error(target: Option<&Destination>, error: &io::Error) -> String {
+    let Some(Destination::Address(path)) = target else {
+        return error.to_string();
+    };
+    let hint = match error.kind() {
+        io::ErrorKind::NotFound => "パスが見つかりません。入力を確認してください。{0}",
+        io::ErrorKind::PermissionDenied => "アクセスが拒否されました。権限を確認してください。{0}",
+        _ => return error.to_string(),
+    };
+    crate::language::fill(hint, path.display())
 }
 
 fn paths(base: Option<&Path>, text: &str, prefix: &str, task: &Task) -> Vec<Choice> {
@@ -532,6 +560,8 @@ impl Explorer {
                 self.address_retry = Some((target.id, target.request, text.to_owned()));
             }
         } else {
+            // ステータスでは前回の読み込みエラーより新しい入力の問題を優先する。
+            self.current().error = None;
             self.note = tr("有効なパスを入力してください").into();
             self.begin_edit(EditKind::Address, text.to_owned());
         }
@@ -860,8 +890,48 @@ mod tests {
             Path::new(r"C:\親\資料 1")
         );
         assert_eq!(resolve(Some(base), "c:資料").unwrap(), base.join("資料"));
+        assert_eq!(resolve(Some(base), "C:").as_deref(), Some(base));
+        assert_eq!(
+            resolve(Some(base), r"D:\資料").unwrap(),
+            Path::new(r"D:\資料")
+        );
+        let tag = r#"tag:資料"1""#;
+        assert_eq!(resolve(Some(base), tag).unwrap(), Path::new(tag));
+        for invalid in [r"D:資料", r"C:D:資料", r#""資料"#, r#"資料""#, r#"資"料"#] {
+            assert_eq!(resolve(Some(base), invalid), None, "{invalid}");
+        }
+        assert_eq!(resolve(Some(Path::new(r"\\server\share")), "C:資料"), None);
+        assert_eq!(resolve(Some(Path::new("相対")), "資料"), None);
         assert_eq!(resolve(None, "relative"), None);
     }
+
+    #[test]
+    fn address_errors_distinguish_denied_and_missing_only_for_address_input() {
+        let path = Path::new(r"C:\確認 {0}\資料");
+        let target = Destination::Address(path.into());
+        let missing = io::Error::from_raw_os_error(3);
+        let denied = io::Error::from_raw_os_error(5);
+        for language in crate::language::Language::all() {
+            language.with_active(|| {
+                let not_found = load_error(Some(&target), &missing);
+                let access = load_error(Some(&target), &denied);
+                assert_ne!(not_found, access);
+                assert!(not_found.ends_with(path.to_str().unwrap()));
+                assert!(access.ends_with(path.to_str().unwrap()));
+                if language.code() != "ja-JP" {
+                    assert!(!not_found.contains("見つかりません"));
+                    assert!(!access.contains("拒否"));
+                }
+            });
+        }
+        assert_eq!(
+            load_error(Some(&Destination::Refresh), &denied),
+            denied.to_string()
+        );
+        let other = io::Error::other("test");
+        assert_eq!(load_error(Some(&target), &other), "test");
+    }
+
     #[test]
     fn tab_completion_rejects_stale_results_and_wraps() {
         let mut state = Completion::default();
@@ -902,7 +972,11 @@ mod tests {
                 }
                 assert_eq!(app.tabs.len(), 1);
                 assert_eq!(app.current().history.current(), Some(root.path()));
-                assert!(app.current().error.is_some());
+                let note = app.current().error.as_deref().unwrap();
+                assert!(
+                    note.contains("見つかりません") && note.ends_with("存在しない 資料"),
+                    "{note}"
+                );
                 assert_eq!(
                     app.edit.as_ref().map(|e| e.text.as_str()),
                     (!lost_focus).then_some(typed)
@@ -917,7 +991,9 @@ mod tests {
     fn address_invalid_without_a_base_can_be_corrected_in_place() {
         let workers = Workers::new(egui::Context::default());
         let mut app = Explorer::create(None);
+        app.current().error = Some("古い失敗".into());
         app.address("相対パス", &workers);
+        assert!(app.current().error.is_none());
         assert!(
             matches!(app.edit, Some(Edit { kind: EditKind::Address, ref text, .. }) if text == "相対パス")
         );

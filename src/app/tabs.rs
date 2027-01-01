@@ -291,7 +291,7 @@ impl Explorer {
             return true;
         };
         if let Err(error) = result {
-            self.tabs[index].error = Some(error.to_string());
+            self.tabs[index].error = Some(commands::load_error(tab.pending.as_ref(), error));
             return true;
         }
         tab.receive(ticket, result);
