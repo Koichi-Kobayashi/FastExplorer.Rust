@@ -23,7 +23,7 @@ pub fn read(d: &Value, p: &mut Preferences, design: &mut Design) {
             }
         };
     }
-    flag!("KeepRunningInBackground", resident, false);
+    // WPF専用の KeepRunningInBackground は読み込まず、保存差分にも含めない。
     flag!("IsTouchpadHistorySwipeEnabled", swipe, false);
     flag!("IsCommandBarVisible", show_command, false);
     flag!("IsRowSelectionFirstColumnOnly", full_row, true);
@@ -136,7 +136,7 @@ pub fn snapshot(p: &Preferences, design: &Design) -> Value {
         "Theme":format!("{:?}",p.theme),"LanguageCode":p.language.code(),
         "ThemeColorName":p.scheme.name,"ThemeColorCode":hex(p.scheme.main),
         "ThemeSecondaryColorCode":hex(p.scheme.bar),"ThemeThirdColorCode":hex(p.scheme.secondary),
-        "KeepRunningInBackground":p.resident,"IsTouchpadHistorySwipeEnabled":p.swipe,
+        "IsTouchpadHistorySwipeEnabled":p.swipe,
         "IsCommandBarVisible":p.show_command,"IsRowSelectionFirstColumnOnly":!p.full_row,
         "IsPaneToggleOnEmptySpaceEnabled":p.toggle_blank,"ShowLegacyContextMenu":!p.hide_legacy,
         "ShowHorizontalGridLines":p.horizontal_lines,"ShowVerticalGridLines":p.vertical_lines,
@@ -187,6 +187,51 @@ pub fn merge(d: &mut Value, old: &Value, new: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wpf_background_flag_survives_save_reset_and_concurrent_changes() -> std::io::Result<()> {
+        use crate::interop::Shared;
+        use std::fs;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("window_settings.json");
+        let local = temp.path().join("preferences-v1.txt");
+        let key = "KeepRunningInBackground";
+        for flag in [
+            None,
+            Some(json!(true)),
+            Some(json!(false)),
+            Some(json!(null)),
+            Some(json!("future")),
+        ] {
+            let mut original = json!({});
+            if let Some(value) = &flag {
+                original[key] = value.clone();
+            }
+            fs::write(&path, original.to_string())?;
+            let mut shared = Shared::open(temp.path().into());
+            let (mut prefs, design) = shared.preferences(&local)?;
+            assert_eq!(prefs, Preferences::read(&local)?.0);
+            assert!(snapshot(&prefs, &design).get(key).is_none());
+            prefs.swipe = true;
+            shared.save_preferences(&prefs, &design)?;
+            let saved: Value = serde_json::from_slice(&fs::read(&path)?)?;
+            assert_eq!(saved.get(key), flag.as_ref());
+            assert_eq!(saved["IsTouchpadHistorySwipeEnabled"], true);
+            shared.save_preferences(&Preferences::default(), &Design::default())?;
+            let mut reset: Value = serde_json::from_slice(&fs::read(&path)?)?;
+            assert_eq!(reset.get(key), flag.as_ref());
+            assert_eq!(reset["IsTouchpadHistorySwipeEnabled"], false);
+
+            // 起動後にWPF版で切り替えた場合も、古い値で上書きしない。
+            reset[key] = json!(flag != Some(json!(true)));
+            fs::write(&path, reset.to_string())?;
+            shared.save_preferences(&prefs, &design)?;
+            let latest: Value = serde_json::from_slice(&fs::read(&path)?)?;
+            assert_eq!(latest.get(key), reset.get(key));
+            assert_eq!(latest["IsTouchpadHistorySwipeEnabled"], true);
+        }
+        Ok(())
+    }
 
     #[test]
     fn windows_save_palette_as_a_unit_without_overwriting_a_peers_theme() -> std::io::Result<()> {

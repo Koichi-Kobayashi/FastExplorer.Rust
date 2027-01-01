@@ -8,7 +8,6 @@ mod session_gate;
 pub(crate) use launch::Launch;
 mod swipe;
 mod tab_transfer;
-pub(crate) mod tray;
 use crate::{
     app::{Explorer, Message, PaneAction},
     file_drop, keyboard, session, view, window_transfer,
@@ -142,7 +141,6 @@ pub struct Desktop {
     swipe: swipe::Swipe,
     drop_listener: Option<file_drop::ole::Listener>,
     drop_failed: bool,
-    tray: Option<tray::Tray>,
     interaction: Option<interaction::Run>,
     left: Pane,
     right: Option<Pane>,
@@ -173,7 +171,6 @@ impl Desktop {
             identity: Default::default(),
             cut: Default::default(),
             interaction: interaction::Run::enabled(&explorer).then(interaction::Run::default),
-            tray: None,
             swipe: Default::default(),
             drop_listener: None,
             drop_failed: false,
@@ -290,8 +287,8 @@ impl Desktop {
         self.working()
             || self.session_gate.blocked()
             || self.modal_owner().is_some()
-            || (self.tray.is_none()
-                && (renaming(&self.left) || self.right.as_ref().is_some_and(renaming)))
+            || renaming(&self.left)
+            || self.right.as_ref().is_some_and(renaming)
     }
 
     fn checkpoint(&mut self, frame: &eframe::Frame, force: bool) {
@@ -307,11 +304,7 @@ impl Desktop {
         }
         let session = self.session(frame);
         if let Some(restart) = &mut self.store_restart {
-            restart.checkpoint(
-                session,
-                self.tray.is_some(),
-                self.left.explorer.saves_session(),
-            );
+            restart.checkpoint(session, self.left.explorer.saves_session());
         }
     }
 
@@ -607,7 +600,7 @@ impl eframe::App for Desktop {
         {
             self.launch = None;
             if self.left.explorer.probe.path.is_none() {
-                let _ = crate::interop::resident::ready();
+                let _ = crate::interop::launch::notify_wpf();
             }
             let probe = &self.left.explorer.probe;
             if probe.path.is_some() {
@@ -716,8 +709,8 @@ impl eframe::App for Desktop {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let closing = ui.ctx().input(|i| i.viewport().close_requested());
         if view::title::ending_session() {
-            // Windows の終了時はトレイに格納しない。非表示なら格納時の保存を維持する。
-            if view::title::take_session_save(closing, self.tray.is_some()) {
+            // Windows の終了時も直近のセッションを保存する。
+            if view::title::take_session_save(closing) {
                 self.checkpoint(frame, true);
                 if self.left.explorer.saves_session() {
                     self.left.explorer.save_session(self.session(frame));
@@ -756,26 +749,6 @@ impl eframe::App for Desktop {
         }
         // 設定は本体と同じネイティブウィンドウ内にある。Alt+F4 は手前の画面だけに渡す。
         let closing_settings = closing && self.active().explorer.options.is_some();
-        if let Some(tray) = &self.tray
-            && !tray.pending()
-        {
-            // 待機中の終了は eframe にそのまま任せ、退避済みのセッションを上書きしない。
-            if closing || tray.hidden() {
-                return;
-            }
-            self.tray = None;
-            // Win32 から復帰したことを winit にも伝え、次回も同じ手順で隠せるようにする。
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            if let Some(path) = tray::request::take() {
-                let active = self.active();
-                active
-                    .explorer
-                    .update(Message::Navigate(path), &active.workers);
-            }
-            self.checkpoint(frame, true);
-            // 休止中に外した監視は、次にペインを描くときに再開して差分を取り込む。
-        }
         if ui.input(|i| {
             i.events
                 .iter()
@@ -933,7 +906,7 @@ impl eframe::App for Desktop {
             ui.ctx().request_repaint();
         }
         if restart == RestartAction::Exit {
-            // 新しいウィンドウが引き継いだ。旧画面をトレイに残したり再保存したりしない。
+            // 新しいウィンドウが引き継いだ。旧画面の状態を再保存しない。
             if !closing {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -949,7 +922,7 @@ impl eframe::App for Desktop {
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 return;
             }
-            // 保存競合の通知を読めるように、応答を受けてから終了・トレイ格納する。
+            // 保存競合の通知を読めるように、応答を受けてから終了する。
             if self.left.explorer.saves_session() && !self.session_gate.take_approval() {
                 let state = self.session(frame);
                 self.session_gate.begin(&self.left.explorer, state);
@@ -959,65 +932,18 @@ impl eframe::App for Desktop {
                 return;
             }
         }
-        let resume_tray = !closing
-            && !self.left.explorer.waiting_for_appearance()
-            && self
-                .store_restart
-                .as_mut()
-                .is_some_and(|r| r.take_resident());
-        if closing || resume_tray {
-            let number = self.identity.number().unwrap_or(1);
-            let tab_count = if self.split {
-                count
-            } else {
-                self.left.explorer.tabs.len()
-            };
-            if (resume_tray || self.left.explorer.preferences.resident)
-                && self.left.explorer.probe.path.is_none()
-                && let Some(hwnd) = session::hwnd(frame)
-                && let Some(tray) = tray::Tray::register(
-                    hwnd,
-                    number,
-                    self.identity
-                        .visible_number()
-                        .filter(|_| self.left.explorer.background.border())
-                        .map(identity::color),
-                    tab_count,
-                    self.split,
-                    &self.active().explorer,
-                )
-            {
-                self.tray = Some(tray);
-                if closing {
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                }
-            }
-        }
         if self.store_restart.is_some() {
-            self.checkpoint(frame, closing || resume_tray);
-            if self.tray.is_none() {
-                ui.ctx()
-                    .request_repaint_after(crate::store_restart::INTERVAL);
-            }
+            self.checkpoint(frame, closing);
+            ui.ctx()
+                .request_repaint_after(crate::store_restart::INTERVAL);
         }
     }
 
-    fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
+    fn output_hook(&mut self, _ctx: &egui::Context, _output: &mut egui::FullOutput) {
         // 通常起動では Store の終了照会に介入しない。早期 return したフレームも
         // 含め、確定した画面での操作状態だけをウィンドウ側へ伝える。
         if self.store_restart.is_some() {
             self.caption.set_update_busy(self.store_update_busy());
-        }
-        // 再レイアウトで最初の描画内容が破棄されても、最終結果にだけ撮影を追加する。
-        if let Some(tray) = &mut self.tray
-            && tray.pending()
-        {
-            tray.capture_and_hide(ctx, output);
-            self.left.explorer.watch_folder(0, &self.left.workers);
-            if let Some(right) = &mut self.right {
-                right.explorer.watch_folder(0, &right.workers);
-            }
         }
     }
 }

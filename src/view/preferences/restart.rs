@@ -243,7 +243,7 @@ mod tests {
         let mut dialog = Dialog::new(app.preferences, app.background.design());
         let original = app.preferences;
         dialog.draft.language = Language::parse("en-US");
-        dialog.draft.resident = !original.resident;
+        dialog.draft.toggle_blank = !original.toggle_blank;
         let (tx, rx) = mpsc::channel();
         dialog.restart = Some(State::Saving(rx));
         dialog.poll_restart(&mut app);
@@ -253,7 +253,7 @@ mod tests {
         assert!(matches!(dialog.restart, Some(State::Ask)));
         assert_eq!(app.preferences.language, dialog.draft.language);
         assert_eq!(app.display_language, original.language);
-        assert_eq!(app.preferences.resident, original.resident);
+        assert_eq!(app.preferences.toggle_blank, original.toggle_blank);
         assert!(dialog.other_changes(&app));
 
         dialog.draft.language = original.language;

@@ -63,10 +63,6 @@ pub(crate) fn ink() -> Option<COLORREF> {
     THEME.get().map(|t| t.text)
 }
 
-pub(crate) fn hint() -> Option<COLORREF> {
-    THEME.get().map(|t| t.hint)
-}
-
 struct Item {
     menu: HMENU,
     original_data: usize,

@@ -16,11 +16,17 @@ pub(super) fn wpf_peer(
     profile: &tempfile::TempDir,
     action: &str,
 ) -> io::Result<std::process::Command> {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
     let root = profile.path();
     assert!(root.is_absolute());
     fs::write(root.join(".interop-test"), action)?;
     let mut peer = std::process::Command::new("dotnet");
-    peer.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/wpf-favorites"))
+    // 親コンソールの制御イベントから検証用dotnetを分離する。
+    // お気に入りの相互試験は従来どおり標準入出力のパイプで同期する。
+    peer.creation_flags(CREATE_NO_WINDOW.0)
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/wpf-favorites"))
         .env("FAST_EXPLORER_SETTINGS_DIR", root)
         .args([
             "exec",
@@ -287,7 +293,7 @@ fn legacy_tags_import_once_without_replacing_existing_keys() {
 #[test]
 fn launch_request_rejects_another_implementation_or_relative_path() {
     let parse = |target: &str, kind: &str, path: &str| {
-        resident::parse(vec![
+        launch::parse(vec![
             target.into(),
             "ab".repeat(16).into(),
             kind.into(),
@@ -297,7 +303,12 @@ fn launch_request_rejects_another_implementation_or_relative_path() {
     assert!(parse("WPF", "Open", r"C:\").is_err());
     assert!(parse("Rust", "Open", "relative").is_err());
     assert!(parse("Rust", "Other", r"C:\").is_err());
-    assert!(parse("Rust", "NewWindow", r"C:\").unwrap().new_window);
+    for kind in ["Open", "NewWindow"] {
+        assert_eq!(
+            parse("Rust", kind, r"C:\").unwrap().as_deref(),
+            Some(Path::new(r"C:\"))
+        );
+    }
 }
 
 // scripts/Test-Interop.ps1 からだけ起動。親が発行した専用ディレクトリ以外は拒否する。
@@ -334,7 +345,6 @@ fn peer() {
         "from-csharp" => {
             assert_eq!(p.theme, ThemePreference::Dark);
             assert_eq!(p.density, crate::preferences::Density::Comfortable);
-            assert!(p.resident);
             let mut s = shared.restore(&legacy).unwrap().unwrap();
             assert!(s.vertical && s.tabs[0].locked && s.active == 1);
             assert!(!s.groups[&1].expanded);
@@ -345,6 +355,9 @@ fn peer() {
             p.theme = ThemePreference::Light;
             shared.save_preferences(&p, &d).unwrap();
             shared.save_session(&s).unwrap();
+            let settings: serde_json::Value =
+                serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert_eq!(settings["KeepRunningInBackground"], true);
             let list = shared.library(Library::default()).unwrap();
             assert_eq!(list.find(&folder).unwrap().name, "WPF");
             shared
@@ -534,17 +547,7 @@ fn peer() {
             shared.save_preferences(&p, &d).unwrap();
             sqlite::save(&root, add()).unwrap();
         }
-        "claim" => {
-            let lease = resident::Lease::claim().unwrap();
-            fs::write(root.join("holding"), "").unwrap();
-            let t = Instant::now();
-            while !lease.requested() {
-                assert!(t.elapsed() < Duration::from_secs(12));
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        "deny" => assert!(resident::Lease::claim().is_err()),
-        "ready" => resident::ready().unwrap(),
+        "ready" => launch::notify_wpf().unwrap(),
         "bench" => {
             let c = rusqlite::Connection::open(db).unwrap();
             println!(

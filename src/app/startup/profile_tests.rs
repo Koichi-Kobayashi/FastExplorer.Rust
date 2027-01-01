@@ -197,7 +197,8 @@ fn explicit_folder_and_extra_tab_never_overwrite_normal_session_even_with_late_r
     fs::create_dir(&target)?;
     let saved = json!({
         "TabPaths": [root.join("元A"), "", root.join("元B")],
-        "SelectedTabIndex": 1, "KeepRunningInBackground": true, "Other": "残す"
+        "SelectedTabIndex": 1, "KeepRunningInBackground": true,
+        "IsTouchpadHistorySwipeEnabled": true, "Other": "残す"
     })
     .to_string();
     let state = "0 true false\n-\n0\tfalse\t13\t\t\n";
@@ -206,7 +207,7 @@ fn explicit_folder_and_extra_tab_never_overwrite_normal_session_even_with_late_r
     // 本来は復元要求を出さない。遅れて通常の復元結果が届いても受け付けない。
     for late in [false, true] {
         let mut app = load(root, Some(target.clone()), late, &workers)?;
-        assert!(app.preferences.resident);
+        assert!(app.preferences.swipe);
         assert_eq!(app.tabs.len(), 1);
         assert_eq!(app.tabs[0].history.current(), Some(target.as_path()));
         app.update(Message::OpenInTab(PathBuf::new()), &workers);
@@ -252,33 +253,28 @@ fn dropping_last_window_drains_queued_session_and_releases_profile_handles() -> 
 }
 
 #[test]
-fn session_end_persists_the_last_visible_state_and_keeps_the_tray_snapshot() -> io::Result<()> {
+fn session_end_persists_the_latest_tabs_once_per_request() -> io::Result<()> {
     use crate::view::title::{session_message, take_session_save};
     use windows::Win32::UI::WindowsAndMessaging::{WM_ENDSESSION, WM_QUERYENDSESSION};
     let workers = Workers::new(egui::Context::default());
-    for hidden in [false, true] {
-        let profile = tempfile::tempdir()?;
-        let root = profile.path();
-        let mut app = load(root, None, false, &workers)?;
-        app.tabs[0].history.visit(root.join("退避"));
+    let profile = tempfile::tempdir()?;
+    let root = profile.path();
+    let mut app = load(root, None, false, &workers)?;
+    assert!(!take_session_save(false));
+    for (msg, confirmed, folder) in [
+        (WM_QUERYENDSESSION, false, "照会"),
+        (WM_ENDSESSION, true, "確定"),
+    ] {
+        app.tabs[0].history.visit(root.join(folder));
+        session_message(msg, confirmed);
+        assert!(take_session_save(false));
         app.save_session(Session::capture(&app, None));
-        for (msg, confirmed, folder) in [
-            (WM_QUERYENDSESSION, false, "照会"),
-            (WM_ENDSESSION, true, "確定"),
-        ] {
-            app.tabs[0].history.visit(root.join(folder));
-            session_message(msg, confirmed);
-            if take_session_save(false, hidden) {
-                app.save_session(Session::capture(&app, None));
-            }
-        }
-        session_message(WM_ENDSESSION, false);
-        drop(app);
-        let latest = Session::read(&root.join("session-v1.txt"))?.unwrap();
-        assert_eq!(
-            latest.tabs[0].path,
-            root.join(if hidden { "退避" } else { "確定" })
-        );
+        assert!(!take_session_save(false));
     }
+    session_message(WM_ENDSESSION, false);
+    assert!(!take_session_save(false));
+    drop(app);
+    let latest = Session::read(&root.join("session-v1.txt"))?.unwrap();
+    assert_eq!(latest.tabs[0].path, root.join("確定"));
     Ok(())
 }

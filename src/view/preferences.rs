@@ -490,16 +490,6 @@ impl Dialog {
                     self.resume_focus = Some(language.response.id);
                 }
                 rule(ui);
-                heading(ui, tr("高速な再起動"));
-                toggle(
-                    ui,
-                    p,
-                    &mut self.draft.resident,
-                    "KeepRunningInBackgroundToggle",
-                    tr("閉じた後もバックグラウンドで待機する"),
-                );
-                ui.colored_label(p.muted,tr("タブとウィンドウを保持して次回の起動を速くします。待機中もメモリを使用します。通知領域から完全に終了できます。"));
-                rule(ui);
                 use crate::preferences::BackgroundRefresh::*;
                 heading(ui, tr("非表示タブの自動更新"));
                 let policy = &mut self.draft.refresh;
@@ -1103,7 +1093,7 @@ mod tests {
             let mut app = Explorer::create(None);
             let mut dialog = Dialog::new(app.preferences, app.background.design());
             if dirty {
-                dialog.draft.resident = !app.preferences.resident;
+                dialog.draft.toggle_blank = !app.preferences.toggle_blank;
                 dialog.draft.show_command = !app.preferences.show_command;
                 dialog.draft.hide_recent = !app.preferences.hide_recent;
             }

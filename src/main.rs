@@ -57,7 +57,7 @@ fn main() {
         return;
     }
     let arg = std::env::args_os().nth(1);
-    // WPF の予約引数や無効な再開券をパスに変換して常駐窓に渡さない。
+    // WPF の予約引数や無効な再開券をパスとして解釈しない。
     let Ok((store_restart, resumed)) = store_restart::Restart::begin(arg.as_deref()) else {
         return;
     };
@@ -82,13 +82,13 @@ fn main() {
     } else {
         None
     };
-    let (initial, new_window) = if received.is_some() {
-        (None, true)
+    let initial = if received.is_some() {
+        None
     } else if arg.as_deref() == Some(std::ffi::OsStr::new("--fast-launch-v1")) {
-        let Ok(req) = interop::resident::parse(std::env::args_os().skip(2).collect()) else {
+        let Ok(req) = interop::launch::parse(std::env::args_os().skip(2).collect()) else {
             std::process::exit(2)
         };
-        (req.path, req.new_window)
+        req
     } else if arg.as_deref() == Some(std::ffi::OsStr::new(window_transfer::SINGLE_TAB)) {
         let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
         let Ok((path, position)) = window_transfer::single_tab(std::env::args_os().skip(2), dpi)
@@ -96,8 +96,7 @@ fn main() {
             std::process::exit(2);
         };
         drop_position = position;
-        // 既存の常駐窓を復帰させず、指定の場所だけを別窓で開く。
-        (Some(path), true)
+        Some(path)
     } else if matches!(
         arg.as_deref().and_then(std::ffi::OsStr::to_str),
         Some("--position" | "--startup-task" | "--shell-overlay-worker")
@@ -105,21 +104,8 @@ fn main() {
         // WPF 専用の起動要求を、作業ディレクトリ配下のフォルダー名として渡さない。
         std::process::exit(2);
     } else {
-        (
-            arg.map(|path| std::path::absolute(&path).unwrap_or_else(|_| path.into())),
-            false,
-        )
+        arg.map(|path| std::path::absolute(&path).unwrap_or_else(|_| path.into()))
     };
-    // 通常の起動要求だけが同じ実装の非表示ウィンドウを取得できる。
-    // タブを別窓へ移す操作・明示的な新規起動・計測は常に独立させる。
-    if !new_window
-        && received.is_none()
-        && std::env::var_os("FAST_EXPLORER_METRICS").is_none()
-        && std::env::var_os("FAST_EXPLORER_BENCHMARK").is_none()
-        && desktop::tray::restore_existing(initial.as_deref())
-    {
-        return;
-    }
     // 垂直同期を切るのは専用の操作計測で明示した場合だけ。通常起動の既定値は変えない。
     let compare_vsync = std::env::var("FAST_EXPLORER_BENCHMARK").as_deref() == Ok("interaction")
         && std::env::var_os("FAST_EXPLORER_METRICS").is_some()

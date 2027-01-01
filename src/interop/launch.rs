@@ -1,27 +1,22 @@
-//! 表示中は制限しない。非表示になる UI スレッドだけが待機枠を所有する。
+//! 起動要求を検証し、初回描画の成功を同じ設定の WPF 待機窓へ伝える。
 use super::{
     directory,
-    file::{Mutex, hex, identity, invalid},
+    file::{hex, identity, invalid},
 };
 use std::{
     io,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{FromRawHandle, OwnedHandle},
 };
 use windows::{
     Win32::{
-        Foundation::{HANDLE, WAIT_OBJECT_0},
+        Foundation::HANDLE,
         Security::{GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
         System::Threading::{
-            CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, OpenEventW, OpenProcessToken,
-            SetEvent, WaitForSingleObject,
+            EVENT_MODIFY_STATE, GetCurrentProcess, OpenEventW, OpenProcessToken, SetEvent,
         },
     },
     core::HSTRING,
 };
-
-pub(crate) fn scope() -> io::Result<String> {
-    scope_in(&directory()?)
-}
 
 fn scope_in(directory: &std::path::Path) -> io::Result<String> {
     let folder = identity(&directory.join("window_settings.json"))?;
@@ -51,40 +46,8 @@ fn scope_in(directory: &std::path::Path) -> io::Result<String> {
     }
 }
 
-pub struct Lease {
-    event: OwnedHandle,
-    _guard: Mutex,
-}
-impl Lease {
-    pub fn claim() -> io::Result<Self> {
-        Self::claim_in(&scope()?)
-    }
-
-    fn claim_in(name: &str) -> io::Result<Self> {
-        let guard = Mutex::acquire(name, 0)?;
-        let h = unsafe {
-            CreateEventW(
-                None,
-                false,
-                false,
-                &HSTRING::from(format!("{name}.Retire.Rust")),
-            )
-        }
-        .map_err(io::Error::other)?;
-        Ok(Self {
-            event: unsafe { OwnedHandle::from_raw_handle(h.0) },
-            _guard: guard,
-        })
-    }
-
-    pub fn requested(&self) -> bool {
-        unsafe { WaitForSingleObject(HANDLE(self.event.as_raw_handle()), 0) == WAIT_OBJECT_0 }
-    }
-}
-
-pub fn ready() -> io::Result<()> {
-    // 新しい実装で実際に描画できた後だけ、旧実装自身へ終了判断を依頼する。
-    ready_in(&scope()?)
+pub fn notify_wpf() -> io::Result<()> {
+    ready_in(&scope_in(&directory()?)?)
 }
 
 fn ready_in(scope: &str) -> io::Result<()> {
@@ -96,13 +59,8 @@ fn ready_in(scope: &str) -> io::Result<()> {
     unsafe { SetEvent(h) }.map_err(io::Error::other)
 }
 
-pub struct Request {
-    pub new_window: bool,
-    pub path: Option<std::path::PathBuf>,
-}
-
 // 検証ランチャー専用。シェルコマンドや任意の実行ファイルは受け付けない。
-pub fn parse(args: Vec<std::ffi::OsString>) -> io::Result<Request> {
+pub fn parse(args: Vec<std::ffi::OsString>) -> io::Result<Option<std::path::PathBuf>> {
     if !(3..=4).contains(&args.len()) || args[0] != "Rust" {
         return Err(invalid());
     }
@@ -110,16 +68,15 @@ pub fn parse(args: Vec<std::ffi::OsString>) -> io::Result<Request> {
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(invalid());
     }
-    let new_window = match args[2].to_str() {
-        Some("Open") => false,
-        Some("NewWindow") => true,
-        _ => return Err(invalid()),
-    };
+    // Rust は常に独立起動。旧ランチャーのどちらの指定も受け付ける。
+    if !matches!(args[2].to_str(), Some("Open" | "NewWindow")) {
+        return Err(invalid());
+    }
     let path = args.get(3).map(std::path::PathBuf::from);
     if path.as_ref().is_some_and(|p| !p.is_absolute()) {
         return Err(invalid());
     }
-    Ok(Request { new_window, path })
+    Ok(path)
 }
 
 #[cfg(test)]

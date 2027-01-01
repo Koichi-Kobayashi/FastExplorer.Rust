@@ -38,13 +38,18 @@ fn settings_switches_support_toggle_tab_and_space_without_saving() {
     };
     draw(vec![]);
     let initial = draw(vec![]);
-    const RESIDENT: &str = "KeepRunningInBackgroundToggle";
+    assert!(
+        !initial
+            .nodes
+            .iter()
+            .any(|(_, node)| node.author_id() == Some("KeepRunningInBackgroundToggle"))
+    );
+    const SWIPE: &str = "TouchpadHistorySwipeToggle";
     const SIDEBAR: &str = "PaneToggleOnEmptySpaceToggle";
     for (key, value) in [
-        (RESIDENT, before.resident),
         (SIDEBAR, before.toggle_blank),
         ("MouseHistoryBackToggle", !before.mouse_parent),
-        ("TouchpadHistorySwipeToggle", before.swipe),
+        (SWIPE, before.swipe),
     ] {
         let node = &by_id(&initial, key).1;
         assert_eq!(node.role(), Role::Switch);
@@ -54,7 +59,7 @@ fn settings_switches_support_toggle_tab_and_space_without_saving() {
         assert!(node.supports_action(Action::Click));
     }
     // 物理クリックの後も Space を押して同じスイッチを戻せる。
-    let &(resident, ref switch) = by_id(&initial, RESIDENT);
+    let &(sidebar, ref switch) = by_id(&initial, SIDEBAR);
     let area = switch.bounds().unwrap();
     let pos = pos2(area.x0 as f32 + 18., ((area.y0 + area.y1) * 0.5) as f32);
     for pressed in [true, false] {
@@ -69,36 +74,36 @@ fn settings_switches_support_toggle_tab_and_space_without_saving() {
         ]);
     }
     let clicked = draw(vec![]);
-    assert_eq!(clicked.focus, resident);
+    assert_eq!(clicked.focus, sidebar);
     assert_eq!(
-        by_id(&clicked, RESIDENT).1.toggled(),
-        Some((!before.resident).into())
+        by_id(&clicked, SIDEBAR).1.toggled(),
+        Some((!before.toggle_blank).into())
     );
     draw(press(Key::Space));
     assert_eq!(
-        by_id(&draw(vec![]), RESIDENT).1.toggled(),
-        Some(before.resident.into())
+        by_id(&draw(vec![]), SIDEBAR).1.toggled(),
+        Some(before.toggle_blank.into())
     );
     // accesskit_windows の IToggleProvider.Toggle は Click に変換される。
     draw(vec![Event::AccessKitActionRequest(ActionRequest {
         action: Action::Click,
         target_tree: TreeId::ROOT,
-        target_node: resident,
+        target_node: sidebar,
         data: None,
     })]);
     let changed = draw(vec![]);
-    assert_eq!(changed.focus, resident);
+    assert_eq!(changed.focus, sidebar);
     assert_eq!(
-        by_id(&changed, RESIDENT).1.toggled(),
-        Some((!before.resident).into())
+        by_id(&changed, SIDEBAR).1.toggled(),
+        Some((!before.toggle_blank).into())
     );
     draw(press(Key::Space));
     assert_eq!(
-        by_id(&draw(vec![]), RESIDENT).1.toggled(),
-        Some(before.resident.into())
+        by_id(&draw(vec![]), SIDEBAR).1.toggled(),
+        Some(before.toggle_blank.into())
     );
-    // 間のラジオボタンや数値欄を経由し、次のスイッチまで Tab だけでたどる。
-    let target = by_id(&initial, SIDEBAR).0;
+    // 間のマウス設定を経由し、タッチパッドまで Tab だけでたどる。
+    let target = by_id(&initial, SWIPE).0;
     let mut reached = false;
     for _ in 0..16 {
         draw(press(Key::Tab));
@@ -110,11 +115,11 @@ fn settings_switches_support_toggle_tab_and_space_without_saving() {
     assert!(reached);
     draw(press(Key::Space));
     assert_eq!(
-        by_id(&draw(vec![]), SIDEBAR).1.toggled(),
-        Some((!before.toggle_blank).into())
+        by_id(&draw(vec![]), SWIPE).1.toggled(),
+        Some((!before.swipe).into())
     );
-    assert_eq!(dialog.draft.resident, before.resident);
-    assert_eq!(dialog.draft.toggle_blank, !before.toggle_blank);
+    assert_eq!(dialog.draft.toggle_blank, before.toggle_blank);
+    assert_eq!(dialog.draft.swipe, !before.swipe);
     assert!(app.preferences == before);
 }
 

@@ -2,9 +2,9 @@
 mod favorites;
 pub(crate) mod file;
 pub(crate) mod initial_favorites;
+pub(crate) mod launch;
 mod preferences;
 mod quick_access;
-pub(crate) mod resident;
 pub(crate) mod tabs;
 #[cfg(test)]
 mod tests;

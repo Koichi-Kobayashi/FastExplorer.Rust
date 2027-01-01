@@ -14,7 +14,7 @@ Windows 11 では MSIX の仮想化で新規ファイルがパッケージ専用
 
 ### 共有と一度だけの移行
 
-- **共有**する場合、実体に加えて排他制御に使うパスもそろえる。互換対応済みの両実装はファイル単位の名前付き Mutex を使う。パッケージ内の論理パスと外部から指定したリダイレクト先ではロック名が一致しない。公開済み旧版の保存処理も共通の排他・差分保存に参加するとは限らない。同時書き込みを避け、トレイ待機を含めて一方を終了してから切り替える。既に開いた画面の変更が即時に他方へ反映される保証はない。
+- **共有**する場合、実体に加えて排他制御に使うパスもそろえる。互換対応済みの両実装はファイル単位の名前付き Mutex を使う。パッケージ内の論理パスと外部から指定したリダイレクト先ではロック名が一致しない。公開済み旧版の保存処理も共通の排他・差分保存に参加するとは限らない。同時書き込みを避け、WPF や旧 Rust のトレイ待機を含めて一方を終了してから切り替える。既に開いた画面の変更が即時に他方へ反映される保証はない。
 - **一度だけ移行**する場合、両方を終了して移行元と移行先をバックアップする。専用領域と通常の場所をファイルごとに照合し、選んだ JSON の複製を空の別ディレクトリへ置く。必要な Rust 固有の補助設定を保全し、起動するプロセスに限って環境変数を指定する。Store 版の原本に直接向けると Rust の終了時に書き戻される。ユーザー全体の環境変数は変更しない。StoreProfile は利用者が指定できる一例で、特別扱いしない。
 - セッションは分割の有無、左右のタブ順・選択・ロック・グループ ID をまとめて検証する。お気に入りと履歴は別々に照合する。正常終了・再起動の確認まで退避分を保持する。タグや場所別の列幅の DB は JSON の移行には含めない。
 
@@ -53,7 +53,8 @@ Rust は `%LOCALAPPDATA%\FastExplorer.Rust` の preferences-v1、library-v1、co
 |FolderSortMode|int 0|常にフォルダー優先 0、Explorer 順 1|
 |TabDisplayMode|int 0|上 0、横の縦タブ 1|
 |ShowHorizontalGridLines, ShowVerticalGridLines|bool false|罫線|
-|KeepRunningInBackground, IsTouchpadHistorySwipeEnabled|bool false|高速再起動、スワイプ|
+|KeepRunningInBackground|bool false|[WPF 専用の高速再起動](resident-process.md)。Rust は設定にも保存差分にも取り込まず、true・false・キーの欠落をそのまま保持|
+|IsTouchpadHistorySwipeEnabled|bool false|スワイプ|
 |BackgroundTabRefreshMode, BackgroundTabRefreshThreshold|int 1, 5|常時 0、多数時 1、停止 2。閾値は 2～100|
 |BackgroundImagePath, BackgroundImageOpacity|string? null, double 1|パスと不透明度。Rust は 1% 刻み|
 |BackgroundImageStretch|string FitToWindow|FitToWindow, Fill, None, HalfSize, Tile|

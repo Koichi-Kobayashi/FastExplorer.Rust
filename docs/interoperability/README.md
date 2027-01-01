@@ -6,13 +6,13 @@
 
 |目的|参照先|
 |---|---|
-|対応済み・部分対応・未対応、計測結果、コミット案|[日本語の実装・検証報告書](report.md)|
+|共通基盤の初期実装と当時の試験・計測結果|[日本語の実装・検証報告書](report.md)|
 |保存先、プロパティ、既定値、未知項目、履歴、排他|[設定とお気に入り](settings-schema.md)|
 |タブ・グループ・分割と保存競合|[セッション](session-schema.md)|
 |テーブル、型、制約、シード|[SQLite](sqlite-schema.md)、[タグ DDL](data-v1.sql)、[列幅 DDL](widths-v1.sql)|
 |ロック、WAL、接続と移行|[同時利用](sqlite-concurrency.md)、[SQLite ビルド情報](sqlite-options.txt)|
 |実装選択、要求形式、IPC と失敗時の扱い|[起動](launch-protocol.md)|
-|待機所有権と状態遷移、Windows サインイン|[常駐](resident-process.md)|
+|ウィンドウを閉じたときの動作、WPF への通知、Windows サインイン|[Rust の終了と WPF の待機](resident-process.md)|
 |テストの再現、未検証のケース|[試験一覧](test-matrix.md)|
 
 ## 実データを使わない起動
@@ -27,4 +27,6 @@ $null = New-Item -ItemType File -Path "$test/.interop-test"
 ./scripts/Start-Interop.ps1 -ProfilePath $test -Implementation Rust -Folder "$test/files" -NewWindow
 ```
 
-セッションの復元を確かめるときは -Folder を省略します。2つのプロセスは同じ FAST_EXPLORER_SETTINGS_DIR を使います。ファイル操作の対象は必ず検証フォルダーに限定してください。設定保存先の隔離は OS のファイルアクセス権を制限するものではありません。
+セッションの復元を確かめるときは `-Folder` を省略します。Rust は `-NewWindow` の有無にかかわらず独立起動し、窓を閉じると終了します。WPF で高速再起動を有効にしても Rust は待機しません。
+
+2つのプロセスは同じ FAST_EXPLORER_SETTINGS_DIR を使います。ファイル操作の対象は必ず検証フォルダーに限定してください。設定保存先の隔離は OS のファイルアクセス権を制限するものではありません。

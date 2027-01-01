@@ -89,7 +89,6 @@ pub struct Preferences {
     // WPF には開閉状態だけがある。幅が未設定なら WPF と同じ既定幅を使う。
     pub sidebar_width: Option<u16>,
     pub refresh: RefreshPolicy,
-    pub resident: bool,
     pub swipe: bool,
     pub mouse_parent: bool,
     // WPF 版の IsCommandBarVisible と同じ向きで保持。初期状態では非表示。
@@ -157,7 +156,6 @@ impl Preferences {
                 "language" if !v.trim().is_empty() => {
                     value.language = crate::language::Language::parse(v)
                 }
-                "resident" => value.resident = v == "true",
                 "toolbar" => value.toolbar = toolbar::Toolbar::parse(v),
                 "hide_command" => value.show_command = v == "false",
                 // 旧 mouse_history=false は設定を触らなくても保存されていた。
@@ -244,7 +242,7 @@ impl Preferences {
 
     fn encode(self) -> String {
         let mut text = format!(
-            "language={}\ndialog_bounds={}\nbackground_refresh={:?}\nrefresh_threshold={}\ntoolbar={}\nhide_command={}\nswipe={}\nmouse_parent={}\nresident={}\ndates={:?}\nfull_row={}\nexplorer_order={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_quick={}\nhide_pc={}\nhide_network={}\nhide_recent={}\nhide_windows_history={}\n",
+            "language={}\ndialog_bounds={}\nbackground_refresh={:?}\nrefresh_threshold={}\ntoolbar={}\nhide_command={}\nswipe={}\nmouse_parent={}\ndates={:?}\nfull_row={}\nexplorer_order={}\ntoggle_blank={}\nmenu={}\nhide_legacy={}\ncolor={}\ntheme={:?}\ndensity={:?}\nhorizontal={}\nvertical={}\nafter_selected={}\nhide_quick={}\nhide_pc={}\nhide_network={}\nhide_recent={}\nhide_windows_history={}\n",
             self.language.code(),
             self.dialog_bounds
                 .map(|[x, y, w, h]| format!("{x},{y},{w},{h}"))
@@ -255,7 +253,6 @@ impl Preferences {
             !self.show_command,
             self.swipe,
             self.mouse_parent,
-            self.resident,
             self.dates,
             self.full_row,
             self.explorer_order,
@@ -292,8 +289,13 @@ impl Preferences {
     }
 
     pub fn save(self, file: &Path, design: &Design) -> io::Result<()> {
-        let _lock = crate::settings::lock(file)?;
-        Self::replace(file, &(self.encode() + &design.encode()))
+        // 既定値へ戻すと出力されなくなるキーだけは古い行も消す。
+        // 旧版の resident など、今の版が扱わない項目はそのまま残す。
+        Self::save_fields(
+            file,
+            &(self.encode() + &design.encode()),
+            &["custom_colors", "sidebar_width", "opacity_fraction"],
+        )
     }
 
     // ドラッグ完了時は、別の窓で変更された設定や背景を古い値で上書きしない。
@@ -307,14 +309,26 @@ impl Preferences {
     }
 
     fn save_line(file: &Path, key: &str, value: &str) -> io::Result<()> {
+        Self::save_fields(file, &format!("{key}={value}\n"), &[])
+    }
+
+    fn save_fields(file: &Path, updates: &str, optional: &[&str]) -> io::Result<()> {
         let _lock = crate::settings::lock(file)?;
         let mut text = String::new();
         match fs::read_to_string(file) {
             Ok(current) => {
-                for line in current
+                let replaced: std::collections::HashSet<_> = updates
                     .lines()
-                    .filter(|line| line.split_once('=').is_none_or(|(name, _)| name != key))
-                {
+                    .filter_map(|line| line.split_once('=').map(|(key, _)| key))
+                    .chain(optional.iter().copied())
+                    .collect();
+                for line in current.lines() {
+                    if line
+                        .split_once('=')
+                        .is_some_and(|(key, _)| replaced.contains(key))
+                    {
+                        continue;
+                    }
                     text.push_str(line);
                     text.push('\n');
                 }
@@ -322,7 +336,7 @@ impl Preferences {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        text.push_str(&format!("{key}={value}\n"));
+        text.push_str(updates);
         Self::replace(file, &text)
     }
 
@@ -336,6 +350,38 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_background_flag_is_inert_and_unknown_settings_survive_reset() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("preferences-v1.txt");
+        let defaults = Preferences::default();
+        defaults.save(&file, &Design::default())?;
+        assert!(!fs::read_to_string(&file)?.contains("resident="));
+        for old in ["true", "false", "future"] {
+            let opaque = format!("resident={old}\nfuture=a=b\n");
+            fs::write(
+                &file,
+                format!(
+                    "{opaque}swipe=true\nsidebar_width=321\ncustom_colors=#123456,#abcdef,#654321\nopacity_fraction=0.125\n"
+                ),
+            )?;
+            assert_eq!(Preferences::parse(&opaque), Preferences::parse(""));
+            Preferences::save_sidebar_width(&file, 317)?;
+            assert!(fs::read_to_string(&file)?.contains(&opaque));
+            defaults.save(&file, &Design::default())?;
+            let saved = fs::read_to_string(&file)?;
+            assert!(saved.contains(&opaque));
+            assert_eq!(saved.matches("resident=").count(), 1);
+            assert_eq!(saved.matches("swipe=").count(), 1);
+            assert_eq!(Preferences::read(&file)?, (defaults, Design::default()));
+            for old_key in ["sidebar_width=", "custom_colors=", "opacity_fraction="] {
+                assert!(!saved.contains(old_key));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn recent_folder_limit_uses_wpf_bounds_and_round_trips() {
         assert_eq!(Preferences::default().recent_folders.get(), 10);
@@ -475,8 +521,8 @@ mod tests {
                 && pref.hide_windows_history
         );
         pref.density = Density::Compact;
-        assert!(!pref.resident);
-        pref.resident = true;
+        assert!(!pref.toggle_blank);
+        pref.toggle_blank = true;
         assert!(!pref.swipe);
         pref.swipe = true;
         pref.mouse_parent = true;

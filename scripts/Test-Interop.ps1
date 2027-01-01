@@ -100,19 +100,17 @@ Invoke-LockConflict WPF block Rust blocked released
 Invoke-LockConflict WPF abandon Rust recover recovered 42
 Invoke-LockConflict Rust rust-writer WPF wpf-blocked after-wpf
 Invoke-LockConflict Rust rust-writer Rust stale-writer after-rust
-foreach ($owner in @('WPF','Rust')) {
-    $peer = if ($owner -eq 'WPF') { 'Rust' } else { 'WPF' }
-    New-InteropProfile "standby-$owner"
-    $a=Start-InteropPeer $owner claim
-    $watch=[Diagnostics.Stopwatch]::StartNew()
-    while (!(Test-Path -LiteralPath "$profilePath/holding")) {
-        if ($watch.Elapsed.TotalSeconds -gt 8) {throw 'standby timeout'}
-        [Threading.Thread]::Sleep(10)
-    }
-    Invoke-InteropPeer $peer deny
-    Invoke-InteropPeer $peer ready
-    Complete-InteropPeer $a
+# Rust は待機枠を取得しない。描画成功後に WPF へ通知する片方向だけを確認。
+New-InteropProfile 'standby-WPF'
+$a=Start-InteropPeer WPF claim
+$watch=[Diagnostics.Stopwatch]::StartNew()
+while (!(Test-Path -LiteralPath "$profilePath/holding")) {
+    if ($watch.Elapsed.TotalSeconds -gt 8) {throw 'standby timeout'}
+    [Threading.Thread]::Sleep(10)
 }
+Invoke-InteropPeer WPF deny
+Invoke-InteropPeer Rust ready
+Complete-InteropPeer $a
 if ($Measure) {
     if (!$Release) {throw 'Use -Release for measurements'}
     foreach ($engine in @('Before','WPF','Rust')) {

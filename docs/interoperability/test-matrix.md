@@ -1,6 +1,6 @@
 # 相互運用テストと回帰試験
 
-実装の対応範囲は [報告書](report.md) に示す。ここでの合格は記載した条件に限る。孤立した一時プロファイル以外での実行は禁止。
+[現行の起動仕様](launch-protocol.md) と、[共通基盤の初期実装時の試験結果](report.md) を区別する。隔離した一時プロファイルだけで実行する。
 
 ## 再現手順
 
@@ -10,7 +10,7 @@ Windows 11 x64、PowerShell 7、Rust MSVC、.NET 10 SDK、WPF ビルドで参照
 cargo build --release --locked
 ./scripts/Prepare-Interop.ps1 -PrepareStartup
 ./scripts/Test-Interop.ps1 -Release -Measure
-cargo test --release --test resident -- --ignored --test-threads=1
+cargo test --release --test window_lifecycle -- --ignored --test-threads=1
 ./scripts/Measure-InteropStartup.ps1 -Repeats 5
 ./scripts/Test-InteropWindows.ps1 -Repeats 3
 ```
@@ -31,7 +31,15 @@ cargo test --locked
 
 上記の環境変数を設定する場合は専用の PowerShell を使い、そのセッションを検証後に閉じる。
 
-## 確認結果
+## 現行版でのウィンドウの確認項目
+
+- [window_lifecycle](../../tests/window_lifecycle.rs) は WPF の `KeepRunningInBackground` が true、false、欠落の各場合に Rust の通常終了と再起動、設定値・タブとロックの保持を確かめる。旧 Rust の `resident=true` が残る場合と複数窓の個別終了も対象。
+- [Test-InteropWindows](../../scripts/Test-InteropWindows.ps1) は WPF の待機からの再表示を繰り返し、表示中の WPF が Rust の起動後も残ること、不正な Rust 起動要求で WPF が待機を続けること、Rust の表示成功後に同じプロファイルの待機中の WPF が通常終了することを確認する。続いて Rust の `Open` と `NewWindow` で独立した窓を開き、別の窓を閉じても最初の窓が残ること、終了後も WPF の設定が true のままであることを確認する。最後の WPF 起動に限り、検証プロファイルの待機設定を無効にして通常終了を確認する。
+- `measurements/windows-*/samples.csv` の再表示時間と待機時のメモリは WPF のみを対象とする。Rust の通常起動は別途計測する。
+
+## 共通基盤の初期実装時の確認結果（Rust の常駐廃止前）
+
+以下は当時の試験条件での合格記録。待機枠の相互引き継ぎと Rust の再表示は現行版の試験項目に含めない。
 
 |区分|検証内容|結果|
 |---|---|---|
@@ -51,6 +59,6 @@ cargo test --locked
 
 ## 未完の検証
 
-- 双方の本物のトレイ間で同時に閉じる競合、初期化中・終了中の連続要求、PID 再利用、送信元の偽装、応答だけ失われた場合の重複排除、別セッションからのアクセス。
+- WPF の待機解除と Rust の表示が重なった場合、初期化中・終了中の連続要求、PID 再利用、送信元の偽装、応答だけ失われた場合の重複排除、別セッションからのアクセス。
 - WPF が先に書き込む途中での実機電源断、低空き容量、ネットワーク上のプロファイル、巨大なタグ DB、長時間のロック、実際のバージョンアップ。今回は新しいスキーマを作らず、v1 同時初期化と将来版の保護を検証した。
 - 高 DPI 混在、特殊仮想タブ、アクティブペインと左右比率、全設定項目の組合せ、Windows 側での無効化・サインアウト・Store 更新、公開済み MSIX 実体でのテスト。

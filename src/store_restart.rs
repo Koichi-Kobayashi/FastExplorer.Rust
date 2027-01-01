@@ -88,7 +88,6 @@ fn activation<'a>(
 #[derive(PartialEq)]
 struct Snapshot {
     session: Session,
-    resident: bool,
     primary: bool,
 }
 
@@ -160,15 +159,12 @@ impl Ticket {
         // 短く切れたセッションも拒否する。後続のサイズ制限・タブ検証は言語再起動と共通。
         let mut header = [0u8; 9];
         file.read_exact(&mut header)?;
+        // v1 の先頭は旧版の常駐フラグ。0 と 1 のどちらからも通常の窓に復元する。
         if header[0] > 1 || header[1..] != length.to_le_bytes() {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let (session, primary) = window_transfer::decode_restart(file)?;
-        Ok(Snapshot {
-            session,
-            primary,
-            resident: header[0] != 0,
-        })
+        Ok(Snapshot { session, primary })
     }
 
     fn write(&self, state: &Snapshot) -> io::Result<()> {
@@ -177,7 +173,8 @@ impl Ticket {
         let mut file = tempfile::NamedTempFile::new_in(
             self.path.parent().ok_or(io::ErrorKind::InvalidInput)?,
         )?;
-        file.write_all(&[u8::from(state.resident)])?;
+        // 旧版で開き直す場合も画面を表示する。v1 のヘッダー長は変えない。
+        file.write_all(&[0])?;
         file.write_all(&(body.len() as u64 + 9).to_le_bytes())?;
         file.write_all(&body)?;
         file.as_file().sync_all()?;
@@ -248,8 +245,7 @@ impl Ticket {
         let renew = LIFETIME / 2;
         let mut written = Instant::now();
         loop {
-            // トレイ格納後は描画されず、次の通知が来ない場合がある。失敗時にも
-            // 最後に要求された状態を保ち、以前の表示状態で上書きしない。
+            // 最小化中などで次の描画がなくても、登録に失敗したら最新状態で再試行する。
             let wait = if retry { retry_after } else { renew };
             match receiver.recv_timeout(wait) {
                 Ok(state) => {
@@ -332,7 +328,6 @@ pub struct Restart {
     sender: Option<mpsc::Sender<Snapshot>>,
     worker: Option<thread::JoinHandle<Ticket>>,
     next: Instant,
-    resume_tray: bool,
     was_primary: bool,
 }
 
@@ -384,26 +379,20 @@ impl Restart {
             sender: Some(sender),
             worker,
             next: Instant::now(),
-            resume_tray: state.as_ref().is_some_and(|s| s.resident),
             was_primary: state.as_ref().is_some_and(|s| s.primary),
         };
         (restart, state.map(|s| s.session))
-    }
-
-    pub fn take_resident(&mut self) -> bool {
-        std::mem::take(&mut self.resume_tray)
     }
 
     pub fn due(&self) -> bool {
         Instant::now() >= self.next
     }
 
-    pub fn checkpoint(&mut self, session: Session, resident: bool, primary: bool) {
+    pub fn checkpoint(&mut self, session: Session, primary: bool) {
         self.next = Instant::now() + INTERVAL;
         if let Some(sender) = &self.sender {
             let _ = sender.send(Snapshot {
                 session,
-                resident,
                 primary: self.was_primary || primary,
             });
         }

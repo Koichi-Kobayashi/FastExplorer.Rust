@@ -8,16 +8,14 @@ fn snapshot() -> Snapshot {
             "S\ttrue\ttrue\t420\n0 true false\n-\n0\tfalse\t13\t\t画像\n"
         ))
         .unwrap(),
-        resident: true,
         primary: false,
     }
 }
 
-fn visible_window() -> Snapshot {
+fn single_pane() -> Snapshot {
     let mut state = snapshot();
     state.session.split = None;
     state.session.tabs[0].filter = "表示中".into();
-    state.resident = false;
     state.primary = true;
     state
 }
@@ -43,11 +41,11 @@ fn reserved_arguments_never_become_folder_requests() {
 }
 
 #[test]
-fn independent_windows_roundtrip_both_panes_and_resident_state() {
+fn independent_windows_roundtrip_both_panes_and_primary_role() {
     let dir = tempfile::tempdir().unwrap();
     let a = Ticket::new(dir.path()).unwrap();
     let b = Ticket::new(dir.path()).unwrap();
-    let other = visible_window();
+    let other = single_pane();
     a.write(&snapshot()).unwrap();
     b.write(&other).unwrap();
     assert_ne!(a.id, b.id);
@@ -60,7 +58,38 @@ fn independent_windows_roundtrip_both_panes_and_resident_state() {
 }
 
 #[test]
-fn resident_checkpoint_retries_the_latest_state_without_another_frame() -> io::Result<()> {
+fn legacy_background_ticket_restores_the_session_and_rewrites_only_the_flag() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ticket = Ticket::new(dir.path())?;
+    let mut state = snapshot();
+    state.primary = true;
+    ticket.write(&state)?;
+    let current = fs::read(&ticket.path)?;
+    assert_eq!(current[0], 0);
+
+    let mut legacy = current.clone();
+    legacy[0] = 1;
+    fs::write(&ticket.path, &legacy)?;
+    let (send, receive) = mpsc::channel();
+    let (mut restart, session) = Restart::from_snapshot(Some(ticket.read()?), send, None);
+    restart.checkpoint(session.unwrap(), false);
+    let restored = receive.try_recv().unwrap();
+    assert!(restored == state);
+    ticket.write(&restored)?;
+    assert_eq!(fs::read(&ticket.path)?, current);
+
+    // 旧版の 0/1 以外を許容して壊れた券を復元しない。
+    legacy[0] = 2;
+    fs::write(&ticket.path, legacy)?;
+    assert_eq!(
+        ticket.read().err().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+    Ok(())
+}
+
+#[test]
+fn checkpoint_retries_the_latest_state_without_another_frame() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let ticket = Ticket::new(dir.path())?;
     let (send, receive) = mpsc::channel();
@@ -77,11 +106,11 @@ fn resident_checkpoint_retries_the_latest_state_without_another_frame() -> io::R
         })
     });
     let next = || attempts.recv_timeout(Duration::from_secs(10)).unwrap();
-    send.send(visible_window()).unwrap();
-    assert!(next() == visible_window());
+    send.send(single_pane()).unwrap();
+    assert!(next() == single_pane());
     send.send(snapshot()).unwrap();
     assert!(next() == snapshot());
-    // ここからは UI が停止したまま。登録に失敗したトレイ状態を再送する。
+    // ここからは UI が停止したまま。登録に失敗した最新の分割状態を再送する。
     assert!(next() == snapshot());
     drop(send);
     let ticket = worker.join().unwrap();
@@ -120,13 +149,10 @@ fn processes_resume_two_windows_and_reject_duplicate_activations() -> io::Result
             assert!(Ticket::lock(&dir, id).is_err());
         } else {
             let (old, state) = Ticket::resume(&dir, id)?;
-            assert!(state == snapshot() || state == visible_window());
-            let resident = state.resident;
+            assert!(state == snapshot() || state == single_pane());
             let (send, receive) = mpsc::channel();
             let (mut restart, session) = Restart::from_snapshot(Some(state), send, None);
-            assert_eq!(restart.take_resident(), resident);
-            assert!(!restart.take_resident());
-            restart.checkpoint(session.unwrap(), resident, false);
+            restart.checkpoint(session.unwrap(), false);
             drop(restart);
             let mut registered = false;
             let new = Ticket::new(&dir)?.maintain(Some(old), receive, INTERVAL, |_| {
@@ -151,7 +177,7 @@ fn processes_resume_two_windows_and_reject_duplicate_activations() -> io::Result
         ticket.write(&state)?;
         Ok(ticket.id)
     };
-    let ids = [issue(snapshot())?, issue(visible_window())?];
+    let ids = [issue(snapshot())?, issue(single_pane())?];
     let command = |id: &str| -> io::Result<Command> {
         let mut child = Command::new(std::env::current_exe()?);
         child.args([
@@ -205,7 +231,7 @@ fn processes_resume_two_windows_and_reject_duplicate_activations() -> io::Result
             io::ErrorKind::NotFound
         );
     }
-    let mut remaining = vec![snapshot(), visible_window()];
+    let mut remaining = vec![snapshot(), single_pane()];
     for path in sessions()? {
         let (_, state) = Ticket::resume(&dir, path.file_stem().unwrap().to_str().unwrap())?;
         remaining.remove(remaining.iter().position(|s| s == &state).unwrap());
