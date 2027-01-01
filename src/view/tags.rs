@@ -211,10 +211,14 @@ pub(super) fn tab(
                     landing = Some((i, name.intersect(body)));
                 }
                 if rename.is_none() && preview.is_none() && external.is_none() && local.is_none() {
+                    // 同名のタグ結果を区別するため、表示中のフルパスも右クリックの対象にする。
+                    // ドロップの宛先は上の名前セルだけに限定する。
                     if response.secondary_clicked()
-                        && response
-                            .interact_pointer_pos()
-                            .is_some_and(|pos| cols.name_at(pos.x - r.left()))
+                        && response.interact_pointer_pos().is_some_and(|pos| {
+                            cols.name_at(pos.x - r.left())
+                                || (path_column.visible
+                                    && cols.cell(r, crate::app::tag_view::FULL_PATH).contains(pos))
+                        })
                     {
                         view.context_select(i);
                         if let Some(point) = context_menu::cursor_position() {
