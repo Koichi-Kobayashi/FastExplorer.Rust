@@ -14,9 +14,9 @@ use windows::{
         System::{
             Com::IDataObject,
             Ole::{
-                DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget,
-                IDropTarget_Impl, MK_ALT, OleInitialize, OleUninitialize, RegisterDragDrop,
-                RevokeDragDrop,
+                DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+                IDropTarget, IDropTarget_Impl, MK_ALT, OleInitialize, OleUninitialize,
+                RegisterDragDrop, RevokeDragDrop,
             },
             SystemServices::{MK_CONTROL, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS},
         },
@@ -44,6 +44,7 @@ impl Intent {
         if !(ctrl || shift) {
             match self.preferred {
                 DROPEFFECT_COPY => ctrl = true,
+                value if value == (DROPEFFECT_COPY | DROPEFFECT_LINK) => ctrl = true,
                 DROPEFFECT_MOVE => shift = true,
                 DROPEFFECT_NONE => {}
                 _ => return None,
@@ -201,7 +202,7 @@ impl IDropTarget_Impl for Receiver_Impl {
                 first,
                 intent: Intent {
                     allowed: DROPEFFECT_NONE,
-                    preferred: drop_data::preferred(data),
+                    preferred: drop_data::preferred(data)?,
                     keys,
                 },
                 point: *point,
@@ -495,8 +496,43 @@ mod tests {
     }
 
     #[test]
+    fn move_only_sender_never_authorizes_a_cross_drive_copy_or_move() {
+        let file = Path::new(r"C:\元\資料.txt");
+        let local = Path::new(r"C:\別の親");
+        let remote = Path::new(r"D:\転送先");
+        for keys in [
+            MODIFIERKEYS_FLAGS(0),
+            MK_SHIFT,
+            MK_CONTROL,
+            MK_CONTROL | MK_SHIFT,
+        ] {
+            let intent = Intent {
+                allowed: DROPEFFECT_MOVE,
+                preferred: DROPEFFECT_NONE,
+                keys,
+            };
+            for tab in [true, false] {
+                assert_eq!(intent.choose(file, remote, tab), None);
+                assert_eq!(
+                    intent.choose(file, local, tab),
+                    (!keys.contains(MK_CONTROL)).then_some(Effect::Move)
+                );
+            }
+        }
+        let mut intent = Intent {
+            allowed: DROPEFFECT_COPY | DROPEFFECT_MOVE,
+            preferred: DROPEFFECT_COPY | DROPEFFECT_LINK,
+            keys: MODIFIERKEYS_FLAGS(0),
+        };
+        assert_eq!(intent.choose(file, local, false), Some(Effect::Copy));
+        intent.preferred = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        assert_eq!(intent.choose(file, local, false), None);
+        intent.keys = MK_SHIFT;
+        assert_eq!(intent.choose(file, remote, false), Some(Effect::Copy));
+    }
+
+    #[test]
     fn tab_rechecks_keys_and_shell_preference_at_release() {
-        use windows::Win32::System::Ole::DROPEFFECT_LINK;
         let file = Path::new(r"C:\元\資料");
         let local = Path::new(r"C:\先");
         let remote = Path::new(r"D:\先");

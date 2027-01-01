@@ -143,7 +143,13 @@ fn paste_paths(parent: &Path, paths: Vec<PathBuf>) -> io::Result<OsString> {
 pub fn paste(parent: &Path) -> io::Result<OsString> {
     let _com = ComApartment::initialize().map_err(io::Error::other)?;
     let paths = if unsafe { IsClipboardFormatAvailable(u32::from(CF_HDROP.0)) }.is_ok() {
-        clipboard_read().map_err(io::Error::other)?.0
+        // 「ショートカットとして貼り付け」は明示的なリンク作成。
+        // 通常の貼り付けで拒否する LINK 指定でもパスの一覧だけを利用できる。
+        let _clipboard = Clipboard::open(None).map_err(io::Error::other)?;
+        unsafe {
+            let files = GetClipboardData(u32::from(CF_HDROP.0)).map_err(io::Error::other)?;
+            read_hdrop(HDROP(files.0))
+        }
     } else {
         let text = read_text()
             .map_err(|_| io::Error::other("ファイルまたはフルパスをコピーしてください"))?;

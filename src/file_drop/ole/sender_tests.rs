@@ -20,6 +20,7 @@ use windows::{
 struct ReadOnlySender {
     changed: Rc<Cell<bool>>,
     refused: Rc<Cell<bool>>,
+    effect_query: HRESULT,
 }
 
 impl IDataObject_Impl for ReadOnlySender_Impl {
@@ -65,7 +66,7 @@ impl IDataObject_Impl for ReadOnlySender_Impl {
         Err(E_NOTIMPL.into())
     }
     fn QueryGetData(&self, _: *const FORMATETC) -> HRESULT {
-        E_NOTIMPL
+        self.effect_query
     }
     fn GetCanonicalFormatEtc(&self, _: *const FORMATETC, _: *mut FORMATETC) -> HRESULT {
         E_NOTIMPL
@@ -100,6 +101,24 @@ impl Drop for Apartment {
 }
 
 #[test]
+fn external_drop_rejects_an_unreadable_advertised_effect() -> Result<()> {
+    let _ole = Apartment::enter()?;
+    for effect_query in [E_NOTIMPL, HRESULT(1), HRESULT(0)] {
+        let source: IDataObject = ReadOnlySender {
+            changed: Rc::new(Cell::new(false)),
+            refused: Rc::new(Cell::new(false)),
+            effect_query,
+        }
+        .into();
+        assert_eq!(
+            drop_data::preferred(&source),
+            (effect_query != HRESULT(0)).then_some(DROPEFFECT_NONE)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn external_drop_rejects_changed_second_item_or_refused_move_but_allows_explicit_copy() -> Result<()>
 {
     let _ole = Apartment::enter()?;
@@ -114,6 +133,7 @@ fn external_drop_rejects_changed_second_item_or_refused_move_but_allows_explicit
         let source: IDataObject = ReadOnlySender {
             changed: changed.clone(),
             refused: denied.clone(),
+            effect_query: E_NOTIMPL,
         }
         .into();
         let state = Rc::new(RefCell::new(State::default()));

@@ -216,12 +216,16 @@ impl Transfer {
                     paths
                 }
                 Err(e) => {
-                    failed.result = Err(e.to_string());
+                    failed.result = Err(if e.code() == windows::Win32::Foundation::E_INVALIDARG {
+                        fast_explorer::shell::INVALID_DROP_EFFECT.into()
+                    } else {
+                        e.to_string()
+                    });
                     return Message::DropDone(Arc::new(failed));
                 }
             },
         };
-        // 貼り付けで同じフォルダーに複製する場合は、Windows標準の採番を利用する。
+        // 同じフォルダーへの複製名は、作業場所から公開するときに確定する。
         if progress.cancelled() {
             failed.result = Err("転送をキャンセルしました".into());
         } else if paths.is_empty() {

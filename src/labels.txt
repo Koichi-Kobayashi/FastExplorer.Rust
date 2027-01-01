@@ -844,3 +844,4 @@ DACL は空です|The DACL is empty|DACL 为空|La DACL está vacía|Die DACL is
 属性を保存|Save attributes|保存属性|Guardar atributos|Attribute speichern|Enregistrer les attributs|특성 저장|विशेषताएँ सहेजें
 候補を確認中…|Checking destinations…|正在检查目标文件夹…|Comprobando destinos…|Zielordner werden geprüft…|Vérification des destinations…|이동할 폴더를 확인하는 중…|गंतव्य जाँचे जा रहे हैं…
 移動先を選択してください|Select a destination|请选择目标文件夹|Selecciona un destino|Zielordner auswählen|Sélectionnez une destination|이동할 폴더를 선택하세요|गंतव्य चुनें
+クリップボードの操作指定を確認できないため、貼り付けを中止しました|Paste canceled because the clipboard action is invalid.|剪贴板操作无效，已取消粘贴。|Se canceló el pegado porque la acción del portapapeles no es válida.|Einfügen abgebrochen, da die Zwischenablageaktion ungültig ist.|Collage annulé, car l’action du presse-papiers est incorrecte.|클립보드 작업을 확인할 수 없어 붙여넣기를 취소했습니다.|क्लिपबोर्ड की कार्रवाई अमान्य होने के कारण पेस्ट रद्द हुआ।

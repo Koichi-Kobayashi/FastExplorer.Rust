@@ -23,8 +23,12 @@ impl Drop for Medium {
 
 // GlobalLockで確保したスライスへの参照を外へ持ち出さない。
 fn read<T>(data: &IDataObject, id: u16, parse: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+    let medium = Medium(unsafe { data.GetData(&format(id)).ok()? });
+    read_medium(medium, parse)
+}
+
+fn read_medium<T>(medium: Medium, parse: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
     unsafe {
-        let medium = Medium(data.GetData(&format(id)).ok()?);
         if medium.0.tymed != TYMED_HGLOBAL.0 as u32 {
             return None;
         }
@@ -43,17 +47,18 @@ fn read<T>(data: &IDataObject, id: u16, parse: impl FnOnce(&[u8]) -> Option<T>) 
     }
 }
 
-pub fn preferred(data: &IDataObject) -> DROPEFFECT {
-    preferred_effect()
-        .ok()
-        .and_then(|id| {
-            read(data, id as u16, |bytes| {
-                Some(DROPEFFECT(u32::from_le_bytes(
-                    bytes.get(..4)?.try_into().ok()?,
-                )))
-            })
-        })
-        .unwrap_or(DROPEFFECT_NONE)
+pub fn preferred(data: &IDataObject) -> Option<DROPEFFECT> {
+    let request = format(preferred_effect().ok()? as u16);
+    let Ok(value) = (unsafe { data.GetData(&request) }) else {
+        // Shell は希望なしを S_FALSE で返すこともある。is_ok() では S_OK と
+        // 区別できないため、明示的に提供を宣言しているのに読めない場合だけ中止する。
+        return (unsafe { data.QueryGetData(&request) } != windows::Win32::Foundation::S_OK)
+            .then_some(DROPEFFECT_NONE);
+    };
+    read_medium(Medium(value), |bytes| {
+        let effect = DROPEFFECT(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?));
+        (effect != DROPEFFECT_NONE).then_some(effect)
+    })
 }
 
 /// ドラッグ中に使うのは先頭パスだけ。大量の名前の分解は転送ワーカーで行う。
@@ -166,6 +171,10 @@ mod tests {
             fs::write(path, b"original")?;
         }
         let data = menu::Prepared::new(&paths)?.drag_data()?;
+        assert!(
+            preferred(&data).is_some(),
+            "Shell が希望なしを返しても転送可能"
+        );
         let files = Files::read(&data).expect("Shellのファイル形式");
         let read_paths: Vec<_> = files.paths().collect();
         assert_eq!(read_paths.len(), paths.len());

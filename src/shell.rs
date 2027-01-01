@@ -1066,6 +1066,79 @@ pub fn clipboard_cut_paths() -> Result<(Vec<PathBuf>, u32)> {
     read_file_drop(true).map(|(paths, _, sequence)| (paths, sequence))
 }
 
+pub const INVALID_DROP_EFFECT: &str =
+    "クリップボードの操作指定を確認できないため、貼り付けを中止しました";
+
+fn invalid_drop_effect() -> windows::core::Error {
+    windows::core::Error::new(
+        windows::Win32::Foundation::E_INVALIDARG,
+        INVALID_DROP_EFFECT,
+    )
+}
+
+fn clipboard_intent(preferred: Option<&[u8]>, legacy_cut: bool) -> Result<bool> {
+    // Windowsの明示的なMOVEだけを切り取りとして扱う。COPY|LINKはコピー可能。
+    // 旧マーカーだけ、COPY|MOVE、読めない値を移動の根拠にしない。
+    match preferred {
+        None if !legacy_cut => Ok(false),
+        Some([a, b, c, d, ..]) => match u32::from_le_bytes([*a, *b, *c, *d]) {
+            1 | 5 => Ok(false),
+            2 => Ok(true),
+            _ => Err(invalid_drop_effect()),
+        },
+        _ => Err(invalid_drop_effect()),
+    }
+}
+
+fn read_clipboard_intent(format: u32) -> Result<bool> {
+    // クリップボードを開いている間だけ先頭DWORDを借り、必ず解放してから判定する。
+    unsafe {
+        if IsClipboardFormatAvailable(format).is_err() {
+            let legacy = RegisterClipboardFormatW(w!("FastExplorer.CutOperation"));
+            return clipboard_intent(
+                None,
+                legacy != 0 && IsClipboardFormatAvailable(legacy).is_ok(),
+            );
+        }
+        let block = HGLOBAL(
+            GetClipboardData(format)
+                .map_err(|_| invalid_drop_effect())?
+                .0,
+        );
+        if GlobalSize(block) < 4 {
+            return Err(invalid_drop_effect());
+        }
+        let ptr = GlobalLock(block).cast::<[u8; 4]>();
+        if ptr.is_null() {
+            return Err(invalid_drop_effect());
+        }
+        let bytes = ptr.read_unaligned();
+        let _ = GlobalUnlock(block);
+        clipboard_intent(Some(&bytes), false)
+    }
+}
+
+#[test]
+fn clipboard_intent_never_treats_ambiguous_or_truncated_data_as_a_move() {
+    assert!(!clipboard_intent(None, false).unwrap());
+    assert!(clipboard_intent(None, true).is_err());
+    for legacy in [false, true] {
+        for value in [1u32, 2, 5] {
+            assert_eq!(
+                clipboard_intent(Some(&value.to_le_bytes()), legacy).unwrap(),
+                value == 2
+            );
+        }
+        for value in [0u32, 3, 4, 6, 7, 10, u32::MAX] {
+            assert!(clipboard_intent(Some(&value.to_le_bytes()), legacy).is_err());
+        }
+        for len in 0..4 {
+            assert!(clipboard_intent(Some(&[2, 0, 0][..len]), legacy).is_err());
+        }
+    }
+    assert!(clipboard_intent(Some(&[2, 0, 0, 0, 0]), false).unwrap());
+}
+
 fn read_file_drop(cut_only: bool) -> Result<(Vec<PathBuf>, bool, u32)> {
     let effect_format = preferred_effect()?;
     let _clipboard = Clipboard::open(None)?;
@@ -1077,19 +1150,11 @@ fn read_file_drop(cut_only: bool) -> Result<(Vec<PathBuf>, bool, u32)> {
         {
             return Ok((vec![], false, GetClipboardSequenceNumber()));
         }
-        let cut = GetClipboardData(effect_format).ok().is_some_and(|handle| {
-            let handle = HGLOBAL(handle.0);
-            if GlobalSize(handle) < 4 {
-                return false;
-            }
-            let value = GlobalLock(handle).cast::<u32>();
-            if value.is_null() {
-                return false;
-            }
-            let cut = value.read_unaligned() & 3 == 2;
-            let _ = GlobalUnlock(handle);
-            cut
-        });
+        let cut = match read_clipboard_intent(effect_format) {
+            Ok(value) => value,
+            Err(_) if cut_only => false,
+            Err(error) => return Err(error),
+        };
         if cut_only && !cut {
             return Ok((vec![], false, GetClipboardSequenceNumber()));
         }
