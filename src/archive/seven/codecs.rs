@@ -6,7 +6,11 @@ use sevenz_rust2::EncoderMethod;
 #[test]
 #[ignore = "Program Files にインストール済みの 7-Zip を使う相互運用試験"]
 fn external_7zip_roundtrips_zip_and_seven_with_unicode_directories() -> io::Result<()> {
-    use std::process::{Command, Stdio};
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+    };
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
     let seven = PathBuf::from(
         std::env::var_os("ProgramFiles")
             .ok_or_else(|| io::Error::other("Program Files がありません"))?,
@@ -63,23 +67,33 @@ fn external_7zip_roundtrips_zip_and_seven_with_unicode_directories() -> io::Resu
             }
             Ok(())
         };
-        let run = |command: &mut Command| -> io::Result<()> {
+        let run = |phase: &str, command: &mut Command| -> io::Result<()> {
             if encrypted {
                 command.arg(format!("-p{password}"));
             }
-            let output = command.current_dir(dir).stdin(Stdio::null()).output()?;
+            // 親のコンソールに届いた制御イベントを、独立した検証用7z.exeに波及させない。
+            // 出力を回収して終了を待ち、異常終了は再試行せずその段階で失敗とする。
+            let output = command
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .current_dir(dir)
+                .stdin(Stdio::null())
+                .output()?;
             assert!(
                 output.status.success(),
-                "7-Zip {format}: {:?} {}",
+                "7-Zip {phase} {format} encrypted={encrypted}: {}\n{}\n{}",
                 output.status,
+                String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
             Ok(())
         };
         let from_rust = pack.process(vec![data])?;
-        run(Command::new(&seven)
-            .args(["x", "-o読み出し", "-y"])
-            .arg(from_rust))?;
+        run(
+            "展開",
+            Command::new(&seven)
+                .args(["x", "-o読み出し", "-y"])
+                .arg(from_rust),
+        )?;
         verify(&dir.join("読み出し"))?;
         let from_seven = format!("別の書庫.{format}");
         let mut write = Command::new(&seven);
@@ -96,7 +110,7 @@ fn external_7zip_roundtrips_zip_and_seven_with_unicode_directories() -> io::Resu
             // WPF の非暗号化・自動で作成する方式。Rust の LZMA2 出力とは別に調べる。
             write.args(["-m0=LZMA", "-ms=off"]);
         }
-        run(write.arg(&from_seven).arg("書庫テスト"))?;
+        run("圧縮", write.arg(&from_seven).arg("書庫テスト"))?;
         let size = original.len() + 5 * count as usize * 4;
         assert!(fs::metadata(dir.join(&from_seven))?.len() * 100 >= size as u64);
         let dest = tempfile::tempdir_in(dir)?;
