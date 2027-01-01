@@ -1,23 +1,29 @@
 //! WPF版のFile.ReadLinesと同じく、BOMを見て先頭1,000行まで読み込む。
 //! 表示は文字境界で区切り、巨大な1行全体をeguiにレイアウトさせない。
 use super::{Content, Task, egui};
-use crate::{language::tr, view::ScrollArea};
+use crate::{
+    language::{fill, tr},
+    view::ScrollArea,
+};
 use std::io::{self, Read};
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::GraphemeCursor;
 
 pub(super) const MAX_BYTES: usize = 10 * 1024 * 1024;
+pub(super) const TOO_LARGE: &str = "10 MiB を超えるテキストです";
 const MAX_LINES: usize = 1_000;
 const BLOCK: usize = 16 * 1024;
 const PAGE: usize = 128 * 1024;
 
 pub struct Document {
     body: String,
+    // 省略案内はファイル本文に混ぜない。案内だけで次のページができるのを防ぐ。
+    truncated: bool,
     // 隣り合う2つの位置が1ページの範囲。ページごとに本文を複製しない。
     offsets: Vec<usize>,
 }
 
 impl Document {
-    fn new(body: String) -> Self {
+    fn new(body: String, truncated: bool) -> Self {
         let mut offsets = vec![0];
         let mut start = 0;
         while start + PAGE < body.len() {
@@ -29,9 +35,15 @@ impl Document {
                 .filter(|i| *i >= PAGE / 2)
                 .map(|i| i + 1)
                 .or_else(|| {
-                    part.grapheme_indices(true)
-                        .next_back()
-                        .map(|(i, _)| i)
+                    // 境界の後ろも参照して判定する。ちょうど収まる最後の1文字は残す。
+                    let mut cursor = GraphemeCursor::new(end, body.len(), true);
+                    if cursor.is_boundary(&body, 0).ok()? {
+                        return Some(part.len());
+                    }
+                    cursor
+                        .prev_boundary(&body, 0)
+                        .ok()??
+                        .checked_sub(start)
                         .filter(|i| *i > 0)
                 })
                 .unwrap_or(part.len());
@@ -39,7 +51,11 @@ impl Document {
             offsets.push(start);
         }
         offsets.push(body.len());
-        Self { body, offsets }
+        Self {
+            body,
+            truncated,
+            offsets,
+        }
     }
 
     fn page(&self, index: usize) -> &str {
@@ -53,20 +69,32 @@ impl Document {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(*page > 0, egui::Button::new("‹"))
-                    .on_hover_text(tr("戻る"))
+                    .on_hover_text(tr("前のページ"))
                     .clicked()
                 {
                     *page -= 1;
                 }
-                ui.label(format!("{} / {count}", *page + 1));
+                ui.label(fill("ページ {0}", format_args!("{} / {count}", *page + 1)));
                 if ui
                     .add_enabled(*page + 1 < count, egui::Button::new("›"))
-                    .on_hover_text(tr("進む"))
+                    .on_hover_text(tr("次のページ"))
                     .clicked()
                 {
                     *page += 1;
                 }
             });
+        }
+        if self.truncated {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(tr(
+                        "先頭1,000行まで表示しています。以降の行は省略しました。",
+                    ))
+                    .small()
+                    .weak(),
+                )
+                .wrap(),
+            );
         }
         ScrollArea::vertical()
             .id_salt(("text", generation, *page))
@@ -193,7 +221,7 @@ pub(super) fn read(mut input: impl Read, task: &Task) -> io::Result<Content> {
         }
         let offset = start.max(bom);
         if bytes.len() > MAX_BYTES {
-            return Ok(Content::Note("10 MB を超えるテキストです".into()));
+            return Ok(Content::Note(TOO_LARGE.into()));
         }
         if let Some(end) = lines.end(encoding, &bytes[offset..]) {
             bytes.truncate(offset + end);
@@ -217,10 +245,7 @@ pub(super) fn read(mut input: impl Read, task: &Task) -> io::Result<Content> {
     if body.ends_with('\n') {
         body.pop();
     }
-    if truncated {
-        body.push_str("\n…（以降を省略）");
-    }
-    Ok(Content::Text(Document::new(body)))
+    Ok(Content::Text(Document::new(body, truncated)))
 }
 
 #[cfg(test)]
@@ -274,20 +299,25 @@ mod tests {
         let exactly = "x".repeat(BLOCK - 1) + "\r\n" + &"a\r".repeat(MAX_LINES - 1);
         let complete = document(exactly.as_bytes());
         assert_eq!(complete.body.lines().count(), MAX_LINES);
-        assert!(!complete.body.contains("省略"));
+        assert!(!complete.truncated);
         let long = exactly + "\n追加\n" + &"あ".repeat(BLOCK * 2);
         let mut reader = io::Cursor::new(long.as_bytes());
         let preview = document(&mut reader);
-        assert_eq!(preview.body, complete.body + "\n…（以降を省略）");
+        assert!(preview.truncated);
+        assert_eq!(preview.body, complete.body);
         assert_eq!(reader.position(), (BLOCK * 2) as u64);
     }
 
     #[test]
     fn pages_preserve_emoji_across_the_previous_byte_limit() {
-        let source = "x".repeat(PAGE - 2) + "👩‍💻\n最終行";
+        // ちょうど境界で改行がない場合や、UTF-8の文字境界が絵文字の途中にある場合。
+        let full = document("x".repeat(PAGE * 2).as_bytes());
+        assert_eq!(full.offsets, [0, PAGE, PAGE * 2]);
+        let source = "x".repeat(PAGE - "👩".len()) + "👩‍💻" + &"a".repeat(72 * 1024);
         let preview = document(source.as_bytes());
+        assert!(!preview.truncated);
         assert_eq!(preview.offsets.len(), 3);
-        assert!(preview.page(1).contains("👩‍💻"));
+        assert!(preview.page(1).starts_with("👩‍💻"));
         assert_eq!(preview.page(0).to_owned() + preview.page(1), source);
 
         let utf16: Vec<_> = ("\u{feff}".to_owned() + &"a".repeat(BLOCK / 2 - 2) + "😀")
@@ -295,6 +325,74 @@ mod tests {
             .flat_map(u16::to_le_bytes)
             .collect();
         assert!(document(&utf16[..]).body.ends_with('😀'));
+    }
+
+    #[test]
+    fn omitted_lines_do_not_create_an_extra_page() {
+        let source =
+            "x".repeat(PAGE - (MAX_LINES - 1) * 2) + &"\ny".repeat(MAX_LINES - 1) + "\n省略対象";
+        let doc = document(source.as_bytes());
+        assert!(doc.truncated);
+        assert_eq!(doc.offsets, [0, PAGE]);
+        assert_eq!(doc.page(0), &source[..PAGE]);
+    }
+
+    #[test]
+    fn page_buttons_change_the_body_and_keep_the_localized_limit_notice() {
+        use egui::{Event, PointerButton, Shape};
+        // 表示テスト用に小さな2ページを作り、実ファイルの内容が翻訳されないことも確認する。
+        let doc = Document {
+            body: "firstsecond".into(),
+            offsets: vec![0, 5, 11],
+            truncated: true,
+        };
+        let ctx = egui::Context::default();
+        let mut page = 0;
+        let mut draw = |events| {
+            let mut frame = crate::language::Language::parse("en").with_active(|| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        doc.show(ui, egui::Color32::BLACK, 0, &mut page);
+                    },
+                )
+            });
+            frame.textures_delta.clear();
+            frame
+                .shapes
+                .iter()
+                .filter_map(|s| {
+                    if let Shape::Text(t) = &s.shape {
+                        Some((t.galley.text().to_string(), t.pos + t.galley.size() * 0.5))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let mut labels = draw(vec![]);
+        for (next, caption, body) in [("›", "Page 2 / 2", "second"), ("‹", "Page 1 / 2", "first")]
+        {
+            let pos = labels[next];
+            for pressed in [true, false] {
+                draw(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+            labels = draw(vec![]);
+            assert!(labels.contains_key(caption));
+            assert!(labels.contains_key(body));
+            assert!(labels.keys().any(|s| s.contains("1,000 lines")));
+        }
     }
 
     #[test]

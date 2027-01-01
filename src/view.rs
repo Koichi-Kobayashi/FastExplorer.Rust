@@ -1571,21 +1571,37 @@ fn preview_pane(
     ui.painter().rect_filled(header, 0, p.header);
     ui.painter()
         .hline(header.x_range(), header.bottom(), (1.0, p.stroke));
-    label(
-        ui,
-        header
-            .with_min_x(edge + 12.0)
-            .with_max_x(header.right() - 32.0),
-        tr("プレビュー"),
-        p.text,
-        14.0,
-    );
+    let mut caption = header
+        .with_min_x(edge + 12.)
+        .with_max_x(header.right() - 35.);
+    let mut title = tr("プレビュー");
+    if let Content::Svg { skipped_images, .. } = app.preview.content.as_ref() {
+        let info = rect(header.right() - 67., header.top() + 4., 32., 32.);
+        caption.max.x = info.left();
+        if caption.width() < 85. {
+            title = "SVG";
+            caption.min.x = edge + 5.;
+        }
+        let (icon, name) = if *skipped_images {
+            ('\u{e7ba}', tr("リンク画像または埋め込み画像を省略しました"))
+        } else {
+            ('\u{e946}', tr("SVGのプレビュー"))
+        };
+        let response = tool_response(ui, p, info, icon, name, true);
+        egui::Popup::menu(&response)
+            .width((ui.ctx().content_rect().width() - 64.).clamp(120., 320.))
+            .show(|ui| {
+                ui.add(egui::Label::new(egui::RichText::new(name).strong()).wrap());
+                ui.add(egui::Label::new(tr("2 MiBまでのSVGを長辺800ピクセルの静止画で表示します。図形、パス、グラデーション、文字に対応し、外部参照や埋め込み画像は読み込みません。")).wrap());
+            });
+    }
+    label(ui, caption, title, p.text, 14.0);
     if tool(
         ui,
         p,
         rect(header.right() - 35.0, header.top() + 4.0, 32.0, 32.0),
         '\u{e711}',
-        "プレビューを閉じる",
+        tr("プレビューを閉じる"),
         true,
     ) {
         out.push(Message::Keyboard(keyboard::Key::Preview));
@@ -1596,7 +1612,7 @@ fn preview_pane(
     }
     let mut sub = child(ui, content, "preview");
     match app.preview.content.as_ref() {
-        Content::Image(texture) => {
+        Content::Image(texture) | Content::Svg { texture, .. } => {
             let size = texture.resolution_vec2();
             let scale = (content.width() / size.x).min(content.height() / size.y);
             sub.painter().image(
@@ -1615,8 +1631,13 @@ fn preview_pane(
             );
         }
         other => {
+            let error;
             let message = match other {
-                Content::Note(s) => s.as_str(),
+                Content::Note(s) => tr(s),
+                Content::Error(s) => {
+                    error = format!("{}\n{}", tr("読み込みに失敗しました"), tr(s));
+                    &error
+                }
                 Content::Loading => tr("読み込み中…"),
                 _ => tr("プレビューはありません"),
             };

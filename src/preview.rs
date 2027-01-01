@@ -30,8 +30,13 @@ pub enum Content {
     Empty,
     Loading,
     Note(String),
+    Error(String),
     Text(text::Document),
     Image(TextureHandle),
+    Svg {
+        texture: TextureHandle,
+        skipped_images: bool,
+    },
 }
 
 #[derive(Default)]
@@ -92,13 +97,14 @@ impl Preview {
         self.content = Arc::new(Content::Loading);
         self.task = Some(workers.submit(
             move |task| {
-                let content = load(&path, &task, &ctx)
-                    .unwrap_or_else(|e| Content::Note(format!("プレビューできません。\n{e}")));
+                // 訳文は描画時の言語で決める。ワーカーのスレッドには表示言語を持たせない。
+                let content =
+                    load(&path, &task, &ctx).unwrap_or_else(|e| Content::Error(e.to_string()));
                 Message::PreviewReady(generation, Arc::new(content))
             },
             Message::PreviewReady(
                 generation,
-                Arc::new(Content::Note("プレビューを読み込めませんでした".into())),
+                Arc::new(Content::Note("読み込みに失敗しました".into())),
             ),
         ));
     }
@@ -143,25 +149,28 @@ fn load(
         return Ok(Content::Empty);
     }
     if image {
-        let pixels = if extension == "svg" {
+        let (pixels, svg) = if extension == "svg" {
             let Some(image) = svg::render(File::open(path)?, task)? else {
                 return Ok(Content::Empty);
             };
-            image
+            (image.pixels, Some(image.skipped_images))
         } else {
-            decode(path, 800)?.0
+            (decode(path, 800)?.0, None)
         };
         if task.is_cancelled() {
             return Ok(Content::Empty);
         }
-        return Ok(Content::Image(ctx.load_texture(
-            "preview",
-            pixels,
-            egui::TextureOptions::LINEAR,
-        )));
+        let texture = ctx.load_texture("preview", pixels, egui::TextureOptions::LINEAR);
+        return Ok(match svg {
+            Some(skipped_images) => Content::Svg {
+                texture,
+                skipped_images,
+            },
+            None => Content::Image(texture),
+        });
     }
     if info.len() > text::MAX_BYTES as u64 {
-        return Ok(Content::Note("10 MB を超えるテキストです".into()));
+        return Ok(Content::Note(text::TOO_LARGE.into()));
     }
     Ok(text::read(File::open(path)?, task)?)
 }
