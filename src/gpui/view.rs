@@ -589,7 +589,7 @@ impl Render for Explorer {
         if self.tab().history.special().is_none() {
             self.special.reset()
         }
-        self.layout.bounds = Some(window.window_bounds());
+        self.track_window_bounds(window, cx);
         let mut p = Palette::new(self.dark.unwrap_or(matches!(
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark

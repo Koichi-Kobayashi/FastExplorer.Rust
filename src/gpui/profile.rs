@@ -7,7 +7,7 @@ use fast_explorer::{
     entries::{Column, Sort},
     navigation,
 };
-use gpui::{App, Bounds, DisplayId, Pixels, Size, WindowBounds, point, px, size};
+use gpui::{App, DisplayId};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
@@ -18,12 +18,14 @@ use std::{
     sync::Arc,
 };
 
+mod placement;
 mod tag_import;
 mod tag_writeback;
 
 pub const FILE: &str = "gpui-session-v1.json";
 pub struct Profile {
     path: Option<PathBuf>,
+    display: Option<DisplayId>,
     original: Value,
     pub data: Value,
     pub warning: Option<String>,
@@ -188,6 +190,7 @@ impl Profile {
     pub fn empty() -> Self {
         Self {
             path: None,
+            display: None,
             original: json!({}),
             data: json!({}),
             warning: None,
@@ -319,6 +322,7 @@ impl Profile {
         let warning = session_warning(&data, filename).or(warning);
         Ok(Self {
             path: Some(path),
+            display: None,
             original,
             data,
             warning,
@@ -349,37 +353,6 @@ impl Profile {
         })?;
         self.original = result;
         Ok(())
-    }
-    fn window_size(&self) -> Size<Pixels> {
-        let w = num(&self.data["Width"], 1160., 770., 8192.);
-        let h = num(&self.data["Height"], 760., 440., 8192.);
-        size(px(w), px(h))
-    }
-    fn restored_on(&self, visible: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
-        let x = self.data["X"].as_f64()? as f32;
-        let y = self.data["Y"].as_f64()? as f32;
-        if !x.is_finite() || !y.is_finite() {
-            return None;
-        }
-        let bounds = Bounds::new(point(px(x), px(y)), self.window_size().min(&visible.size));
-        // タイトルバーを操作でき、かつ GPUI がこの画面上の配置と判定できることを確認する。
-        (visible.contains(&bounds.origin) && visible.contains(&bounds.center())).then_some(bounds)
-    }
-    pub fn bounds(&self, cx: &App) -> (WindowBounds, Option<DisplayId>) {
-        // GPUI は対象画面が未指定だと、別モニターに保存した位置とサイズを両方とも破棄する。
-        let restored = self.data.get("X").and_then(|_| {
-            cx.displays().iter().find_map(|display| {
-                self.restored_on(display.visible_bounds())
-                    .map(|bounds| (bounds, Some(display.id())))
-            })
-        });
-        let (bounds, display_id) =
-            restored.unwrap_or_else(|| (Bounds::centered(None, self.window_size(), cx), None));
-        if self.data["State"] == "Maximized" || values::unsigned(&self.data["State"]) == Some(2) {
-            (WindowBounds::Maximized(bounds), display_id)
-        } else {
-            (WindowBounds::Windowed(bounds), display_id)
-        }
     }
 }
 
@@ -774,16 +747,7 @@ impl Explorer {
         d["Ratio"] = json!(self.layout.ratio);
         d["RightActive"] = json!(self.layout.right_active);
         if let Some(state) = self.layout.bounds {
-            let rect = state.get_bounds();
-            d["X"] = json!(f32::from(rect.origin.x));
-            d["Y"] = json!(f32::from(rect.origin.y));
-            d["Width"] = json!(f32::from(rect.size.width));
-            d["Height"] = json!(f32::from(rect.size.height));
-            d["State"] = json!(if matches!(state, WindowBounds::Maximized(_)) {
-                "Maximized"
-            } else {
-                "Normal"
-            });
+            self.profile.save_placement(&mut d, state, cx);
         }
         self.save_pane(&mut d, if self.layout.shown { "LeftPane" } else { "" })?;
         if let Some(right) = &self.layout.right {
@@ -882,23 +846,6 @@ mod tests {
         shared.flush()?;
         assert_eq!(Profile::read(dir.path())?.data, json!({"Theme":"Dark"}));
         Ok(())
-    }
-
-    #[test]
-    fn saved_window_size_uses_the_matching_monitor_and_rejects_offscreen_coordinates() {
-        let mut p = Profile::empty();
-        assert_eq!(p.window_size(), size(px(1160.), px(760.)));
-        p.data = json!({"Width":"1320","Height":800,"X":-1520,"Y":80});
-        let display = |x| Bounds::new(point(px(x), px(0.)), size(px(1600.), px(1000.)));
-        assert!(p.restored_on(display(0.)).is_none());
-        assert_eq!(
-            p.restored_on(display(-1600.)).unwrap().size,
-            size(px(1320.), px(800.))
-        );
-        p.data["X"] = json!(1595);
-        assert!(p.restored_on(display(0.)).is_none());
-        p.data["X"] = json!(1.0e150);
-        assert!(p.restored_on(display(0.)).is_none());
     }
 
     #[test]
