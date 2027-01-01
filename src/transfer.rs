@@ -262,7 +262,6 @@ impl Plan {
             // 見積もりの前に得た実体を保存し、確認中の同名差し替えを検出する。
             let candidate = if originals.entries.is_empty()
                 && let Some(path) = plan.estimate.single_root()
-                && merge::fixed_drive(path)
             {
                 Some((
                     path.clone(),
@@ -272,7 +271,7 @@ impl Plan {
                 None
             };
             plan.estimate.scan(&plan.layout.progress);
-            if plan.estimate.exceeded()
+            if plan.estimate.warning().is_some()
                 && let Some((path, entry)) = candidate
             {
                 originals.entries.insert(path, entry);
@@ -605,7 +604,7 @@ impl Review {
         let choices = std::mem::take(&mut self.choices);
         let language = crate::language::current();
         let acknowledged = self.acknowledged;
-        let extended = self.extended && plan.estimate.exceeded();
+        let extended = self.extended && plan.estimate.can_extend();
         let retry = self.retry;
         drop(self);
         _ = ctx.submit(

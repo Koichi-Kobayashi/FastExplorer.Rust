@@ -10,6 +10,9 @@ pub(super) struct Estimate {
     items: usize,
     bytes: u64,
     first: Option<PathBuf>,
+    unchecked: Option<PathBuf>,
+    roots: usize,
+    tree_limit: bool,
     pub(super) extend_history: bool,
     folders: Vec<PathBuf>,
     files: Vec<PathBuf>,
@@ -33,7 +36,22 @@ impl Estimate {
         self.first.is_some()
     }
 
+    fn unverified(&mut self, path: &Path) {
+        self.unchecked.get_or_insert_with(|| path.to_owned());
+    }
+
+    pub(super) fn warning(&self) -> Option<&Path> {
+        // 未集計の部分があっても、別の項目で超過を確認できればそちらを優先する。
+        self.first.as_deref().or(self.unchecked.as_deref())
+    }
+
+    pub(super) fn can_extend(&self) -> bool {
+        // 拡張できるのは操作全体の上限。後から追加比較で別の木が増えることもある。
+        self.warning().is_some() && !(self.roots == 1 && self.tree_limit)
+    }
+
     pub(super) fn include(&mut self, path: &Path, size: u64, directory: bool) {
+        self.roots += 1;
         self.add(path, size);
         if self.exceeded() {
             return;
@@ -42,6 +60,8 @@ impl Estimate {
             self.folders.push(path.to_owned());
         } else if self.files.len() < STREAM_SAMPLE {
             self.files.push(path.to_owned());
+        } else {
+            self.unverified(path);
         }
     }
 
@@ -56,6 +76,32 @@ impl Estimate {
     // 内容は読まず、固定ドライブ上でリンク・オフライン属性のない木だけを短時間調べる。
     // 見積もりが不完全でも、転送後の履歴作成時には必ず実際の内容を検証する。
     pub(super) fn scan(&mut self, progress: &TransferProgress) {
+        let start = Instant::now();
+        self.scan_until(progress, || start.elapsed() >= Duration::from_millis(150));
+    }
+
+    fn scan_until(&mut self, progress: &TransferProgress, mut expired: impl FnMut() -> bool) {
+        let tree = self.folders.first().filter(|_| self.roots == 1).cloned();
+        let mut stop = |estimate: &mut Self, path: &Path| {
+            if progress.cancelled() {
+                true
+            } else if expired() {
+                estimate.unverified(path);
+                true
+            } else {
+                false
+            }
+        };
+        self.count_children(&mut stop);
+        if self.items > MAX_ITEMS
+            && let Some(tree) = tree
+        {
+            self.first = Some(tree);
+            self.tree_limit = true;
+        }
+    }
+
+    fn count_children(&mut self, stop: &mut impl FnMut(&mut Self, &Path) -> bool) {
         use std::os::windows::fs::MetadataExt;
         use windows::Win32::Storage::FileSystem::{
             FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -65,37 +111,45 @@ impl Estimate {
         if (folders.is_empty() && files.is_empty()) || self.exceeded() {
             return;
         }
-        let start = Instant::now();
-        let stop = || progress.cancelled() || start.elapsed() >= Duration::from_millis(150);
         let skip = FILE_ATTRIBUTE_OFFLINE.0 | FILE_ATTRIBUTE_REPARSE_POINT.0;
         for root in folders {
-            if stop() {
+            if stop(self, &root) {
                 return;
             }
             if !merge::local_folder(&root) {
+                self.unverified(&root);
                 continue;
             }
             let mut pending = vec![root];
             while let Some(folder) = pending.pop() {
-                if stop() {
+                if stop(self, &folder) {
                     return;
                 }
                 if !folder
                     .symlink_metadata()
                     .is_ok_and(|m| m.is_dir() && m.file_attributes() & skip == 0)
                 {
+                    self.unverified(&folder);
                     continue;
                 }
                 let Ok(children) = std::fs::read_dir(&folder) else {
+                    self.unverified(&folder);
                     continue;
                 };
                 for child in children {
-                    if stop() {
+                    if stop(self, &folder) {
                         return;
                     }
-                    let Ok(child) = child else { break };
-                    let Ok(meta) = child.metadata() else { continue };
+                    let Ok(child) = child else {
+                        self.unverified(&folder);
+                        break;
+                    };
+                    let Ok(meta) = child.metadata() else {
+                        self.unverified(&child.path());
+                        continue;
+                    };
                     if meta.file_attributes() & skip != 0 {
+                        self.unverified(&child.path());
                         continue;
                     }
                     if self.account(1, meta.len()) {
@@ -106,6 +160,8 @@ impl Estimate {
                         pending.push(child.path());
                     } else if files.len() < STREAM_SAMPLE {
                         files.push(child.path());
+                    } else if self.unchecked.is_none() {
+                        self.unverified(&child.path());
                     }
                 }
             }
@@ -114,21 +170,25 @@ impl Estimate {
         // 履歴の作成時にはこの概算を使わず、コピー結果を最初から検証する。
         let mut checked_parent = None;
         for file in &files {
-            if stop() {
+            if stop(self, file) {
                 return;
             }
             let Some(parent) = file.parent() else {
+                self.unverified(file);
                 continue;
             };
             if checked_parent != Some(parent) {
                 if !merge::local_folder(parent) {
+                    self.unverified(file);
                     continue;
                 }
                 checked_parent = Some(parent);
             }
-            if let Ok((count, size)) = crate::journal::copies::stream_totals(file)
-                && self.account(count, size)
-            {
+            let Ok((count, size)) = crate::journal::copies::stream_totals(file) else {
+                self.unverified(file);
+                continue;
+            };
+            if self.account(count, size) {
                 self.first = Some(file.clone());
                 return;
             }
@@ -138,7 +198,9 @@ impl Estimate {
 
 impl Plan {
     pub(super) fn has_notice(&self) -> bool {
-        self.estimate.exceeded() || self.layout.delegated().len() != 0 || self.layout.extended
+        self.estimate.warning().is_some()
+            || self.layout.delegated().len() != 0
+            || self.layout.extended
     }
 }
 
@@ -189,9 +251,19 @@ impl Review {
                             retry = ui.button(tr("結合する内容を追加で比較する（最大16,384件・30秒）")).clicked();
                         }
                     }
-                    if let Some(path) = &self.plan.estimate.first {
-                        ui.label(tr("コピー履歴の既定の上限は 1 操作につき 4,096 項目、256 MiB までです。上限を超えたコピーは元に戻せません。"));
+                    let estimate = &self.plan.estimate;
+                    if let Some(path) = estimate.warning() {
+                        if estimate.tree_limit {
+                            ui.label(tr("このフォルダーは子を含め4,096項目を超えるため、履歴を拡張しても元に戻せません。"));
+                        } else {
+                            if !estimate.exceeded() {
+                                ui.label(tr("コピー履歴に収まるか確認できなかった項目があります。"));
+                            }
+                            ui.label(tr("コピー履歴の既定の上限は 1 操作につき 4,096 項目、256 MiB までです。上限を超えたコピーは元に戻せません。"));
+                        }
                         path_label(ui, path);
+                    }
+                    if estimate.can_extend() {
                         ui.checkbox(&mut self.extended, tr("今回だけ履歴を拡張する（合計16,384項目・1 GiBまで）"));
                         ui.label(tr("記録に時間がかかります。単一のフォルダーは子を含め4,096項目までです。"));
                     }
@@ -301,6 +373,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn incomplete_copy_estimates_offer_review_without_claiming_an_overflow() {
+        let progress = TransferProgress::default();
+        for (path, directory, timeout) in [
+            (Path::new(r"\\test-server\share\未集計"), true, false),
+            (Path::new(r"\\test-server\share\資料.txt"), false, false),
+            (Path::new(r"C:\時間切れ"), true, true),
+            (Path::new(r"C:\時間切れ\資料.txt"), false, true),
+        ] {
+            // UNC はドライブ照会前に、時間切れは属性照会前に打ち切る。実際の接続はしない。
+            let mut plan = Plan::new(Vec::new(), r"C:\先".into(), false, None);
+            plan.estimate.include(path, 0, directory);
+            plan.estimate.scan_until(&progress, || timeout);
+            assert_eq!(plan.estimate.warning(), Some(path));
+            assert!(!plan.estimate.exceeded());
+            assert!(plan.estimate.can_extend());
+            assert!(matches!(plan.start(false), Message::ReviewTransfer(_)));
+        }
+        let mut estimate = Estimate::default();
+        for _ in 0..STREAM_SAMPLE {
+            estimate.include(Path::new("集計候補"), 0, false);
+        }
+        assert!(estimate.warning().is_none());
+        let extra = Path::new("未確認のストリーム");
+        estimate.include(extra, 0, false);
+        assert_eq!(estimate.warning(), Some(extra));
+        assert_eq!(estimate.files.len(), STREAM_SAMPLE);
+        let large = Path::new("上限超過");
+        estimate.include(large, MAX_BYTES + 1, false);
+        assert!(estimate.exceeded());
+        assert_eq!(estimate.warning(), Some(large));
+    }
+
+    #[test]
+    fn a_single_oversized_tree_cannot_benefit_from_an_extended_history() -> std::io::Result<()> {
+        let temp = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
+        if !merge::local_folder(temp.path()) {
+            return Ok(());
+        }
+        std::fs::write(temp.path().join("末尾"), b"x")?;
+        let mut estimate = Estimate::default();
+        estimate.include(temp.path(), 0, true);
+        // 実際に数千ファイルを作成せず、この木の途中まで集計済みの状態を作る。
+        estimate.items = MAX_ITEMS;
+        estimate.scan_until(&TransferProgress::default(), || false);
+        assert_eq!(estimate.warning(), Some(temp.path()));
+        assert!(estimate.exceeded() && estimate.tree_limit);
+        assert!(!estimate.can_extend());
+        // 追加比較で別の木を個別に処理できるようになれば、その分には拡張を選べる。
+        estimate.include(Path::new("別の木"), 0, true);
+        assert!(estimate.can_extend());
+        Ok(())
+    }
+
+    #[test]
     fn copy_estimate_includes_named_streams_once_for_files_and_trees() -> std::io::Result<()> {
         use std::fs;
         let temp = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
@@ -316,6 +442,7 @@ mod tests {
             let mut estimate = Estimate {
                 items,
                 bytes,
+                roots: usize::from(items != 0 || bytes != 0),
                 ..Default::default()
             };
             let directory = root == temp.path();
@@ -390,6 +517,7 @@ mod tests {
         estimate.scan(&progress);
         assert_eq!((estimate.items, estimate.bytes), (1, 0));
         assert!(estimate.folders.is_empty());
+        assert!(estimate.warning().is_none());
         Ok(())
     }
 
