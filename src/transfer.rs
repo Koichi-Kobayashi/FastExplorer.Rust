@@ -7,6 +7,7 @@ mod merge;
 mod paste;
 #[cfg(test)]
 mod replacement_tests;
+mod review;
 #[cfg(test)]
 pub(crate) mod source_tests;
 use crate::{
@@ -536,6 +537,7 @@ impl Plan {
 }
 
 pub struct Review {
+    inspecting: Option<usize>,
     extended: bool,
     retry: bool,
     plan: Arc<Plan>,
@@ -554,6 +556,7 @@ impl Review {
     pub fn new(plan: Arc<Plan>, ctx: egui::Context) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let review = Self {
+            inspecting: None,
             extended: plan.estimate.extend_history,
             retry: false,
             choices: vec![Choice::Pending; plan.conflicts.len()],
@@ -644,15 +647,22 @@ impl Review {
             self.show_notice(ui, out);
             return;
         }
+        // 詳細を読んでいる間は一覧の決定・キャンセル操作にキーを渡さない。
+        if let Some(index) = self.inspecting {
+            if self.show_comparison(ui, index) {
+                self.inspecting = None;
+            }
+            return;
+        }
         let mut cancel = false;
         let response =
             egui::Modal::new(egui::Id::unique("transfer-conflicts")).show(ui.ctx(), |ui| {
                 let size = ui.ctx().content_rect().size();
                 ui.set_width((size.x - 74.).clamp(430., 896.));
                 ui.spacing_mut().item_spacing = egui::vec2(8., 6.);
-                ui.heading(fill(
-                    "同じ名前のファイルが {0} 件あります",
+                ui.heading(review::summary(
                     self.choices.len(),
+                    self.plan.layout.delegated().len() != 0,
                 ));
                 let verb = match self.plan.routing.mode {
                     Mode::Move => tr("移動先"),
@@ -690,13 +700,15 @@ impl Review {
                             let pending = *choice == Choice::Pending;
                             ui.push_id(index, |ui| {
                                 ui.allocate_ui(egui::vec2(ui.available_width(), 110.), |ui| {
-                                    conflict.row(
+                                    if conflict.row(
                                         ui,
                                         source,
                                         &self.plan.destination,
                                         &clock,
                                         choice,
-                                    );
+                                    ) {
+                                        self.inspecting = Some(index);
+                                    }
                                 });
                             });
                             if pending && *choice != Choice::Pending {
@@ -749,7 +761,7 @@ impl Conflict {
         root: &Path,
         clock: &crate::dates::Clock,
         choice: &mut Choice,
-    ) {
+    ) -> bool {
         ui.spacing_mut().item_spacing.y = 3.;
         // 同名ファイルでもサブフォルダーで判別できる。ホバーで省略前のパスを示す。
         let title = self
@@ -760,30 +772,22 @@ impl Conflict {
             .to_string();
         let from = tr("元");
         let to = tr("先");
-        ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate())
-            .on_hover_text(format!(
-                "{from}　{}\n{to}　{}",
-                source.display(),
-                self.target.display()
-            ));
+        ui.horizontal(|ui| {
+            // 競合はファイル同士。比較中のファイルをUIスレッドから開かず文書の記号を使う。
+            let (icon, _) = ui.allocate_exact_size(egui::vec2(18., 18.), egui::Sense::hover());
+            crate::view::glyph(ui, icon, '\u{e7c3}', ui.visuals().text_color(), 16.);
+            ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate())
+                .on_hover_text(format!(
+                    "{from}　{}\n{to}　{}",
+                    source.display(),
+                    self.target.display()
+                ));
+        });
         match self.details.get() {
             Some(Ok(Details(a, b, _))) => {
-                let line = |label: &str, item: &Version, other: &Version| {
-                    let mut text = format!(
-                        "{label}　{} {}　{}",
-                        item.size,
-                        tr("バイト"),
-                        clock.text(item.modified)
-                    );
-                    if item.modified > other.modified {
-                        text.push('　');
-                        text.push_str(tr("新しい"));
-                    }
-                    egui::Label::new(text).truncate()
-                };
-                ui.add(line(from, a, b))
+                ui.add(egui::Label::new(review::line(clock, from, a, b)).truncate())
                     .on_hover_text(source.display().to_string());
-                ui.add(line(to, b, a))
+                ui.add(egui::Label::new(review::line(clock, to, b, a)).truncate())
                     .on_hover_text(self.target.display().to_string());
             }
             Some(Err(e)) => {
@@ -808,7 +812,9 @@ impl Conflict {
                     ui.selectable_value(choice, action, tr(text));
                 }
             }
-        });
+            ui.button(tr("詳細")).clicked()
+        })
+        .inner
     }
 }
 
@@ -859,6 +865,7 @@ mod tests {
         a.modified = b.modified + 1;
         conflict.details.set(Ok(Details(a, b, proof))).unwrap();
         let mut review = Review {
+            inspecting: None,
             extended: false,
             retry: false,
             plan: Arc::new(plan),

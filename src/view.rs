@@ -277,7 +277,7 @@ fn file_name_label(ui: &Ui, field: Rect, name: &str, color: Color, size: f32) ->
     bounds.width() > field.width()
 }
 
-fn glyph(ui: &Ui, r: Rect, icon: char, color: Color, size: f32) {
+pub(crate) fn glyph(ui: &Ui, r: Rect, icon: char, color: Color, size: f32) {
     // 左右分割の記号はフォントによって矢印になるため、枠と中央線で描く。
     if icon == '\u{e89f}' {
         let frame = Rect::from_center_size(r.center(), vec2(size, size * 0.8));

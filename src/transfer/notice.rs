@@ -245,8 +245,8 @@ impl Review {
                 .max_height((size.y - 185.).clamp(70., 420.))
                 .show(ui, |ui| {
                     let count = self.plan.layout.delegated().len();
-                    if self.plan.layout.extended {
-                        ui.strong(fill("同じ名前のファイルが {0} 件あります", self.plan.conflicts.len()));
+                    if self.plan.layout.extended || count > 0 {
+                        ui.strong(review::summary(self.plan.conflicts.len(), count > 0));
                     }
                     if count > 0 {
                         ui.strong(fill("Windows で結合するフォルダー {0} 件", count));
