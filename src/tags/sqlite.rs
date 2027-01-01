@@ -447,6 +447,13 @@ fn check_targets(before: &Tags, current: &Tags, edit: &Edit) -> io::Result<()> {
 // タグ結果の一括操作は、一覧やダイアログを開いてから1件でも対象が
 // 入れ替わっていれば全体を中止する。ロック待ちが発生した場合だけ再確認する。
 fn check_selection(edit: &Edit) -> io::Result<()> {
+    if let Edit::Add(_, Some(super::Targets::Selection(selected)))
+    | Edit::Assign(_, super::Targets::Selection(selected), _)
+    | Edit::Toggle(_, super::Targets::Selection(selected)) = edit
+        && !selected.tag_targets_present()
+    {
+        return Err(io::Error::other("選択内容を確認してください"));
+    }
     if let Edit::Add(_, Some(super::Targets::Tagged(selected)))
     | Edit::Assign(_, super::Targets::Tagged(selected), _)
     | Edit::Toggle(_, super::Targets::Tagged(selected))

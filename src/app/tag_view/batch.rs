@@ -29,6 +29,7 @@ impl Action {
                 | Self::Recycle
                 | Self::Permanent
                 | Self::Assign(..)
+                | Self::Toggle(_)
                 | Self::Edit
                 | Self::Create
                 | Self::Unassign
@@ -76,6 +77,17 @@ impl Results {
 }
 
 impl TaggedSelection {
+    pub(crate) fn tag_counts(
+        &self,
+        tags: &crate::tags::Tags,
+    ) -> (usize, std::collections::BTreeMap<u64, usize>) {
+        let paths = self.indices().map(|i| self.rows[i].path.as_ref());
+        (
+            self.selection.count(self.rows.len()),
+            tags.tagged_menu_counts(paths),
+        )
+    }
+
     pub(super) fn matches(&self, view: &Results) -> bool {
         Arc::ptr_eq(&self.selection, &view.table.selection)
             && view

@@ -216,6 +216,51 @@ impl Tags {
             .is_some_and(|(_, ids)| ids.contains(&id))
     }
 
+    // 選択数×タグ数の照合を避ける。表示中のフォルダーに割り当てがなければ、
+    // 全選択時でも1件も名前を取り出さない。ファイルやDBへの問い合わせはしない。
+    pub(crate) fn menu_counts<'a>(
+        &self,
+        folder: &Path,
+        names: impl Iterator<Item = &'a std::ffi::OsStr>,
+    ) -> BTreeMap<u64, usize> {
+        let mut counts = BTreeMap::new();
+        let parent = key(folder);
+        let here = self
+            .paths
+            .range(parent.clone()..)
+            .next()
+            .is_some_and(|(path, _)| path.starts_with(&parent));
+        if !here {
+            return counts;
+        }
+        let mut path = parent;
+        for name in names {
+            path.push(key(Path::new(name)));
+            if let Some((_, ids)) = self.paths.get(&path) {
+                for id in ids {
+                    *counts.entry(*id).or_default() += 1;
+                }
+            }
+            path.pop();
+        }
+        counts
+    }
+
+    pub(crate) fn tagged_menu_counts<'a>(
+        &self,
+        paths: impl Iterator<Item = &'a Path>,
+    ) -> BTreeMap<u64, usize> {
+        let mut counts = BTreeMap::new();
+        for path in paths {
+            if let Some((_, ids)) = self.paths.get(&key(path)) {
+                for id in ids {
+                    *counts.entry(*id).or_default() += 1;
+                }
+            }
+        }
+        counts
+    }
+
     pub fn empty(&self) -> bool {
         self.paths.is_empty()
     }
@@ -327,12 +372,16 @@ impl Tags {
                 }
             }
             Edit::Toggle(id, targets) => {
-                // メニュー表示時のチェック印を信頼せず、書き込みロックの中で反転。
+                // WPFと同じく書き込みロック下の最新の割り当てから一度だけ決定する。
+                // 一部だけに付いている場合は全件に付け、全件に付いていれば外す。
                 let paths = targets.paths();
-                let [path] = paths.as_slice() else {
+                if paths.is_empty() {
                     return Err(invalid());
-                };
-                self.assign(id, path.clone(), !self.has(path, id))?;
+                }
+                let add = !paths.iter().all(|path| self.has(path, id));
+                for path in paths {
+                    self.assign(id, path, add)?;
+                }
             }
             Edit::SetTagged(selected, changes) => {
                 let paths = selected.paths();

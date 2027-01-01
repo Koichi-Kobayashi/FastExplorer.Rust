@@ -41,8 +41,15 @@ impl Explorer {
         };
         let count = selected.selection.count(selected.rows.len());
         let common = count == 1 || selected.shared_menu_parent();
-        let result = Menu::build(item, count, common, self.preferences, &self.tags, id)
-            .and_then(|menu| menu.show(point, selected.clone()));
+        let result = Menu::build(
+            item,
+            (count > 1).then_some(&selected),
+            common,
+            self.preferences,
+            &self.tags,
+            id,
+        )
+        .and_then(|menu| menu.show(point, selected.clone()));
         match result {
             Ok(Some(Choice::Action(action))) => self.update(view.action(row, action), ctx),
             Ok(Some(Choice::Classic)) => self.classic(point, move || selected.prepare_menu(), ctx),

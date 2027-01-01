@@ -87,7 +87,7 @@ struct Renderer {
     icons: HFONT,
     rows: RefCell<HashMap<usize, Item>>,
     next: Cell<usize>,
-    apps: Option<HMENU>,
+    apps: Option<Vec<HMENU>>,
     shell: Option<HMENU>,
     // 開いている拡張メニューと元の背景ブラシ。外部が所有するブラシは解放しない。
     opened: RefCell<Vec<(HMENU, HBRUSH)>>,
@@ -135,7 +135,7 @@ impl Skin {
         hwnd: HWND,
         root: HMENU,
         shell: Option<HMENU>,
-        apps: Option<HMENU>,
+        apps: Option<Vec<HMENU>>,
     ) -> Option<Self> {
         let colors = THEME.get()?;
         let font = |name: PCWSTR, height| unsafe {
@@ -484,7 +484,12 @@ unsafe extern "system" fn notify(
     if msg == WM_INITMENUPOPUP {
         let menu = HMENU(w.0 as _);
         let shell = renderer.is_shell(menu);
-        if shell || renderer.apps == Some(menu) {
+        if shell
+            || renderer
+                .apps
+                .as_ref()
+                .is_some_and(|menus| menus.contains(&menu))
+        {
             renderer.close(menu);
             // Shellや関連付け候補が項目を追加し終わってから、開く階層に配色を反映する。
             let result = unsafe { DefSubclassProc(hwnd, msg, w, l) };

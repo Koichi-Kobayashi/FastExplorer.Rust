@@ -64,29 +64,68 @@ pub enum TagCommand {
     Assign(u64, bool),
 }
 
-// 複数選択のときは状態が混在しうる。全件を調べず、付与と解除を明示的に選ぶ。
+enum TagCounts<'a> {
+    One(&'a Path),
+    Many((usize, std::collections::BTreeMap<u64, usize>)),
+}
+
+impl TagCounts<'_> {
+    fn label(&self, tags: &crate::tags::Tags, id: u64) -> (String, bool) {
+        let label = tags.label(id).replace('&', "&&");
+        match self {
+            Self::One(path) => (label, tags.has(path, id)),
+            Self::Many((total, counts)) => {
+                let assigned = counts.get(&id).copied().unwrap_or_default();
+                (
+                    format!("{label} ({assigned}/{total})"),
+                    *total > 0 && assigned == *total,
+                )
+            }
+        }
+    }
+}
+
+fn tag_checks<T>(
+    menu: &mut PopupMenu<T>,
+    tags: &crate::tags::Tags,
+    selection: &TagCounts<'_>,
+    toggle: impl Fn(u64) -> T,
+) -> Result<()> {
+    for (&id, _) in tags.ordered() {
+        let (label, checked) = selection.label(tags, id);
+        menu.option(&label, toggle(id), true, checked)?;
+    }
+    Ok(())
+}
+
 fn tag_menu<T>(
     menu: &mut PopupMenu<T>,
     tags: &crate::tags::Tags,
-    path: Option<&Path>,
+    selection: &TagCounts<'_>,
     wrap: fn(TagCommand) -> T,
 ) -> Result<()> {
     menu.submenu(tr("タグ"), |child| {
-        for (&id, _) in tags.ordered() {
-            let label = tags.label(id).replace('&', "&&");
-            if let Some(path) = path {
-                let checked = tags.has(path, id);
-                child.option(&label, wrap(TagCommand::Toggle(id)), true, checked)?;
-            } else {
-                child.submenu(&label, |choice| {
-                    choice.add(tr("選択項目に付ける"), wrap(TagCommand::Assign(id, true)))?;
-                    choice.add(tr("選択項目から外す"), wrap(TagCommand::Assign(id, false)))
+        if tags.definitions.is_empty() {
+            child.option(tr("タグなし"), wrap(TagCommand::Manage), false, false)?;
+        }
+        tag_checks(child, tags, selection, |id| wrap(TagCommand::Toggle(id)))?;
+        // 全件への反転と別に、混在状態から直接外せる従来の操作も残す。
+        if matches!(selection, TagCounts::Many(_)) && !tags.definitions.is_empty() {
+            child.separator()?;
+            for (label, add) in [("選択項目に付ける", true), ("選択項目から外す", false)]
+            {
+                child.submenu(tr(label), |choice| {
+                    for (&id, _) in tags.ordered() {
+                        choice.add(
+                            &tags.label(id).replace('&', "&&"),
+                            wrap(TagCommand::Assign(id, add)),
+                        )?;
+                    }
+                    Ok(())
                 })?;
             }
         }
-        if !tags.definitions.is_empty() {
-            child.separator()?;
-        }
+        child.separator()?;
         child.add(tr("新しいタグを作成…"), wrap(TagCommand::Add))?;
         child.add(tr("タグの管理…"), wrap(TagCommand::Manage))
     })?;
@@ -124,10 +163,23 @@ fn entries(directory: bool, single: bool) -> Vec<(Item, RowCommand)> {
     items
 }
 
+fn application_source(path: &Path) -> Option<associations::Source> {
+    let extension = path.extension().filter(|ext| !ext.is_empty())?;
+    Some((Vec::new(), extension.to_owned(), tr("その他のプログラム")))
+}
+
+fn open_with<T>(menu: &mut PopupMenu<T>, apps: &mut associations::Source, choose: T) -> Result<()> {
+    menu.submenu(Item::OpenWith.title(), |child| {
+        apps.0.push(child.handle);
+        child.add(tr("別のアプリを選択…"), choose)
+    })
+}
+
 fn frequent<T: Clone>(
     menu: &mut PopupMenu<T>,
     prefs: Preferences,
     items: &[(Item, T)],
+    mut apps: Option<&mut associations::Source>,
     submenus: &[Item],
     submenu: impl Fn(&mut PopupMenu<T>, Item) -> Result<()>,
 ) -> Result<()> {
@@ -142,7 +194,13 @@ fn frequent<T: Clone>(
                 if submenus.contains(&item) {
                     submenu(child, item)?;
                 } else if let Some((_, cmd)) = find(item) {
-                    child.add(item.title(), cmd.clone())?;
+                    if item == Item::OpenWith
+                        && let Some(apps) = apps.as_deref_mut()
+                    {
+                        open_with(child, apps, cmd.clone())?;
+                    } else {
+                        child.add(item.title(), cmd.clone())?;
+                    }
                     child.icon(symbol::glyph(item));
                 }
             }
@@ -158,11 +216,11 @@ fn row_submenu(
     item: Item,
     tags: &crate::tags::Tags,
     path: Option<&Path>,
-    single: bool,
+    selection: &TagCounts<'_>,
 ) -> Result<()> {
     use crate::archive::Mode;
     match item {
-        Item::Tag => return tag_menu(menu, tags, path, RowCommand::Tag),
+        Item::Tag => return tag_menu(menu, tags, selection, RowCommand::Tag),
         Item::Compress => {
             menu.submenu(tr("圧縮"), |sub| {
                 for (label, level) in [
@@ -185,7 +243,7 @@ fn row_submenu(
                 sub.option(
                     tr("ファイルを展開…\tCtrl+E"),
                     RowCommand::Archive(Mode::Choose),
-                    single,
+                    matches!(selection, TagCounts::One(_)),
                     false,
                 )?;
                 sub.add(
@@ -227,15 +285,14 @@ pub fn choose(
     let mut menu = PopupMenu::new()?;
     let items = entries(directory, single);
     let mut shell = None;
-    let mut apps = None;
+    let mut apps = path
+        .filter(|_| single && !directory)
+        .and_then(application_source);
     for (item, cmd) in items.iter().cloned() {
         if item == Item::OpenWith
-            && let Some(extension) = path.and_then(Path::extension).filter(|s| !s.is_empty())
+            && let Some(apps) = &mut apps
         {
-            menu.submenu(item.title(), |child| {
-                apps = Some((child.handle, extension.to_owned(), tr("その他のプログラム")));
-                child.add(tr("別のアプリを選択…"), cmd)
-            })?;
+            open_with(&mut menu, apps, cmd)?;
             menu.icon(symbol::glyph(item));
             continue;
         }
@@ -247,12 +304,14 @@ pub fn choose(
             if !directory && paths.only_archives() {
                 groups.push(Item::Extract);
             }
+            let selection =
+                path.map_or_else(|| TagCounts::Many(paths.tag_counts(tags)), TagCounts::One);
             let build =
-                |m: &mut PopupMenu<RowCommand>, item| row_submenu(m, item, tags, path, single);
+                |m: &mut PopupMenu<RowCommand>, item| row_submenu(m, item, tags, path, &selection);
             for &item in &groups {
                 build(&mut menu, item)?;
             }
-            frequent(&mut menu, prefs, &items, &groups, build)?;
+            frequent(&mut menu, prefs, &items, apps.as_mut(), &groups, build)?;
             shell = Some(menu.extensions()?);
         }
         menu.add(item.title(), cmd)?;
@@ -423,7 +482,7 @@ pub fn tab(
     menu.icon('\u{e711}');
     menu.separator()?;
     if let Some(path) = tab.history.current().filter(|_| !tab.loading) {
-        tag_menu(&mut menu, &app.tags, Some(path), Tag)?;
+        tag_menu(&mut menu, &app.tags, &TagCounts::One(path), Tag)?;
     }
     menu.submenu(tr("タブ表示方式"), |child| {
         child.option(tr("横タブ"), Vertical(false), true, !vertical)?;
@@ -466,21 +525,61 @@ fn grouping_menu<T>(
     })
 }
 
+fn layouts<T>(
+    menu: &mut PopupMenu<T>,
+    active: crate::view::grid::Mode,
+    wrap: impl Fn(crate::view::grid::Mode) -> T,
+) -> Result<()> {
+    for (mode, label) in crate::view::grid::Mode::CHOICES {
+        menu.option(tr(label), wrap(mode), true, mode == active)?;
+    }
+    Ok(())
+}
+
+fn order_menu<T>(menu: &mut PopupMenu<T>, sort: Sort, wrap: impl Fn(Action) -> T) -> Result<()> {
+    menu.submenu(tr("並べ替え"), |sub| {
+        for column in [
+            Column::Name,
+            Column::Modified,
+            Column::Created,
+            Column::Kind,
+            Column::Size,
+            Column::Tags,
+        ] {
+            sub.option(
+                title(column),
+                wrap(Action::Order(Sort { column, ..sort })),
+                true,
+                sort.column == column,
+            )?;
+        }
+        sub.separator()?;
+        for (descending, label) in [(false, tr("昇順")), (true, tr("降順"))] {
+            sub.option(
+                label,
+                wrap(Action::Order(Sort { descending, ..sort })),
+                true,
+                descending == sort.descending,
+            )?;
+        }
+        Ok(())
+    })?;
+    menu.icon('\u{e8cb}');
+    Ok(())
+}
+
 pub fn view_mode(
     point: POINT,
     active: crate::view::grid::Mode,
     by: crate::app::sections::By,
+    sort: Option<Sort>,
 ) -> Result<Option<crate::app::Message>> {
     let mut menu = PopupMenu::new()?;
-    for (mode, label) in crate::view::grid::Mode::CHOICES {
-        menu.option(
-            crate::language::tr(label),
-            crate::app::Message::ViewMode(mode),
-            true,
-            mode == active,
-        )?;
-    }
+    layouts(&mut menu, active, crate::app::Message::ViewMode)?;
     menu.separator()?;
+    if let Some(sort) = sort {
+        order_menu(&mut menu, sort, crate::app::Message::Action)?;
+    }
     grouping_menu(&mut menu, by, crate::app::Message::Action)?;
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
@@ -578,7 +677,7 @@ fn background_favorites(
         _ => true,
     })
     .collect();
-    frequent(menu, prefs, &items, &[], |_, _| Ok(()))
+    frequent(menu, prefs, &items, None, &[], |_, _| Ok(()))
 }
 
 pub fn background(
@@ -592,46 +691,9 @@ pub fn background(
     let mut menu = PopupMenu::new()?;
     let paste =
         PasteOptions::from_formats(|format| unsafe { IsClipboardFormatAvailable(format) }.is_ok());
-    menu.submenu(tr("表示"), |sub| {
-        for (choice, label) in crate::view::grid::Mode::CHOICES {
-            sub.option(
-                crate::language::tr(label),
-                Action::Layout(choice),
-                true,
-                mode == choice,
-            )?;
-        }
-        Ok(())
-    })?;
+    menu.submenu(tr("表示"), |sub| layouts(sub, mode, Action::Layout))?;
     menu.icon('\u{e8a9}');
-    menu.submenu(tr("並べ替え"), |sub| {
-        for column in [
-            Column::Name,
-            Column::Modified,
-            Column::Created,
-            Column::Kind,
-            Column::Size,
-            Column::Tags,
-        ] {
-            sub.option(
-                title(column),
-                Action::Order(Sort { column, ..sort }),
-                true,
-                sort.column == column,
-            )?;
-        }
-        sub.separator()?;
-        for (descending, label) in [(false, tr("昇順")), (true, tr("降順"))] {
-            sub.option(
-                label,
-                Action::Order(Sort { descending, ..sort }),
-                true,
-                descending == sort.descending,
-            )?;
-        }
-        Ok(())
-    })?;
-    menu.icon('\u{e8cb}');
+    order_menu(&mut menu, sort, |a| a)?;
     grouping_menu(&mut menu, by, |a| a)?;
     menu.icon('\u{e902}');
     menu.separator()?;
@@ -835,7 +897,7 @@ impl<T> PopupMenu<T> {
         };
         // trackが親と子をまとめて解放する。Dropで二度解放しないようにハンドルを渡す。
         let root = std::mem::take(&mut self.handle);
-        let associations = apps.as_ref().map(|a| a.0);
+        let associations = apps.as_ref().map(|a| a.0.clone());
         let decorate = |owner| theme::Skin::apply(owner, root, Some(child), associations);
         Ok(
             match unsafe {
@@ -954,10 +1016,129 @@ mod tests {
                     Some((_, RowCommand::Recycle))
                 ));
                 let mut menu = PopupMenu::new()?;
-                frequent(&mut menu, prefs, &items, &[], |_, _| unreachable!())?;
+                frequent(&mut menu, prefs, &items, None, &[], |_, _| unreachable!())?;
                 assert!(matches!(menu.commands.as_slice(), [RowCommand::Recycle]));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tag_menu_reports_all_some_none_and_keeps_explicit_removal() -> std::io::Result<()> {
+        use crate::tags::{Edit, Tag, sqlite};
+        use windows::Win32::UI::WindowsAndMessaging::GetMenuItemID;
+        let temp = tempfile::tempdir()?;
+        let tags = sqlite::save(
+            temp.path(),
+            Edit::Add(
+                Tag {
+                    name: "A&B".into(),
+                    ..Default::default()
+                },
+                None,
+            ),
+        )?;
+        let id = tags.id_for_key("A&B").unwrap();
+        // 新規DBには初期タグもある。対象の表示位置と実際のコマンド番号を照合する。
+        let pos = tags.ordered().position(|(&key, _)| key == id).unwrap();
+        for amount in 0..=2 {
+            let coverage = TagCounts::Many((2, [(id, amount)].into()));
+            let mut menu = PopupMenu::new().unwrap();
+            tag_menu(&mut menu, &tags, &coverage, |value| value).unwrap();
+            let child = unsafe { GetSubMenu(menu.handle, 0) };
+            let state = unsafe { GetMenuState(child, pos as u32, MF_BYPOSITION) };
+            assert_eq!(state & MF_CHECKED.0 != 0, amount == 2);
+            assert_eq!(coverage.label(&tags, id).0, format!("A&&B ({amount}/2)"));
+            let command = unsafe { GetMenuItemID(child, pos as i32) } as usize;
+            assert!(matches!(menu.commands[command - 1], TagCommand::Toggle(key) if key == id));
+            assert!(
+                menu.commands
+                    .iter()
+                    .any(|entry| matches!(entry, TagCommand::Assign(key, false) if *key == id))
+            );
+        }
+        let mut menu = PopupMenu::new().unwrap();
+        tag_menu(
+            &mut menu,
+            &Default::default(),
+            &TagCounts::One(temp.path()),
+            |value| value,
+        )
+        .unwrap();
+        let child = unsafe { GetSubMenu(menu.handle, 0) };
+        assert_ne!(
+            unsafe { GetMenuState(child, 0, MF_BYPOSITION) } & MF_GRAYED.0,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn toolbar_and_background_share_layout_and_order_including_checked_direction() -> Result<()> {
+        use crate::{app::Message, view::grid::Mode};
+        let mut toolbar = PopupMenu::new()?;
+        let mut background = PopupMenu::new()?;
+        let sort = Sort {
+            column: Column::Created,
+            descending: true,
+        };
+        layouts(&mut toolbar, Mode::Content, Message::ViewMode)?;
+        layouts(&mut background, Mode::Content, Action::Layout)?;
+        order_menu(&mut toolbar, sort, Message::Action)?;
+        order_menu(&mut background, sort, |a| a)?;
+        let count = Mode::CHOICES.len();
+        assert_eq!(count, 7);
+        assert_eq!(toolbar.commands.len(), count + 8);
+        assert_eq!(toolbar.commands.len(), background.commands.len());
+        for (a, b) in toolbar.commands.iter().zip(&background.commands) {
+            match (a, b) {
+                (Message::ViewMode(left), Action::Layout(right)) => assert_eq!(left, right),
+                (Message::Action(Action::Order(left)), Action::Order(right)) => {
+                    assert_eq!(left, right)
+                }
+                _ => panic!("表示と並べ替えの候補が異なります"),
+            }
+        }
+        for parent in [toolbar.handle, background.handle] {
+            let order = unsafe { GetSubMenu(parent, count as i32) };
+            for pos in 0..9 {
+                let flags = unsafe { GetMenuState(order, pos, MF_BYPOSITION) };
+                assert_eq!(flags & MF_CHECKED.0 != 0, matches!(pos, 2 | 8));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frequent_open_with_creates_two_independent_submenus_for_one_extension() -> Result<()> {
+        let mut prefs = Preferences::default();
+        prefs.menu.add(Item::OpenWith);
+        let mut menu = PopupMenu::new()?;
+        let mut source = application_source(Path::new("確認.txt")).unwrap();
+        assert!(application_source(Path::new("README")).is_none());
+        open_with(&mut menu, &mut source, RowCommand::Shell(Command::OpenWith))?;
+        frequent(
+            &mut menu,
+            prefs,
+            &entries(false, true),
+            Some(&mut source),
+            &[],
+            |_, _| unreachable!(),
+        )?;
+        assert_eq!(source.1, "txt");
+        assert_eq!(source.0.len(), 2);
+        assert_ne!(source.0[0], source.0[1]);
+        unsafe {
+            assert_eq!(GetSubMenu(menu.handle, 0), source.0[0]);
+            assert_eq!(GetSubMenu(GetSubMenu(menu.handle, 1), 0), source.0[1]);
+        }
+        assert!(matches!(
+            menu.commands.as_slice(),
+            [
+                RowCommand::Shell(Command::OpenWith),
+                RowCommand::Shell(Command::OpenWith)
+            ]
+        ));
         Ok(())
     }
 
@@ -971,6 +1152,7 @@ mod tests {
                 &mut menu,
                 prefs,
                 &entries(directory, false),
+                None,
                 &[],
                 |_, _| unreachable!(),
             )?;

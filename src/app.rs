@@ -981,6 +981,38 @@ pub struct SelectedPaths {
 }
 
 impl SelectedPaths {
+    pub(crate) fn tag_counts(
+        &self,
+        tags: &crate::tags::Tags,
+    ) -> (usize, std::collections::BTreeMap<u64, usize>) {
+        let count = self.selection.count(self.order.len());
+        // 非表示行がないときは選択した行だけに直接アクセスする。
+        let counts = if !self.selection.all && self.order.len() == self.entries.len() {
+            let names = self
+                .selection
+                .exceptions
+                .iter()
+                .filter_map(|&i| self.entries.get(i).map(|entry| entry.name.as_os_str()));
+            tags.menu_counts(&self.parent, names)
+        } else {
+            tags.menu_counts(
+                &self.parent,
+                self.rows().map(|entry| entry.name.as_os_str()),
+            )
+        };
+        (count, counts)
+    }
+
+    pub(crate) fn tag_targets_present(&self) -> bool {
+        // 設定スレッドのトランザクション開始前に、選択していた項目がまだあるか調べる。
+        self.rows().all(|entry| {
+            self.parent
+                .join(&entry.name)
+                .metadata()
+                .is_ok_and(|current| current.is_dir() == entry.directory)
+        })
+    }
+
     pub(crate) fn same_selection(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.selection, &other.selection)
             && Arc::ptr_eq(&self.entries, &other.entries)
@@ -2973,6 +3005,10 @@ impl Explorer {
                 point,
                 self.tabs[self.active].mode,
                 self.tabs[self.active].grouping.by,
+                self.tabs[self.active]
+                    .history
+                    .current()
+                    .map(|_| self.tabs[self.active].sort),
             ) {
                 Ok(Some(message)) => self.update(message, context),
                 Ok(None) => {}
@@ -6411,6 +6447,78 @@ mod tests {
         assert_eq!(tab.selection.file_bytes(), None);
         tab.select_all();
         assert_eq!(tab.selection.file_bytes(), Some(1333));
+    }
+
+    #[test]
+    fn menu_toggle_decides_once_for_the_selection_and_rejects_missing_targets()
+    -> std::io::Result<()> {
+        use crate::tags::{Edit, Tag, Targets, sqlite};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let files = ["資料0.txt", "資料1.txt", "資料2.txt"].map(|name| root.join(name));
+        for path in &files {
+            std::fs::write(path, b"x")?;
+        }
+        let first = sqlite::save(
+            root,
+            Edit::Add(
+                Tag {
+                    name: "分類".into(),
+                    ..Default::default()
+                },
+                Some(Targets::Single(files[0].clone())),
+            ),
+        )?;
+        let id = first.id_for_key("分類").unwrap();
+        let mut db = sqlite::Database::default();
+        let (mut app, _) = list_screen(3);
+        let tab = app.current();
+        tab.select(0, false, false);
+        tab.select(1, true, false);
+        let selected = tab.selected_paths(root.into());
+        assert_eq!(selected.tag_counts(&first), (2, [(id, 1)].into()));
+        let toggle = || Edit::Toggle(id, Targets::Selection(selected.clone()));
+        let all = db.save(root, &first, toggle())?;
+        assert_eq!(selected.tag_counts(&all), (2, [(id, 2)].into()));
+        assert!(!all.has(&files[2], id));
+        // 古いメニューではまだ一部だけに付いていても、DBでは全件なので全件解除。
+        let none = db.save(root, &first, toggle())?;
+        assert_eq!(selected.tag_counts(&none), (2, Default::default()));
+        tab.select_all();
+        assert_eq!(
+            tab.selected_paths(root.into()).tag_counts(&all),
+            (3, [(id, 2)].into())
+        );
+        std::fs::rename(&files[1], root.join("移動後.txt"))?;
+        assert!(db.save(root, &none, toggle()).is_err());
+        let unchanged = db.read(root, &root.join("unused"))?;
+        assert!(!unchanged.has(&files[0], id));
+        assert!(!unchanged.has(&files[1], id));
+        Ok(())
+    }
+
+    #[test]
+    fn layout_choices_keep_the_same_selection_cursor_and_keyboard_focus() {
+        let (mut app, _) = list_screen(4);
+        let workers = Workers::new(egui::Context::default());
+        let tab = app.current();
+        tab.select(1, false, false);
+        tab.select(3, true, false);
+        tab.row_focus = true;
+        for (mode, _) in view::grid::Mode::CHOICES {
+            for command in [
+                Message::Action(Action::Layout(mode)),
+                Message::ViewMode(mode),
+            ] {
+                app.update(command, &workers);
+                let tab = app.current();
+                assert_eq!(tab.mode, mode);
+                assert_eq!(tab.cursor, Some(3));
+                assert!(tab.row_focus);
+                assert!(tab.selection.contains(1) && tab.selection.contains(3));
+                assert_eq!(tab.selection.count(4), 2);
+            }
+        }
     }
 
     #[test]

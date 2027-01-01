@@ -186,7 +186,7 @@ unsafe extern "system" fn notify(
     let session = unsafe { &*(data as *const Session) };
     if msg == WM_INITMENUPOPUP
         && let Some(apps) = &session.apps
-        && w.0 == apps.menu.0 as usize
+        && apps.menus.contains(&HMENU(w.0 as _))
     {
         apps.populate();
         return LRESULT(0);

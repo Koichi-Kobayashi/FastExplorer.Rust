@@ -16,7 +16,9 @@ pub(super) const FIRST_APP: u32 = 0x8000;
 // メニューのコマンド番号は下位16ビット。上限までは候補名を省略しない。
 const LIMIT: usize = 0x10000 - FIRST_APP as usize;
 const ICON_LIMIT: usize = 64;
-pub type Source = (HMENU, OsString, &'static str);
+// 通常欄と「よく使う操作」はそれぞれ独立したメニューを所有する。
+// 関連付けの列挙と実行先の管理は同じ STA で1回だけ行う。
+pub type Source = (Vec<HMENU>, OsString, &'static str);
 
 #[derive(Clone)]
 pub struct Selection {
@@ -251,14 +253,14 @@ fn serve(
 }
 
 pub(super) struct List {
-    pub menu: HMENU,
+    pub menus: Vec<HMENU>,
     others: &'static str,
     invoke: mpsc::Sender<Invocation>,
     pending: mpsc::Receiver<Vec<Program>>,
     loaded: OnceCell<Vec<Program>>,
 }
 impl List {
-    pub fn prepare((menu, extension, others): Source) -> Self {
+    pub fn prepare((menus, extension, others): Source) -> Self {
         let (tx, pending) = mpsc::channel();
         let (invoke, requests) = mpsc::channel();
         let _ = std::thread::Builder::new()
@@ -267,7 +269,7 @@ impl List {
                 let _ = serve(&extension, tx, requests);
             });
         Self {
-            menu,
+            menus,
             others,
             invoke,
             pending,
@@ -289,6 +291,12 @@ impl List {
         let Some(programs) = self.loaded.get() else {
             return;
         };
+        for &menu in &self.menus {
+            self.insert_into(menu, programs);
+        }
+    }
+
+    fn insert_into(&self, parent: HMENU, programs: &[Program]) {
         let mut pos = 0;
         let mut nested = 0;
         let submenu = if programs.iter().any(|a| !a.recommended) {
@@ -299,7 +307,7 @@ impl List {
         for (i, program) in programs.iter().enumerate() {
             let id = FIRST_APP + i as u32;
             let (menu, position) = if program.recommended {
-                (self.menu, &mut pos)
+                (parent, &mut pos)
             } else {
                 let Some(other) = submenu else {
                     continue;
@@ -334,7 +342,7 @@ impl List {
             if nested > 0
                 && unsafe {
                     InsertMenuW(
-                        self.menu,
+                        parent,
                         pos,
                         MF_BYPOSITION | MF_POPUP,
                         other.0 as usize,
@@ -350,7 +358,7 @@ impl List {
         }
         if pos > 0 {
             unsafe {
-                let _ = InsertMenuW(self.menu, pos, MF_BYPOSITION | MF_SEPARATOR, 0, None);
+                let _ = InsertMenuW(parent, pos, MF_BYPOSITION | MF_SEPARATOR, 0, None);
             }
         }
     }
@@ -358,7 +366,7 @@ impl List {
         let index = id.checked_sub(FIRST_APP)? as usize;
         self.loaded.get()?.get(index)?;
         // 挿入に失敗した候補や、別の拡張が流用しただけの番号は選択しない。
-        if !has_command(self.menu, id) {
+        if !self.menus.iter().any(|&menu| has_command(menu, id)) {
             return None;
         }
         Some(Selection {
@@ -414,7 +422,7 @@ mod tests {
             let (invoke, requests) = mpsc::channel();
             let worker = std::thread::spawn(move || serve(OsStr::new(extension), tx, requests));
             let list = List {
-                menu: menu.0,
+                menus: vec![menu.0],
                 others: "その他のプログラム",
                 invoke,
                 pending,
@@ -469,11 +477,13 @@ mod tests {
     #[test]
     fn same_named_handlers_keep_their_own_ids_inside_other_programs() -> Result<()> {
         let menu = Menu(unsafe { CreatePopupMenu()? });
+        let favorite = Menu(unsafe { CreatePopupMenu()? });
         unsafe { AppendMenuW(menu.0, MF_STRING, 1, w!("別のアプリを選択…"))? };
+        unsafe { AppendMenuW(favorite.0, MF_STRING, 2, w!("別のアプリを選択…"))? };
         let (tx, pending) = mpsc::channel();
         let (invoke, _requests) = mpsc::channel();
         let list = List {
-            menu: menu.0,
+            menus: vec![menu.0, favorite.0],
             others: "その他のプログラム",
             invoke,
             pending,
@@ -497,6 +507,15 @@ mod tests {
             assert_eq!(GetMenuItemCount(Some(others)), 19);
             assert_eq!(list.key(GetMenuItemID(menu.0, 0)).unwrap().index, 0);
             assert_eq!(list.key(GetMenuItemID(others, 18)).unwrap().index, 19);
+            assert_eq!(GetMenuItemCount(Some(favorite.0)), 4);
+            assert_eq!(GetMenuItemID(favorite.0, 3), 2);
+            assert_eq!(GetMenuItemID(favorite.0, 0), GetMenuItemID(menu.0, 0));
+            let nested = GetSubMenu(favorite.0, 1);
+            assert!(nested != others && !nested.is_invalid());
+            assert_eq!(GetMenuItemCount(Some(nested)), 19);
+            for i in 0..19 {
+                assert_eq!(GetMenuItemID(nested, i), GetMenuItemID(others, i));
+            }
         }
         assert!(list.key(FIRST_APP - 1).is_none() && list.key(FIRST_APP + 20).is_none());
         Ok(())
@@ -509,7 +528,7 @@ mod tests {
         let (tx, pending) = mpsc::channel();
         let (invoke, requests) = mpsc::channel();
         let list = List {
-            menu: menu.0,
+            menus: vec![menu.0],
             others: "その他のプログラム",
             invoke,
             pending,

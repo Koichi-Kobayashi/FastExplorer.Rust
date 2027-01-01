@@ -334,6 +334,19 @@ fn batch_tag_operations_keep_both_parents_and_never_remove_files() -> io::Result
         ),
     )?;
     let added = both.id_for_key("一括").unwrap();
+    let first = db.save(
+        root,
+        &both,
+        Edit::Assign(added, Targets::Single(f.second.clone()), false),
+    )?;
+    let (count, assigned) = selected.tag_counts(&first);
+    assert_eq!((count, assigned[&added], assigned[&original]), (2, 1, 2));
+    let both = db.save(
+        root,
+        &first,
+        Edit::Toggle(added, Targets::Tagged(selected.clone())),
+    )?;
+    assert_eq!(selected.tag_counts(&both).1[&added], 2);
     let updated = db.save(
         root,
         &both,
@@ -891,7 +904,7 @@ fn tag_open_commands_reject_wrong_kinds_and_multiple_selection_before_launch() -
     let rows = f.app.active_tag_view().unwrap().items.clone().unwrap();
     let dir = rows.iter().position(|i| i.directory).unwrap();
     let file = rows.iter().position(|i| !i.directory).unwrap();
-    let menu = Menu::build(&rows[dir], 1, true, f.app.preferences, &f.app.tags, id).unwrap();
+    let menu = Menu::build(&rows[dir], None, true, f.app.preferences, &f.app.tags, id).unwrap();
     assert!(menu.has_extensions());
     for expected in [
         Action::NewTab,
@@ -1090,7 +1103,7 @@ fn right_click_uses_the_clicked_tag_result_even_when_names_are_identical() -> io
     );
     // ネイティブメニューの組み立てと実行要求を検査する。TrackPopupMenu は呼ばない。
     let (view, item, id) = f.app.tag_row(1).unwrap();
-    let menu = Menu::build(item, 1, true, f.app.preferences, &f.app.tags, id).unwrap();
+    let menu = Menu::build(item, None, true, f.app.preferences, &f.app.tags, id).unwrap();
     assert!(menu.has_extensions());
     let actions: Vec<_> = menu
         .commands()
@@ -1136,7 +1149,7 @@ fn mixed_parents_keep_batch_actions_without_offering_an_invalid_shell_menu() -> 
     let (_, item, id) = f.app.tag_row(1).unwrap();
     let menu = Menu::build(
         item,
-        2,
+        Some(&selected),
         selected.shared_menu_parent(),
         f.app.preferences,
         &f.app.tags,
@@ -1149,6 +1162,7 @@ fn mixed_parents_keep_batch_actions_without_offering_an_invalid_shell_menu() -> 
         Action::Copy,
         Action::CopyPath,
         Action::GroupProperties,
+        Action::Toggle(id),
         Action::Unassign,
     ] {
         assert!(
@@ -1174,7 +1188,7 @@ fn tag_shell_menu_binds_same_parent_and_rechecks_identity() -> io::Result<()> {
         prefs.hide_legacy = hide_legacy;
         let menu = Menu::build(
             item,
-            2,
+            Some(&selected),
             selected.shared_menu_parent(),
             prefs,
             &f.app.tags,

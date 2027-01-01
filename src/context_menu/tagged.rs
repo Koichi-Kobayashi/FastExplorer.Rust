@@ -23,7 +23,7 @@ pub(crate) struct Menu {
 impl Menu {
     pub(crate) fn build(
         item: &TaggedItem,
-        count: usize,
+        multiple: Option<&TaggedSelection>,
         common_parent: bool,
         prefs: Preferences,
         tags: &Tags,
@@ -31,7 +31,8 @@ impl Menu {
     ) -> Result<Self> {
         use Choice::Action as Act;
         use TagAction as A;
-        let single = count == 1;
+        let selection = multiple.map(|selected| TagCounts::Many(selected.tag_counts(tags)));
+        let single = selection.is_none();
         // 選択数とファイル種別の判定は、実行時の再検査と共通にする。
         let commands: Vec<_> = [
             (Item::Open, A::Open),
@@ -55,26 +56,25 @@ impl Menu {
         .map(|(kind, action)| (kind, Act(action)))
         .collect();
         let mut popup = PopupMenu::new()?;
-        let mut apps = None;
+        let mut apps = commands
+            .iter()
+            .find(|(item, _)| *item == Item::OpenWith)
+            .and_then(|_| application_source(&item.path));
         let mut extensions = None;
-        frequent(&mut popup, prefs, &commands, &[], |_, _| Ok(()))?;
+        frequent(&mut popup, prefs, &commands, apps.as_mut(), &[], |_, _| {
+            Ok(())
+        })?;
         for (kind, command) in commands {
             match kind {
-                Item::OpenWith if item.path.extension().is_some_and(|s| !s.is_empty()) => {
-                    popup.submenu(kind.title(), |sub| {
-                        apps = item
-                            .path
-                            .extension()
-                            .map(|ext| (sub.handle, ext.to_owned(), tr("その他のプログラム")));
-                        sub.add(tr("別のアプリを選択…"), command)
-                    })?;
+                Item::OpenWith if let Some(apps) = &mut apps => {
+                    open_with(&mut popup, apps, command)?;
                 }
                 Item::Cut => {
                     if A::Parent.available(item, single) {
                         popup.add(tr("上位フォルダー"), Act(A::Parent))?;
-                    } else if !single {
+                    } else if let Some(TagCounts::Many((count, _))) = &selection {
                         popup.option(
-                            &crate::language::selected_count(count),
+                            &crate::language::selected_count(*count),
                             Act(A::GroupProperties),
                             false,
                             false,
@@ -88,6 +88,11 @@ impl Menu {
                 Item::Tag => popup.add(tr("タグの割り当てを編集"), command)?,
                 Item::Delete => {
                     popup.separator()?;
+                    if let Some(selection) = &selection {
+                        popup.submenu(tr("タグ"), |sub| {
+                            tag_checks(sub, tags, selection, |id| Act(A::Toggle(id)))
+                        })?;
+                    }
                     for (label, add) in [("選択項目に付ける", true), ("選択項目から外す", false)]
                     {
                         popup.submenu(tr(label), |sub| {

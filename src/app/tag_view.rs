@@ -92,6 +92,7 @@ pub enum Action {
     Recycle,
     Permanent,
     Assign(u64, bool),
+    Toggle(u64),
     Create,
     Edit,
     Unassign,
@@ -442,6 +443,16 @@ impl Explorer {
                         other,
                         crate::tags::Targets::Tagged(selected),
                         add,
+                    ));
+                }
+            }
+            Action::Toggle(other) => {
+                if self.tags.definitions.contains_key(&other)
+                    && let Some(selected) = pending.batch.clone()
+                {
+                    self.save_tags(crate::tags::Edit::Toggle(
+                        other,
+                        crate::tags::Targets::Tagged(selected),
                     ));
                 }
             }
