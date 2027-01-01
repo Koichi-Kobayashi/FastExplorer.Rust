@@ -794,11 +794,9 @@ impl Explorer {
                         .truncate()
                         .child(tr("閉じる・×・Alt+F4 で全ページを保存")),
                 )
-                .child(
-                    div()
-                        .truncate()
-                        .child(tr("Esc・外側クリックで取消（保存済みの言語・タグを除く）")),
-                );
+                .child(div().truncate().child(tr(
+                    "Esc・外側クリックで取消（言語・タグ・お気に入りを除く）",
+                )));
         }
         footer = footer.child(note).child(
             field_button("settings-close", "閉じる", p, true)
@@ -883,6 +881,25 @@ fn dimension(available: f32, minimum: f32, maximum: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_pages_and_notice_use_the_active_language() {
+        for language in Language::all().skip(1) {
+            language.with_active(|| {
+                for page in Section::ALL {
+                    let original = Language::parse("ja-JP").with_active(|| page.info().1);
+                    assert_ne!(page.info().1, original);
+                }
+                for label in [
+                    "コマンドバーを表示",
+                    "適用",
+                    "Esc・外側クリックで取消（言語・タグ・お気に入りを除く）",
+                ] {
+                    assert_ne!(tr(label), label);
+                }
+            });
+        }
+    }
 
     #[test]
     fn settings_fit_the_window_and_keep_both_footer_buttons_visible() {

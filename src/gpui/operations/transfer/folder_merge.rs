@@ -51,14 +51,16 @@ impl Plan {
             .count();
         let verb = if paste.cut { "移動" } else { "コピー" };
         let mut description = format!(
-            "{}\n→ {}\n\n{verb} {} 件　スキップ {} 件",
+            "{}\n→ {}\n\n{} {}　{}",
             self.source.display(),
             self.target.display(),
-            paste.paths.len() - skipped,
-            skipped
+            tr(verb),
+            crate::language::item_count(paste.paths.len() - skipped),
+            fill("スキップ {0} 件", skipped)
         );
         if paste.cut {
-            description.push_str("\n結合後に空になった移動元のフォルダーだけを整理します。");
+            description.push('\n');
+            description.push_str(tr("結合後に空になった移動元のフォルダーだけを整理します。"));
         }
         if paste.replacements != 0 {
             description.push_str(&format!(

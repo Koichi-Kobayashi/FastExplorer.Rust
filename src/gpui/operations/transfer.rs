@@ -460,8 +460,15 @@ impl Paste {
             (
                 "ドロップの確認",
                 format!(
-                    "{} 件の項目を {} に{verb}しますか？",
-                    self.paths.len(),
+                    "{}\n{}",
+                    fill(
+                        if self.cut {
+                            "次の場所に {0} 件の項目を移動しますか？"
+                        } else {
+                            "次の場所に {0} 件の項目をコピーしますか？"
+                        },
+                        self.paths.len(),
+                    ),
                     self.folder.display()
                 ),
                 verb,

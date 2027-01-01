@@ -487,7 +487,8 @@ impl Render for TextInput {
                         let style = w.text_style();
                         let hint = input.text.is_empty();
                         let display: gpui::SharedString = if hint {
-                            input.placeholder.into()
+                            // ヒントだけを表示時の言語に合わせ、入力した文字列やパスは翻訳しない。
+                            crate::language::tr(input.placeholder).into()
                         } else {
                             input.display_text(0..input.text.len()).into()
                         };

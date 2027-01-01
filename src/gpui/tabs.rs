@@ -9,6 +9,7 @@ use super::{
     model::Action,
     view::{Palette, glyph},
 };
+use crate::language::{fill, tr};
 use fast_explorer::navigation::{self, Direction};
 use gpui::{
     AnyElement, Context, Div, Entity, EntityId, Focusable, KeyDownEvent, MouseButton,
@@ -520,25 +521,19 @@ impl Explorer {
                 let tab = &self.pages[i].tab;
                 items.push((
                     if tab.locked {
-                        "ロックを解除"
+                        tr("タブのロックを解除")
                     } else {
-                        "タブをロック"
+                        tr("タブをロック")
                     }
                     .into(),
                     Lock,
                 ));
-                items.push(("タブを複製".into(), Duplicate));
+                items.push((tr("タブを複製").into(), Duplicate));
                 if !tab.loading {
-                    items.push((
-                        crate::language::tr("新しいウィンドウにタブを複製").into(),
-                        NewWindow,
-                    ));
+                    items.push((tr("新しいウィンドウにタブを複製").into(), NewWindow));
                 }
                 if self.pages[i].can_move() {
-                    items.push((
-                        crate::language::tr("新しいウィンドウへ移動").into(),
-                        MoveWindow,
-                    ));
+                    items.push((tr("新しいウィンドウへ移動").into(), MoveWindow));
                 }
                 if !tab.loading && !self.any_pane_blocked(cx) {
                     for peer in self.peers(cx) {
@@ -548,24 +543,24 @@ impl Explorer {
                         }
                     }
                 }
-                items.push(("反対のペインに複製".into(), OtherPane(true)));
+                items.push((tr("反対側のペインへ複製").into(), OtherPane(true)));
                 if self.pages[i].can_move() {
-                    items.push(("反対のペインに移動".into(), OtherPane(false)));
+                    items.push((tr("反対側のペインへ移動").into(), OtherPane(false)));
                 }
-                items.push(("新しいグループを作成…".into(), GroupEdit));
+                items.push((tr("新しいグループを作成…").into(), GroupEdit));
                 for (&g, group) in &self.tab_ui.groups {
                     if tab.group != Some(g) && group_range(&self.pages, g).is_some() {
-                        items.push((format!("「{}」に追加", group.name), Assign(Some(g))));
+                        items.push((fill("「{0}」に追加", &group.name), Assign(Some(g))));
                     }
                 }
                 if tab.group.is_some() {
-                    items.push(("グループから外す".into(), Assign(None)));
+                    items.push((tr("グループから外す").into(), Assign(None)));
                 }
                 items.push((
                     if self.vertical {
-                        "横タブに切り替え"
+                        tr("横タブに切り替え")
                     } else {
-                        "縦タブに切り替え"
+                        tr("縦タブに切り替え")
                     }
                     .into(),
                     Layout,
@@ -573,9 +568,9 @@ impl Explorer {
                 if self.pages[..i].iter().any(|p| !p.tab.locked) {
                     items.push((
                         if self.vertical {
-                            "上のタブを閉じる"
+                            tr("これより上のタブを閉じる")
                         } else {
-                            "左のタブを閉じる"
+                            tr("これより左のタブを閉じる")
                         }
                         .into(),
                         Before,
@@ -584,36 +579,36 @@ impl Explorer {
                 if self.pages[i + 1..].iter().any(|p| !p.tab.locked) {
                     items.push((
                         if self.vertical {
-                            "下のタブを閉じる"
+                            tr("これより下のタブを閉じる")
                         } else {
-                            "右のタブを閉じる"
+                            tr("これより右のタブを閉じる")
                         }
                         .into(),
                         After,
                     ));
                 }
                 if self.pages.iter().any(|p| p.tab.id != *id && !p.tab.locked) {
-                    items.push(("ほかのタブを閉じる".into(), Others));
+                    items.push((tr("他のタブをすべて閉じる").into(), Others));
                 }
-                items.push(("タブを閉じる".into(), Close));
+                items.push((tr("タブを閉じる").into(), Close));
             }
             Popup::Menu(Unit::Group(_)) => {
-                items.push(("グループの名前と色を変更…".into(), GroupEdit));
-                items.push(("グループに新しいタブを追加".into(), AddMember));
-                items.push(("グループを解除".into(), Ungroup));
+                items.push((tr("グループ名と色を編集…").into(), GroupEdit));
+                items.push((tr("グループに新しいタブを追加").into(), AddMember));
+                items.push((tr("グループを解除").into(), Ungroup));
             }
             Popup::Closed => {
                 for closed in &self.tab_ui.closed {
                     let tab = &closed.page.tab;
                     let label = if tab.history.is_home() {
-                        "ホーム".into()
+                        tr("ホーム").into()
                     } else {
                         tab.path().to_string_lossy().into_owned()
                     };
                     items.push((label, Restore(tab.id)));
                 }
                 if !items.is_empty() {
-                    items.push(("閉じたタブの履歴を消去".into(), Clear));
+                    items.push((tr("閉じたタブの履歴を消去").into(), Clear));
                 }
             }
             Popup::Edit(_) => {}
@@ -724,7 +719,7 @@ impl Explorer {
     ) {
         let (value, color) = match target {
             Unit::Tab(_) => (
-                "新しいグループ".to_owned(),
+                tr("新しいタブグループ").to_owned(),
                 COLORS[self.tab_ui.groups.len() % COLORS.len()],
             ),
             Unit::Group(g) => {
@@ -845,7 +840,7 @@ impl Explorer {
             menu =
                 menu.p(px(12.))
                     .gap(px(10.))
-                    .child("グループ名")
+                    .child(tr("グループ名"))
                     .child(
                         div()
                             .h(px(30.))
@@ -864,7 +859,7 @@ impl Explorer {
                                 menu_item(0, p)
                                     .flex_1()
                                     .justify_center()
-                                    .child("キャンセル")
+                                    .child(tr("キャンセル"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.dismiss_tabs(window, cx)
                                     })),
@@ -874,7 +869,7 @@ impl Explorer {
                                     .flex_1()
                                     .justify_center()
                                     .bg(rgb(p.select))
-                                    .child("保存")
+                                    .child(tr("保存"))
                                     .when(!enabled, |d| d.opacity(0.5))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.save_group(window, cx)
@@ -883,9 +878,12 @@ impl Explorer {
                     );
         } else {
             if matches!(popup, Popup::Closed) {
-                menu = menu
-                    .w(px(360.))
-                    .child(div().p(px(7.)).text_color(rgb(p.sub)).child("閉じたタブ"));
+                menu = menu.w(px(360.)).child(
+                    div()
+                        .p(px(7.))
+                        .text_color(rgb(p.sub))
+                        .child(tr("閉じたタブの履歴（Ctrl+Shift+T）")),
+                );
             }
             for (i, (label, cmd)) in self.commands_for(popup, cx).into_iter().enumerate() {
                 menu = menu.child(
@@ -1104,7 +1102,7 @@ impl Explorer {
                             .px(px(7.))
                             .pt(px(4.))
                             .text_color(rgb(p.sub))
-                            .child("タブ"),
+                            .child(tr("タブ")),
                     )
             })
             .when(!self.vertical, |d| {
@@ -1146,7 +1144,7 @@ impl Explorer {
             let tag_key = navigation::tag_key(tab.path());
             let text = tag_key
                 .map(|key| self.library.borrow().tag_label(key).to_owned())
-                .unwrap_or_else(|| navigation::location_name(tab.path()).into_owned());
+                .unwrap_or_else(|| tab_location(tab.path()));
             let icon_color = tag_key
                 .map(|key| self.library.borrow().tag_color(key))
                 .unwrap_or(if active { p.accent } else { p.sub });
@@ -1222,9 +1220,21 @@ impl Explorer {
             .rounded(px(5.))
             .text_color(rgb(p.accent))
             .child(glyph("\u{e710}"))
-            .when(self.vertical, |d| d.child("新しいタブ"))
+            .when(self.vertical, |d| d.child(tr("新しいタブ")))
             .on_click(cx.listener(|this, _, window, cx| this.add(PathBuf::new(), window, cx)));
         tabs.child(Self::tab_drop(add, None, p, cx))
+    }
+}
+
+// 仮想フォルダーの既定名だけを翻訳し、同名の実フォルダーやタグの名前は保持する。
+fn tab_location(path: &std::path::Path) -> String {
+    if path.as_os_str().is_empty() {
+        return tr("ホーム").into();
+    }
+    match navigation::virtual_place(path) {
+        Some(navigation::Virtual::RecycleBin) => tr("ごみ箱").into(),
+        Some(navigation::Virtual::Network) => tr("ネットワーク").into(),
+        _ => navigation::location_name(path).into_owned(),
     }
 }
 
@@ -1232,6 +1242,28 @@ impl Explorer {
 mod tests {
     use super::*;
     use Unit::{Group as Header, Tab};
+
+    #[test]
+    fn translated_menu_preserves_user_names_and_localizes_virtual_locations() {
+        use std::path::Path;
+        for language in crate::language::Language::all().skip(1) {
+            language.with_active(|| {
+                for key in ["反対側のペインへ複製", "拡大", "縮小", "この一覧を絞り込む"]
+                {
+                    assert_ne!(tr(key), key);
+                }
+                assert_eq!(tab_location(Path::new("")), tr("ホーム"));
+                assert_eq!(tab_location(Path::new(navigation::BIN)), tr("ごみ箱"));
+                assert_eq!(
+                    tab_location(Path::new(navigation::NETWORK)),
+                    tr("ネットワーク")
+                );
+                assert_eq!(tab_location(Path::new(r"C:\ホーム")), "ホーム");
+                assert_eq!(tab_location(Path::new("tag:ごみ箱")), "ごみ箱");
+                assert!(fill("「{0}」に追加", "重要{0}😀").contains("重要{0}😀"));
+            });
+        }
+    }
 
     #[test]
     fn clipped_tab_cannot_switch_from_another_pane_or_the_header() {

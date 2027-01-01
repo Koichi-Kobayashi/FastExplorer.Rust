@@ -47,7 +47,7 @@ impl Panel {
             Self::Tags => "タグ",
             Self::Guide => "操作ガイド",
             Self::Changes => "更新履歴",
-            Self::Menu(..) => "操作",
+            Self::Menu(..) => "ファイル操作",
         })
     }
 }
@@ -104,7 +104,7 @@ impl Panels {
                         Some(Panel::Tags) => {
                             if let Some(old) = this.panels.rename_tag.take() {
                                 if !this.library.borrow_mut().rename_tag(&old, &text) {
-                                    this.panels.note = Some("同じ名前のタグがあります".into());
+                                    this.panels.note = Some(tr("同じ名前のタグがあります").into());
                                     this.panels.rename_tag = Some(old);
                                 } else {
                                     this.panels.note = None;
@@ -400,18 +400,18 @@ impl Explorer {
                 a.extend([
                     ("開く", Open),
                     ("新しいタブで開く", OpenTab),
-                    ("プログラムから開く", OpenWith),
+                    ("アプリを指定して開く", OpenWith),
                 ]);
             }
             a.extend([
                 ("切り取り", File(Cut)),
                 ("コピー", File(Copy)),
-                ("パスのコピー", File(CopyPath)),
+                ("パスをコピー", File(CopyPath)),
                 ("名前の変更", File(Rename)),
                 ("タグ", Tags),
                 ("ファイルの仕分け", File(SortFile)),
                 ("ごみ箱に移動", File(Recycle)),
-                ("完全に削除", File(DeletePermanently)),
+                ("完全に削除…", File(DeletePermanently)),
                 ("プロパティ", File(Properties)),
                 ("ZIPに圧縮", Archive(Mode::Zip(6))),
                 ("7zに圧縮", Archive(Mode::Seven(5))),
@@ -443,19 +443,19 @@ impl Explorer {
         a.extend([
             ("貼り付け", File(Paste)),
             ("新しいフォルダー", File(NewFolder)),
-            ("新しいテキストファイル", File(NewFile)),
-            ("元に戻す", File(Undo)),
+            ("新しいテキスト ドキュメント", File(NewFile)),
+            ("ファイル操作を元に戻す", File(Undo)),
             ("やり直し", File(Redo)),
-            ("ショートカットの作成", NewShortcut),
-            ("ショートカットの貼り付け", PasteShortcut),
+            ("ショートカット…", NewShortcut),
+            ("ショートカットを貼り付け", PasteShortcut),
             ("ターミナルで開く", Terminal),
             ("お気に入り", Favorite),
             ("ピン留め", Pin),
-            ("表示切替", Grid),
+            ("表示形式", Grid),
             ("プレビュー", Preview),
             ("更新", Refresh),
             ("左右分割", Split),
-            ("新しいウィンドウ", Window),
+            ("新しいウィンドウで開く", Window),
             ("ホーム", Home),
             ("設定", Settings),
         ]);
@@ -480,10 +480,10 @@ impl Explorer {
             if self.tab().history.current().is_some() {
                 let background = blank || n == 0;
                 if let Some(p) = palette {
-                    a.push(("Shell extensions", Shell(background, Some(p))));
+                    a.push(("シェル拡張機能", Shell(background, Some(p))));
                 }
                 if self.general.legacy {
-                    a.push(("その他のオプションを表示", Shell(background, None)));
+                    a.push(("従来のWindowsメニューを表示", Shell(background, None)));
                 }
             }
         }
@@ -710,9 +710,9 @@ impl Explorer {
                                 line(
                                     25000 + i,
                                     if confirm {
-                                        "タグだけを削除します。もう一度押して確定"
+                                        tr("タグだけを削除します。もう一度押して確定")
                                     } else {
-                                        "タグを削除"
+                                        tr("タグを削除")
                                     },
                                     p,
                                 )

@@ -161,7 +161,7 @@ impl Render for DragLabel {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let modifiers = window.modifiers();
         let action = if self.external {
-            "外部へコピー"
+            tr("外部へコピー")
         } else {
             match internal_intent(modifiers) {
                 Some(Intent::Move) => tr("移動"),
@@ -183,7 +183,7 @@ impl Render for DragLabel {
                     .text_color(rgb(p.text))
                     .bg(rgb(p.select))
                     .child(if self.count == 0 {
-                        "選択済みの項目からドラッグしてください".to_owned()
+                        tr("選択済みの項目からドラッグしてください").to_owned()
                     } else {
                         format!("{}  ·  {action}", item_count(self.count))
                     }),

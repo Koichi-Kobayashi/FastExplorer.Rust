@@ -512,8 +512,8 @@ impl Explorer {
                 None,
             ),
             (false, tr("縮小").to_owned(), None),
-            (false, tr("標準の倍率に戻す").to_owned(), None),
-            (false, tr("列の設定をリセット").to_owned(), None),
+            (false, tr("標準倍率に戻す").to_owned(), None),
+            (false, tr("表示列と順序を元に戻す").to_owned(), None),
         ]);
         for (i, (checked, label, column)) in items.into_iter().enumerate() {
             let fixed = column == Some(Column::Name);
