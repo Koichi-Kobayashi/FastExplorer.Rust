@@ -212,12 +212,26 @@ impl Layout {
 
     fn preview(&mut self, source: &Path, target: &Path) -> Option<Vec<Item>> {
         let start = *self.started.get_or_insert_with(Instant::now);
+        self.preview_with_clock(source, target, || start.elapsed())
+    }
+
+    fn preview_with_clock(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        mut elapsed: impl FnMut() -> Duration,
+    ) -> Option<Vec<Item>> {
+        enum Branch {
+            Pending(PathBuf, PathBuf),
+            Checked(Folder),
+        }
+
         let mut local = None;
         let mut exhausted = |visits: usize| {
             if self.progress.cancelled() {
                 return true;
             }
-            let elapsed = start.elapsed();
+            let elapsed = elapsed();
             let stop = if self.extended {
                 // 利用者が追加比較を選んだときだけ、低速な場所にも時間を割く。
                 visits >= EXTENDED_LIMIT || elapsed >= Duration::from_secs(30)
@@ -231,68 +245,101 @@ impl Layout {
             self.timed_out |= stop;
             stop
         };
-        let mut stack = vec![(source.to_owned(), target.to_owned())];
+        let mut stack = vec![Branch::Pending(source.to_owned(), target.to_owned())];
         let mut folders = Vec::new();
         let mut leaves = Vec::new();
         let mut targets = BTreeMap::new();
         let mut unchecked = Vec::new();
         let mut deferred = Vec::new();
-        'next_folder: while let Some((from, to)) = stack.pop() {
-            if exhausted(self.visited) {
-                return None;
-            }
-            self.visited += 1;
-            let current = Folder::read(from, to)?;
+        while let Some(branch) = stack.pop() {
+            let current = match branch {
+                Branch::Pending(from, to) => {
+                    if exhausted(self.visited) {
+                        return None;
+                    }
+                    self.visited += 1;
+                    Folder::read(from, to)?
+                }
+                Branch::Checked(folder) => folder,
+            };
             let pending = stack.len();
             let start = leaves.len();
-            for item in fs::read_dir(&current.source).ok()? {
-                // 追加比較では、未着手の兄弟の実体を確かめる予算も残す。件数超過時は
-                // 列挙中の階層だけを丸ごと戻し、既に列挙し終えた階層の競合を残す。
-                let reserved = if self.extended { stack.len() } else { 0 };
-                if exhausted(self.visited + reserved) {
-                    if !self.extended || folders.is_empty() || exhausted(0) {
+            let mut complete = false;
+            if !exhausted(0) {
+                // 兄弟の処理を待った枝は、再解析ポイント等へ入れ替わっていないことを
+                // 列挙直前にも確かめる。保持するのは今の階層の元・先だけ。
+                let _guards = if self.extended && !folders.is_empty() {
+                    Some((
+                        crate::journal::guard_directory(&current.source, current.from).ok()?,
+                        crate::journal::guard_directory(&current.target, current.to).ok()?,
+                    ))
+                } else {
+                    None
+                };
+                let mut children = fs::read_dir(&current.source).ok()?;
+                while !exhausted(0) {
+                    let Some(item) = children.next() else {
+                        complete = true;
+                        break;
+                    };
+                    if exhausted(self.visited) {
+                        break;
+                    }
+                    self.visited += 1;
+                    let item = item.ok()?;
+                    let metadata = item.metadata().ok()?;
+                    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                        self.reject_link(&item.path());
                         return None;
                     }
-                    leaves.truncate(start);
-                    stack.truncate(pending);
-                    for (source, target) in stack.drain(..) {
-                        if exhausted(self.visited) {
+                    let dest = current.target.join(item.file_name());
+                    let conflict = match dest.symlink_metadata() {
+                        Ok(other)
+                            if other.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 =>
+                        {
+                            self.reject_link(&dest);
                             return None;
                         }
-                        self.visited += 1;
-                        deferred.push(Folder::read(source, target)?);
-                    }
-                    deferred.push(current);
-                    break 'next_folder;
+                        Ok(other) if plain_dir(&metadata) && plain_dir(&other) => {
+                            // 追加比較では親の列挙中に子の実体を確かめておく。
+                            // 後から時間切れになっても、未着手の兄弟を再照会せず委譲できる。
+                            stack.push(if self.extended {
+                                if exhausted(self.visited) {
+                                    break;
+                                }
+                                self.visited += 1;
+                                Branch::Checked(Folder::read(item.path(), dest)?)
+                            } else {
+                                Branch::Pending(item.path(), dest)
+                            });
+                            continue;
+                        }
+                        Ok(other) if metadata.is_file() && other.is_file() => Some(dest),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        _ => return None,
+                    };
+                    leaves.push(Item {
+                        source: item.path(),
+                        conflict,
+                        size: metadata.len(),
+                        directory: metadata.is_dir(),
+                    });
                 }
-                self.visited += 1;
-                let item = item.ok()?;
-                let metadata = item.metadata().ok()?;
-                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-                    self.reject_link(&item.path());
+            }
+            if !complete {
+                // 途中の子を個別処理と委譲の両方に渡さない。中止時は全結果を破棄する。
+                if !self.extended || folders.is_empty() || self.progress.cancelled() {
                     return None;
                 }
-                let dest = current.target.join(item.file_name());
-                let conflict = match dest.symlink_metadata() {
-                    Ok(other) if other.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 => {
-                        self.reject_link(&dest);
+                leaves.truncate(start);
+                for branch in stack.into_iter().take(pending) {
+                    let Branch::Checked(folder) = branch else {
                         return None;
-                    }
-                    Ok(other) if plain_dir(&metadata) && plain_dir(&other) => {
-                        stack.push((item.path(), dest));
-                        continue;
-                    }
-                    Ok(other) if metadata.is_file() && other.is_file() => Some(dest),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    _ => return None,
-                };
-                let path = item.path();
-                leaves.push(Item {
-                    source: path,
-                    conflict,
-                    size: metadata.len(),
-                    directory: metadata.is_dir(),
-                });
+                    };
+                    deferred.push(folder);
+                }
+                deferred.push(current);
+                break;
             }
             for item in &leaves[start..] {
                 targets.insert(item.source.clone(), current.target.clone());
@@ -305,9 +352,8 @@ impl Layout {
             }
             folders.push(current);
         }
-        // 最後の項目の照会中に時間切れになっていないか確認する。
         // 全階層が既存の空フォルダーなら、転送する葉はなくても移動元の整理が必要。
-        if exhausted(0) {
+        if self.progress.cancelled() {
             return None;
         }
         for folder in &folders {
@@ -678,6 +724,67 @@ impl Completed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_timeout_keeps_each_finished_level_and_delegates_the_rest_once() -> std::io::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let from = dir.path().join("元/資料");
+        let to = dir.path().join("先/資料");
+        let names = ["同名", "春/前", "春/後", "秋/前", "秋/後"];
+        for folder in [&from, &to] {
+            for child in ["春", "秋"] {
+                fs::create_dir_all(folder.join(child))?;
+            }
+            for name in names {
+                fs::write(folder.join(name), b"keep")?;
+            }
+        }
+        // 実時間や列挙順に依存せず、親・子を列挙する途中の全ての時点で期限を迎える。
+        let mut levels = HashSet::new();
+        for deadline in 1..=100 {
+            let mut layout = Layout::default();
+            layout.extend();
+            let mut ticks = 0;
+            let leaves = layout.preview_with_clock(&from, &to, || {
+                ticks += 1;
+                assert!(ticks <= deadline, "時間切れの後に比較を続けています");
+                if ticks == deadline {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::ZERO
+                }
+            });
+            levels.insert(layout.folders.len());
+            let Some(leaves) = leaves else {
+                assert!(layout.folders.is_empty() && layout.targets.is_empty());
+                assert_eq!(layout.delegated().len(), 0);
+                continue;
+            };
+            assert_eq!(layout.delegated().len() + layout.folders.len(), 3);
+            assert_eq!(
+                leaves.len(),
+                layout.targets.len() + layout.delegated().len()
+            );
+            for name in names {
+                let path = from.join(name);
+                let direct = leaves
+                    .iter()
+                    .filter(|item| item.source == path && item.conflict == Some(to.join(name)))
+                    .count();
+                let delegated = layout
+                    .delegated()
+                    .filter(|branch| path.starts_with(branch))
+                    .count();
+                assert_eq!(direct + delegated, 1, "{name} を重複または未処理にしない");
+            }
+            if !layout.timed_out {
+                break;
+            }
+        }
+        assert_eq!(levels, HashSet::from([0, 1, 2, 3]));
+        Ok(())
+    }
 
     #[test]
     fn confirmed_children_share_one_selection_without_losing_their_count() {
