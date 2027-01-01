@@ -495,6 +495,7 @@ impl Dialog {
                     ui,
                     p,
                     &mut self.draft.resident,
+                    "KeepRunningInBackgroundToggle",
                     tr("閉じた後もバックグラウンドで待機する"),
                 );
                 ui.colored_label(p.muted,tr("タブとウィンドウを保持して次回の起動を速くします。待機中もメモリを使用します。通知領域から完全に終了できます。"));
@@ -522,6 +523,7 @@ impl Dialog {
                     ui,
                     p,
                     &mut self.draft.toggle_blank,
+                    "PaneToggleOnEmptySpaceToggle",
                     tr("余白をクリックしてサイドバーを開閉する"),
                 );
                 rule(ui);
@@ -531,6 +533,7 @@ impl Dialog {
                     ui,
                     p,
                     &mut history,
+                    "MouseHistoryBackToggle",
                     tr("戻るボタンでフォルダーの履歴を戻る"),
                 );
                 self.draft.mouse_parent = !history;
@@ -544,6 +547,7 @@ impl Dialog {
                     ui,
                     p,
                     &mut self.draft.swipe,
+                    "TouchpadHistorySwipeToggle",
                     tr("2本指スワイプで戻る・進む"),
                 );
                 ui.colored_label(p.muted,tr("Windows 11 24H2以降の高精度タッチパッドで、右にスワイプすると戻り、左にスワイプすると進みます。"));
@@ -554,6 +558,7 @@ impl Dialog {
                     ui,
                     p,
                     &mut self.design.border,
+                    "ShowWindowBorderToggle",
                     tr("複数のウィンドウを開いたときに識別枠を表示"),
                 );
                 self.design.edit(ui, &mut self.picker);
@@ -561,14 +566,26 @@ impl Dialog {
             2 => list_settings(ui, &mut self.draft, self.vertical.get_or_insert(false)),
             3 => {
                 heading(ui, tr("ホームに表示する"));
-                for (hidden, name) in [
-                    (&mut self.draft.hide_quick, tr("クイック アクセス")),
-                    (&mut self.draft.hide_pc, "PC"),
-                    (&mut self.draft.hide_network, tr("ネットワークの場所")),
-                    (&mut self.draft.hide_recent, tr("最近使用したファイル")),
+                for (hidden, id, name) in [
+                    (
+                        &mut self.draft.hide_quick,
+                        "QuickAccessWidgetToggle",
+                        tr("クイック アクセス"),
+                    ),
+                    (&mut self.draft.hide_pc, "PcWidgetToggle", "PC"),
+                    (
+                        &mut self.draft.hide_network,
+                        "NetworkPlacesWidgetToggle",
+                        tr("ネットワークの場所"),
+                    ),
+                    (
+                        &mut self.draft.hide_recent,
+                        "RecentFilesWidgetToggle",
+                        tr("最近使用したファイル"),
+                    ),
                 ] {
                     let mut show = !*hidden;
-                    toggle(ui, p, &mut show, name);
+                    toggle(ui, p, &mut show, id, name);
                     *hidden = !show;
                 }
                 rule(ui);
@@ -589,6 +606,7 @@ impl Dialog {
                     ui,
                     p,
                     &mut self.draft.hide_windows_history,
+                    "AppHistoryOnlyToggle",
                     tr("アプリ内の履歴に限定する"),
                 );
             }
@@ -642,14 +660,27 @@ fn rule(ui: &mut Ui) {
 fn heading(ui: &mut Ui, text: &str) {
     ui.label(egui::RichText::new(text).strong().size(15.));
 }
-fn toggle(ui: &mut Ui, p: Palette, on: &mut bool, text: &str) {
+fn toggle(ui: &mut Ui, p: Palette, on: &mut bool, id: &'static str, text: &str) {
     let (r, mut b) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::click());
-    if b.clicked() {
+    // Windows の Toggle は AccessKit の Click として届く。Space と同じ経路で一度だけ反転する。
+    accessibility::focus_on_action(&b);
+    if b.enabled() && b.clicked() {
         *on = !*on;
         b.mark_changed();
     }
-    b.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, text));
+    b.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, b.enabled(), *on, text));
+    ui.ctx().accesskit_node_builder(b.id, |node| {
+        node.set_author_id(id);
+    });
     let track = rect(r.left(), r.center().y - 10., 40., 20.);
+    if b.has_focus() {
+        ui.painter().rect_stroke(
+            track.expand(2.),
+            12,
+            (1., p.text),
+            egui::StrokeKind::Outside,
+        );
+    }
     let (fill, thumb) = if *on {
         (
             p.accent,
@@ -741,6 +772,7 @@ fn appearance(ui: &mut Ui, draft: &mut Preferences, p: Palette) {
         ui,
         p,
         &mut draft.show_command,
+        "CommandBarVisibleToggle",
         tr("タイトルバーにコマンド入力欄を表示"),
     );
 }

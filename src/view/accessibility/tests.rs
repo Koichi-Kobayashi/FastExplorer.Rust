@@ -3,6 +3,8 @@ use crate::worker::Workers;
 use accesskit::{ActionRequest, Node, NodeId, TreeId, TreeUpdate};
 use std::sync::Arc;
 
+mod controls;
+
 struct List {
     width: f32,
     ctx: egui::Context,

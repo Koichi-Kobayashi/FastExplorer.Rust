@@ -217,11 +217,10 @@ pub(super) fn draw(ui: &mut Ui, app: &Explorer, p: Palette, r: Rect, out: &mut V
     let toggle = rect(r.left() + 4., r.top(), ROW, ROW);
     let name = tr("ナビゲーションペイン");
     let response = button(ui, p, toggle, Id::unique("nav-toggle"), name, false);
-    response.ctx.accesskit_node_builder(response.id, |node| {
-        node.set_author_id("NavigationToggleButton");
-    });
     glyph(ui, toggle, '\u{e700}', p.text, 13.);
-    if response.on_hover_text(name).clicked() {
+    if accessibility::toggle(&response.on_hover_text(name), app.pane, || {
+        "NavigationToggleButton".into()
+    }) {
         out.push(Message::Pane(!app.pane));
     }
 
@@ -348,7 +347,14 @@ fn group_row(ui: &mut Ui, app: &Explorer, p: Palette, group: Group, out: &mut Ve
         // 手動でペインを開き直すと全グループを展開する。ドライブのツリーは保持する。
         ui.data_mut(|data| data.remove::<bool>(state));
         let response = response.on_hover_text(name);
-        egui::Popup::from_toggle_button_response(&response)
+        // 縮小時は子項目がポップアップに移る。実際の開閉状態を使えば、
+        // 外側のクリックで閉じた後も UI Automation に古い状態が残らない。
+        let popup = egui::Popup::default_response_id(&response);
+        let open = egui::Popup::is_id_open(ui.ctx(), popup);
+        let toggle =
+            accessibility::toggle(&response, open, || format!("NavigationGroup/{group:?}"));
+        egui::Popup::from_response(&response)
+            .open_memory(toggle.then_some(egui::SetOpenCommand::Toggle))
             .align(egui::RectAlign::RIGHT_START)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .width(PANE)
