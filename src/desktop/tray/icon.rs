@@ -34,6 +34,103 @@ pub(super) fn load(dpi: u32) -> Result<Owned<HICON>> {
     }
 }
 
+pub(super) fn for_window(dpi: u32, badge: Option<super::egui::Color32>) -> Result<Owned<HICON>> {
+    let original = load(dpi)?;
+    // 単独時は ICO をそのまま使用。色面を取得できない場合も元のアイコンで登録する。
+    Ok(badge
+        .and_then(|color| badged(*original, color))
+        .unwrap_or(original))
+}
+
+fn badged(original: HICON, color: super::egui::Color32) -> Option<Owned<HICON>> {
+    use windows::Win32::Graphics::Gdi::*;
+    // GetIconInfo が返すコピーだけを変更する。元の HICON とマスクには描き込まない。
+    unsafe {
+        let mut info = ICONINFO::default();
+        GetIconInfo(original, &mut info).ok()?;
+        let bitmap = Owned::new(info.hbmColor);
+        let _mask = Owned::new(info.hbmMask);
+        let mut data = BITMAP::default();
+        if GetObjectW(
+            (*bitmap).into(),
+            size_of::<BITMAP>() as i32,
+            Some(std::ptr::from_mut(&mut data).cast()),
+        ) == 0
+            || data.bmBitsPixel != 32
+            || data.bmWidth != data.bmHeight
+            || !(16..=256).contains(&data.bmWidth)
+        {
+            return None;
+        }
+        let side = data.bmWidth;
+        let mut header = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: side,
+                biHeight: -side, // 上から順に BGRA
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = vec![[0u8; 4]; (side * side) as usize];
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+        let read = GetDIBits(
+            dc,
+            *bitmap,
+            0,
+            side as u32,
+            Some(pixels.as_mut_ptr().cast()),
+            &mut header,
+            DIB_RGB_COLORS,
+        );
+        let written = if read == side {
+            paint_badge(&mut pixels, side as usize, color);
+            SetDIBits(
+                Some(dc),
+                *bitmap,
+                0,
+                side as u32,
+                pixels.as_ptr().cast(),
+                &header,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+        let _ = DeleteDC(dc);
+        if written != side {
+            return None;
+        }
+        CreateIconIndirect(&info).ok().map(|icon| Owned::new(icon))
+    }
+}
+
+// WPF と同じ右下の中心。青い本体を残すため外径はアイコン幅の約3割に抑える。
+fn paint_badge(pixels: &mut [[u8; 4]], side: usize, color: super::egui::Color32) {
+    let scale = side as f32 / 32.;
+    let offset = |v: usize| v as f32 + 0.5 - 25. * scale;
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let distance = offset(i % side).hypot(offset(i / side));
+        if distance > 5.25 * scale {
+            continue;
+        }
+        let rim = (distance - 3.75 * scale + 0.5).clamp(0., 1.);
+        let channel = |v: u8| (v as f32 + (255 - v) as f32 * rim).round() as u8;
+        *pixel = [
+            channel(color.b()),
+            channel(color.g()),
+            channel(color.r()),
+            255,
+        ];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +257,37 @@ mod tests {
     }
 
     #[test]
+    fn only_the_lower_right_changes_for_an_identified_window() {
+        for dpi in [96, 120, 144, 192] {
+            let side = (dpi / 6) as usize;
+            let base = load(dpi).unwrap();
+            let single = for_window(dpi, None).unwrap();
+            assert_eq!(pixels(*base, side as i32), pixels(*single, side as i32));
+            for number in [1, 2, 3] {
+                let color = crate::desktop::identity::color(number);
+                let marked = for_window(dpi, Some(color)).unwrap();
+                for bg in [32, 244] {
+                    let original = composite(*base, side as i32, bg);
+                    let actual = composite(*marked, side as i32, bg);
+                    let center = side * 25 / 32;
+                    assert_eq!(
+                        actual[center * side + center][..3],
+                        [color.b(), color.g(), color.r()]
+                    );
+                    let mut changed = 0;
+                    for (i, pixel) in actual.iter().enumerate() {
+                        if *pixel != original[i] {
+                            changed += 1;
+                            assert!(i / side > side / 2 && i % side > side / 2);
+                        }
+                    }
+                    assert!(changed > 0 && changed <= side * side / 8);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn notification_draws_visible_folder_on_light_and_dark_backgrounds() {
         for dpi in [96, 120, 144, 192] {
             let icon = load(dpi).unwrap();
@@ -199,6 +327,7 @@ mod tests {
             for dpi in [96, 120, 144, 192] {
                 let icon = load(dpi).unwrap();
                 let _ = pixels(*icon, (dpi / 6) as i32);
+                let _marked = badged(*icon, crate::desktop::identity::color(1)).unwrap();
             }
         };
         cycle();

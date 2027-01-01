@@ -64,6 +64,7 @@ struct Registration {
     lease: crate::interop::resident::Lease,
     base: NOTIFYICONDATAW,
     icon: Cell<Option<Owned<HICON>>>,
+    badge: Option<egui::Color32>,
     retries: Cell<u8>,
 }
 
@@ -89,7 +90,7 @@ fn tip(text: &str) -> [u16; 128] {
 
 impl Registration {
     fn publish(&self, refresh: bool) -> bool {
-        let Ok(icon) = icon::load(icon::tray_dpi()) else {
+        let Ok(icon) = icon::for_window(icon::tray_dpi(), self.badge) else {
             return false;
         };
         let data = NOTIFYICONDATAW {
@@ -120,6 +121,7 @@ impl Tray {
     pub fn register(
         hwnd: HWND,
         number: usize,
+        badge: Option<egui::Color32>,
         count: usize,
         split: bool,
         app: &Explorer,
@@ -151,6 +153,7 @@ impl Tray {
                     lease,
                     base: data,
                     icon: Cell::new(None),
+                    badge,
                     retries: Cell::new(0),
                 }),
                 capture_number: Some(number),

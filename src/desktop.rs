@@ -978,6 +978,10 @@ impl eframe::App for Desktop {
                 && let Some(tray) = tray::Tray::register(
                     hwnd,
                     number,
+                    self.identity
+                        .visible_number()
+                        .filter(|_| self.left.explorer.background.border())
+                        .map(identity::color),
                     tab_count,
                     self.split,
                     &self.active().explorer,
