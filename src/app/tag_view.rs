@@ -152,6 +152,38 @@ pub struct Results {
 }
 
 impl Results {
+    // 画面テスト用。ディスクに大量の同名ファイルやタグ割当を作らず、実際のソートを通す。
+    #[cfg(test)]
+    pub(crate) fn populate_for_test(&mut self, paths: impl Iterator<Item = PathBuf>, tags: &Tags) {
+        let (items, entries) = paths
+            .map(|path| {
+                let entry = Entry::new(path.file_name().unwrap().to_owned(), 0, 1025, 0);
+                (
+                    Item {
+                        path: path.into(),
+                        directory: false,
+                        identity: None,
+                    },
+                    entry,
+                )
+            })
+            .unzip();
+        self.table.sort.column = FULL_PATH;
+        self.table.sort.descending = false;
+        let rows = Rows::new(
+            items,
+            entries,
+            self.table.sort,
+            false,
+            tags,
+            &Task::default(),
+        )
+        .unwrap();
+        self.table.entries = rows.entries.clone();
+        self.table.set_order(&rows.order);
+        self.items = Some(rows);
+    }
+
     pub fn select(&mut self, row: usize) {
         self.click(row, false, false);
     }

@@ -27,37 +27,28 @@ impl Default for PathColumn {
 }
 
 impl PathColumn {
-    fn left(self, cols: &Columns) -> f32 {
+    pub(super) fn insert(self, cols: &mut Columns) {
         let after = if cols.layout.visible(self.after) {
             self.after
         } else {
             Column::Name
         };
         let index = after as usize;
-        cols.left[index] + cols.width[index]
-    }
-
-    pub(super) fn insert(self, cols: &mut Columns) {
-        let start = self.left(cols);
+        let start = cols.left[index] + cols.width[index];
         for left in &mut cols.left {
             if *left >= start {
                 *left += self.width;
             }
         }
+        debug_assert!(!cols.layout.visible(FULL_PATH));
+        cols.path_after = Some(after);
+        cols.left[FULL_PATH as usize] = start;
+        cols.width[FULL_PATH as usize] = self.width;
         cols.total += self.width;
     }
 
-    pub(super) fn cell(self, cols: &Columns, row: Rect) -> Rect {
-        rect(
-            row.left() + self.left(cols),
-            row.top(),
-            self.width - 8.,
-            row.height(),
-        )
-    }
-
     fn target(self, cols: &Columns, row: Rect, pos: egui::Pos2) -> Option<Column> {
-        let previous = self.cell(cols, row);
+        let previous = cols.cell(row, FULL_PATH);
         let mut before = Column::Name;
         for c in cols.layout.order {
             if !cols.layout.visible(c) {
@@ -77,7 +68,7 @@ impl PathColumn {
     }
 }
 
-pub(super) fn path_header(
+pub(in crate::view) fn path_header(
     ui: &mut Ui,
     view: &mut Results,
     cols: &Columns,
@@ -86,15 +77,15 @@ pub(super) fn path_header(
     visible: std::ops::Range<usize>,
     can_resize: bool,
 ) -> Option<Message> {
-    let ui = &mut child(ui, header, "tag-full-path");
     let table = &view.table;
     let path = view.interaction.path;
     let row = header.translate(vec2(-table.horizontal_offset, 0.));
-    let cell = path.cell(cols, row);
-    let id = ui.scope_id().with(table.id);
+    let cell = cols.cell(row, FULL_PATH);
+    let id = ui.scope_id().with(("tag-full-path", table.id));
     let title = tr("フルパス");
     let response = ui.interact(cell, id, Sense::click_and_drag());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+    accessibility::header(&response, table.sort, cols, FULL_PATH);
     if response.hovered() {
         ui.painter().rect_filled(cell, 3, p.hover);
     }
@@ -213,6 +204,7 @@ mod tests {
         let mut path = PathColumn::default();
         let build = |path: PathColumn| {
             let mut cols = Columns {
+                path_after: None,
                 left: original.left,
                 width: original.width,
                 total: original.total,
@@ -238,7 +230,7 @@ mod tests {
         let changed = build(path);
         let size = changed.cell(row, Column::Size);
         assert_eq!(size, original.cell(row, Column::Size));
-        assert_eq!(path.cell(&changed, row).left(), size.right() + 8.);
+        assert_eq!(changed.cell(row, FULL_PATH).left(), size.right() + 8.);
         assert_eq!(changed.total, original.total + 320.);
         assert_eq!(
             path.target(&changed, row, changed.cell(row, Column::Name).center()),

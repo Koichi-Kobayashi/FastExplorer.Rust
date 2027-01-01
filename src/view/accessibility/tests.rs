@@ -277,6 +277,96 @@ fn multiselect_outlines_only_the_cursor_name_even_with_full_row_selection() {
 }
 
 #[test]
+fn tagged_results_expose_distinct_paths_and_virtual_scroll() {
+    let mut list = List::new(0);
+    list.app.tabs[0].history.visit("tag:確認".into());
+    list.app.sync_tag_view(&list.workers);
+    let path = |i| std::path::PathBuf::from(format!(r"C:\資料{i:05}\同名.txt"));
+    list.app
+        .tag_view
+        .as_mut()
+        .unwrap()
+        .populate_for_test((0..10_000).rev().map(path), &list.app.tags);
+    list.draw(vec![]);
+    let tree = list.draw(vec![]);
+    let (_, grid) = by_id(&tree, "FastDataGridTrial");
+    assert_eq!(grid.row_count(), Some(10_000));
+    let count = grid.column_count().unwrap();
+    let header = by_id(&tree, "column-key/path");
+    let keys: Vec<_> = by_id(&tree, "column-headers")
+        .1
+        .children()
+        .iter()
+        .filter_map(|id| {
+            tree.nodes
+                .iter()
+                .find(|(node_id, node)| node_id == id && node.role() == Role::ColumnHeader)?
+                .1
+                .author_id()
+        })
+        .collect();
+    assert_eq!(keys.len(), count);
+    assert_eq!(
+        &keys[..3],
+        &["column-key/name", "column-key/path", "column-key/size"]
+    );
+    assert_eq!(header.1.role(), Role::ColumnHeader);
+    assert!(header.1.supports_action(Action::Click));
+    assert_eq!(header.1.sort_direction(), Some(SortDirection::Ascending));
+    assert_eq!(position_and_total(&tree, header), (2, count));
+    assert_eq!(
+        position_and_total(&tree, by_id(&tree, "column-key/size")),
+        (3, count)
+    );
+    assert!(
+        !tree
+            .nodes
+            .iter()
+            .any(|(_, n)| n.author_id() == Some("column-key/CloudStatus"))
+    );
+    for i in [0, 1] {
+        let key = row_key(&path(i));
+        let item = by_id(&tree, &key);
+        assert_eq!(item.1.role(), Role::ListItem);
+        assert_eq!(position_and_total(&tree, item), (i + 1, 10_000));
+        let cell = by_id(&tree, &format!("{key}/column-key/path"));
+        assert_eq!(position_and_total(&tree, cell), (2, count));
+        assert_eq!(cell.1.value(), path(i).to_str());
+        assert_eq!(cell.1.placeholder(), Some(tr("フルパス")));
+        assert!(cell.1.supports_action(Action::ScrollIntoView));
+        assert_eq!(cell.1.bounds().unwrap().x0, header.1.bounds().unwrap().x0);
+    }
+    let second = row_key(&path(1));
+    let selected = list.act(by_id(&tree, &second).0, Action::Click, None);
+    assert_eq!(by_id(&selected, &second).1.is_selected(), Some(true));
+    assert_eq!(
+        by_id(&selected, &row_key(&path(0))).1.is_selected(),
+        Some(false)
+    );
+    assert_eq!(
+        list.app.active_tag_view().unwrap().table.single_index(),
+        Some(9998)
+    );
+    assert!(list.app.tabs[0].single_index().is_none());
+
+    let (bar, position) = by_id(&tree, "vertical-scroll");
+    for (value, index) in [
+        (position.numeric_value_step().unwrap() * 5000., 5000),
+        (position.max_numeric_value().unwrap(), 9999),
+        (0., 0),
+    ] {
+        let moved = list.act(
+            *bar,
+            Action::SetValue,
+            Some(ActionData::NumericValue(value)),
+        );
+        assert!(moved.nodes.len() < 1000);
+        let item = by_id(&moved, &row_key(&path(index)));
+        assert_eq!(position_and_total(&moved, item), (index + 1, 10_000));
+    }
+}
+
+#[test]
 fn accessible_scroll_reaches_last_and_first_rows_without_building_all_nodes() {
     let mut list = List::new(10_000);
     list.draw(vec![]);

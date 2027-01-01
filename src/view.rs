@@ -1073,8 +1073,14 @@ impl Screen {
         }
         .draw(list_ui, tab, &mut app.icons, &mut out);
         if details
-            && let Some(column) =
-                columns.header(list_ui, tab, p, header, self.column_drag, &mut out)
+            && let Some(column) = columns.header(
+                list_ui,
+                Headers::Files(tab),
+                p,
+                header,
+                self.column_drag,
+                &mut out,
+            )
             && can_resize
         {
             // show_rowsは画面外の予備の行も返す。実際に見える範囲に限って幅を測る。
@@ -1816,10 +1822,31 @@ struct ColumnDrag {
     resize: bool,
 }
 
+enum Headers<'a> {
+    Files(&'a Tab),
+    Tagged {
+        view: &'a mut crate::app::tag_view::Results,
+        visible: std::ops::Range<usize>,
+        can_resize: bool,
+    },
+}
+
+impl Headers<'_> {
+    fn tab(&self) -> &Tab {
+        match self {
+            Self::Files(tab) => tab,
+            Self::Tagged { view, .. } => &view.table,
+        }
+    }
+}
+
 // 列の位置は一覧の左端からの距離で持つ。横スクロール時も見出しと行で共用する。
 struct Columns {
     full_row: bool,
     layout: Layout,
+    // タグ検索結果だけは、非表示の状態列の枠をフルパス列として使う。
+    // 通常の列設定には書き戻さず、描画と読み上げに同じ順序・座標を渡す。
+    path_after: Option<Column>,
     left: [f32; columns::COLUMNS.len()],
     width: [f32; columns::COLUMNS.len()],
     total: f32,
@@ -1867,6 +1894,7 @@ impl Columns {
         Self {
             full_row,
             layout,
+            path_after: None,
             left,
             width,
             total,
@@ -2026,17 +2054,16 @@ impl Columns {
     fn header(
         &self,
         ui: &mut Ui,
-        tab: &Tab,
+        mut source: Headers<'_>,
         p: Palette,
         area: Rect,
         drag: Option<ColumnDrag>,
         out: &mut Vec<Message>,
     ) -> Option<Column> {
         let mut fit = None;
-        let mut sub = child(ui, area, "column-headers");
-        let ui = &mut sub;
-        let accessible = accessibility::headers(ui, area, self.layout);
-        let r = area.translate(vec2(-tab.horizontal_offset, 0.0));
+        let ui = &mut child(ui, area, "column-headers");
+        let accessible = accessibility::headers(ui, area, self);
+        let r = area.translate(vec2(-source.tab().horizontal_offset, 0.0));
         let resizing = drag.filter(|d| d.resize).map(|d| d.column);
         for column in self.layout.order {
             if !self.layout.visible(column) {
@@ -2044,6 +2071,7 @@ impl Columns {
             }
             let cell = self.cell(r, column);
             let title = columns::title(column);
+            let tab = source.tab();
             let id = ui.scope_id().with(("column", tab.id, tab.dataset, column));
             let sense = if column == Column::Name {
                 Sense::click()
@@ -2053,7 +2081,7 @@ impl Columns {
             let resp = ui.interact(cell, id, sense);
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
             if accessible {
-                accessibility::header(&resp, tab.sort, self.layout, column);
+                accessibility::header(&resp, tab.sort, self, column);
             }
             if resp.hovered() {
                 ui.painter().rect_filled(cell, 3, p.hover);
@@ -2104,6 +2132,18 @@ impl Columns {
                     (1.0, p.stroke)
                 },
             );
+            // 列番号だけでなく、読み上げの巡回順も画面の左から右に揃える。
+            if self.path_after == Some(column)
+                && let Headers::Tagged {
+                    view,
+                    visible,
+                    can_resize,
+                } = &mut source
+                && let Some(sort) =
+                    tags::path_header(ui, view, self, p, area, visible.clone(), *can_resize)
+            {
+                out.push(sort);
+            }
         }
         if let Some(drag) = drag.filter(|d| !d.resize)
             && let Some(pos) = ui.input(|i| i.pointer.latest_pos())
@@ -2448,8 +2488,18 @@ impl ListView<'_> {
             response.widget_info(|| {
                 egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &name)
             });
-            if self.accessible {
-                self.publish_row(ui, tab, icons, position, line, &response);
+            if self.accessible
+                && let Some(path) = tab.path(index)
+            {
+                accessibility::Rows {
+                    columns: self.columns,
+                    body: self.body,
+                    clock: self.clock,
+                    tags: self.tags,
+                    icons: Some(icons),
+                    editing: self.edit.is_some(),
+                }
+                .publish_row(ui, tab, &path, position, line, &response);
             }
             if response.contains_pointer() {
                 hovered_row = Some(response.id);

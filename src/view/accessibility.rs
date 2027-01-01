@@ -119,11 +119,19 @@ pub(super) fn status(ui: &mut Ui, area: Rect, text: impl FnOnce() -> String) {
     });
 }
 
-fn columns(layout: Layout) -> impl Iterator<Item = Column> {
-    layout.order.into_iter().filter(move |&c| layout.visible(c))
+fn columns(fields: &Columns) -> impl Iterator<Item = Column> {
+    fields
+        .layout
+        .order
+        .into_iter()
+        .filter(|&c| fields.layout.visible(c))
+        .flat_map(|c| {
+            std::iter::once(c)
+                .chain((fields.path_after == Some(c)).then_some(crate::app::tag_view::FULL_PATH))
+        })
 }
 
-fn column_key(column: Column) -> &'static str {
+fn column_key(fields: &Columns, column: Column) -> &'static str {
     match column {
         Column::Name => "column-key/name",
         Column::Size => "column-key/size",
@@ -131,6 +139,7 @@ fn column_key(column: Column) -> &'static str {
         Column::Modified => "column-key/modified",
         Column::Created => "column-key/created",
         Column::Tags => "column-key/tags",
+        Column::Cloud if fields.path_after.is_some() => "column-key/path",
         Column::Cloud => "column-key/CloudStatus",
     }
 }
@@ -157,7 +166,7 @@ pub(super) fn table(ui: &mut Ui, tab: &Tab, fields: &Columns, area: Rect) -> Opt
     if !ui.ctx().has_accesskit_node(ui.unique_id()) {
         return None;
     }
-    let details = tab.mode == grid::Mode::Details;
+    let details = fields.path_after.is_some() || tab.mode == grid::Mode::Details;
     let id = ui.scope_id().with(("file-list", tab.id));
     let table = ui.new_child(
         UiBuilder::new()
@@ -173,7 +182,7 @@ pub(super) fn table(ui: &mut Ui, tab: &Tab, fields: &Columns, area: Rect) -> Opt
         if details {
             node.set_author_id("FastDataGridTrial");
             node.set_row_count(tab.order.visible.len());
-            node.set_column_count(columns(fields.layout).count());
+            node.set_column_count(columns(fields).count());
         } else {
             node.set_author_id("FileList");
         }
@@ -181,22 +190,22 @@ pub(super) fn table(ui: &mut Ui, tab: &Tab, fields: &Columns, area: Rect) -> Opt
     Some(table)
 }
 
-pub(super) fn headers(ui: &Ui, area: Rect, layout: Layout) -> bool {
+pub(super) fn headers(ui: &Ui, area: Rect, fields: &Columns) -> bool {
     ui.ctx()
         .accesskit_node_builder(ui.unique_id(), |node| {
             node.set_role(Role::RowGroup);
             node.set_bounds(bounds(area));
             node.set_author_id("column-headers");
-            node.set_size_of_set(columns(layout).count());
+            node.set_size_of_set(columns(fields).count());
         })
         .is_some()
 }
 
-pub(super) fn header(response: &Response, sort: Sort, layout: Layout, column: Column) {
+pub(super) fn header(response: &Response, sort: Sort, fields: &Columns, column: Column) {
     response.ctx.accesskit_node_builder(response.id, |node| {
         node.set_role(Role::ColumnHeader);
-        node.set_author_id(column_key(column));
-        if let Some(index) = columns(layout).position(|c| c == column) {
+        node.set_author_id(column_key(fields, column));
+        if let Some(index) = columns(fields).position(|c| c == column) {
             node.set_column_index(index);
             node.set_position_in_set(index);
             // Windows の AriaProperties には数値の index とは別に表示用の番号を渡す。
@@ -209,7 +218,7 @@ pub(super) fn header(response: &Response, sort: Sort, layout: Layout, column: Co
                 SortDirection::Ascending
             });
         }
-        if column == Column::Cloud {
+        if column == Column::Cloud && fields.path_after.is_none() {
             node.remove_action(Action::Click);
         }
     });
@@ -228,7 +237,17 @@ pub(super) fn selection_modifiers(response: &Response) -> egui::Modifiers {
     })
 }
 
-impl ListView<'_> {
+// タグ結果の各行は異なる親を持ちうるため、呼び出し元の実パスをそのまま使う。
+pub(super) struct Rows<'a> {
+    pub columns: &'a Columns,
+    pub body: Rect,
+    pub clock: &'a crate::dates::Clock,
+    pub tags: &'a crate::tags::Tags,
+    pub icons: Option<&'a IconCache>,
+    pub editing: bool,
+}
+
+impl Rows<'_> {
     // egui が子 UI の ScrollIntoView を中央寄せで処理する前に受け取る。
     // 通常の描画ではセルごとに入力状態をロックしない。
     fn reveal_cell(&self, ui: &Ui, row: Id, line: Rect) {
@@ -239,7 +258,7 @@ impl ListView<'_> {
             }) {
                 return None;
             }
-            columns(self.columns.layout).find(|&column| {
+            columns(self.columns).find(|&column| {
                 let mut reveal = false;
                 input.consume_accesskit_action_requests(row.with(("cell", column)), |request| {
                     let scroll = request.action == Action::ScrollIntoView;
@@ -264,14 +283,7 @@ impl ListView<'_> {
         }
     }
 
-    fn cell_text(
-        &self,
-        tab: &Tab,
-        icons: &IconCache,
-        index: usize,
-        path: &Path,
-        column: Column,
-    ) -> String {
+    fn cell_text(&self, tab: &Tab, index: usize, path: &Path, column: Column) -> String {
         let entry = &tab.entries[index];
         match column {
             Column::Name => entry.name.to_string_lossy().into_owned(),
@@ -293,6 +305,9 @@ impl ListView<'_> {
                 text
             }
             Column::Cloud => {
+                let Some(icons) = self.icons else {
+                    return path.to_string_lossy().into_owned();
+                };
                 let (status, _, badges) = icons.overlays.status(tab, index);
                 [
                     status.detail().map(|(_, tip)| tip),
@@ -312,7 +327,7 @@ impl ListView<'_> {
         &self,
         ui: &mut Ui,
         tab: &Tab,
-        icons: &IconCache,
+        path: &Path,
         position: usize,
         line: Rect,
         response: &Response,
@@ -323,10 +338,10 @@ impl ListView<'_> {
             return;
         }
         let index = tab.order.visible[position];
-        let Some(path) = tab.path(index) else { return };
-        let key = row_key(&path);
+        let details = self.columns.path_after.is_some() || tab.mode == grid::Mode::Details;
+        let key = row_key(path);
         let row_number = (position + 1).to_string();
-        if self.edit.is_none() {
+        if !self.editing {
             focus_on_action(response);
         }
         ui.ctx().accesskit_node_builder(response.id, |node| {
@@ -338,21 +353,21 @@ impl ListView<'_> {
             node.set_position_in_set(position);
             // Windows の SizeOfSet は親から取得する。行の総数は表が持ち、
             // 各行と見出しグループには子のセル・見出しの総数を渡す。
-            if tab.mode == grid::Mode::Details {
-                node.set_size_of_set(columns(self.columns.layout).count());
+            if details {
+                node.set_size_of_set(columns(self.columns).count());
             }
             node.set_row_index(position);
             node.set_row_index_text(row_number.as_str());
             node.add_action(Action::ScrollIntoView);
         });
-        if tab.mode != grid::Mode::Details {
+        if !details {
             return;
         }
         self.reveal_cell(ui, response.id, line);
         let enabled = ui.is_enabled();
-        for (number, column) in columns(self.columns.layout).enumerate() {
+        for (number, column) in columns(self.columns).enumerate() {
             let cell = self.columns.cell(line, column);
-            let value = self.cell_text(tab, icons, index, &path, column);
+            let value = self.cell_text(tab, index, path, column);
             let id = response.id.with(("cell", column));
             let _cell = ui.new_child(
                 UiBuilder::new()
@@ -363,7 +378,7 @@ impl ListView<'_> {
             );
             ui.ctx().accesskit_node_builder(id, |node| {
                 node.set_bounds(bounds(cell));
-                node.set_author_id(format!("{key}/{}", column_key(column)));
+                node.set_author_id(format!("{key}/{}", column_key(self.columns, column)));
                 node.set_row_index(position);
                 node.set_column_index(number);
                 node.set_position_in_set(number);
@@ -373,7 +388,11 @@ impl ListView<'_> {
                     node.add_action(Action::ScrollIntoView);
                 }
                 node.set_label(value.as_str());
-                let title = columns::title(column);
+                let title = if column == Column::Cloud && self.columns.path_after.is_some() {
+                    tr("フルパス")
+                } else {
+                    columns::title(column)
+                };
                 node.set_description(title);
                 // accesskit_windows の HelpText は placeholder を参照する。
                 node.set_placeholder(title);

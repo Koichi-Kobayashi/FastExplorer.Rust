@@ -6,6 +6,7 @@ use std::sync::{Arc, Weak};
 mod interaction;
 mod local_drag;
 pub(crate) use interaction::Interaction;
+pub(super) use interaction::path_header;
 
 pub(super) fn color(tag: &Tag) -> Color {
     let [r, g, b] = tag.color;
@@ -130,6 +131,9 @@ pub(super) fn tab(
     let body = cols.body(ui, list, items.len() as f32 * row);
     delete_focus.body = Some(body.intersect(ui.clip_rect()));
     let width = cols.total.max(body.width());
+    let mut table = accessibility::table(ui, &view.table, &cols, header.union(list));
+    let accessible = table.is_some();
+    let ui = table.as_mut().unwrap_or(ui);
     let mut sub = child(ui, list, "tag-rows");
     if let Some(pos) = view.table.reveal_position.take() {
         view.table.offset = reveal_offset(view.table.offset, body.height(), pos, row);
@@ -220,12 +224,23 @@ pub(super) fn tab(
                 let entry = &view.table.entries[i];
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
-                        egui::Role::Button,
+                        egui::Role::ListItem,
                         true,
                         selected,
                         path.to_string_lossy(),
                     )
                 });
+                if accessible {
+                    accessibility::Rows {
+                        columns: &cols,
+                        body,
+                        clock: &clock,
+                        tags,
+                        icons: None,
+                        editing: rename.is_some(),
+                    }
+                    .publish_row(ui, &view.table, path, position, r, &response);
+                }
                 let icon = if item.directory {
                     '\u{e8b7}'
                 } else {
@@ -249,7 +264,7 @@ pub(super) fn tab(
                 } else {
                     label(ui, text, &entry.name.to_string_lossy(), p.text, size);
                 }
-                let full_path = view.interaction.path.cell(&cols, r);
+                let full_path = cols.cell(r, crate::app::tag_view::FULL_PATH);
                 if ui.is_rect_visible(full_path) {
                     label(ui, full_path, &path.to_string_lossy(), p.muted, size);
                 }
@@ -302,7 +317,10 @@ pub(super) fn tab(
             }
             rows
         });
-    let offset = scroll.state.clamped_offset();
+    let mut offset = scroll.state.clamped_offset();
+    if accessible {
+        accessibility::scrollbars(&mut sub, &scroll, &mut offset, row);
+    }
     view.table.offset = offset.y;
     view.table.horizontal_offset = offset.x;
     if let Some(pointer) = local {
@@ -347,18 +365,12 @@ pub(super) fn tab(
     }
     // ヘッダーの通常一覧用 Sort は外へ渡さず、対象を特定するチケットを付ける。
     let mut changes = Vec::new();
-    if let Some(sort) = interaction::path_header(
-        ui,
+    let source = Headers::Tagged {
         view,
-        &cols,
-        p,
-        header,
-        scroll.inner.clone(),
-        can_resize && enabled,
-    ) {
-        out.push(sort);
-    }
-    if let Some(c) = cols.header(ui, &view.table, p, header, *drag, &mut changes)
+        visible: scroll.inner.clone(),
+        can_resize: can_resize && enabled,
+    };
+    if let Some(c) = cols.header(ui, source, p, header, *drag, &mut changes)
         && can_resize
     {
         let width = fit_width(ui, &view.table, c, scroll.inner, &clock, tags, Some(items));
@@ -371,7 +383,7 @@ pub(super) fn tab(
     for change in changes {
         match change {
             Message::Sort(column) => out.push(view.sort_request(column)),
-            Message::Columns(_) | Message::ColumnMenu(_) => out.push(change),
+            Message::Columns(_) | Message::ColumnMenu(_) | Message::TagSort(..) => out.push(change),
             _ => {}
         }
     }
