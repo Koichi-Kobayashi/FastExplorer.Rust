@@ -36,7 +36,6 @@ pub mod interop {
 }
 pub use interop::file as json_file;
 pub mod language;
-#[expect(dead_code, reason = "再接続の判定は通常版の自動更新で使用")]
 pub mod network;
 mod preview_content;
 mod property_info;

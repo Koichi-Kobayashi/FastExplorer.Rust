@@ -67,7 +67,10 @@ impl Explorer {
                     if this.any_pane_blocked(cx) {
                         return;
                     }
-                    right.update(cx, |pane, _| pane.watch.pause());
+                    right.update(cx, |pane, _| {
+                        pane.watch.pause();
+                        pane.special.pause_network();
+                    });
                     this.layout.shown = false;
                     this.layout.right_active = false;
                     if matches!(event, Event::Close) {
@@ -139,7 +142,10 @@ impl Explorer {
         if self.layout.shown {
             self.ensure_right(window, cx);
         } else if let Some(right) = &self.layout.right {
-            right.update(cx, |pane, _| pane.watch.pause());
+            right.update(cx, |pane, _| {
+                pane.watch.pause();
+                pane.special.pause_network();
+            });
         }
         self.layout.right_active = false;
         self.focus_list(window, cx);

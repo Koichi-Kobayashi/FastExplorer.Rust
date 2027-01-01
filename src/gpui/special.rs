@@ -30,6 +30,8 @@ use std::{
     time::Duration,
 };
 
+mod reconnect;
+
 const HEIGHT: f32 = 28.;
 
 #[derive(Clone)]
@@ -134,6 +136,7 @@ pub(super) struct Special {
     refresh: bool,
     message: String,
     opening: Option<Pending>,
+    reconnect: Option<Pending>,
 }
 
 impl Special {
@@ -162,6 +165,7 @@ impl Special {
     fn begin(&mut self) -> Arc<AtomicBool> {
         let token = Arc::new(AtomicBool::new(false));
         self.opening = None;
+        self.reconnect = None;
         self.pending = Some(Pending(token.clone()));
         self.selection = Selection::default();
         self.visible = Default::default();
@@ -170,13 +174,13 @@ impl Special {
         token
     }
 
-    fn finish(&mut self, token: &Arc<AtomicBool>, result: Result<Update, String>) {
+    fn finish(&mut self, token: &Arc<AtomicBool>, result: Result<Update, String>) -> bool {
         if !self
             .pending
             .as_ref()
             .is_some_and(|p| Arc::ptr_eq(&p.0, token))
         {
-            return;
+            return false;
         }
         self.pending = None;
         match result {
@@ -185,11 +189,13 @@ impl Special {
                 self.source = Some(update.source);
                 self.selection = update.selection;
                 self.message = update.message;
+                update.disconnected
             }
             Err(message) => {
                 // 最新の識別子を取得できない間は再操作させない。
                 self.source = None;
                 self.message = message;
+                false
             }
         }
     }
@@ -267,6 +273,7 @@ struct Update {
     visible: Arc<Vec<usize>>,
     selection: Selection,
     message: String,
+    disconnected: bool,
 }
 
 impl Update {
@@ -277,6 +284,7 @@ impl Update {
             visible,
             selection: Selection::default(),
             message: String::new(),
+            disconnected: false,
         }
     }
 }
@@ -357,7 +365,7 @@ impl Explorer {
             .and_then(|key| self.library.borrow().tags.get(key).cloned());
         let same = self.special.at(self.tab().id, self.tab().path())
             && (kind != Virtual::Tag || self.special.same_members(members.as_ref()));
-        if same && self.special.filter == self.tab().filter {
+        if same && (self.special.filter == self.tab().filter || self.special.reconnect.is_some()) {
             return;
         }
         if self.special.applying && kind == Virtual::RecycleBin {
@@ -406,6 +414,8 @@ impl Explorer {
                             let mut update =
                                 Update::new(Source::Network(Arc::new(items)), &query, &check);
                             update.message = error.unwrap_or_default();
+                            update.disconnected =
+                                kind == Virtual::Network && browser.disconnected();
                             return Ok(update);
                         }
                         executor.timer(Duration::from_millis(90)).await;
@@ -416,7 +426,9 @@ impl Explorer {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.special.finish(&token, result);
+                if this.special.finish(&token, result) {
+                    this.wait_for_reconnect(cx);
+                }
                 cx.notify();
             });
         })
@@ -785,6 +797,7 @@ impl Explorer {
         };
         // タグの初回取り込み中は「登録なし」という空の結果を確定しない。
         if kind == Virtual::Tag {
+            self.special.pause_network();
             let lib = self.library.borrow();
             if lib.tag_import_pending {
                 return root.child(div().p(px(16.)).child(tr("読み込み中…")));
