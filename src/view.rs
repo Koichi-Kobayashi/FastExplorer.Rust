@@ -2698,7 +2698,14 @@ impl ListView<'_> {
         let status = self.columns.cell(line, Column::Cloud);
         if status.is_positive() && ui.is_rect_visible(status) {
             let (state, sync, badges) = icons.overlays.status(tab, index);
-            cloud_status::draw(ui, p, hovered_row, status, state, sync, badges);
+            cloud_status::draw(
+                ui,
+                p,
+                hovered_row,
+                status,
+                tab.font_size / self.preferences.density.sizes().1,
+                (state, sync, badges),
+            );
         }
         let size = self.columns.cell(line, Column::Size);
         if ui.is_rect_visible(size) && size.is_positive() {
