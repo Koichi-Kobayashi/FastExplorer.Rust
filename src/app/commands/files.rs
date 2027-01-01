@@ -663,7 +663,7 @@ impl Explorer {
             .history
             .current()
             .filter(|p| file_drop::same_folder(p, folder))
-            .map(|_| (tab.id, tab.request));
+            .map(|_| paste_wait::Target::new(tab, false));
         self.busy = true;
         let failed = Outcome::failed(folder.into());
         let language = current();

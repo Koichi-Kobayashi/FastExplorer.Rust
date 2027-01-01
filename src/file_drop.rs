@@ -117,6 +117,7 @@ pub struct Outcome {
     pub recorded_copies: usize,
     pub unrecorded: usize,
     pub unrecorded_paths: Vec<PathBuf>,
+    pub renamed: crate::journal::copies::Renamed,
 }
 
 impl Outcome {
@@ -134,6 +135,7 @@ impl Outcome {
             recorded_copies: 0,
             unrecorded: 0,
             unrecorded_paths: Vec::new(),
+            renamed: Default::default(),
         }
     }
 }
@@ -312,6 +314,7 @@ pub(crate) fn transfer_as(
         outcome.recorded_copies = budget.recorded;
         outcome.unrecorded = budget.unrecorded;
         outcome.unrecorded_paths = budget.examples;
+        outcome.renamed = budget.renamed;
     } else {
         let before = Version::read(&path).ok().and_then(|version| {
             crate::journal::ParentCache::default().prepare(&path, &target, version)

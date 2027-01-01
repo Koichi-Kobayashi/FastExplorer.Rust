@@ -324,10 +324,21 @@ pub fn publish_unique(
     stem: OsString,
     suffix: &str,
 ) -> io::Result<OsString> {
-    for n in 0..10_000 {
+    publish_numbered(source, parent, stem, suffix, 1)
+}
+
+/// 同一フォルダーでの「 - コピー」は無番号が1件目。既存の書庫などは (1) から採番する。
+pub fn publish_numbered(
+    source: &Path,
+    parent: &Path,
+    stem: OsString,
+    suffix: &str,
+    first_number: u16,
+) -> io::Result<OsString> {
+    for n in 0u32..10_000 {
         let mut name = stem.clone();
         if n > 0 {
-            name.push(format!(" ({n})"));
+            name.push(format!(" ({})", n - 1 + u32::from(first_number)));
         }
         name.push(suffix);
         validate_name(

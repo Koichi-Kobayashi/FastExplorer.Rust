@@ -530,6 +530,7 @@ impl Plan {
             recorded_copies: completed.budget.recorded,
             unrecorded: completed.budget.unrecorded,
             unrecorded_paths: completed.budget.examples,
+            renamed: completed.budget.renamed,
         }))
     }
 }

@@ -91,6 +91,7 @@ enum Destination {
     Step(Direction),
     Refresh,
     Reconcile,
+    Paste(Arc<HashSet<OsString>>, Option<RowState>),
     Reveal(ItemChange),
 }
 
@@ -393,11 +394,27 @@ impl TransferredRows {
 
 // F5 では、貼り付け直後と違って先頭の選択行へスクロールしない。
 // 主行と Shift の基点は、Ctrl で選択を外した行にも残るため別々に照合する。
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RowState {
     selection: Arc<Selection>,
     cursor: Option<usize>,
     anchor: Option<usize>,
+}
+
+impl RowState {
+    fn capture(tab: &Tab) -> Self {
+        Self {
+            selection: tab.selection.clone(),
+            cursor: tab.cursor,
+            anchor: tab.anchor,
+        }
+    }
+
+    fn matches(&self, tab: &Tab) -> bool {
+        Arc::ptr_eq(&self.selection, &tab.selection)
+            && self.cursor == tab.cursor
+            && self.anchor == tab.anchor
+    }
 }
 
 struct RefreshedRows {
@@ -409,11 +426,7 @@ impl RefreshedRows {
     fn capture(tab: &Tab) -> impl FnOnce(&[Entry], &ListOrder, &Task) -> Option<Self> + use<> {
         let old = tab.entries.clone();
         let visible = tab.order.visible.clone();
-        let before = RowState {
-            selection: tab.selection.clone(),
-            cursor: tab.cursor,
-            anchor: tab.anchor,
-        };
+        let before = RowState::capture(tab);
         move |entries, order, task| {
             let count = before.selection.count(visible.len());
             let mut after = RowState::default();
@@ -579,7 +592,7 @@ pub struct Explorer {
     pub busy: bool,
     pub transfer_progress: Option<Arc<shell::TransferProgress>>,
     pub transfer_report: Option<(String, Arc<crate::transfer::IssueReport>)>,
-    transfer_target: Option<(u64, Generation)>,
+    transfer_target: Option<paste_wait::Target>,
     journal: crate::journal::History,
     pub note: String,
     pub restore_warning: Option<String>,
@@ -1128,9 +1141,10 @@ impl Tab {
             | Destination::BackToParent(path) => Some(path.as_path()),
             Destination::Step(Direction::Back) => self.history.back(),
             Destination::Step(Direction::Forward) => self.history.forward(),
-            Destination::Refresh | Destination::Reconcile | Destination::Reveal(_) => {
-                self.history.location()
-            }
+            Destination::Refresh
+            | Destination::Reconcile
+            | Destination::Paste(..)
+            | Destination::Reveal(_) => self.history.location(),
         };
         let Some(path) = path.map(Path::to_path_buf) else {
             return;
@@ -1157,7 +1171,9 @@ impl Tab {
             && self.pending_view.is_none())
         .then(|| RefreshedRows::capture(self));
         let transferred = match &target {
-            Destination::Reveal(ItemChange::Transferred(names)) => Some(names.clone()),
+            Destination::Reveal(ItemChange::Transferred(names)) | Destination::Paste(names, _) => {
+                Some(names.clone())
+            }
             _ => None,
         };
         let reselect = match &target {
@@ -1351,28 +1367,33 @@ impl Tab {
         result: &mut Arc<io::Result<Loaded>>,
         context: &Workers,
     ) -> bool {
-        if !self.request.accepts(ticket) || !matches!(self.pending, Some(Destination::Refresh)) {
+        if !self.request.accepts(ticket) {
             return false;
         }
-        let Some(rows) = result
-            .as_ref()
-            .as_ref()
-            .ok()
-            .and_then(|data| data.refreshed.as_ref())
-        else {
+        let Ok(data) = result.as_ref() else {
             return false;
         };
-        if Arc::ptr_eq(&rows.before.selection, &self.selection)
-            && rows.before.cursor == self.cursor
-            && rows.before.anchor == self.anchor
-        {
-            return false;
+        match &self.pending {
+            Some(Destination::Refresh)
+                if data
+                    .refreshed
+                    .as_ref()
+                    .is_some_and(|rows| !rows.before.matches(self)) => {}
+            // 貼り付け後の再読込中に選び直した場合も、F5 と同じ照合で新しい選択を優先する。
+            Some(Destination::Paste(_, before))
+                if data.transferred.is_none()
+                    || !before.as_ref().is_some_and(|rows| rows.matches(self)) =>
+            {
+                self.pending = Some(Destination::Refresh);
+            }
+            _ => return false,
         }
         let Some(Ok(data)) = Arc::get_mut(result) else {
             self.load(Destination::Refresh, context);
             return true;
         };
         let mut data = std::mem::take(data);
+        data.transferred = None;
         let restore = RefreshedRows::capture(self);
         let id = self.id;
         let ticket = self.request.advance();
@@ -1429,7 +1450,10 @@ impl Tab {
                         self.history.back_to_parent(parent);
                         true
                     }
-                    Destination::Refresh | Destination::Reconcile | Destination::Reveal(_) => false,
+                    Destination::Refresh
+                    | Destination::Reconcile
+                    | Destination::Paste(..)
+                    | Destination::Reveal(_) => false,
                 };
                 if moved {
                     self.watch = Default::default();
@@ -2268,6 +2292,7 @@ impl Explorer {
                 | Message::Loaded(..)
                 | Message::Sorted(..)
                 | Message::OperationDone(..)
+                | Message::DropDone(..)
                 | Message::NetworkOpened(..)
                 | Message::DeleteReady(..)
                 | Message::RecycleReady(..)
@@ -3528,7 +3553,12 @@ impl Explorer {
                                     .parent()
                                     .is_some_and(|parent| file_drop::same_folder(path, parent)))
                     })
-                    .map(|_| (tab.id, tab.request));
+                    .map(|_| {
+                        paste_wait::Target::new(
+                            tab,
+                            matches!(transfer.items, file_drop::Items::Clipboard(_)),
+                        )
+                    });
                 let failed = Outcome::failed(transfer.destination.clone());
                 let progress = Arc::default();
                 self.transfer_progress = Some(Arc::clone(&progress));
@@ -3653,13 +3683,14 @@ impl Explorer {
                 if outcome.unrecorded > 0 {
                     self.note = crate::transfer::history_note(&self.note, &outcome);
                 }
+                outcome.renamed.append_to(&mut self.note);
                 self.transfer_report = outcome
                     .issue_report
                     .as_ref()
                     .map(|report| (self.note.clone(), report.clone()));
                 let target = self.transfer_target.take();
                 // タブの切り替え後や一部だけ転送された場合も、関係する一覧を更新する。
-                for tab in &mut self.tabs {
+                for (index, tab) in self.tabs.iter_mut().enumerate() {
                     if !tab.loading
                         && tab.history.current().is_some_and(|path| {
                             file_drop::same_folder(path, &outcome.destination)
@@ -3669,13 +3700,13 @@ impl Explorer {
                                     .any(|source| file_drop::same_folder(source, path))
                         })
                     {
-                        let action = if !outcome.created.is_empty()
-                            && target == Some((tab.id, tab.request))
-                        {
-                            Destination::Reveal(ItemChange::Transferred(outcome.created.clone()))
-                        } else {
-                            Destination::Refresh
-                        };
+                        let action = target.as_ref().map_or(Destination::Refresh, |target| {
+                            target.destination(
+                                tab,
+                                &outcome.created,
+                                index == self.active && self.edit.is_none(),
+                            )
+                        });
                         tab.load(action, context);
                     }
                 }
@@ -3935,9 +3966,7 @@ impl Explorer {
     }
 
     fn switch(&mut self, index: usize) {
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.pending_paste = None;
-        }
+        self.cancel_paste_selection();
         if let Some(id) = self.tabs[index].group
             && let Some(group) = self.groups.get_mut(&id)
         {

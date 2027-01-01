@@ -1,6 +1,40 @@
-//! フォルダーを開いた直後の Ctrl+V を、移動先が確定するまで1回だけ保留する。
+//! フォルダーを開いた直後の Ctrl+V と、貼り付け完了時の選択を新しい入力より優先しない。
 use super::*;
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+
+pub(super) struct Target {
+    tab: u64,
+    request: Generation,
+    before_paste: Option<RowState>,
+}
+
+impl Target {
+    pub(super) fn new(tab: &Tab, paste: bool) -> Self {
+        Self {
+            tab: tab.id,
+            request: tab.request,
+            before_paste: paste.then(|| RowState::capture(tab)),
+        }
+    }
+
+    pub(super) fn destination(
+        &self,
+        tab: &Tab,
+        created: &Arc<HashSet<OsString>>,
+        active_list: bool,
+    ) -> Destination {
+        if created.is_empty() || !tab.accepts_operation(self.tab, self.request) {
+            return Destination::Refresh;
+        }
+        match &self.before_paste {
+            None => Destination::Reveal(ItemChange::Transferred(created.clone())),
+            Some(rows) if active_list && rows.matches(tab) => {
+                Destination::Paste(created.clone(), Some(rows.clone()))
+            }
+            Some(_) => Destination::Refresh,
+        }
+    }
+}
 
 pub(super) struct Pending {
     tab: u64,
@@ -54,6 +88,48 @@ impl Tab {
 }
 
 impl Explorer {
+    // ワーカーの応答を処理する前に両ペインで確認する。入力後も開始済みの転送自体は続行する。
+    pub(crate) fn paste_input(&mut self, input: &egui::RawInput, frame_pressed: bool) {
+        use egui::Event;
+        if self.transfer_target.is_none()
+            && !self.tabs.get(self.active).is_some_and(|tab| {
+                tab.pending_paste.is_some()
+                    || matches!(tab.pending, Some(Destination::Paste(_, Some(_))))
+            })
+        {
+            return;
+        }
+        if frame_pressed
+            || !input.focused
+            || self.edit.is_some()
+            || input.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::WindowFocused(false)
+                        | Event::PointerButton { pressed: true, .. }
+                        | Event::Key { pressed: true, .. }
+                        | Event::Text(_)
+                        | Event::Ime(_)
+                        | Event::MouseWheel { .. }
+                        | Event::Paste(_)
+                )
+            })
+        {
+            self.cancel_paste_selection();
+        }
+    }
+
+    pub(super) fn cancel_paste_selection(&mut self) {
+        self.transfer_target
+            .take_if(|target| target.before_paste.is_some());
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.pending_paste = None;
+            if let Some(Destination::Paste(_, before)) = &mut tab.pending {
+                *before = None;
+            }
+        }
+    }
+
     pub(super) fn wait_for_paste(&mut self) {
         if !self.busy && self.edit.is_none() && !self.modal_open() {
             // 読み込み中のUIでは、クリップボードを開かず更新番号だけを取得する。
@@ -100,6 +176,33 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_paste_ignores_key_release_but_stops_on_new_input() {
+        use egui::{Event, Key, RawInput};
+        let mut app = Explorer::create(None);
+        let tab = app.current();
+        let path = PathBuf::from(r"C:\移動先");
+        tab.loading = true;
+        tab.pending_path = Some(path.clone());
+        tab.pending = Some(Destination::Visit(path));
+        tab.defer_paste(18);
+        let key = |pressed| RawInput {
+            focused: true,
+            events: vec![Event::Key {
+                key: Key::V,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        app.paste_input(&key(false), false);
+        assert!(app.current().pending_paste.is_some());
+        app.paste_input(&key(true), false);
+        assert!(app.current().pending_paste.is_none());
+    }
 
     #[test]
     fn pending_paste_requires_a_committed_destination_and_matching_clipboard() {

@@ -20,6 +20,96 @@ fn index(tab: &Tab, name: &str) -> usize {
 }
 
 #[test]
+fn paste_respects_input_and_selection_during_transfer_and_reload() -> io::Result<()> {
+    use egui::{Event, RawInput};
+    // クリップボードや実ファイルの転送を使わず、転送完了通知と一覧の再読込を分けて検証する。
+    let dir = tempfile::tempdir()?;
+    for name in ["元.txt", "選び直し.txt", "貼付.txt"] {
+        fs::write(dir.path().join(name), b"demo")?;
+    }
+    let ctx = Workers::new(egui::Context::default());
+    let mut app = Explorer::create(None);
+    app.navigate(dir.path().into(), &ctx);
+    wait(&mut app, &ctx);
+    let mut outcome = Outcome::failed(dir.path().into());
+    outcome.result = Ok(());
+    outcome.created = Arc::new(HashSet::from(["貼付.txt".into()]));
+    let done = Message::DropDone(Arc::new(outcome));
+    for during_reload in [false, true] {
+        for action in [
+            "入力なし",
+            "行変更",
+            "ウィンドウ外",
+            "入力",
+            "タブ切替",
+            "絞り込み",
+        ] {
+            let tab = app.current();
+            tab.select(index(tab, "元.txt"), false, false);
+            app.transfer_target = Some(paste_wait::Target::new(tab, true));
+            app.busy = true;
+            if during_reload {
+                app.update(done.clone(), &ctx);
+            }
+            match action {
+                "行変更" => {
+                    let tab = app.current();
+                    tab.select(index(tab, "選び直し.txt"), false, false);
+                }
+                "ウィンドウ外" | "入力" => app.paste_input(
+                    &RawInput {
+                        events: vec![if action == "入力" {
+                            Event::Text("追加入力".into())
+                        } else {
+                            Event::WindowFocused(false)
+                        }],
+                        ..Default::default()
+                    },
+                    false,
+                ),
+                "タブ切替" => {
+                    app.tabs.push(Tab::new(1));
+                    app.switch(1);
+                    app.switch(0);
+                    app.tabs.pop();
+                }
+                "絞り込み" => {
+                    app.update(Message::Filter, &ctx);
+                    let id = app.edit.as_ref().unwrap().id;
+                    app.paste_input(&RawInput::default(), false);
+                    app.update(Message::FilterText(id, "*.txt".into()), &ctx);
+                }
+                _ => {}
+            }
+            if !during_reload {
+                app.update(done.clone(), &ctx);
+            }
+            wait(&mut app, &ctx);
+            if action == "絞り込み" {
+                assert!(app.edit.is_some());
+                assert_eq!(app.current().order.filter, "*.txt");
+                app.finish_filter_edit();
+                app.current().filter.clear();
+                app.current().request_order(&ctx);
+                wait(&mut app, &ctx);
+            } else {
+                let expected = match action {
+                    "入力なし" => "貼付.txt",
+                    "行変更" => "選び直し.txt",
+                    _ => "元.txt",
+                };
+                assert_eq!(
+                    app.current().single_path(),
+                    Some(dir.path().join(expected)),
+                    "{action} / 再読込中={during_reload}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn filter_entered_during_load_and_rename_out_of_results_keep_last_query() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     let folder = root.path();

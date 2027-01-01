@@ -658,10 +658,12 @@ impl eframe::App for Desktop {
                         .as_ref()
                         .is_some_and(|p| p.view.dragging_tab(press))
         });
-        // 別ペインへのクリックでも準備中の右クリックメニューを取り消す。
+        // 別ペインへのクリックでも、準備中のメニューや貼り付け後の自動選択を取り消す。
         self.left.explorer.row_menu_input(input, frame_pressed);
+        self.left.explorer.paste_input(input, frame_pressed);
         if let Some(right) = &mut self.right {
             right.explorer.row_menu_input(input, frame_pressed);
+            right.explorer.paste_input(input, frame_pressed);
         }
         let app = &mut self.active().explorer;
         app.rename_input(input, frame_pressed);

@@ -1,8 +1,10 @@
 //! 新しいコピーを公開する前に、作業場所で内容とファイルIDを記録する。
 //! 「元に戻す」で現在の中身を一括検証するまで、子は一つも取り除かない。
+mod names;
 pub(super) mod streams;
 use super::*;
 use fast_explorer::shell;
+pub(crate) use names::Renamed;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, io::Read};
 use streams::Streams;
@@ -32,6 +34,7 @@ pub(crate) struct Budget {
     pub recorded: usize,
     pub unrecorded: usize,
     pub examples: Vec<PathBuf>,
+    pub renamed: Renamed,
 }
 
 impl Budget {
@@ -428,23 +431,7 @@ pub(crate) fn copy_new(
                 step.kind = Kind::Copy(Arc::new(snapshot));
                 Some(step)
             });
-            // 普通の名前はUTF-8に変換せずそのまま使う。衝突時だけ拡張子を分ける。
-            let published = match shell::move_without_replace(&path, &target) {
-                Ok(()) => name.to_owned(),
-                Err(_) if target.try_exists()? => {
-                    let file = Path::new(name);
-                    let (stem, ext) = match (
-                        path.is_file(),
-                        file.file_stem(),
-                        file.extension().and_then(|s| s.to_str()),
-                    ) {
-                        (true, Some(stem), Some(ext)) => (stem, format!(".{ext}")),
-                        _ => (name, String::new()),
-                    };
-                    shell::publish_unique(&path, parent, stem.into(), &ext)?
-                }
-                Err(e) => return Err(e.into()),
-            };
+            let published = names::publish(&source, &path, parent, requested, &mut budget.renamed)?;
             Ok((published, step))
         };
         match publish() {

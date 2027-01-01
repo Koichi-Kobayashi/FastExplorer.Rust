@@ -124,6 +124,7 @@ impl Tab {
                 Destination::Step(_)
                 | Destination::Refresh
                 | Destination::Reconcile
+                | Destination::Paste(..)
                 | Destination::Reveal(_) => {}
             }
             self.load(destination, ctx);
