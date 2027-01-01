@@ -816,6 +816,13 @@ impl Explorer {
     }
 
     pub fn listing(&mut self, p: Palette, cx: &mut Context<Self>) -> Div {
+        // 別ペインでの編集や SQLite の読み込み後は、列挙・昇降順の変更なしで再ソート。
+        if self.tab().needs_tag_sort(&self.library.borrow())
+            && let Some(job) = self.pages[self.active].tab.request(Action::UpdateTags)
+        {
+            let job = job.with_tags(&self.library.borrow());
+            Self::receive(cx.background_spawn(async move { job.run() }), cx);
+        }
         if !self.icons.release_registered {
             // 分割ペインだけ閉じた場合も、残るウィンドウの画像キャッシュを解放する。
             cx.on_release(|this, cx| {

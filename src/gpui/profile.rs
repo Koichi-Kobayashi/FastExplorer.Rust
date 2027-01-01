@@ -568,6 +568,7 @@ impl Saved {
                     Some(2) => Column::Kind,
                     Some(3) => Column::Size,
                     Some(4) => Column::Created,
+                    Some(6) => Column::Tags,
                     _ => Column::Name,
                 };
                 t.sort = Sort {

@@ -528,6 +528,7 @@ impl Explorer {
             if folders.contains(page.tab.path())
                 && let Some(job) = page.tab.request(Action::Refresh)
             {
+                let job = job.with_tags(&self.library.borrow());
                 Self::receive(cx.background_spawn(async move { job.run() }), cx);
             }
         }

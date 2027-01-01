@@ -329,7 +329,7 @@ impl Columns {
         if inside && drag.width.is_none() {
             if let Some(target) = drag.target {
                 self.reorder(drag.column, target);
-            } else if !matches!(drag.column, Column::Cloud | Column::Tags) {
+            } else if drag.column != Column::Cloud {
                 return Some(drag.column);
             }
         }

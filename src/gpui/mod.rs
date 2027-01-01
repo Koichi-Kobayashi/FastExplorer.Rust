@@ -359,6 +359,7 @@ impl Explorer {
             page.scroll = UniformListScrollHandle::new();
         }
         if let Some(job) = job {
+            let job = job.with_tags(&self.library.borrow());
             Self::receive(cx.background_spawn(async move { job.run() }), cx);
         }
         cx.notify();
@@ -572,10 +573,17 @@ pub(super) fn run() {
         profile.detach();
     }
     // 描画環境の初期化と最初のアクティブタブの列挙を重ねる。
+    let tags = (saved.pages[saved.active].tab.sort.column == fast_explorer::entries::Column::Tags)
+        .then(|| profile::Library::load(&profile.data));
     let first = saved.pages[saved.active]
         .tab
         .request(Action::Refresh)
         .and_then(|job| {
+            let job = if let Some(lib) = &tags {
+                job.with_tags(lib)
+            } else {
+                job
+            };
             let failure = job.failure();
             std::thread::Builder::new()
                 .spawn(move || job.run())
@@ -613,9 +621,9 @@ pub(super) fn run() {
             cx.new(|cx| {
                 let mut app = Explorer::new(saved, start, false, window, cx);
                 app.setup_appearance(&profile.data);
-                app.library = Rc::new(std::cell::RefCell::new(profile::Library::load(
-                    &profile.data,
-                )));
+                app.library = Rc::new(std::cell::RefCell::new(
+                    tags.unwrap_or_else(|| profile::Library::load(&profile.data)),
+                ));
                 app.profile = profile;
                 app.import_shared_tags(cx);
                 app.install_window(window, cx);

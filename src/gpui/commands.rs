@@ -91,7 +91,7 @@ fn choices(input: &str) -> Vec<(String, &'static str)> {
         {
             let modes = VIEWS.map(|(key, _)| key);
             let values: &[&str] = if name == "sort " {
-                &["name", "date", "type", "size"]
+                &["name", "date", "type", "size", "tags"]
             } else {
                 &modes
             };
@@ -384,7 +384,12 @@ impl Explorer {
                     "date" => Column::Modified,
                     "type" => Column::Kind,
                     "size" => Column::Size,
-                    _ => return Err("sort に name / date / type / size を指定してください".into()),
+                    "tags" => Column::Tags,
+                    _ => {
+                        return Err(
+                            "sort に name / date / type / size / tags を指定してください".into(),
+                        );
+                    }
                 };
                 self.go(Action::Sort(column), cx);
             }

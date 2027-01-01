@@ -345,10 +345,12 @@ struct Change {
 }
 
 impl Refresh {
-    fn capture(tab: &Tab, signal: &Signal) -> Option<Self> {
+    fn capture(tab: &Tab, signal: &Signal, library: &crate::gui::profile::Library) -> Option<Self> {
         let old = tab.listing.clone()?;
         // 通常の列挙・並べ替え処理を再利用する。ここでは現在の一覧や選択をクリアしない。
         let job = Job {
+            tags: Default::default(),
+            tags_changed: false,
             id: tab.id,
             ticket: 0,
             reveal: None,
@@ -365,7 +367,8 @@ impl Refresh {
             },
             folded: tab.folded.clone(),
             filter: tab.filter.clone(),
-        };
+        }
+        .with_tags(library);
         Some(Self {
             old,
             version: Version::capture(tab),
@@ -417,7 +420,7 @@ impl Explorer {
             }
             return None;
         }
-        Refresh::capture(self.tab(), signal)
+        Refresh::capture(self.tab(), signal, &self.library.borrow())
     }
 
     fn apply_refresh(

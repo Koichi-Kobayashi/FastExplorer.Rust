@@ -1,4 +1,5 @@
 //! タブごとの表示状態。ディスクへのアクセスと一覧の並べ替えは Job::run 内で行う。
+mod tag_order;
 #[path = "watch.rs"]
 pub(crate) mod watch;
 use crate::sections::{self, By, Section};
@@ -28,6 +29,7 @@ pub enum Action {
     Up,
     Refresh,
     Sort(Column),
+    UpdateTags,
     Group(By),
     Fold(String),
     Filter(String),
@@ -46,6 +48,7 @@ struct Listing {
     by: By,
     folded: Arc<BTreeSet<String>>,
     downloads: Option<bool>,
+    tag_stamp: tag_order::Stamp,
     sort: Sort,
     show_hidden: bool,
     filter: String,
@@ -284,10 +287,20 @@ impl Tab {
         }
     }
 
+    pub fn needs_tag_sort(&self, source: &super::profile::Library) -> bool {
+        !self.loading
+            && self.sort.column == Column::Tags
+            && self
+                .listing
+                .as_ref()
+                .is_some_and(|list| !list.tag_stamp.matches(source))
+    }
+
     pub fn request(&mut self, action: Action) -> Option<Job> {
         let reload = !matches!(
             action,
             Action::Sort(_)
+                | Action::UpdateTags
                 | Action::Filter(_)
                 | Action::ToggleHidden
                 | Action::Group(_)
@@ -330,6 +343,7 @@ impl Tab {
                     descending: self.sort.column == column && !self.sort.descending,
                 };
             }
+            Action::UpdateTags => {}
             Action::Filter(query) => {
                 if self.filter == query {
                     return None;
@@ -376,6 +390,8 @@ impl Tab {
             previous,
             reload,
             sort: self.sort,
+            tags: Default::default(),
+            tags_changed: false,
             show_hidden: self.show_hidden,
             by: if self.details {
                 self.by
@@ -526,6 +542,8 @@ impl Drop for Tab {
 }
 
 pub struct Job {
+    tags: tag_order::Tags,
+    tags_changed: bool,
     reveal: Option<std::ffi::OsString>,
     id: u64,
     ticket: u64,
@@ -550,6 +568,17 @@ pub struct Outcome {
 }
 
 impl Job {
+    pub fn with_tags(mut self, source: &super::profile::Library) -> Self {
+        if self.sort.column == Column::Tags {
+            self.tags_changed = self
+                .previous
+                .as_ref()
+                .is_none_or(|list| !list.tag_stamp.matches(source));
+            self.tags = tag_order::Tags::capture(source);
+        }
+        self
+    }
+
     pub fn failure(&self) -> Outcome {
         Outcome {
             reveal: None,
@@ -569,7 +598,9 @@ impl Job {
             // 移動前の大量の Entry は、可能な限りワーカー側で解放する。
             let previous = self.previous.filter(|_| !self.reload);
             let can_reuse = previous.as_ref().is_some_and(|list| {
-                list.sort.column == self.sort.column && list.show_hidden == self.show_hidden
+                !self.tags_changed
+                    && list.sort.column == self.sort.column
+                    && list.show_hidden == self.show_hidden
             });
             let mut list = if let Some(list) = previous {
                 list
@@ -587,7 +618,14 @@ impl Job {
             }
             let start = Instant::now();
             if !can_reuse {
-                let mut order = entries::sort_indices(&list.entries, self.sort);
+                let mut order = if self.sort.column == Column::Tags {
+                    list.tag_stamp = self.tags.stamp();
+                    self.tags
+                        .sort(&list.entries, &self.path, self.sort, cancelled)
+                } else {
+                    list.tag_stamp = Default::default();
+                    entries::sort_indices(&list.entries, self.sort)
+                };
                 if !self.show_hidden {
                     order.retain(|&i| !list.entries[i].hidden);
                 }
@@ -918,6 +956,47 @@ mod tests {
         run(&mut tab, Action::Filter("file2".into()));
         assert_eq!(tab.selection_count(), 0);
         assert_eq!(entries[indices[1]].name, "file1");
+    }
+
+    #[test]
+    fn tags_follow_labels_reassignment_and_cached_rows_in_both_directions() {
+        use crate::gui::profile::Library;
+        let mut tab = sample();
+        let mut library = Library::default();
+        let sort = |tab: &mut Tab, action, lib: &Library| {
+            let result = tab.request(action).unwrap().with_tags(lib).run();
+            assert!(tab.apply(result));
+            assert!(!tab.needs_tag_sort(lib));
+        };
+        sort(&mut tab, Action::Sort(Column::Tags), &library);
+        let listing = tab.listing_id();
+        tab.select(2, false, false);
+        library
+            .tags
+            .insert("key2".into(), Arc::new(vec![tab.path().join("file2")]));
+        library
+            .tags
+            .insert("key1".into(), Arc::new(vec![tab.path().join("file1")]));
+        library.tag_labels.insert("key1".into(), "Zulu".into());
+        library.tag_labels.insert("key2".into(), "Alpha".into());
+        assert!(tab.needs_tag_sort(&library));
+        sort(&mut tab, Action::UpdateTags, &library);
+        assert_eq!(tab.entry(1).unwrap().name, "file10");
+        assert_eq!(tab.entry(3).unwrap().name, "file1");
+        sort(&mut tab, Action::Sort(Column::Tags), &library);
+        assert_eq!(tab.entry(0).unwrap().name, "folder");
+        assert_eq!(tab.entry(1).unwrap().name, "file1");
+        assert!(tab.selected(2));
+        library.tag_labels.insert("key1".into(), "AAA".into());
+        assert!(tab.needs_tag_sort(&library));
+        sort(&mut tab, Action::UpdateTags, &library);
+        assert_eq!(tab.cursor, Some(1));
+        assert!(tab.selected(1));
+        Arc::make_mut(library.tags.get_mut("key2").unwrap()).clear();
+        assert!(tab.needs_tag_sort(&library));
+        sort(&mut tab, Action::UpdateTags, &library);
+        assert_eq!(tab.entry(1).unwrap().name, "file1");
+        assert_eq!(listing, tab.listing_id());
     }
 
     #[test]
