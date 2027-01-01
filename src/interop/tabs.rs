@@ -155,6 +155,51 @@ fn number(d: &Value, key: &str, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
+fn saved_window(d: &Value, scale: f64) -> Window {
+    // 幅と高さは独立に検査する。Rustで保存できる小さい窓も維持する。
+    let size = |key, min: f64, default: f64| {
+        let dip = number(d, key, default);
+        let value = if dip >= min && dip * scale <= 32768. {
+            dip
+        } else {
+            default
+        };
+        (value * scale).round() as i32
+    };
+    let width = size("Width", 770., 1100.);
+    let height = size("Height", 440., 650.);
+    let coordinate = |key, length: i32| {
+        let px = (number(d, key, f64::NAN) * scale).round();
+        (i32::MIN as f64..=(i32::MAX - length) as f64)
+            .contains(&px)
+            .then_some(px as i32)
+    };
+    let origin = coordinate("Left", width).zip(coordinate("Top", height));
+    Window::placement(
+        origin,
+        width,
+        height,
+        super::unsigned(&d["State"]) == Some(2) || d["State"] == "Maximized",
+    )
+}
+
+#[test]
+fn window_rejects_invalid_dimensions_independently_and_retains_maximized() {
+    let d = json!({"Width":"invalid","Height":720,"Left":-1120,"Top":80,"State":"Maximized"});
+    let w = saved_window(&d, 1.25);
+    assert_eq!(w.bounds, [-1400, 100, -25, 1000]);
+    assert!(w.maximized);
+    let w = saved_window(
+        &json!({"Width":810,"Height":1e100,"Left":0,"Top":"1.5"}),
+        2.,
+    );
+    assert_eq!(w.bounds, [0, 3, 1620, 1303]);
+    for bad in [json!(null), json!("NaN"), json!(1e100)] {
+        let w = saved_window(&json!({"Left":bad,"Top":500,"Width":850,"Height":610}), 1.);
+        assert_eq!(w, Window::placement(None, 850, 610, false));
+    }
+}
+
 pub fn color(text: &str) -> Option<[u8; 3]> {
     // WPF の FastColorConverter は # なしの RRGGBB / AARRGGBB も受け付ける。
     let raw = text.strip_prefix('#').unwrap_or(text);
@@ -440,19 +485,11 @@ pub fn restore(
     {
         warn(issue, "State", "未対応のウィンドウ状態です");
     }
-    if d.get("State").is_some() || d.get("Width").is_some() {
-        let scale = dpi();
-        let x = (number(d, "Left", 60.) * scale).round() as i32;
-        let y = (number(d, "Top", 60.) * scale).round() as i32;
-        state.window = Some(Window {
-            bounds: [
-                x,
-                y,
-                x.saturating_add((number(d, "Width", 1100.) * scale).round() as i32),
-                y.saturating_add((number(d, "Height", 650.) * scale).round() as i32),
-            ],
-            maximized: super::unsigned(&d["State"]) == Some(2) || d["State"] == "Maximized",
-        });
+    if ["State", "Width", "Height", "Left", "Top"]
+        .iter()
+        .any(|key| d.get(key).is_some())
+    {
+        state.window = Some(saved_window(d, dpi()));
     }
     Ok(Some(state))
 }

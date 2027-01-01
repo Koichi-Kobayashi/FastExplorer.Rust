@@ -7,6 +7,7 @@ use windows::Win32::{
     Graphics::Gdi::ScreenToClient,
     System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener},
     UI::{
+        Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
@@ -24,6 +25,16 @@ struct Layout {
     modal: bool,
 }
 impl Layout {
+    // 描画とWindowsへの応答でボタンの範囲を共有する。幅はDIP。
+    fn button(self, index: usize) -> Rect {
+        rect(
+            self.bar.right() - (3 - index) as f32 * 46.,
+            self.bar.top(),
+            46.,
+            32.,
+        )
+    }
+
     fn new(bar: Rect, app: &Explorer, ui: &Ui) -> Self {
         let w = (bar.width() - 484.).clamp(100., 448.);
         let field = app
@@ -68,6 +79,12 @@ impl Layout {
                 _ => {}
             }
         }
+        // 最大化だけは非クライアント領域として扱い、Windows 11のSnap候補と
+        // クリックをWindowsに任せる。閉じるボタンとの境界は重複させない。
+        let max = self.button(1);
+        if !self.modal && max.contains(pos) && x < max.right() && y < max.bottom() {
+            return HTMAXBUTTON;
+        }
         if self.modal
             || !self.bar.contains(pos)
             || (118.0..217.).contains(&x)
@@ -88,6 +105,7 @@ thread_local! {
     static SESSION_END:Cell<SessionEnd>=const {Cell::new(SessionEnd::Running)};
     static OUTSIDE_RELEASE:Cell<Option<egui::Pos2>>=const {Cell::new(None)};
     static LAYOUT:Cell<Option<Layout>>=const {Cell::new(None)};
+    static MAX_HOVER:Cell<bool>=const {Cell::new(false)};
 }
 
 // 終了の問い合わせは取り消されることもある。通常の閉じる操作や
@@ -140,6 +158,8 @@ impl Drop for Caption {
     fn drop(&mut self) {
         if let Some(hwnd) = self.window {
             SESSION_END.set(SessionEnd::Running);
+            MAX_HOVER.set(false);
+            LAYOUT.set(None);
             unsafe {
                 let _ = RemoveClipboardFormatListener(hwnd);
                 let _ = RemoveWindowSubclass(hwnd, Some(callback), SUBCLASS);
@@ -158,6 +178,25 @@ unsafe extern "system" fn callback(
     update_busy: usize,
 ) -> LRESULT {
     unsafe {
+        // WM_NCMOUSEMOVE は egui に届かない。標準の処理はそのまま通し、
+        // 出入りの時だけ独自タイトルバーの背景を更新する。
+        if matches!(
+            msg,
+            WM_NCMOUSEMOVE | WM_NCMOUSELEAVE | WM_MOUSEMOVE | WM_KILLFOCUS
+        ) {
+            let over = msg == WM_NCMOUSEMOVE && w.0 == HTMAXBUTTON as usize;
+            if MAX_HOVER.replace(over) != over {
+                if over {
+                    let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_NONCLIENT | TME_LEAVE,
+                        hwndTrack: hwnd,
+                        ..Default::default()
+                    });
+                }
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+            }
+        }
         // マウスキャプチャ中は領域外でも Windows からボタン解放が届く。
         // winit の CursorLeft で座標が失われる場合に備え、実際の解放位置だけ記録する。
         if msg == WM_LBUTTONDOWN || msg == WM_KILLFOCUS {
@@ -461,10 +500,10 @@ impl Screen {
         .into_iter()
         .enumerate()
         {
-            let b = rect(r.right() - 138. + i as f32 * 46., r.top(), 46., 32.);
+            let b = layout.button(i);
             let resp = hit(ui, b, ui.scope_id().with(("title", i)), name);
             let mut fg = p.text;
-            if resp.hovered() {
+            if resp.hovered() || (i == 1 && MAX_HOVER.get() && !layout.modal) {
                 let fill = if i == 2 {
                     fg = Color::WHITE;
                     Color::from_rgb(196, 43, 28)
@@ -689,6 +728,42 @@ fn tab_drag_recovers_only_the_current_native_release() {
     OUTSIDE_RELEASE.set(Some(end));
     caption.recover_tab_release(&mut input, |_| false);
     assert_eq!(input.events.len(), 1);
+}
+
+#[test]
+fn snap_only_uses_the_maximize_button_outside_resize_edges_and_dialogs() {
+    for dpi in [1., 1.25, 1.5, 2.] {
+        let layout = Layout {
+            bar: rect(0., 0., 1366. / dpi, HEIGHT),
+            field: None,
+            dpi,
+            modal: false,
+        };
+        let max = layout.button(1);
+        let at = |x: f32, y: f32| pos2((x * dpi).round() / dpi, (y * dpi).round() / dpi);
+        let middle = at(max.center().x, 18.);
+        for zoomed in [true, false] {
+            assert_eq!(layout.hit_test(middle, 740., zoomed), HTMAXBUTTON);
+            for other in [
+                layout.button(0).center(),
+                layout.button(2).center(),
+                max.right_center(),
+                max.center_bottom(),
+            ] {
+                assert_eq!(layout.hit_test(other, 740., zoomed), HTCLIENT);
+            }
+            assert_eq!(
+                Layout {
+                    modal: true,
+                    ..layout
+                }
+                .hit_test(middle, 740., zoomed),
+                HTCLIENT
+            );
+        }
+        assert_eq!(layout.hit_test(at(middle.x, 1.), 740., false), HTTOP);
+        assert_eq!(layout.hit_test(at(middle.x, 1.), 740., true), HTMAXBUTTON);
+    }
 }
 
 #[test]

@@ -39,6 +39,12 @@ fn reachable(bounds: RECT, work: RECT) -> RECT {
     if horizontal >= 120 && bounds.top >= work.top && bounds.top.saturating_add(40) <= work.bottom {
         return bounds;
     }
+    // 位置を復元できないときはWPFのCenterScreenと同じく中央に置く。
+    // 取り外したモニターで最大化していた場合も、通常サイズに戻して操作できる。
+    centered(bounds, work)
+}
+
+fn centered(bounds: RECT, work: RECT) -> RECT {
     let w = work.right.saturating_sub(work.left);
     let h = work.bottom.saturating_sub(work.top);
     if w < 300 || h < 200 {
@@ -46,14 +52,33 @@ fn reachable(bounds: RECT, work: RECT) -> RECT {
     }
     let width = bounds.right.saturating_sub(bounds.left).clamp(300, w);
     let height = bounds.bottom.saturating_sub(bounds.top).clamp(200, h);
-    let left = bounds.left.clamp(work.left, work.right - width);
-    let top = bounds.top.clamp(work.top, work.bottom - height);
+    let left = work.left + (w - width) / 2;
+    let top = work.top + (h - height) / 2;
     RECT {
         left,
         top,
         right: left + width,
         bottom: top + height,
     }
+}
+
+fn workspace(rect: &RECT) -> Option<RECT> {
+    let monitor = unsafe { MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(monitor, &mut info) }
+        .as_bool()
+        .then(|| {
+            // WINDOWPLACEMENT は作業領域座標。左端・上端にタスクバーがある場合の差を取り除く。
+            let mut work = info.rcWork;
+            work.right -= work.left - info.rcMonitor.left;
+            work.bottom -= work.top - info.rcMonitor.top;
+            work.left = info.rcMonitor.left;
+            work.top = info.rcMonitor.top;
+            work
+        })
 }
 
 fn drop_origin(point: [i32; 2], size: [i32; 2], work: RECT) -> [i32; 2] {
@@ -100,6 +125,36 @@ pub fn position_at_drop(frame: &impl HasWindowHandle, point: windows::Win32::Fou
 }
 
 impl Window {
+    // WPFは位置の未設定をNaNで表す。片方だけ無効な場合も2軸一緒に中央へ戻す。
+    pub(crate) fn placement(
+        origin: Option<(i32, i32)>,
+        width: i32,
+        height: i32,
+        maximized: bool,
+    ) -> Self {
+        let (left, top) = origin.unwrap_or_default();
+        let rect = RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+        let r = if origin.is_none() {
+            workspace(&RECT {
+                right: 1,
+                bottom: 1,
+                ..Default::default()
+            })
+            .map_or(rect, |work| centered(rect, work))
+        } else {
+            rect
+        };
+        Self {
+            bounds: [r.left, r.top, r.right, r.bottom],
+            maximized,
+        }
+    }
+
     pub fn capture(frame: &eframe::Frame) -> Option<Self> {
         let mut w = WINDOWPLACEMENT {
             length: size_of::<WINDOWPLACEMENT>() as u32,
@@ -128,18 +183,7 @@ impl Window {
             right,
             bottom,
         };
-        let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-            // WINDOWPLACEMENT は作業領域座標。左端・上端にタスクバーがある場合の差を取り除く。
-            let mut work = info.rcWork;
-            work.right -= work.left - info.rcMonitor.left;
-            work.bottom -= work.top - info.rcMonitor.top;
-            work.left = info.rcMonitor.left;
-            work.top = info.rcMonitor.top;
+        if let Some(work) = workspace(&rect) {
             rect = reachable(rect, work);
         }
         let w = WINDOWPLACEMENT {
@@ -672,10 +716,25 @@ mod tests {
         assert_eq!(
             reachable(window, primary),
             RECT {
-                left: 0,
-                top: 0,
-                right: 1000,
-                bottom: 650
+                left: 183,
+                top: 39,
+                right: 1183,
+                bottom: 689
+            }
+        );
+        let detached = RECT {
+            left: 4000,
+            top: 325,
+            right: 5000,
+            bottom: 975,
+        };
+        assert_eq!(
+            reachable(detached, left),
+            RECT {
+                left: -1460,
+                top: -5,
+                right: -460,
+                bottom: 645
             }
         );
         let spanning = RECT {
