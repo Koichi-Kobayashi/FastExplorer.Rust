@@ -217,6 +217,38 @@ fn private_retry_checks_each_sibling_and_requires_an_unchanged_database() -> io:
 }
 
 #[test]
+#[ignore = "別接続の書き込みロックを4秒以上維持し、タグだけの延長待機を検査する"]
+fn private_only_real_lock_releases_after_initial_wait() -> io::Result<()> {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let c = connect(&root.join("data.db"))?;
+    let from = root.join("元");
+    let to = root.join("先");
+    fs::create_dir(&from)?;
+    fs::write(from.join("個人用"), b"test")?;
+    let tag = owner(&c, "alice")?;
+    assign(&c, tag, &from.join("個人用"), "2001")?;
+    let mut writer = Database::default();
+    let before = writer.read(root, &root.join("unused"))?;
+    let edit = Edit::Moved(prepare(&from, &to)?, true);
+    c.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
+    let started = Instant::now();
+    let mut extended = false;
+    let (saved, retried) = writer.save_with_status(root, &before, edit, |interval, initial| {
+        if started.elapsed() < Duration::from_millis(4100) {
+            std::thread::sleep(interval);
+        } else {
+            extended = !initial;
+            c.execute_batch("COMMIT").unwrap();
+        }
+        true
+    })?;
+    assert!(retried && extended && saved.search(None, "").is_empty());
+    check(&c, tag, &to.join("個人用"), "2001")
+}
+
+#[test]
 fn private_only_paths_follow_verified_move_undo_and_redo_after_waiting() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();

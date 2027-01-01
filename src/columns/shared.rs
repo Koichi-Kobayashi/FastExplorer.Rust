@@ -223,3 +223,38 @@ pub fn save_width(root: &Path, path: &Path, change: Change, stamp: i64) -> io::R
     tx.commit().map_err(db)?;
     Ok(())
 }
+
+#[test]
+fn busy_widths_keep_the_short_timeout_and_reject_stale_saves() -> io::Result<()> {
+    // タグの延長待機を列幅に持ち込まない。別接続が確定した幅は古い要求で戻さない。
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let folder = root.join("資料");
+    let change = |width| Change::Width(folder_key(&folder), Column::Name, width);
+    save_width(root, &folder, change(240), 1)?;
+    let peer = open(root)?;
+    let timeout: i64 = peer
+        .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+        .map_err(db)?;
+    assert_eq!(timeout, 2000);
+    peer.execute_batch("BEGIN IMMEDIATE; UPDATE folder_column_widths SET width=360, modified=3")
+        .map_err(db)?;
+    let err = save_width(root, &folder, change(280), 2).unwrap_err();
+    assert_eq!(
+        err.get_ref()
+            .and_then(|e| e.downcast_ref::<rusqlite::Error>())
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(rusqlite::ErrorCode::DatabaseBusy)
+    );
+    peer.execute_batch("COMMIT").map_err(db)?;
+    save_width(root, &folder, change(280), 2)?;
+    let stored = || -> io::Result<u16> {
+        let rows = widths(root)?;
+        assert_eq!(rows.len(), 1);
+        Ok(rows[0].1[Column::Name as usize])
+    };
+    assert_eq!(stored()?, 360);
+    save_width(root, &folder, change(400), 4)?;
+    assert_eq!(stored()?, 400);
+    Ok(())
+}
