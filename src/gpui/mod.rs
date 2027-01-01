@@ -545,6 +545,18 @@ fn startup_error(message: String) {
     }
 }
 
+fn window_options() -> WindowOptions {
+    WindowOptions {
+        window_min_size: Some(size(px(770.), px(440.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Fast Explorer (GPUI)".into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 pub(super) fn run() {
     let start = Instant::now();
     let mut args = std::env::args_os().skip(1);
@@ -609,13 +621,7 @@ pub(super) fn run() {
         let options = WindowOptions {
             display_id,
             window_bounds: Some(bounds),
-            window_min_size: Some(size(px(770.), px(440.))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Fast Explorer (GPUI)".into()),
-                appears_transparent: true,
-                ..Default::default()
-            }),
-            ..Default::default()
+            ..window_options()
         };
         let opening = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {

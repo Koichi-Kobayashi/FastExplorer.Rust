@@ -55,7 +55,7 @@ struct Listing {
 }
 
 // 選択は表示行番号ではなく Entry の添字で保持する。全選択時は除外した項目だけを記録する。
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct Selection {
     all: bool,
     group: Option<Arc<GroupRange>>,
@@ -63,6 +63,7 @@ struct Selection {
     exceptions: HashSet<usize>,
 }
 
+#[derive(PartialEq)]
 struct GroupRange {
     positions: Arc<Vec<usize>>,
     rows: Range<usize>,
@@ -145,6 +146,51 @@ impl Tab {
             generation: Generation::default(),
             pending: None,
         }
+    }
+
+    // 新しいタブの履歴・選択は独立させ、確定済みの一覧だけ Arc で共有する。
+    // 実行中のワーカーは元の Entity に結果を返すので、転送先では新しく読み込む。
+    pub(super) fn duplicate(&self, id: u64) -> Self {
+        let mut copy = Self::new(id, PathBuf::new());
+        copy.history = self.history.clone();
+        copy.locked = self.locked;
+        copy.group = self.group;
+        copy.sort = self.sort;
+        copy.filter = self.filter.clone();
+        copy.show_hidden = self.show_hidden;
+        copy.by = self.by;
+        copy.details = self.details;
+        copy.folded = self.folded.clone();
+        if !self.loading && self.error.is_none() {
+            copy.listing = self.listing.clone();
+            copy.cursor = self.cursor;
+            copy.anchor = self.anchor;
+            copy.selection = self.selection.clone();
+            copy.enumerate_ms = self.enumerate_ms;
+            copy.sort_ms = self.sort_ms;
+            copy.raw_count = self.raw_count;
+        }
+        copy
+    }
+
+    pub(super) fn matches_copy(&self, copy: &Self) -> bool {
+        !self.loading
+            && !copy.loading
+            && self.error.is_none()
+            && copy.error.is_none()
+            && self.history == copy.history
+            && self.locked == copy.locked
+            && self.group == copy.group
+            && self.sort == copy.sort
+            && self.filter == copy.filter
+            && self.show_hidden == copy.show_hidden
+            && self.by == copy.by
+            && self.details == copy.details
+            && self.folded == copy.folded
+            && self.cursor == copy.cursor
+            && self.anchor == copy.anchor
+            && self.selection == copy.selection
+            && self.listing_id() == copy.listing_id()
     }
 
     pub fn path(&self) -> &Path {
@@ -818,6 +864,30 @@ mod tests {
         assert_eq!(tab.len(), 5);
         run(&mut tab, Action::ToggleHidden);
         tab
+    }
+
+    #[test]
+    fn duplicate_keeps_history_and_selection_without_sharing_pending_jobs() {
+        let mut original = sample();
+        original.history.visit(r"C:\次".into());
+        original.history.step(Direction::Back);
+        original.select_all();
+        original.select(0, true, false);
+        let mut copy = original.duplicate(28);
+        assert!(original.matches_copy(&copy));
+        assert_eq!(copy.id, 28);
+        assert_eq!(copy.history.forward(), Some(Path::new(r"C:\次")));
+        copy.select(0, true, false);
+        assert!(!original.matches_copy(&copy));
+        assert!(!original.selected(0));
+        copy.history.step(Direction::Forward);
+        assert_ne!(original.path(), copy.path());
+        let job = original.request(Action::Refresh).unwrap();
+        let duplicate = original.duplicate(29);
+        assert!(duplicate.needs_load());
+        assert!(!original.matches_copy(&duplicate));
+        drop(duplicate);
+        assert!(!job.cancelled.load(Ordering::Relaxed));
     }
 
     #[test]

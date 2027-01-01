@@ -176,7 +176,7 @@ pub fn folder_suffix<'a>(path: &'a Path, old: &Path) -> Option<&'a Path> {
     Some(parts.as_path())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct History {
     entries: Vec<PathBuf>,
     cursor: usize,

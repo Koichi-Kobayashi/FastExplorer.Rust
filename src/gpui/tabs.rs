@@ -1,6 +1,7 @@
 //! ペイン単位のタブ操作。縦横で同じ表示順と履歴を使い、操作対象は不変の ID で識別する。
 #[path = "../tab_history.rs"]
 mod history;
+mod transfer;
 
 use super::{
     Explorer, Page,
@@ -473,6 +474,7 @@ enum Cmd {
     AddMember,
     OtherPane(bool),
     NewWindow,
+    MoveWindow,
     Layout,
     Restore(u64),
     Clear,
@@ -498,9 +500,20 @@ impl Explorer {
                     Lock,
                 ));
                 items.push(("タブを複製".into(), Duplicate));
-                items.push(("新しいウィンドウで開く".into(), NewWindow));
+                if !tab.loading {
+                    items.push((
+                        crate::language::tr("新しいウィンドウにタブを複製").into(),
+                        NewWindow,
+                    ));
+                }
+                if self.pages[i].can_move() {
+                    items.push((
+                        crate::language::tr("新しいウィンドウへ移動").into(),
+                        MoveWindow,
+                    ));
+                }
                 items.push(("反対のペインに複製".into(), OtherPane(true)));
-                if !tab.locked && !tab.loading {
+                if self.pages[i].can_move() {
                     items.push(("反対のペインに移動".into(), OtherPane(false)));
                 }
                 items.push(("新しいグループを作成…".into(), GroupEdit));
@@ -607,15 +620,10 @@ impl Explorer {
                 };
                 match cmd {
                     Cmd::Duplicate => {
-                        let tab = &self.pages[i].tab;
-                        let mut page = Page::new(self.next_id, tab.path().to_owned());
+                        let mut page = self.pages[i].duplicate(self.next_id);
                         self.next_id += 1;
-                        page.tab.group = tab.group;
-                        page.tab.by = tab.by;
-                        page.list_style = self.pages[i].list_style.duplicate();
-                        page.tab.filter = tab.filter.clone();
-                        page.tab.sort = tab.sort;
-                        page.tab.show_hidden = tab.show_hidden;
+                        // 同じペインでの複製は、従来どおりロックを外して開く。
+                        page.tab.locked = false;
                         self.insert_page(i + 1, page, cx);
                     }
                     Cmd::Lock => {
@@ -658,6 +666,7 @@ impl Explorer {
                     }
                     Cmd::OtherPane(copy) => return self.send_tab(i, copy, cx),
                     Cmd::NewWindow => return self.open_window(i, cx),
+                    Cmd::MoveWindow => return self.transfer_window(i, true, cx),
                     _ => {}
                 }
             }

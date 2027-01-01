@@ -12,7 +12,7 @@ pub(super) enum Event {
     FocusLeft,
     Hide,
     Close,
-    Send(usize, bool),
+    Send(u64, bool),
     Sync,
 }
 impl EventEmitter<Event> for Explorer {}
@@ -76,10 +76,14 @@ impl Explorer {
                     }
                     this.focus_list(window, cx);
                 }
-                Event::Send(i, copy) => {
-                    if let Some((page, group)) =
-                        right.update(cx, |other, ocx| other.take_copy(i, copy, window, ocx))
-                    {
+                Event::Send(id, copy) => {
+                    if !this.layout.shown || this.any_pane_blocked(cx) {
+                        return;
+                    }
+                    if let Some((page, group)) = right.update(cx, |other, ocx| {
+                        let i = other.pages.iter().position(|p| p.tab.id == id)?;
+                        other.take_copy(i, copy, window, ocx)
+                    }) {
                         this.accept_page(page, group, window, cx);
                         this.layout.right_active = false;
                     }
@@ -197,27 +201,17 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) -> Option<(Page, Option<super::tabs::Group>)> {
         let source = self.pages.get(i)?;
-        let mut page = Page::new(0, source.tab.path().to_owned());
-        page.list_style = source.list_style.duplicate();
-        page.tab.by = source.tab.by;
-        page.tab.filter = source.tab.filter.clone();
-        page.tab.show_hidden = source.tab.show_hidden;
-        page.tab.sort = source.tab.sort;
-        page.tab.locked = source.tab.locked;
-        page.restore_y = -f32::from(source.scroll.0.borrow().base_handle.offset().y);
+        if !copy && !source.can_move() {
+            return None;
+        }
+        let mut page = source.duplicate(0);
+        page.tab.group = None;
         let group = source
             .tab
             .group
             .and_then(|id| self.tab_ui.groups.get(&id).cloned());
         if !copy {
-            if self.pages.len() == 1 {
-                self.pages[0] = Page::new(self.next_id, PathBuf::new());
-                self.next_id += 1;
-                self.reset_tabs();
-                self.activate(0, window, cx);
-            } else {
-                self.close(i, window, cx)
-            }
+            self.finish_tab_move(i, window, cx);
         }
         Some((page, group))
     }
@@ -251,17 +245,23 @@ impl Explorer {
     }
 
     pub fn send_tab(&mut self, i: usize, copy: bool, cx: &mut Context<Self>) {
+        // 左右どちらから送る場合も通知を受け取った時点で元の ID を検索し直す。
+        let Some(id) = self.pages.get(i).map(|p| p.tab.id) else {
+            return;
+        };
         if self.layout.secondary {
-            cx.emit(Event::Send(i, copy));
+            cx.emit(Event::Send(id, copy));
             return;
         }
-        let id = self.pages.get(i).map(|p| p.tab.id);
         let weak = cx.weak_entity();
         cx.defer(move |cx| {
             let _ = weak.update_in(cx, |this, window, cx| {
-                let Some(i) = this.pages.iter().position(|p| Some(p.tab.id) == id) else {
+                let Some(i) = this.pages.iter().position(|p| p.tab.id == id) else {
                     return;
                 };
+                if this.any_pane_blocked(cx) || (!copy && !this.pages[i].can_move()) {
+                    return;
+                }
                 this.layout.shown = true;
                 let right = this.ensure_right(window, cx);
                 // Context は同じ App を借りるため、宛先への更新は別のコールバックに渡す。
@@ -273,30 +273,6 @@ impl Explorer {
             });
         });
     }
-    pub fn open_window(&mut self, i: usize, cx: &mut Context<Self>) {
-        let Some(page) = self.pages.get(i) else {
-            return;
-        };
-        let path = page.tab.path().to_owned();
-        let task = cx.background_spawn(async move {
-            let mut cmd = std::process::Command::new(std::env::current_exe()?);
-            cmd.arg("--new-window");
-            if !path.as_os_str().is_empty() {
-                cmd.arg(path);
-            }
-            cmd.spawn().map(|_| ())
-        });
-        cx.spawn(async move |this, cx| {
-            if let Err(e) = task.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.pages[this.active].tab.error = Some(e.to_string());
-                    cx.notify()
-                });
-            }
-        })
-        .detach();
-    }
-
     pub fn splitter(&self, which: Divider, p: Palette, cx: &mut Context<Self>) -> Div {
         div()
             .relative()
