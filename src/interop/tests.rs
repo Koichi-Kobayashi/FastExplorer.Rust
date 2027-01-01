@@ -321,6 +321,15 @@ fn peer() {
         color: [2, 3, 4],
     };
     let add = || crate::tags::Edit::Add(label.clone(), Some(Targets::Single(folder.clone())));
+    let save_width = || {
+        crate::columns::shared::save_width(
+            &root,
+            &folder,
+            crate::columns::Change::Width(0, fast_explorer::entries::Column::Name, 321.0),
+            ticks(),
+        )
+        .unwrap();
+    };
     match mode.as_str() {
         "from-csharp" => {
             assert_eq!(p.theme, ThemePreference::Dark);
@@ -368,13 +377,7 @@ fn peer() {
             )
             .unwrap();
             sqlite::save(&root, add()).unwrap();
-            crate::columns::shared::save_width(
-                &root,
-                &folder,
-                crate::columns::Change::Width(0, fast_explorer::entries::Column::Name, 321.0),
-                ticks(),
-            )
-            .unwrap();
+            save_width();
         }
         "create" => {
             p.theme = ThemePreference::Dark;
@@ -415,10 +418,26 @@ fn peer() {
         }
         "blocked" => {
             // WAL 中の読み取りには未コミットの名前変更が見えてはいけない。
-            let tags = sqlite::read(&root, &root.join("tags-v1.txt")).unwrap();
+            let mut database = sqlite::Database::default();
+            let tags = database.read(&root, &root.join("tags-v1.txt")).unwrap();
             assert_eq!(tags.definitions[&1].name, "Home");
+            save_width();
+            // 保存スレッドが通常待機だけを許可した場合。テスト専用の save は
+            // 最初の問い合わせで待機を断るので、製品と同じ経路を通す。
+            let mut initial_wait = false;
+            let mut interrupted = false;
             let start = Instant::now();
-            let error = sqlite::save(&root, add())
+            let error = database
+                .save_with_status(&root, &tags, add(), |interval, initial| {
+                    if initial {
+                        initial_wait = true;
+                        std::thread::sleep(interval);
+                        true
+                    } else {
+                        interrupted = true;
+                        false
+                    }
+                })
                 .err()
                 .expect("write must be blocked");
             assert_eq!(
@@ -429,8 +448,88 @@ fn peer() {
                 Some(rusqlite::ErrorCode::DatabaseBusy)
             );
             assert!(start.elapsed() >= Duration::from_millis(1500));
+            assert!(initial_wait && interrupted);
+            let current = database.read(&root, &root.join("tags-v1.txt")).unwrap();
+            assert_eq!(current.definitions, tags.definitions);
+
+            // 次の保存は待機を継続。実際の競合が確認できてからWPFに解放を依頼する。
+            let mut waiting = false;
+            let (saved, _) = database
+                .save_with_status(&root, &tags, add(), |interval, _| {
+                    if !waiting {
+                        fs::write(root.join("release"), "").unwrap();
+                        waiting = true;
+                    }
+                    std::thread::sleep(interval);
+                    true
+                })
+                .unwrap();
+            assert!(waiting);
+            assert_eq!(saved.definitions.len(), tags.definitions.len() + 1);
+            assert_eq!(saved.definitions[&1].name, "Home");
+        }
+        "rust-writer" => {
+            // WPFとRustのどちらから読んでも、確定前の改名は見えない。
+            fs::create_dir_all(&folder).unwrap();
+            sqlite::save(&root, add()).unwrap();
+            save_width();
+            let mut c = rusqlite::Connection::open(&db).unwrap();
+            let tx = c
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            assert_eq!(
+                tx.execute(
+                    "UPDATE tag_keys SET display_name='Rust確定' WHERE display_name='Rust新規'",
+                    [],
+                )
+                .unwrap(),
+                1
+            );
+            fs::write(root.join("holding"), "").unwrap();
+            let start = Instant::now();
+            while !root.join("release").exists() {
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tx.commit().unwrap();
+        }
+        "stale-writer" => {
+            let mut database = sqlite::Database::default();
+            let legacy_tags = root.join("tags-v1.txt");
+            let before = database.read(&root, &legacy_tags).unwrap();
+            let (&id, _) = before
+                .definitions
+                .iter()
+                .find(|(_, t)| t.name == "Rust新規")
+                .unwrap();
+            assert!(before.has(&folder, id));
+            let edit = crate::tags::Edit::Update(
+                id,
+                Tag {
+                    name: "古い編集".into(),
+                    ..label
+                },
+            );
+            let mut waited = false;
+            let error = database
+                .save_with_status(&root, &before, edit, |interval, _| {
+                    if !waited {
+                        fs::write(root.join("release"), "").unwrap();
+                        waited = true;
+                    }
+                    std::thread::sleep(interval);
+                    true
+                })
+                .err()
+                .expect("古い編集は拒否される");
+            assert!(waited);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            let current = database.read(&root, &legacy_tags).unwrap();
+            assert_eq!(current.definitions[&id].name, "Rust確定");
+            assert!(current.has(&folder, id));
         }
         "recover" => {
+            fs::write(root.join("recovering"), "").unwrap();
             p.swipe = true;
             shared.save_preferences(&p, &d).unwrap();
             sqlite::save(&root, add()).unwrap();

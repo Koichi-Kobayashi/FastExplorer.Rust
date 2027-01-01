@@ -1,18 +1,25 @@
 #requires -Version 7
 # 検証コピーの FastExplorer.dll と Rust のテストバイナリを別プロセスで実行する。
-param([switch]$Release, [switch]$Measure, [switch]$NoBuild)
+param(
+    [switch]$Release, [switch]$Measure, [switch]$NoBuild,
+    # Prepare-Interop.ps1 -FavoritesOnly で準備した現行版を使う場合、旧版のDLLは上書きしない。
+    [switch]$CurrentWpf,
+    [string]$WorkRoot = "$PSScriptRoot/../measurements"
+)
 $ErrorActionPreference = 'Stop'
 $base = (Resolve-Path "$PSScriptRoot/..").Path
-$bin = Join-Path $base 'target/wpf-interop'
-$work = Join-Path $base ('measurements/interop-' + [guid]::NewGuid().ToString('N'))
+if ($CurrentWpf -and $Measure) { throw '旧版との計測には -CurrentWpf を外してください。' }
+$bin = if ($CurrentWpf) { "$base/target/wpf-favorites" } else { "$base/target/wpf-interop" }
+$work = Join-Path ([IO.Path]::GetFullPath($WorkRoot, $PWD.Path)) ('interop-' + [guid]::NewGuid().ToString('N'))
 $null = [IO.Directory]::CreateDirectory($work)
 Write-Host "検証データ $work"
 if (!$NoBuild) {
-    dotnet build "$base/tests/interop/Peer.csproj" --artifacts-path "$base/target/interop-peer" -c Release -o $bin --nologo -v:q
+    dotnet build "$base/tests/interop/Peer.csproj" --artifacts-path "$base/target/interop-peer" "-p:WpfBin=$bin" -c Release -o $bin --nologo -v:q
     if ($LASTEXITCODE) {throw 'C# build'}
 }
 $options = @('test','--manifest-path',"$base/Cargo.toml",'--locked','--no-run','--bin','FastExplorer','--message-format=json')
 if ($Release) { $options += '--release' }
+elseif ($CurrentWpf) { $options += @('--config','profile.test.package.fast-explorer.debug=1') }
 $rust = cargo @options | ForEach-Object { ConvertFrom-Json -InputObject $_ -AsHashtable } |
     Where-Object { $_.target.name -eq 'FastExplorer' -and $_.profile.test -and $_.executable } |
     Select-Object -ExpandProperty executable -First 1
@@ -52,7 +59,9 @@ function Complete-InteropPeer($job, [int]$code=0) {
 }
 function Invoke-InteropPeer($engine,$action) { Complete-InteropPeer (Start-InteropPeer $engine $action) }
 
-Copy-Item -LiteralPath "$bin/Peer.dll" -Destination "$base/target/interop-before/wpf/Peer.dll"
+if (!$CurrentWpf) {
+    Copy-Item -LiteralPath "$bin/Peer.dll" -Destination "$base/target/interop-before/wpf/Peer.dll"
+}
 New-InteropProfile 'WPFからRust😀'
 Invoke-InteropPeer WPF create
 Invoke-InteropPeer Rust from-csharp
@@ -61,7 +70,7 @@ Invoke-InteropPeer WPF schema
 $firstSchema = [IO.File]::ReadAllText("$profilePath/schema.txt")
 New-InteropProfile 'RustからWPF'
 Invoke-InteropPeer Rust create
-Invoke-InteropPeer Before baseline-read
+if (!$CurrentWpf) { Invoke-InteropPeer Before baseline-read }
 Invoke-InteropPeer WPF reverse
 Invoke-InteropPeer Rust check
 Invoke-InteropPeer WPF schema
@@ -75,23 +84,22 @@ $b=Start-InteropPeer Rust race
 Complete-InteropPeer $a
 Complete-InteropPeer $b
 Invoke-InteropPeer WPF race-check
-foreach ($action in @('block','abandon')) {
-    New-InteropProfile $action
-    $a=Start-InteropPeer WPF $action
+function Invoke-LockConflict($writer, $action, $reader, $operation, $verify, [int]$exitCode=0) {
+    New-InteropProfile "$action-$operation"
+    $a=Start-InteropPeer $writer $action
     $watch=[Diagnostics.Stopwatch]::StartNew()
     while (!(Test-Path -LiteralPath "$profilePath/holding")){
-        if ($watch.Elapsed.TotalSeconds -gt 10) {throw 'lock acquisition timeout'}
+        if ($a.App.HasExited -or $watch.Elapsed.TotalSeconds -gt 10) {throw "lock acquisition failed: $action"}
         [Threading.Thread]::Sleep(10)
     }
-    if ($action -eq 'block') {
-        Invoke-InteropPeer Rust blocked
-        Complete-InteropPeer $a
-    } else {
-        Invoke-InteropPeer Rust recover
-        Complete-InteropPeer $a 42
-        Invoke-InteropPeer WPF recovered
-    }
+    Invoke-InteropPeer $reader $operation
+    Complete-InteropPeer $a $exitCode
+    Invoke-InteropPeer WPF $verify
 }
+Invoke-LockConflict WPF block Rust blocked released
+Invoke-LockConflict WPF abandon Rust recover recovered 42
+Invoke-LockConflict Rust rust-writer WPF wpf-blocked after-wpf
+Invoke-LockConflict Rust rust-writer Rust stale-writer after-rust
 foreach ($owner in @('WPF','Rust')) {
     $peer = if ($owner -eq 'WPF') { 'Rust' } else { 'WPF' }
     New-InteropProfile "standby-$owner"

@@ -60,6 +60,16 @@ async Task<SqliteConnection> Open(bool create = false)
 }
 string? Sql(SqliteConnection c,string sql) {using var cmd=c.CreateCommand();cmd.CommandText=sql;return cmd.ExecuteScalar()?.ToString();}
 void Integrity(SqliteConnection c){Check(Sql(c,"PRAGMA integrity_check")=="ok" && Sql(c,"PRAGMA foreign_key_check")==null && Sql(c,"SELECT value FROM meta WHERE key='schema_version'")=="1");}
+void CheckWidth()
+{
+    using var widths = new SqliteConnection(new SqliteConnectionStringBuilder
+    {
+        DataSource = Path.Combine(root, "folder_column_widths.db"), Mode = SqliteOpenMode.ReadOnly
+    }.ToString());
+    widths.Open();
+    Check(Convert.ToDouble(Sql(widths, "SELECT width FROM folder_column_widths WHERE column_id='Name'")) == 321);
+    Check(Sql(widths, "PRAGMA integrity_check") == "ok");
+}
 var service=Service();
 var s=service.GetSettings();
 switch(args[0])
@@ -99,8 +109,7 @@ switch(args[0])
         Check(Sql(c,"SELECT display_name FROM tag_keys WHERE key='csharp'")=="Rust更新");
         Check((await TagAssignmentsRepository.GetTagsForPathAsync(c,folder)).Count==2);
         Integrity(c);
-        using var widths=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=Path.Combine(root,"folder_column_widths.db"),Mode=SqliteOpenMode.ReadOnly}.ToString());
-        widths.Open();Check(Convert.ToDouble(Sql(widths,"SELECT width FROM folder_column_widths WHERE column_id='Name'"))==321);
+        CheckWidth();
         break;
     }
     case "reverse":
@@ -206,13 +215,55 @@ switch(args[0])
         gate.WaitOne();
         File.WriteAllText(path+".tmp."+Guid.NewGuid().ToString("N"),"{");
         File.WriteAllText(Path.Combine(root,"holding"),"");
-        if(args[0]=="abandon"){Thread.Sleep(1200);Environment.Exit(42);}
-        Thread.Sleep(4500);gate.ReleaseMutex();tx.Rollback();break;
+        // ロック中に相手が必要な処理へ到達したことを確認してから終了・解放する。
+        var signal = args[0] == "abandon" ? "recovering" : "release";
+        Check(SpinWait.SpinUntil(() => File.Exists(Path.Combine(root, signal)), 20000));
+        if (args[0] == "abandon") Environment.Exit(42);
+        gate.ReleaseMutex();
+        tx.Rollback();
+        break;
     }
     case "recovered":
     {
         using var c=await Open();
         Integrity(c);Check(Sql(c,"SELECT display_name FROM tag_keys WHERE key='home'")=="Home" && s.IsTouchpadHistorySwipeEnabled);
+        Check(Sql(c, "SELECT count(*) FROM tag_keys WHERE display_name='Rust新規'") == "1");
+        Check((await TagAssignmentsRepository.GetTagsForPathAsync(c, folder)).Count == 1);
+        break;
+    }
+    case "wpf-blocked":
+    {
+        using var c = await Open();
+        Check(Sql(c, "SELECT display_name FROM tag_keys WHERE key='rust新規'") == "Rust新規");
+        // ここだけテスト用接続の期限を短縮。書き込み失敗時に一部だけ反映されないことも検査する。
+        c.DefaultTimeout = 1;
+        try
+        {
+            await TagKeysRepository.CreateTagKeyAsync(c, "WPF追加", "#123456", 74);
+            throw new Exception("Rustの書き込み中にWPFから保存できてしまいました");
+        }
+        catch (SqliteException ex) when (ex.SqliteErrorCode == 5) { } // SQLITE_BUSY
+        Check(Sql(c, "SELECT count(*) FROM tag_keys WHERE display_name='WPF追加'") == "0");
+        File.WriteAllText(Path.Combine(root, "release"), "");
+        c.DefaultTimeout = 3;
+        await TagKeysRepository.CreateTagKeyAsync(c, "WPF追加", "#123456", 74);
+        break;
+    }
+    case "released":
+    case "after-wpf":
+    case "after-rust":
+    {
+        using var c = await Open();
+        Check(Sql(c, "PRAGMA journal_mode") == "wal");
+        Integrity(c);
+        Check(Sql(c, "SELECT display_name FROM tag_keys WHERE key='home'") == "Home");
+        Check(Sql(c, "SELECT display_name FROM tag_keys WHERE key='rust新規'") ==
+              (args[0] == "released" ? "Rust新規" : "Rust確定"));
+        Check(Sql(c, "SELECT count(*) FROM tag_keys WHERE display_name='WPF追加'") ==
+              (args[0] == "after-wpf" ? "1" : "0"));
+        Check(Sql(c, "SELECT count(*) FROM tag_keys WHERE display_name='古い編集'") == "0");
+        Check((await TagAssignmentsRepository.GetTagsForPathAsync(c, folder)).Count == 1);
+        CheckWidth();
         break;
     }
     case "claim":
