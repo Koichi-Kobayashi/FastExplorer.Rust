@@ -22,6 +22,7 @@ pub struct Strip {
     reveal_focus: bool,
     headers: Vec<(usize, Rect)>,
     zone: Option<Rect>,
+    side: Option<Rect>,
     append: Option<Rect>,
     max_scroll: f32,
     show_tail: Option<u64>,
@@ -31,6 +32,10 @@ pub struct Strip {
 }
 
 impl Screen {
+    pub(crate) fn vertical_tabs_at(&self, pos: egui::Pos2) -> bool {
+        self.tabs.side.is_some_and(|strip| strip.contains(pos))
+    }
+
     #[cfg(test)]
     pub(crate) fn tab_rect(&self, index: usize) -> Rect {
         self.tabs.areas.iter().find(|(i, _)| *i == index).unwrap().1
@@ -107,6 +112,13 @@ impl Screen {
                 return false;
             };
             let after = trailing(area, pos, to.vertical);
+            if after
+                && !tab.locked
+                && let TabUnit::Single(id) = unit
+                && from.tabs.iter().any(|item| item.id == id && item.locked)
+            {
+                return false;
+            }
             if !released {
                 indicator(
                     ui,
@@ -271,6 +283,7 @@ impl Strip {
         self.outside = None;
         self.append = None;
         self.max_scroll = 0.;
+        self.side = side.map(|r| r.intersect(ui.clip_rect()));
         self.zone = Some(
             side.map_or_else(
                 || bar.with_max_x(bar.right() - 44.0),
@@ -612,8 +625,8 @@ impl Strip {
     ) {
         let t = &app.tabs[idx];
         let mut r = bounds.shrink(2.0);
-        if let Some(group) = t.group.and_then(|id| app.groups.get(&id)) {
-            let [red, green, blue] = group.color;
+        if let Some(id) = t.group.filter(|id| app.groups.contains_key(id)) {
+            let [red, green, blue] = groups::displayed_color(app, id);
             let color = Color::from_rgb(red, green, blue);
             if app.vertical {
                 ui.painter()
@@ -717,7 +730,7 @@ impl Strip {
         if resp.secondary_clicked()
             && let Some(point) = context_menu::cursor_position()
         {
-            out.push(Message::TabMenu(t.id, point));
+            out.push(Message::TabMenu(t.id, point, self.split));
         }
         let hover = resp.hovered() || ui.rect_contains_pointer(close);
         if let Some(path) = location.filter(|p| !p.as_os_str().is_empty()) {
@@ -804,7 +817,7 @@ fn show_member(
         return true;
     };
     if idx == 0 || app.tabs[idx - 1].group != Some(id) {
-        let r = groups::header(ui, p, id, group, size, out);
+        let r = groups::header(ui, p, id, app, size, out);
         strip.headers.push((idx, r.intersect(ui.clip_rect())));
         strip.register_row(ui, TabUnit::Group(id), r, p);
     }

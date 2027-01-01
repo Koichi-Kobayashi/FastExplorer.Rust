@@ -199,7 +199,7 @@ pub enum Message {
     Vertical(bool),
     Settings,
     Preferences(Preferences, crate::background::Design),
-    TabMenu(u64, POINT),
+    TabMenu(u64, POINT, bool),
     MoveTab(u64, u64),
     AppendTab(u64, u64),
     TabStripMenu,
@@ -2604,9 +2604,9 @@ impl Explorer {
                     self.prune_groups();
                 }
             }
-            Message::TabMenu(id, point) => {
+            Message::TabMenu(id, point, split) => {
                 if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
-                    match context_menu::tab(point, self, index) {
+                    match context_menu::tab(point, self, index, split) {
                         Ok(Some(action)) => self.tab_command(index, action, context),
                         Ok(None) => {}
                         Err(e) => self.note = e.to_string(),

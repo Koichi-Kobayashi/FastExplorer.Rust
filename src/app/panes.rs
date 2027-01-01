@@ -2,6 +2,15 @@
 use super::*;
 
 impl Explorer {
+    pub fn start_split_at(&mut self, path: PathBuf, ctx: &Workers) {
+        // 初期化用のホームを「戻る」に残さず、複製と同じく現在地だけを持つ。
+        let tab = self.current();
+        tab.history = Default::default();
+        tab.history.visit(path);
+        tab.deferred = true;
+        self.activate_deferred(ctx);
+    }
+
     pub fn other_pane(&self, ctx: &Workers) -> Self {
         let mut pane = Self::create(None);
         pane.waiting_session = false;
@@ -64,6 +73,18 @@ impl Explorer {
         }
     }
 
+    pub(crate) fn can_send_to_pane(&self, index: usize, split: bool) -> bool {
+        self.tabs.get(index).is_some_and(|tab| {
+            (split || !tab.locked)
+                && !tab.loading
+                && !tab.filtering()
+                && !tab.bin.as_ref().is_some_and(|b| b.pending())
+                && !self.busy
+                && !self.modal_open()
+                && self.edit.is_none()
+        })
+    }
+
     pub fn move_to(
         &mut self,
         unit: TabUnit,
@@ -80,12 +101,9 @@ impl Explorer {
             || other.modal_open()
             || self.edit.is_some()
             || other.edit.is_some()
-            || self.tabs[range.clone()].iter().any(|t| {
-                t.loading
-                    || t.filtering()
-                    || t.bin.as_ref().is_some_and(|b| b.pending())
-                    || (t.locked && matches!(unit, TabUnit::Single(_)))
-            })
+            || self.tabs[range.clone()]
+                .iter()
+                .any(|t| t.loading || t.filtering() || t.bin.as_ref().is_some_and(|b| b.pending()))
         {
             return false;
         }
@@ -101,6 +119,11 @@ impl Explorer {
                     };
                     (boundary, None)
                 } else {
+                    // ペインをまたいでもロック済みは未ロックより前。WPFと同じく
+                    // 未ロックの直後を明示された場合は、意図しない位置へ移さない。
+                    if self.tabs[range.start].locked && after && !other.tabs[i].locked {
+                        return false;
+                    }
                     (i + usize::from(after), other.tabs[i].group)
                 }
             }
@@ -123,9 +146,13 @@ impl Explorer {
         } else {
             0
         };
+        let after_single =
+            matches!(unit, TabUnit::Single(_)).then(|| self.after_close(range.start));
         let mut moving = self.tabs.drain(range.clone()).collect::<Vec<_>>();
         self.ensure_home_if_empty();
-        let next = if self.active >= range.end {
+        let next = if let Some(next) = after_single {
+            next
+        } else if self.active >= range.end {
             self.active - range.len()
         } else {
             self.active.min(range.start).min(self.tabs.len() - 1)
@@ -311,11 +338,14 @@ mod tests {
         t.select(0, false, false);
         t.offset = 48.0;
         t.locked = true;
-        assert!(!left.move_to(TabUnit::Single(0), &mut right, None));
-        left.current().locked = false;
+        assert!(!left.move_to(TabUnit::Single(0), &mut right, Some((0, true))));
+        assert!(left.detachable(0).is_none());
+        assert_eq!(left.tabs.len(), 1);
         assert!(left.move_to(TabUnit::Single(0), &mut right, None));
         assert!(left.current().history.is_home());
+        assert_eq!(right.active, 0);
         let moved = right.current();
+        assert!(moved.locked);
         assert_eq!(moved.history.back(), Some(Path::new("親")));
         assert!(Arc::ptr_eq(&files, &moved.entries));
         assert!(moved.selection.contains(0));

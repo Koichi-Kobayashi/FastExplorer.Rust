@@ -326,7 +326,12 @@ pub fn tab_strip(point: POINT, restore: bool) -> Result<Option<TabCommand>> {
     Ok(menu.show(point, TPM_LEFTALIGN))
 }
 
-pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Option<TabCommand>> {
+pub fn tab(
+    point: POINT,
+    app: &crate::app::Explorer,
+    index: usize,
+    split: bool,
+) -> Result<Option<TabCommand>> {
     let tab = &app.tabs[index];
     let (locked, count, vertical, restore) =
         (tab.locked, app.tabs.len(), app.vertical, app.can_restore());
@@ -360,7 +365,7 @@ pub fn tab(point: POINT, app: &crate::app::Explorer, index: usize) -> Result<Opt
     menu.option(
         tr("反対側のペインへ移動"),
         OtherPane,
-        !locked && !tab.loading && !tab.filtering() && !app.busy,
+        app.can_send_to_pane(index, split),
         false,
     )?;
     menu.option(

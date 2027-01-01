@@ -8,6 +8,18 @@ pub(super) enum Target {
     At(POINT),
 }
 
+impl Tab {
+    // 複製と初回分割は同じ場所から始める。初期表示がホームのまま
+    // 最初のフォルダーを読み込んでいる場合は、読込先のメタデータを優先する。
+    pub(crate) fn copy_location(&self) -> Option<&Path> {
+        self.history
+            .location()
+            .filter(|p| !p.as_os_str().is_empty())
+            .or(self.pending_path.as_deref())
+            .or_else(|| self.history.location())
+    }
+}
+
 impl Explorer {
     pub fn receive_session(
         session: crate::session::Session,
@@ -211,7 +223,15 @@ impl Explorer {
             CreateGroup => {
                 let id = tab.id;
                 self.cancel_edit();
-                self.group_editor = Some(view::groups::Editor::create(id));
+                // WPFと同じく先に所属を確定する。Escでは名前と色の変更だけを取り消す。
+                let group = groups::Group {
+                    name: crate::language::tr("新しいタブグループ").into(),
+                    ..Default::default()
+                };
+                self.group_action(groups::GroupAction::Create(id, group), context);
+                if let Some(group) = self.tabs.iter().find(|t| t.id == id).and_then(|t| t.group) {
+                    self.group_action(groups::GroupAction::Edit(group), context);
+                }
             }
             Assign(group) => self.assign(index, group),
             ToggleLock => {
@@ -223,7 +243,7 @@ impl Explorer {
                 self.normalize_tabs();
             }
             Duplicate => {
-                let Some(path) = tab.history.location().or(tab.pending_path.as_deref()) else {
+                let Some(path) = tab.copy_location() else {
                     return;
                 };
                 let mut copy = Tab::new(self.next_tab);
@@ -340,6 +360,99 @@ mod tests {
         app.tab_command(0, TabCommand::Restore, &workers);
         assert_eq!(app.tabs.len(), 2);
         assert!(!app.current().locked);
+    }
+
+    #[test]
+    fn cancel_new_group_editor_keeps_the_new_membership_and_default_style() {
+        let ctx = egui::Context::default();
+        let workers = Workers::new(ctx.clone());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(PathBuf::new());
+        app.current().locked = true;
+        app.update(Message::AddTab, &workers);
+        let selected = app.current().id;
+        app.tab_command(0, TabCommand::CreateGroup, &workers);
+        let group = app.tabs[0].group.expect("編集前にグループを作成");
+        let initial = app.groups[&group].clone();
+        let mut editor = app.group_editor.take().unwrap();
+        let mut messages = Vec::new();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                pressed: true,
+                modifiers: Default::default(),
+                repeat: false,
+                physical_key: None,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            assert!(editor.show(ui, &mut messages));
+        })
+        .textures_delta
+        .clear();
+        assert!(messages.is_empty());
+        assert_eq!(app.tabs[0].group, Some(group));
+        assert_eq!(app.groups[&group], initial);
+        assert_eq!(app.current().id, selected);
+        app.group_action(groups::GroupAction::Ungroup(group), &workers);
+        assert!(app.tabs[0].locked && app.tabs[0].group.is_none());
+        assert_eq!(app.tabs.len(), 2);
+    }
+
+    #[test]
+    fn duplicate_from_home_uses_the_first_pending_location() {
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(PathBuf::new());
+        let path = Path::new(r"C:\読込中");
+        app.current().pending_path = Some(path.into());
+        app.tab_command(0, TabCommand::Duplicate, &workers);
+        assert_eq!(app.current().history.current(), Some(path));
+        assert!(app.current().deferred);
+        assert!(app.tabs[0].history.is_home());
+    }
+
+    #[test]
+    fn duplicate_is_unlocked_after_group_locks_with_independent_view_and_history() {
+        let workers = Workers::new(egui::Context::default());
+        for vertical in [true, false] {
+            let mut app = Explorer::create(None);
+            app.vertical = vertical;
+            app.groups.insert(1, groups::Group::default());
+            app.tabs = (0..3)
+                .map(|id| {
+                    let mut tab = Tab::new(id);
+                    tab.group = Some(1);
+                    tab.locked = id < 2;
+                    tab.history.visit(r"C:\親".into());
+                    tab.history.visit(r"C:\親\資料".into());
+                    tab
+                })
+                .collect();
+            app.next_tab = 3;
+            app.groups.get_mut(&1).unwrap().expanded = false;
+            app.tabs[0].filter = "文書*".into();
+            app.tabs[0].sort.column = Column::Size;
+            app.tabs[0].sort.descending = true;
+            app.tab_command(0, TabCommand::Duplicate, &workers);
+            assert_eq!(app.active, 2);
+            assert_eq!(
+                app.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+                [0, 1, 3, 2]
+            );
+            let tab = &app.tabs[app.active];
+            assert_eq!(tab.group, Some(1));
+            assert!(app.groups[&1].expanded && !tab.locked);
+            assert_eq!(tab.filter, "文書*");
+            assert_eq!(tab.sort.column, Column::Size);
+            assert!(tab.sort.descending);
+            assert_eq!(tab.history.location(), app.tabs[0].history.location());
+            assert!(tab.history.back().is_none());
+            assert!(app.tabs[0].history.back().is_some());
+            app.current().filter.clear();
+            assert_eq!(app.tabs[0].filter, "文書*");
+        }
     }
 
     #[test]

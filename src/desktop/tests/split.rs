@@ -31,6 +31,157 @@ fn press_release(key: Key, modifiers: Modifiers) -> Vec<Event> {
 }
 
 #[test]
+fn first_split_copies_only_the_location_even_for_locked_tag_tabs() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    for location in [Path::new("tag:資料📁"), root.path(), Path::new("")] {
+        let mut d = Desktop::new(Explorer::create(None), Workers::prepare(), None, None);
+        let left = &mut d.left.explorer;
+        left.groups.insert(1, Default::default());
+        let tab = &mut left.tabs[0];
+        tab.history.visit("tag:以前".into());
+        tab.history.visit(location.into());
+        tab.locked = true;
+        tab.group = Some(1);
+        tab.filter = "親だけ".into();
+        tab.preview = Some(260.0);
+        d.action(false, PaneAction::Toggle);
+        assert!(d.split && !d.right_active);
+        let right = d.right.as_mut().unwrap();
+        wait_for_folder(right);
+        let tab = &right.explorer.tabs[0];
+        assert_eq!(tab.history.location(), Some(location));
+        assert!(tab.history.back().is_none());
+        assert!(tab.group.is_none() && !tab.locked);
+        assert!(tab.filter.is_empty() && tab.preview.is_none());
+        let tab = &d.left.explorer.tabs[0];
+        assert!(tab.locked && tab.group == Some(1));
+        assert_eq!(tab.history.back(), Some(Path::new("tag:以前")));
+    }
+    Ok(())
+}
+
+#[test]
+fn right_click_on_opposite_vertical_strip_keeps_refresh_in_the_current_pane() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut d = split_desktop();
+    for pane in [&mut d.left, d.right.as_mut().unwrap()] {
+        pane.explorer.vertical = true;
+        open(pane, temp.path());
+    }
+    draw(&mut d, vec![]);
+    let ctx = d.left.workers.ctx();
+    // メニューの選択は行わず、入力フックで押下・解放後の宛先を調べる。
+    let right_click = |d: &mut Desktop, pos| {
+        let mut input = egui::RawInput {
+            events: [true, false]
+                .map(|pressed| Event::PointerButton {
+                    button: PointerButton::Secondary,
+                    pos,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                })
+                .into(),
+            ..Default::default()
+        };
+        d.raw_input_hook(&ctx, &mut input);
+    };
+    for right in [false, true] {
+        d.right_active = right;
+        let tab = d.pane(!right).view.tab_rect(0).center();
+        right_click(&mut d, tab);
+        assert_eq!(d.right_active, right);
+        let previous = d.pane(!right).explorer.tabs[0].request;
+        draw(&mut d, press_release(Key::F5, Modifiers::NONE));
+        assert!(d.pane(right).explorer.tabs[0].loading);
+        assert!(d.pane(!right).explorer.tabs[0].request == previous);
+        wait_for_folder(d.active());
+        let other = d.bounds.unwrap()[usize::from(!right)];
+        right_click(&mut d, other.right_center() - egui::vec2(48., 0.));
+        assert_ne!(d.right_active, right);
+    }
+    Ok(())
+}
+
+#[test]
+fn narrow_split_keeps_filter_and_more_separate_in_both_panes() {
+    let mut d = split_desktop();
+    let ctx = d.left.workers.ctx();
+    ctx.enable_accesskit();
+    for (scale, ratio) in [(1., 0.1), (1.25, 0.9), (1.5, 0.1), (2., 0.9)] {
+        d.ratio = ratio;
+        for language in crate::language::Language::all() {
+            language.with_active(|| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(770., 440.),
+                    )),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&input.viewport_id)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let mut frame = ctx.run_ui(input, |ui| d.draw_content(ui));
+                frame.textures_delta.clear();
+                let tree = frame.platform_output.accesskit_update.unwrap();
+                let mut filters = Vec::new();
+                let mut more = Vec::new();
+                for (_, node) in &tree.nodes {
+                    if node.author_id() == Some("FileListFilter") {
+                        filters.push(node.bounds().unwrap());
+                    }
+                    if node.label() == Some(crate::language::tr("その他の操作")) {
+                        more.push(node.bounds().unwrap());
+                    }
+                }
+                assert_eq!(filters.len(), 2);
+                assert_eq!(more.len(), 2);
+                filters.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+                more.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+                for i in 0..2 {
+                    assert!(filters[i].x0 < filters[i].x1 && filters[i].x1 < more[i].x0);
+                    assert!(more[i].x0 < more[i].x1);
+                }
+                assert!(more[0].x1 < filters[1].x0);
+                assert_eq!(d.ratio, ratio);
+            });
+        }
+    }
+}
+
+#[test]
+fn menu_moves_locked_tabs_only_between_open_panes() {
+    use crate::app::TabUnit;
+    for split in [false, true] {
+        for locked in [false, true] {
+            let mut d = split_desktop();
+            if !split {
+                d.action(false, PaneAction::Toggle);
+            }
+            let tab = &mut d.left.explorer.tabs[0];
+            tab.locked = locked;
+            let id = tab.id;
+            let permitted = split || !locked;
+            assert_eq!(d.left.explorer.can_send_to_pane(0, split), permitted);
+            d.action(false, PaneAction::Move(TabUnit::Single(id)));
+            assert_eq!(d.split, permitted);
+            if permitted {
+                assert!(d.left.explorer.tabs[0].history.is_home());
+                assert!(d.right_active);
+                let target = &d.right.as_ref().unwrap().explorer;
+                assert_eq!(target.tabs[target.active].locked, locked);
+                assert_eq!(target.tabs.len(), 2);
+            } else {
+                assert!(d.left.explorer.tabs[0].locked);
+                assert_eq!(d.right.as_ref().unwrap().explorer.tabs.len(), 1);
+            }
+        }
+    }
+}
+
+#[test]
 fn startup_right_list_is_received_before_drawing_even_when_right_is_active() -> io::Result<()> {
     let profile = tempfile::tempdir()?;
     let folder = profile.path().join("右の初期表示");

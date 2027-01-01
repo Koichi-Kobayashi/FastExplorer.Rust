@@ -331,17 +331,16 @@ impl Desktop {
                     .right
                     .is_none()
                     .then(|| {
-                        self.left.explorer.tabs[self.left.explorer.active]
-                            .history
-                            .current()
-                            .map(std::path::Path::to_owned)
+                        let tab = &self.left.explorer.tabs[self.left.explorer.active];
+                        tab.copy_location().map(std::path::Path::to_owned)
                     })
                     .flatten();
                 self.enable_right();
-                if let (Some(folder), Some(right)) = (folder, self.right.as_mut()) {
-                    right
-                        .explorer
-                        .update(Message::Navigate(folder), &right.workers);
+                if let (Some(folder), Some(right)) = (folder, self.right.as_mut())
+                    && !folder.as_os_str().is_empty()
+                {
+                    // 仮想パスもそのまま開く。左のロック・グループ・選択や移動履歴は複製しない。
+                    right.explorer.start_split_at(folder, &right.workers);
                 }
             }
             PaneAction::Command { right, input } => {
@@ -355,6 +354,18 @@ impl Desktop {
                 }
             }
             PaneAction::Move(id) => {
+                if let crate::app::TabUnit::Single(tab) = id {
+                    let split = self.split;
+                    let source = &self.pane(from_right).explorer;
+                    if !source
+                        .tabs
+                        .iter()
+                        .position(|t| t.id == tab)
+                        .is_some_and(|index| source.can_send_to_pane(index, split))
+                    {
+                        return;
+                    }
+                }
                 self.enable_right();
                 if let Some(right) = &mut self.right {
                     let (from, to) = if from_right {
@@ -481,9 +492,18 @@ impl Desktop {
         };
         ui.painter().rect_filled(bar, 0, ui.visuals().panel_fill);
         ui.painter()
-            .vline(bar.center().x, bar.y_range(), (2.0, color));
+            .vline(bar.center().x, bar.y_range(), (1.0, color));
+        let left_vertical = self.left.explorer.vertical;
+        let right_vertical = right.explorer.vertical;
         self.left.draw_in(ui, panes[0], "left", !self.right_active);
         right.draw_in(ui, panes[1], "right", self.right_active);
+        // 縦タブの右クリックでは操作側を変えない。反対側のメニューで向きを変更した場合も
+        // この後の共有設定の同期で変更を元に戻さない。
+        if left_vertical != self.left.explorer.vertical {
+            right.explorer.vertical = self.left.explorer.vertical;
+        } else if right_vertical != right.explorer.vertical {
+            self.left.explorer.vertical = right.explorer.vertical;
+        }
         // 両方の描画が終わった時点で、今のフレームの見出し位置を使って判定する。
         let (from, to) = if self.right_active {
             (&mut *right, &mut self.left)
@@ -525,7 +545,7 @@ impl Desktop {
             && response.interact_rect.is_positive()
             && panes[usize::from(!self.right_active)].contains_rect(response.interact_rect)
             && !egui::Popup::is_any_open(ui.ctx())
-            && !ui.input(|i| i.pointer.any_down())
+            && !ui.input(|i| i.pointer.any_down() || i.pointer.secondary_released())
         {
             self.right_active = !self.right_active;
             ui.ctx().request_repaint();
@@ -535,9 +555,11 @@ impl Desktop {
 
 // 最小幅は狭いウィンドウでも左右の移動ボタンとパス欄を確保できる範囲に制限する。
 fn layout(r: Rect, ratio: f32) -> ([Rect; 2], Rect) {
+    // WPF の仕切り線は 1 DIP、操作範囲は 4 DIP。狭い場合も両側に
+    // 絞り込みと「…」を残し、表示の補正で保存済みの比率を変更しない。
     let min = (r.width() * 0.5).min(340.0);
     let x = r.left() + (r.width() * ratio).clamp(min, (r.width() - min).max(min));
-    let bar = r.with_min_x(x - 3.0).with_max_x(x + 3.0);
+    let bar = r.with_min_x(x - 2.0).with_max_x(x + 2.0);
     ([r.with_max_x(bar.left()), r.with_min_x(bar.right())], bar)
 }
 
@@ -652,11 +674,21 @@ impl eframe::App for Desktop {
         if let Some(bounds) = self.bounds {
             for event in &input.events {
                 if let egui::Event::PointerButton {
-                    pos, pressed: true, ..
+                    pos,
+                    button,
+                    pressed: true,
+                    ..
                 } = event
                     && let Some(index) = bounds.iter().position(|r| r.contains(*pos))
                     && self.right_active != (index == 1)
                 {
+                    // 反対側の縦タブを右クリックした場合、メニューだけをそのペインで開く。
+                    // 閉じた後の F5 や Delete の宛先は、それまで操作していた一覧のまま。
+                    if *button == egui::PointerButton::Secondary
+                        && self.pane(index == 1).view.vertical_tabs_at(*pos)
+                    {
+                        continue;
+                    }
                     if !dismissed {
                         let active = self.active();
                         active.explorer.update(Message::Cancel, &active.workers);
@@ -1383,6 +1415,7 @@ mod tests {
                 let area = Rect::from_min_size(egui::pos2(200.0, 0.0), egui::vec2(width, 600.0));
                 let ([left, right], bar) = layout(area, ratio);
                 assert!(left.width() >= 282.0 && right.width() >= 282.0);
+                assert_eq!(bar.width(), 4.0);
                 assert_eq!(left.right(), bar.left());
                 assert_eq!(right.left(), bar.right());
                 assert_eq!(right.right(), area.right());

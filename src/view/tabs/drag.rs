@@ -34,20 +34,27 @@ pub(super) fn splitter(
         || from.modal_open()
         || to.modal_open()
         || !ui.is_enabled()
-        || !from
-            .tabs
-            .iter()
-            .any(|t| t.id == id && !t.locked && !t.loading && !t.filtering())
     {
         return false;
     }
+    let Some(source) = from
+        .tabs
+        .iter()
+        .find(|t| t.id == id && !t.loading && !t.filtering())
+    else {
+        return false;
+    };
     if !released {
         ui.painter()
             .rect_filled(divider, 0, ui.visuals().selection.stroke.color);
         return false;
     }
-    // WPFと同じく、反対側のロック済みタブのすぐ後ろに挿入する。
-    let anchor = to.tabs.iter().find(|t| !t.locked).map(|t| (t.id, false));
+    // WPFと同じく、移動先で同じロック状態の最初のタブの直前へ挿入する。
+    let anchor = to
+        .tabs
+        .iter()
+        .find(|t| t.locked == source.locked)
+        .map(|t| (t.id, false));
     from.move_to(unit, to, anchor)
 }
 
@@ -239,7 +246,13 @@ mod tests {
     }
 
     #[test]
-    fn splitter_moves_only_released_unlocked_horizontal_tabs_after_locked_prefix() {
+    fn splitter_moves_released_horizontal_tabs_to_the_matching_lock_region() {
+        for locked in [false, true] {
+            check_splitter(locked);
+        }
+    }
+
+    fn check_splitter(locked: bool) {
         let mut from = Explorer::create(None);
         let mut to = Explorer::create(None);
         from.tabs[0].history.visit(r"C:\test".into());
@@ -262,20 +275,22 @@ mod tests {
             from.vertical = true;
             assert!(!splitter(ui, &mut from, &mut to, single, divider, true));
             from.vertical = false;
-            from.tabs[0].locked = true;
-            assert!(!splitter(ui, &mut from, &mut to, single, divider, true));
-            from.tabs[0].locked = false;
+            from.tabs[0].locked = locked;
             assert!(!splitter(ui, &mut from, &mut to, single, divider, false));
             assert_eq!(to.tabs.len(), 2);
             assert!(splitter(ui, &mut from, &mut to, single, divider, true));
         })
         .textures_delta
         .clear();
-        assert_eq!(to.active, 1);
+        assert_eq!(to.active, usize::from(!locked));
         assert_eq!(to.tabs.len(), 3);
         assert!(to.tabs[0].locked);
         assert_eq!(to.tabs[2].id, 51);
-        assert_eq!(to.tabs[1].history.current(), Some(Path::new(r"C:\test")));
+        assert_eq!(to.tabs[to.active].locked, locked);
+        assert_eq!(
+            to.tabs[to.active].history.current(),
+            Some(Path::new(r"C:\test"))
+        );
     }
 
     #[test]
