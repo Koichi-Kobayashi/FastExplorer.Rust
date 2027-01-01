@@ -106,6 +106,10 @@ fn local_pwsh(path: &Path) -> bool {
     true
 }
 
+// Windows PowerShell 5.1 の起動時だけ角括弧がワイルドカードとして展開される。
+// コマンドは固定し、ユーザーのパスをコマンド行に連結しない。
+const LITERAL_LOCATION: &str = r"Microsoft.PowerShell.Management\Set-Location -LiteralPath $env:FASTEXPLORER_START_DIRECTORY; $env:FASTEXPLORER_START_DIRECTORY = $null";
+
 fn launch(
     program: Program,
     path: &Path,
@@ -204,9 +208,18 @@ fn launch(
                 cmd.args(["-d", "."]).current_dir(path);
             }
             Program::PowerShell => {
-                cmd.arg("-NoProfile")
-                    .current_dir(path)
-                    .creation_flags(CREATE_NEW_CONSOLE.0);
+                cmd.arg("-NoProfile").creation_flags(CREATE_NEW_CONSOLE.0);
+                if exe
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("powershell.exe"))
+                    && path.as_os_str().as_encoded_bytes().contains(&b'[')
+                {
+                    cmd.current_dir(dir)
+                        .env("FASTEXPLORER_START_DIRECTORY", path)
+                        .args(["-NoExit", "-Command", LITERAL_LOCATION]);
+                } else {
+                    cmd.current_dir(path);
+                }
             }
             Program::Cmd => {
                 cmd.args(["/D", "/V:OFF"])
@@ -250,6 +263,83 @@ fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "標準配置の PowerShell 7 と Windows PowerShell を非表示で起動する"]
+    fn installed_shells_keep_the_literal_working_directory() -> io::Result<()> {
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        let temp = tempfile::tempdir()?;
+        let work = temp.path().join("日本語📁 & %TEMP% [資料] 'テスト'");
+        fs::create_dir(&work)?;
+        let seven = known_path(&FOLDERID_ProgramFiles)?.join(r"PowerShell\7\pwsh.exe");
+        let system = known_path(&FOLDERID_System)?.join(r"WindowsPowerShell\v1.0\powershell.exe");
+        for expected in [&seven, &system] {
+            // 2回目は Windows 標準の候補だけを有効にする。別の実行ファイルへは進まない。
+            launch(
+                Program::Default,
+                &work,
+                |id| {
+                    (*id == FOLDERID_System || (expected == &seven && *id == FOLDERID_ProgramFiles))
+                        .then(|| known_path(id).ok())
+                        .flatten()
+                },
+                || None,
+                |cmd| {
+                    assert_eq!(Path::new(cmd.get_program()), expected);
+                    // 対話用の -NoExit の代わりに、表示せず作業場所だけを返して終了する。
+                    let mut probe = Command::new(cmd.get_program());
+                    probe
+                        .creation_flags(CREATE_NO_WINDOW.0)
+                        .current_dir(cmd.get_current_dir().unwrap())
+                        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
+                    const PRINT: &str = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); [Console]::Write($PWD.ProviderPath)";
+                    if expected == &system {
+                        assert_eq!(
+                            cmd.get_args().collect::<Vec<_>>(),
+                            ["-NoProfile", "-NoExit", "-Command", LITERAL_LOCATION]
+                        );
+                        for (key, value) in cmd.get_envs() {
+                            probe.env(key, value.unwrap());
+                        }
+                        probe.arg(format!("{LITERAL_LOCATION}; {PRINT}"));
+                    } else {
+                        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-NoProfile"]);
+                        probe.arg(PRINT);
+                    }
+                    let output = probe.output()?;
+                    assert!(output.status.success());
+                    let actual = String::from_utf8(output.stdout).map_err(io::Error::other)?;
+                    assert_eq!(fs::canonicalize(actual)?, fs::canonicalize(&work)?);
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_powershell_uses_literal_path_for_brackets() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("[資料] & $x '試験'");
+        fs::create_dir(&path)?;
+        launch(
+            Program::PowerShell,
+            &path,
+            |id| (*id == FOLDERID_System).then(|| temp.path().into()),
+            || None,
+            |cmd| {
+                assert_eq!(
+                    cmd.get_args().collect::<Vec<_>>(),
+                    ["-NoProfile", "-NoExit", "-Command", LITERAL_LOCATION]
+                );
+                assert_eq!(cmd.get_current_dir(), Path::new(cmd.get_program()).parent());
+                assert!(cmd.get_envs().any(
+                    |(k, v)| k == "FASTEXPLORER_START_DIRECTORY" && v == Some(path.as_os_str())
+                ));
+                Ok(())
+            },
+        )
+    }
 
     #[test]
     fn registered_pwsh_precedes_windows_powershell_without_starting_a_process() -> io::Result<()> {
