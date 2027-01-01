@@ -1,5 +1,7 @@
 //! GPUI では同一 App に独立したウィンドウを開けるため、フォルダー名を
 //! コマンドラインで渡したり、通常版のセッションファイルを経由したりしない。
+pub(super) mod peer;
+
 use super::{Explorer, Group, Page, TabUi, index};
 use crate::{
     gui::{columns::Columns, model::Action, profile::Saved, startup_error, window_options},

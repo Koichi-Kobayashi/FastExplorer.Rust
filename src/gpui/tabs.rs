@@ -502,13 +502,14 @@ enum Cmd {
     OtherPane(bool),
     NewWindow,
     MoveWindow,
+    Existing(transfer::peer::Peer, bool),
     Layout,
     Restore(u64),
     Clear,
 }
 
 impl Explorer {
-    fn commands_for(&self, popup: &Popup) -> Vec<(String, Cmd)> {
+    fn commands_for(&self, popup: &Popup, cx: &gpui::App) -> Vec<(String, Cmd)> {
         use Cmd::*;
         let mut items = Vec::new();
         match popup {
@@ -538,6 +539,14 @@ impl Explorer {
                         crate::language::tr("新しいウィンドウへ移動").into(),
                         MoveWindow,
                     ));
+                }
+                if !tab.loading && !self.any_pane_blocked(cx) {
+                    for peer in self.peers(cx) {
+                        items.push((peer.label(false), Existing(peer, false)));
+                        if self.pages[i].can_move() {
+                            items.push((peer.label(true), Existing(peer, true)));
+                        }
+                    }
                 }
                 items.push(("反対のペインに複製".into(), OtherPane(true)));
                 if self.pages[i].can_move() {
@@ -694,6 +703,9 @@ impl Explorer {
                     Cmd::OtherPane(copy) => return self.send_tab(i, copy, cx),
                     Cmd::NewWindow => return self.open_window(i, cx),
                     Cmd::MoveWindow => return self.transfer_window(i, true, cx),
+                    Cmd::Existing(peer, moving) => {
+                        return self.send_to_peer(i, peer, moving, window, cx);
+                    }
                     _ => {}
                 }
             }
@@ -875,7 +887,7 @@ impl Explorer {
                     .w(px(360.))
                     .child(div().p(px(7.)).text_color(rgb(p.sub)).child("閉じたタブ"));
             }
-            for (i, (label, cmd)) in self.commands_for(popup).into_iter().enumerate() {
+            for (i, (label, cmd)) in self.commands_for(popup, cx).into_iter().enumerate() {
                 menu = menu.child(
                     menu_item(i, p)
                         .when_some(
