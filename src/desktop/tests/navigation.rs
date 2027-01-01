@@ -10,6 +10,33 @@ fn key(d: &mut Desktop, k: Key, modifiers: Modifiers) {
 }
 
 #[test]
+fn escape_uses_focus_even_with_the_navigation_pane_open() {
+    for navigation_focused in [false, true] {
+        let mut d = split_desktop();
+        d.left.explorer.pane = true;
+        key(&mut d, Key::Home, Modifiers::NONE);
+        assert_eq!(d.left.explorer.tabs[0].single_index(), Some(0));
+        if navigation_focused {
+            d.left
+                .workers
+                .ctx()
+                .memory_mut(|m| m.request_focus(egui::Id::unique("nav-toggle")));
+        }
+        key(&mut d, Key::Escape, Modifiers::NONE);
+        // サイドメニューを閉じる操作と一覧の選択解除を一度に行わない。
+        assert_eq!(d.left.explorer.pane, !navigation_focused);
+        let tab = &d.left.explorer.tabs[0];
+        assert_eq!(tab.single_index(), navigation_focused.then_some(0));
+        assert_eq!(tab.cursor, Some(0));
+        assert!(
+            d.right.as_ref().unwrap().explorer.tabs[0]
+                .single_index()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn sort_space_requires_two_distinct_presses_before_egui_detects_repeat() {
     let space = || press(Key::Space, Modifiers::NONE);
     for release in [false, true] {
