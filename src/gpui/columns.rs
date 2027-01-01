@@ -389,6 +389,35 @@ impl Explorer {
                         })),
                 );
         }
+        // セルの外側はクリップされる。境界線の両側から同じ列を操作できるように、
+        // 右隣のセルにも左端の判定を置く。境界線自体も操作領域の内側に描く。
+        let resize_handle = |column: Column, left: bool| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .when(left, |d| d.left_0())
+                .when(!left, |d| {
+                    d.right_0().border_r_1().border_color(rgb(p.line))
+                })
+                .w(px(5.))
+                .cursor(CursorStyle::ResizeColumn)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.focus_list(window, cx);
+                        if e.click_count == 2 {
+                            this.columns.drag = None;
+                            this.fit_column(column, window);
+                            cx.notify();
+                        } else {
+                            this.columns.begin(column, e.position.x, true);
+                        }
+                    }),
+                )
+        };
+        let mut previous = None;
         for (column, width) in self.columns.columns() {
             let target = self
                 .columns
@@ -411,8 +440,6 @@ impl Explorer {
                         .text_color(rgb(p.accent)),
                     )
                 })
-                .border_r_1()
-                .border_color(rgb(p.line))
                 .when(target, |d| d.bg(rgb(p.select)))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -421,29 +448,9 @@ impl Explorer {
                         this.columns.begin(column, e.position.x, false);
                     }),
                 )
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .right_0()
-                        .w(px(6.))
-                        .cursor(CursorStyle::ResizeColumn)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.focus_list(window, cx);
-                                if e.click_count == 2 {
-                                    this.columns.drag = None;
-                                    this.fit_column(column, window);
-                                    cx.notify();
-                                } else {
-                                    this.columns.begin(column, e.position.x, true);
-                                }
-                            }),
-                        ),
-                );
+                .child(resize_handle(column, false))
+                .when_some(previous, |cell, prev| cell.child(resize_handle(prev, true)));
+            previous = Some(column);
             header = header.child(item);
         }
         header
