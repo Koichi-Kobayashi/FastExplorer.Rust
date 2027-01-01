@@ -76,16 +76,25 @@ fn absent(path: &Path) -> bool {
         .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
-// 一覧外の /move は通常ファイル1件だけを同じボリューム内で移動する。
-// シェルへの再依頼や、別ボリュームへのコピー＋元削除には切り替えない。
+// 一覧外の /move はハンドルで移動できる1件だけを扱う。
+// フォルダーを再帰的にたどらず、コピー後の元削除や既存の木への結合は行わない。
 #[derive(Clone)]
-pub(crate) struct FileMove(Step);
+pub(crate) struct CommandMove(Step);
 
-impl FileMove {
+impl CommandMove {
     pub(crate) fn capture(visible: &Path, path: &Path, to: &Path) -> Option<Self> {
-        let step = external_step(visible, path, to)?;
-        let blocked = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
-        (step.version.attrs & blocked.0 == 0 && absent(to)).then_some(Self(step))
+        let mut step = external_step(visible, path, to)?;
+        let blocked = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+        if step.version.attrs & blocked.0 != 0 || !absent(to) {
+            return None;
+        }
+        if step.moves_directory() {
+            if step.destination.contains(step.version) {
+                return None;
+            }
+            step.kind = Kind::CommandFolderMove;
+        }
+        Some(Self(step))
     }
 
     pub(crate) fn paths(&self) -> (&Path, &Path) {

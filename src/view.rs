@@ -631,7 +631,7 @@ impl Screen {
                 };
                 delete::heading(ui, tr(title), p, icon, 540.);
                 if prompt.moving() {
-                    ui.label(tr("移動後、元の場所にはファイルが残りません。両方のパスを確認してください。"));
+                    ui.label(tr("移動後、元の場所には項目が残りません。両方のパスを確認してください。"));
                 } else if prompt.source().is_some() && !prompt.renaming() {
                     ui.label(tr("別のフォルダーのファイルをコピーするときは、実行前に両方のパスを確認します。"));
                 } else if !prompt.missing_parents().is_empty() {

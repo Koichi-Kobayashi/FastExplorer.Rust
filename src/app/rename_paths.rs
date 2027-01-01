@@ -26,12 +26,19 @@ impl Explorer {
                     self.rename_folder(old, &old.with_file_name(name), ctx);
                 }
             }
+            // 一覧外の /move は単独の移動として完了する。Shell が結合した
+            // 子の履歴は対象にせず、大量転送の履歴を UI 側で全走査しない。
+            Message::DropDone(outcome) => {
+                if let [step] = outcome.history.as_slice()
+                    && step.follows_folder()
+                {
+                    self.rename_folder(&step.from, &step.to, ctx);
+                }
+            }
             Message::Replayed(redo, _, _, Some(report)) => {
-                for step in report.done.iter().filter(|step| step.moves_directory()) {
+                for step in report.done.iter().filter(|step| step.follows_folder()) {
                     let (from, to) = step.paths(*redo);
-                    if from.parent() == to.parent() {
-                        self.rename_folder(from, to, ctx);
-                    }
+                    self.rename_folder(from, to, ctx);
                 }
             }
             _ => {}
@@ -174,8 +181,18 @@ mod tests {
 
     #[test]
     fn folder_rename_follows_split_tabs_selection_session_watch_and_undo_redo() -> io::Result<()> {
+        check_folder_change(false)
+    }
+
+    #[test]
+    fn external_move_folder_follows_split_tabs_selection_session_watch_and_undo_redo()
+    -> io::Result<()> {
+        check_folder_change(true)
+    }
+
+    fn check_folder_change(command: bool) -> io::Result<()> {
         let temp = tempfile::tempdir()?;
-        let old = temp.path().join("親");
+        let old = temp.path().join(if command { r"移動元\親" } else { "親" });
         let new = temp.path().join("改名📁");
         let child = old.join("子");
         let moved = new.join("子");
@@ -205,10 +222,20 @@ mod tests {
         closed.history.visit(child.clone());
         right.closed.borrow_mut().record(closed, 0, true);
 
-        left.current().select(0, false, false);
-        left.update(Message::Keyboard(Key::Rename), &ctx);
-        left.update(Message::EditText("改名📁".into()), &ctx);
-        left.update(Message::Submit, &ctx);
+        if command {
+            left.execute(r"/move 移動元\親 改名📁", &ctx);
+            settle(&mut left, &ctx, &mut right, &other);
+            let prompt = left.command_prompt.clone().expect("フォルダーの移動を確認");
+            assert_eq!(prompt.source(), Some(old.as_path()));
+            assert_eq!(prompt.destination(), new);
+            assert!(prompt.moving() && child.is_dir() && !new.try_exists()?);
+            left.update(Message::DecideCommand(prompt, true), &ctx);
+        } else {
+            left.current().select(0, false, false);
+            left.update(Message::Keyboard(Key::Rename), &ctx);
+            left.update(Message::EditText("改名📁".into()), &ctx);
+            left.update(Message::Submit, &ctx);
+        }
         settle(&mut left, &ctx, &mut right, &other);
         assert!(moved.is_dir(), "{}", left.note);
         assert_eq!(left.current().single_path(), Some(new.clone()));

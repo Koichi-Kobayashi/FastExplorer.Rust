@@ -1,7 +1,7 @@
 //! ファイル操作コマンド。名前をシェルのコマンドとして実行しない。
 use super::*;
 use crate::file_drop::{Effect, Items};
-use crate::journal::rename::{FileMove, Pending as Rename};
+use crate::journal::rename::{CommandMove, Pending as Rename};
 use crate::journal::{DropLocation, ParentCache, Step, Version};
 
 pub struct CommandPrompt {
@@ -12,7 +12,7 @@ pub struct CommandPrompt {
 
 enum Pending {
     Copy(Step),
-    Move(FileMove),
+    Move(CommandMove),
     Rename(Rename),
     Create(PathBuf, NewItem, Creation),
 }
@@ -103,10 +103,10 @@ impl Pending {
 
     fn prepare_move(visible: &Path, from: &Path, to: &Path) -> Option<Self> {
         let target = Self::transfer_target(from, to)?;
-        FileMove::capture(visible, from, &target).map(Self::Move)
+        CommandMove::capture(visible, from, &target).map(Self::Move)
     }
 
-    fn move_file(plan: FileMove, mut outcome: Outcome) -> Message {
+    fn move_item(plan: CommandMove, mut outcome: Outcome) -> Message {
         match plan.execute() {
             Ok(step) => {
                 // 通常の転送と同じ経路で一覧の更新、タグの移動、履歴への登録を行う。
@@ -671,7 +671,7 @@ impl Explorer {
             let plan = plan.clone();
             let outcome = Outcome::failed(folder.into());
             _ = ctx.submit(
-                move |_| language.with_active(|| Pending::move_file(plan, outcome)),
+                move |_| language.with_active(|| Pending::move_item(plan, outcome)),
                 Message::DropDone(Arc::new(failed)),
             );
         } else if let Pending::Copy(step) = &prompt.operation {
@@ -1405,6 +1405,56 @@ mod tests {
         }
         assert_eq!(std::fs::read(target)?, b"KEEP");
         assert_eq!(std::fs::read(root.path().join("old"))?, b"old");
+        Ok(())
+    }
+
+    #[test]
+    fn external_move_folder_rejects_descendants_replacements_and_merges() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let visible = root.path().join("visible");
+        let source = visible.join(r"sub\parent");
+        let target = visible.join("to");
+        std::fs::create_dir_all(source.join("child"))?;
+        std::fs::create_dir(&target)?;
+        std::fs::write(source.join(r"child\source.txt"), b"old")?;
+        let workers = Workers::new(Default::default());
+        let mut app = Explorer::create(None);
+        app.current().history.visit(visible.clone());
+        for denied in [
+            r"/move sub\parent sub\parent",
+            r"/move sub\parent sub\PARENT\child",
+            r"/move sub\parent sub\parent\child\new",
+            r"/move ..\visible to",
+        ] {
+            run(&mut app, &workers, denied);
+            assert!(!app.modal_open(), "{denied}");
+        }
+        let input = r"/move sub\parent to";
+        for scenario in ["replaced", "occupied"] {
+            run(&mut app, &workers, input);
+            let prompt = app.command_prompt.clone().expect("フォルダーの移動を確認");
+            assert_eq!(prompt.destination(), target.join("parent"));
+            if scenario == "replaced" {
+                std::fs::rename(&source, visible.join("backup"))?;
+                std::fs::create_dir(&source)?;
+                std::fs::write(source.join("new.txt"), b"new")?;
+            } else {
+                std::fs::create_dir(target.join("parent"))?;
+                std::fs::write(target.join(r"parent\keep.txt"), b"KEEP")?;
+            }
+            app.update(Message::DecideCommand(prompt, true), &workers);
+            wait_idle(&mut app, &workers, scenario);
+            assert!(app.journal.next(false).is_none());
+            assert_eq!(std::fs::read(source.join("new.txt"))?, b"new");
+        }
+        run(&mut app, &workers, input);
+        assert!(!app.modal_open());
+        assert_eq!(
+            std::fs::read(visible.join(r"backup\child\source.txt"))?,
+            b"old"
+        );
+        assert_eq!(std::fs::read(target.join(r"parent\keep.txt"))?, b"KEEP");
+        assert!(!target.join(r"parent\new.txt").try_exists()?);
         Ok(())
     }
 

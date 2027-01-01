@@ -347,7 +347,12 @@ impl Location {
         !self.includes_link()
             && !source.includes_link()
             && self.0.last() != source.0.last()
-            && !self.0.iter().any(|parent| parent.entry == item.into())
+            && !self.contains(item)
+    }
+
+    // 文字の大小や短い別名が違っても、実体が同じなら自分の配下には移動できない。
+    pub(super) fn contains(&self, item: Version) -> bool {
+        self.0.iter().any(|parent| parent.entry == item.into())
     }
 
     pub(super) fn on_same_volume(&self, item: Version) -> bool {

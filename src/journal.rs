@@ -172,6 +172,9 @@ fn dispose(file: &File) -> io::Result<()> {
 #[derive(Clone)]
 enum Kind {
     Move,
+    // /move はフォルダーを丸ごとハンドルで移動する。親が変わっても
+    // 初回と履歴の再実行で同じ監視休止・タブ追従を行う。
+    CommandFolderMove,
     Created,
     RemovedFolder(Arc<merged::Access>),
     Copy(Arc<copies::Snapshot>),
@@ -213,7 +216,12 @@ impl Step {
     }
 
     pub(crate) fn moves_directory(&self) -> bool {
-        matches!(self.kind, Kind::Move) && self.version.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+        self.moves_tags() && self.version.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+    }
+
+    pub(crate) fn follows_folder(&self) -> bool {
+        matches!(self.kind, Kind::CommandFolderMove)
+            || (self.moves_directory() && self.from.parent() == self.to.parent())
     }
 
     pub fn changes_bin(&self) -> bool {
@@ -221,7 +229,7 @@ impl Step {
     }
 
     pub fn moves_tags(&self) -> bool {
-        matches!(self.kind, Kind::Move)
+        matches!(self.kind, Kind::Move | Kind::CommandFolderMove)
     }
 
     pub fn confirmed(&self) -> bool {
@@ -325,11 +333,10 @@ impl Step {
                 return self.undo_copy(snapshot);
             }
             Kind::Recycled(row) => return self.replay_recycle(redo, row),
-            Kind::Move => {}
+            Kind::Move | Kind::CommandFolderMove => {}
         }
         let (source, dest) = self.paths(redo);
-        let rename = self.moves_directory() && source.parent() == dest.parent();
-        crate::app::watch::during_rename(source, rename, || {
+        crate::app::watch::during_rename(source, self.follows_folder(), || {
             let file = handle(source, true)?;
             if Version::inspect(&file)? != self.version {
                 return Err(io::Error::other("操作後に項目が変更されました"));
