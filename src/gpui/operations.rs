@@ -725,6 +725,10 @@ impl Explorer {
         };
         // 覆われた一覧でのクリック、ドラッグ、ホイールをすべて遮断する。
         let transfer = matches!(question, Question::Transfer(_));
+        let (width, body) = match question {
+            Question::Transfer(plan) => plan.confirmation(viewport.width, body, p),
+            _ => (px(400.), div().child(body)),
+        };
         let overlay = div()
             .when(transfer, |d| {
                 d.flex_none().w(viewport.width).h(viewport.height)
@@ -740,7 +744,7 @@ impl Explorer {
             .justify_center()
             .child(
                 div()
-                    .w(px(400.))
+                    .w(width)
                     .max_w_full()
                     .max_h_full()
                     .flex()
@@ -752,7 +756,12 @@ impl Explorer {
                     .border_1()
                     .border_color(rgb(p.line))
                     .text_color(rgb(p.text))
-                    .child(div().text_size(px(17.)).child(tr(title)))
+                    .when(transfer, |d| d.shadow_lg())
+                    .child(
+                        div()
+                            .text_size(px(if transfer { 19. } else { 17. }))
+                            .child(tr(title)),
+                    )
                     .child(
                         div()
                             .id("operation-body")

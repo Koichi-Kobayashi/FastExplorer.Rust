@@ -955,3 +955,4 @@ Esc・外側クリックで取消（言語・タグ・お気に入りを除く�
 同じ転送先を複数の項目が使用します|Several items share the same destination.|多个项目使用同一目标。|Varios elementos tienen el mismo destino.|Mehrere Elemente haben dasselbe Ziel.|Plusieurs éléments ont la même destination.|여러 항목의 대상이 같습니다.|कई आइटम का गंतव्य एक ही है।
 次の場所に {0} 件の項目をコピーしますか？|Copy the selected items ({0}) to this location?|要将 {0} 个项目复制到以下位置吗？|¿Copiar la selección ({0}) a esta ubicación?|Ausgewählte Elemente ({0}) an diesen Ort kopieren?|Copier les éléments sélectionnés ({0}) vers cet emplacement ?|이 위치로 항목 {0}개를 복사하시겠습니까?|क्या चुने हुए आइटम ({0}) इस जगह कॉपी करें?
 次の場所に {0} 件の項目を移動しますか？|Move the selected items ({0}) to this location?|要将 {0} 个项目移动到以下位置吗？|¿Mover la selección ({0}) a esta ubicación?|Ausgewählte Elemente ({0}) an diesen Ort verschieben?|Déplacer les éléments sélectionnés ({0}) vers cet emplacement ?|이 위치로 항목 {0}개를 이동하시겠습니까?|क्या चुने हुए आइटम ({0}) इस जगह ले जाएँ?
+転送元|Source|来源|Origen|Quelle|Source|원본|स्रोत

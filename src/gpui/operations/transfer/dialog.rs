@@ -25,6 +25,11 @@ fn content_width(viewport: f32, single: bool) -> f32 {
     (viewport - 76.).clamp(430., if single { 660. } else { 880. })
 }
 
+// 左右の内側余白と枠を含む幅を比較・結合の最終確認で共用する。
+fn outer_width(viewport: f32, single: bool) -> Pixels {
+    px(content_width(viewport, single) + 2. * (20. + 1.))
+}
+
 fn menu_width(content: f32) -> f32 {
     (content * 0.3).clamp(160., 244.)
 }
@@ -605,6 +610,46 @@ impl Paste {
         ))
     }
 
+    pub(in crate::gui::operations) fn confirmation(
+        &self,
+        viewport: Pixels,
+        summary: String,
+        p: Palette,
+    ) -> (Pixels, Div) {
+        let mut body = div().flex().flex_col().gap(px(GAP)).min_w_0();
+        if let Some(plan) = self.merge.as_ref().filter(|plan| plan.active) {
+            // パスは要約から切り離す。長い名前でも左右が入れ替わらず、末尾まで確認できる。
+            for (label, path) in [
+                ("転送元", &plan.source),
+                (
+                    if self.cut {
+                        "移動先"
+                    } else {
+                        "コピー先"
+                    },
+                    &plan.target,
+                ),
+            ] {
+                body = body.child(
+                    div()
+                        .flex_none()
+                        .min_w_0()
+                        .p(px(10.))
+                        .bg(rgb(p.bar))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(p.line))
+                        .child(div().text_color(rgb(p.accent)).child(tr(label)))
+                        .child(div().child(path.to_string_lossy().into_owned())),
+                );
+            }
+        }
+        (
+            outer_width(viewport.into(), self.conflicts.len() <= 1),
+            body.child(div().flex_none().child(summary)),
+        )
+    }
+
     fn review_body(&self, viewport: Size<Pixels>, p: Palette, cx: &Context<Explorer>) -> Div {
         let n = self.conflicts.len();
         let single = n == 1;
@@ -616,7 +661,7 @@ impl Paste {
             "コピー先"
         });
         div()
-            .w(px(width + 42.))
+            .w(outer_width(viewport.width.into(), single))
             .max_w_full()
             .max_h_full()
             .p(px(20.))
@@ -771,6 +816,9 @@ mod tests {
             assert!((w - choice - 3. * GAP - 16.) / 2. >= 210.);
         }
         assert_eq!(content_width(1100., true), 660.);
+        assert_eq!(outer_width(1100., true), px(702.));
+        assert_eq!(outer_width(1100., false), px(922.));
+        assert_eq!(outer_width(770., false), px(736.));
     }
 
     #[test]

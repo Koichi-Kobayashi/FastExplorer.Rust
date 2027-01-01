@@ -5,7 +5,7 @@ use crate::{interop::file::upper, journal::guard_directory};
 
 pub(super) struct Plan {
     pub(super) active: bool,
-    source: PathBuf,
+    pub(super) source: PathBuf,
     pub(super) target: PathBuf,
     layout: merge::Layout,
     versions: HashMap<PathBuf, Version>,
@@ -51,9 +51,7 @@ impl Plan {
             .count();
         let verb = if paste.cut { "移動" } else { "コピー" };
         let mut description = format!(
-            "{}\n→ {}\n\n{} {}　{}",
-            self.source.display(),
-            self.target.display(),
+            "{} {}　{}",
             tr(verb),
             crate::language::item_count(paste.paths.len() - skipped),
             fill("スキップ {0} 件", skipped)
