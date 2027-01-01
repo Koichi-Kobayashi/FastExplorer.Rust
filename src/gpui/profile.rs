@@ -17,6 +17,7 @@ use std::{
 };
 
 mod tag_import;
+mod tag_writeback;
 
 pub const FILE: &str = "gpui-session-v1.json";
 pub struct Profile {
@@ -111,7 +112,21 @@ impl Profile {
                 ..Self::empty()
             };
         }
-        match root().as_deref().map(Self::read) {
+        let loaded = if std::env::var_os(tag_writeback::OPT_IN).as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            // 検証モードに通常の保存先を流用しない。明示した隔離先がない場合は読み書きともに行わない。
+            Some(
+                std::env::var_os("FAST_EXPLORER_SETTINGS_DIR")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .ok_or_else(json_file::invalid)
+                    .and_then(|root| Self::read_profile(&root, tag_writeback::SESSION)),
+            )
+        } else {
+            root().as_deref().map(Self::read)
+        };
+        match loaded {
             Some(Ok(doc)) => doc,
             Some(Err(e)) => Self {
                 warning: Some(format!(
@@ -131,8 +146,22 @@ impl Profile {
         }
     }
     fn read(root: &Path) -> io::Result<Self> {
-        let path = root.join(FILE);
+        Self::read_profile(root, FILE)
+    }
+    fn read_profile(root: &Path, filename: &str) -> io::Result<Self> {
+        let path = root.join(filename);
+        let testing = filename == tag_writeback::SESSION;
+        if testing {
+            tag_writeback::check_root(root)?;
+        }
         let original = json_file::read(&path, json!({}))?;
+        if testing
+            && ["Tags", "TagLabels", "TagColors"]
+                .into_iter()
+                .any(|key| original.get(key).is_some())
+        {
+            return Err(json_file::invalid());
+        }
         // 配列そのものが破損している場合は従来どおり読み込みを中止する。
         for key in ["TabPaths", "LeftPaneTabPaths", "RightPaneTabPaths"] {
             if let Some(value) = original.get(key)
@@ -148,7 +177,7 @@ impl Profile {
         }
         Library::validate(&original)?;
         let mut data = original.clone();
-        let importing = original.as_object().is_some_and(|o| o.is_empty());
+        let importing = !testing && original.as_object().is_some_and(|o| o.is_empty());
         let mut warning = None;
         if importing {
             let source = json_file::read(&root.join("window_settings.json"), json!({}))?;
@@ -237,7 +266,7 @@ impl Profile {
         let filename = if importing {
             "window_settings.json"
         } else {
-            FILE
+            filename
         };
         let warning = session_warning(&data, filename).or(warning);
         Ok(Self {
@@ -247,7 +276,14 @@ impl Profile {
             warning,
         })
     }
-    pub fn write(&mut self, mut next: Value) -> io::Result<()> {
+    pub fn write(&mut self, next: Value) -> io::Result<()> {
+        self.write_checked(next, || Ok(()))
+    }
+    fn write_checked(
+        &mut self,
+        mut next: Value,
+        before: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
@@ -259,6 +295,7 @@ impl Profile {
             if current != &self.original {
                 return Err(io::Error::other("別のウィンドウで設定が更新されています。"));
             }
+            before()?;
             std::mem::swap(current, &mut next);
             Ok(())
         })?;
@@ -310,6 +347,7 @@ pub struct Library {
     pub(super) tag_labels: BTreeMap<String, String>,
     pub(super) tag_import_pending: bool,
     pub(super) tag_import_error: Option<String>,
+    tag_copy: Option<Arc<tag_writeback::Snapshot>>,
 }
 impl Library {
     // 未知の形式を「空」と解釈してそのまま書き戻さない。検証するのは自前の JSON のみ。
@@ -504,6 +542,9 @@ impl Library {
         );
         v["QuickAccessRecentFolderPaths"] = serde_json::to_value(&self.recent)?;
         v["RecentFiles"] = serde_json::to_value(&self.files)?;
+        if self.tag_copy.is_some() {
+            return Ok(());
+        }
         // 初回読込を待たずに終了しても、次回「空のタグを保存済み」と判断させない。
         if self.tags.is_empty() && (self.tag_import_pending || self.tag_import_error.is_some()) {
             return Ok(());
@@ -688,8 +729,9 @@ impl Explorer {
         if let Some(right) = &self.layout.right {
             right.read(cx).save_pane(&mut d, "RightPane")?;
         }
-        self.library.borrow().save(&mut d)?;
-        self.profile.write(d)
+        let library = self.library.borrow();
+        library.save(&mut d)?;
+        self.profile.save_with_tags(d, &library)
     }
     pub fn setup_appearance(&mut self, d: &Value) {
         self.general = super::general::General::load(d);

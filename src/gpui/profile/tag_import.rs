@@ -1,6 +1,6 @@
 //! 隔離先に用意された data.db の静的コピーから、共有タグだけを一度取り込む。
 //! 通常版の初期化・移行・更新用の接続を使わず、空の DB や WAL も生成しない。
-use super::{Explorer, Library, Profile};
+use super::{Explorer, Library, Profile, tag_writeback};
 use crate::{
     interop::{file::invalid, values::color},
     tags::{
@@ -26,7 +26,12 @@ impl Profile {
         {
             return None;
         }
-        Some(self.path.as_ref()?.parent()?.join("data.db"))
+        let path = self.path.as_ref()?;
+        Some(path.with_file_name(if self.testing_tags() {
+            tag_writeback::DB
+        } else {
+            "data.db"
+        }))
     }
 }
 
@@ -40,7 +45,14 @@ impl Explorer {
             return;
         }
         self.library.borrow_mut().tag_import_pending = true;
-        let task = cx.background_spawn(async move { read(&source) });
+        let testing = self.profile.testing_tags();
+        let task = cx.background_spawn(async move {
+            if testing {
+                tag_writeback::load(&source)
+            } else {
+                read(&source)
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -64,6 +76,7 @@ impl Library {
                 self.tags = imported.tags;
                 self.tag_colors = imported.tag_colors;
                 self.tag_labels = imported.tag_labels;
+                self.tag_copy = imported.tag_copy;
             }
             Err(e) => {
                 self.tag_import_error = Some(format!(
@@ -100,15 +113,15 @@ fn immutable_uri(path: &Path) -> io::Result<String> {
     Ok(uri)
 }
 
-fn read(path: &Path) -> io::Result<Library> {
+pub(super) fn read(path: &Path) -> io::Result<Library> {
     if !path.try_exists()? {
         return Ok(Library::default());
     }
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(invalid());
     }
-    for sidecar in ["data.db-wal", "data.db-journal"] {
-        let other = path.with_file_name(sidecar);
+    for suffix in ["wal", "journal"] {
+        let other = path.with_extension(format!("db-{suffix}"));
         if other.try_exists()? && fs::metadata(other)?.len() != 0 {
             return Err(io::Error::other("更新中のデータベースは取り込めません"));
         }
