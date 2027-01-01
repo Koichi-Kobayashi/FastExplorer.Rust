@@ -370,6 +370,7 @@ impl Explorer {
                     };
                     let bounds = event.bounds;
                     let inside = bounds.contains(&event.event.position)
+                        && this.tab_strip().contains(&event.event.position)
                         && this.tab().id != id
                         && !drag.paths.borrow().is_empty();
                     let Some(timer) = drag.hover.borrow_mut().track(target, inside) else {
@@ -387,6 +388,7 @@ impl Explorer {
                             if cx.has_active_drag()
                                 && this.tab_accepts_drop()
                                 && bounds.contains(&window.mouse_position())
+                                && this.tab_under_pointer(id, window.mouse_position())
                                 && this.tab().id != id
                                 && let Some(i) = this
                                     .pages

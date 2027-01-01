@@ -223,6 +223,15 @@ impl TabUi {
     }
 }
 
+fn visible_tab_hit(
+    strip: gpui::Bounds<Pixels>,
+    item: gpui::Bounds<Pixels>,
+    offset: Point<Pixels>,
+    position: Point<Pixels>,
+) -> bool {
+    strip.contains(&position) && item.contains(&(position - offset))
+}
+
 fn index(pages: &[Page], id: u64) -> Option<usize> {
     pages.iter().position(|p| p.tab.id == id)
 }
@@ -254,6 +263,24 @@ impl Explorer {
     fn normalize_pages(&mut self) {
         let id = self.tab().id;
         self.active = self.tab_ui.normalize(&mut self.pages, id);
+    }
+
+    pub(super) fn tab_strip(&self) -> gpui::Bounds<Pixels> {
+        self.tab_ui.scroll.bounds()
+    }
+
+    // GPUI のドラッグ通知にはスクロールで隠れた子要素も含まれる。
+    // 待機中のタブの並べ替え、折りたたみ、スクロールもここで再確認する。
+    pub(super) fn tab_under_pointer(&self, id: u64, position: Point<Pixels>) -> bool {
+        let scroll = &self.tab_ui.scroll;
+        self.tab_ui
+            .items(&self.pages)
+            .iter()
+            .position(|u| *u == Unit::Tab(id))
+            .and_then(|i| scroll.bounds_for_item(i + usize::from(self.vertical)))
+            .is_some_and(|bounds| {
+                visible_tab_hit(self.tab_strip(), bounds, scroll.offset(), position)
+            })
     }
 
     fn reveal_tab(&self) {
@@ -1193,6 +1220,44 @@ impl Explorer {
 mod tests {
     use super::*;
     use Unit::{Group as Header, Tab};
+
+    #[test]
+    fn clipped_tab_cannot_switch_from_another_pane_or_the_header() {
+        let point = |x, y| gpui::point(px(x), px(y));
+        let rect = |x, y| gpui::Bounds::new(point(x, y), gpui::size(px(160.), px(32.)));
+        let strip = rect(20., 60.);
+        let tab = rect(180., 60.);
+        assert!(!visible_tab_hit(
+            strip,
+            tab,
+            point(0., 0.),
+            point(210., 70.)
+        ));
+        assert!(visible_tab_hit(
+            strip,
+            tab,
+            point(-100., 0.),
+            point(100., 70.)
+        ));
+        assert!(!visible_tab_hit(
+            strip,
+            tab,
+            point(-100., 0.),
+            point(210., 70.)
+        ));
+        assert!(!visible_tab_hit(
+            strip,
+            strip,
+            point(0., -20.),
+            point(60., 55.)
+        ));
+        assert!(visible_tab_hit(
+            strip,
+            strip,
+            point(0., -20.),
+            point(60., 65.)
+        ));
+    }
 
     fn setup() -> (Vec<Page>, TabUi) {
         let mut tabs = TabUi::new(2);
