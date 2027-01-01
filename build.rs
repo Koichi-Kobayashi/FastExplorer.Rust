@@ -50,15 +50,17 @@ fn main() {
         .status()
         .expect("リソースコンパイラを起動できません");
     assert!(status.success(), "リソースのコンパイルに失敗しました");
+    // 比較する両方の EXE でアイコン、DPI、長いパスの設定をそろえる。
+    for bin in ["FastExplorer", "FastExplorerGpui"] {
+        println!("cargo:rustc-link-arg-bin={bin}={}", compiled.display());
+        println!("cargo:rustc-link-arg-bin={bin}=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-bin={bin}=/MANIFESTINPUT:{}",
+            manifest.display()
+        );
+    }
+    // GPUI は TaskDialogIndirect をインポートする。v6 がないと main の前に終了する。
     println!(
-        "cargo:rustc-link-arg-bin=FastExplorer={}",
-        compiled.display()
-    );
-
-    // マニフェストには、高DPIの画面や長いファイルパスへの対応をWindowsに伝える設定がある。
-    println!("cargo:rustc-link-arg-bin=FastExplorer=/MANIFEST:EMBED");
-    println!(
-        "cargo:rustc-link-arg-bin=FastExplorer=/MANIFESTINPUT:{}",
-        manifest.display()
+        "cargo:rustc-link-arg-bin=FastExplorerGpui=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
     );
 }

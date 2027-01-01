@@ -4,7 +4,9 @@ pub(crate) mod copies;
 mod created;
 use created::changed;
 mod merged;
-pub(crate) use merged::{check_shell_merge_source, create_directory};
+#[cfg_attr(feature = "gpui", allow(unused_imports))]
+pub(crate) use merged::check_shell_merge_source;
+pub(crate) use merged::create_directory;
 mod parents;
 pub(crate) mod permanent;
 pub(crate) mod publication;
@@ -71,6 +73,10 @@ impl Version {
     }
     pub fn read(path: &Path) -> io::Result<Self> {
         Self::inspect(&handle(path, false)?)
+    }
+    // リンク自体を扱う操作用。上書きや取り消しの可否には read を使う。
+    pub(crate) fn read_entry(path: &Path) -> io::Result<Self> {
+        Self::inspect_entry(&handle(path, false)?, true)
     }
     pub(crate) fn inspect(file: &File) -> io::Result<Self> {
         Self::inspect_entry(file, false)
@@ -547,11 +553,8 @@ impl Stacks {
         }
     }
 
-    fn source(&mut self, redo: bool) -> Option<&VecDeque<Group>> {
-        if self.executing() {
-            return None;
-        }
-        Some(if redo { &self.redo } else { &self.undo })
+    fn source(&self, redo: bool) -> &VecDeque<Group> {
+        if redo { &self.redo } else { &self.undo }
     }
 }
 
@@ -562,13 +565,20 @@ impl History {
     pub fn is_executing(&self) -> bool {
         self.0.borrow_mut().executing()
     }
+    // メニューの有効判定と実行時の予約で同じ条件を使う。判定だけなら履歴を複製しない。
+    pub fn can_replay(&self, redo: bool) -> bool {
+        let mut stacks = self.0.borrow_mut();
+        !stacks.executing() && !stacks.source(redo).is_empty()
+    }
     #[cfg(test)]
     pub fn next(&self, redo: bool) -> Option<Group> {
-        self.0.borrow_mut().source(redo)?.back().cloned()
+        self.can_replay(redo).then_some(())?;
+        self.0.borrow().source(redo).back().cloned()
     }
     pub fn job(&self, redo: bool) -> Option<impl FnOnce() -> Report + use<>> {
+        self.can_replay(redo).then_some(())?;
         let mut stacks = self.0.borrow_mut();
-        let mut following = stacks.source(redo)?.clone();
+        let mut following = stacks.source(redo).clone();
         let group = following.pop_back()?;
         let reservation = Arc::new(());
         stacks.reservation = Arc::downgrade(&reservation);

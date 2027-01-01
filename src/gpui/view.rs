@@ -1,0 +1,723 @@
+//! 画面の配置と配色。ファイル列挙や選択処理はモデル側にまとめる。
+use super::{Explorer, model::Action, split::Divider};
+use crate::language::tr;
+use fast_explorer::{navigation, shell::Place};
+use gpui::{
+    Context, Div, ElementId, MouseButton, NavigationDirection, Stateful, Window, WindowAppearance,
+    WindowControlArea, div, img, prelude::*, px, rgb,
+};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub text: u32,
+    pub sub: u32,
+    pub surface: u32,
+    pub rail: u32,
+    pub bar: u32,
+    pub line: u32,
+    pub hover: u32,
+    pub select: u32,
+    pub accent: u32,
+    pub dark: bool,
+}
+impl Palette {
+    fn new(dark: bool) -> Self {
+        if dark {
+            Self {
+                text: 0xeeeeee,
+                sub: 0xb8c2ce,
+                surface: 0x2c2c2c,
+                rail: 0x202020,
+                bar: 0x242424,
+                line: 0x404040,
+                hover: 0x393e43,
+                select: 0x364a60,
+                accent: 0x77bdfa,
+                dark,
+            }
+        } else {
+            Self {
+                text: 0x192532,
+                sub: 0x526476,
+                surface: 0xf8fbfd,
+                rail: 0xcce3f5,
+                bar: 0xeff6fc,
+                line: 0xcddbe7,
+                hover: 0xdceefa,
+                select: 0xbdddf6,
+                accent: 0x0067bd,
+                dark,
+            }
+        }
+    }
+}
+
+pub fn glyph(code: impl Into<gpui::SharedString>) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(18.))
+        .font_family("Segoe Fluent Icons")
+        .text_size(px(15.))
+        .child(code.into())
+}
+
+pub(super) fn button(id: impl Into<ElementId>, code: &'static str, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.))
+        .size(px(32.))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(p.hover)))
+        .child(glyph(code))
+}
+
+pub(super) fn bar(p: Palette, height: f32) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .h(px(height))
+        .bg(rgb(p.bar))
+        .border_b_1()
+        .border_color(rgb(p.line))
+        .px(px(8.))
+        .gap(px(3.))
+}
+
+pub(super) fn place_icon(place: &Place) -> &'static str {
+    if place.cloud {
+        return "\u{e753}";
+    }
+    match place.label.as_str() {
+        "デスクトップ" => "\u{e7f4}",
+        "ダウンロード" => "\u{e896}",
+        "ドキュメント" => "\u{e8a5}",
+        "ピクチャ" => "\u{eb9f}",
+        "ミュージック" => "\u{e8d6}",
+        "ビデオ" => "\u{e8b2}",
+        "ユーザーフォルダー" => "\u{e77b}",
+        _ => "\u{eda2}",
+    }
+}
+
+impl Explorer {
+    fn title(&self, p: Palette, window: &Window, cx: &mut Context<Self>) -> Div {
+        let mut bar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(44.))
+            .bg(rgb(p.rail))
+            .border_b_1()
+            .border_color(rgb(p.line))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .h_full()
+                    .pl(px(14.))
+                    .gap(px(10.))
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(img(self.logo.clone()).size(px(21.)))
+                    .child("Fast Explorer")
+                    .child(
+                        div().text_xs().text_color(rgb(p.sub)).child(
+                            self.identity
+                                .visible_number()
+                                .map_or_else(|| "GPUI".to_string(), |id| format!("GPUI   #{id}")),
+                        ),
+                    ),
+            );
+        let history = if self.layout.shown
+            && self.layout.right_active
+            && let Some(right) = &self.layout.right
+        {
+            right.update(cx, |pane, cx| pane.tab_history_controls(p, cx))
+        } else {
+            self.tab_history_controls(p, cx)
+        };
+        bar = bar
+            .child(history)
+            .child(button("commands", "\u{e756}", p).on_click(cx.listener(
+                |this, _, window, cx| {
+                    if this.layout.shown
+                        && this.layout.right_active
+                        && let Some(right) = &this.layout.right
+                    {
+                        right.update(cx, |pane, cx| pane.commands_panel(window, cx));
+                    } else {
+                        this.commands_panel(window, cx)
+                    }
+                },
+            )))
+            .child(
+                button("split", "\u{e89f}", p)
+                    .when(self.layout.shown, |d| d.bg(rgb(p.select)))
+                    .on_click(cx.listener(|this, _, window, cx| this.split(window, cx))),
+            )
+            .child(
+                button("settings", "\u{e713}", p)
+                    .on_click(cx.listener(|this, _, window, cx| this.settings(window, cx))),
+            );
+        for (index, (area, icon)) in [
+            (WindowControlArea::Min, "\u{e921}"),
+            (
+                WindowControlArea::Max,
+                if window.is_maximized() {
+                    "\u{e923}"
+                } else {
+                    "\u{e922}"
+                },
+            ),
+            (WindowControlArea::Close, "\u{e8bb}"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // 交差判定を Windows に渡し、最大化ボタンのスナップにも対応する。
+            bar = bar.child(
+                div()
+                    .id(("caption", index))
+                    .window_control_area(area)
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .h_full()
+                    .w(px(46.))
+                    .hover(move |s| {
+                        if index == 2 {
+                            s.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff))
+                        } else {
+                            s.bg(rgb(p.hover))
+                        }
+                    })
+                    .child(glyph(icon).text_size(px(11.))),
+            );
+        }
+        bar
+    }
+
+    fn pathbar(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let root = bar(p, 44.);
+        if self.editing {
+            return root.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(32.))
+                    .px(px(9.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .bg(rgb(p.surface))
+                    .border_b_2()
+                    .border_color(rgb(p.accent))
+                    .relative()
+                    .child(self.address.clone())
+                    .child(self.suggestions(p, cx)),
+            );
+        }
+        let mut trail = div()
+            .id("breadcrumbs")
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .h_full()
+            .flex()
+            .items_center()
+            .child(
+                button("home", "\u{e80f}", p).on_click(cx.listener(|this, _, window, cx| {
+                    this.focus_list(window, cx);
+                    this.go(Action::Visit(PathBuf::new()), cx);
+                })),
+            );
+        if self.tab().history.is_home() {
+            trail = trail.child(div().pl(px(8.)).child(tr("ホーム")));
+        }
+        // Shell とタグの仮想パスには通常の「親ディレクトリ」がない。
+        // キーに / が含まれても複数のパンくずへ分解しない。
+        let path = self.tab().path();
+        let crumbs = if self.tab().history.special().is_some() {
+            vec![navigation::Breadcrumb {
+                label: navigation::location_name(path).into_owned(),
+                path: path.to_owned(),
+            }]
+        } else {
+            navigation::breadcrumbs(path)
+        };
+        let skip = crumbs.len().saturating_sub(4);
+        if skip > 0 {
+            trail = trail.child("…");
+        }
+        for (i, crumb) in crumbs.into_iter().skip(skip).enumerate() {
+            trail = trail
+                .child(glyph("\u{e76c}").text_size(px(9.)).text_color(rgb(p.sub)))
+                .child(
+                    div()
+                        .id(("crumb", i))
+                        .flex()
+                        .items_center()
+                        .h(px(30.))
+                        .px(px(6.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(p.hover)))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(div().truncate().child(crumb.label))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.focus_list(window, cx);
+                            this.go(Action::Visit(crumb.path.clone()), cx);
+                        })),
+                );
+        }
+        root.child(
+            trail.child(
+                div()
+                    .id("path-space")
+                    .flex_1()
+                    .h_full()
+                    .cursor_text()
+                    .on_click(cx.listener(|this, _, window, cx| this.edit(true, window, cx))),
+            ),
+        )
+        .child(
+            button("edit", "\u{e70f}", p)
+                .on_click(cx.listener(|this, _, window, cx| this.edit(true, window, cx))),
+        )
+    }
+
+    pub(super) fn home_header(
+        &self,
+        section: usize,
+        title: &'static str,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(("home-section", section))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .gap(px(5.))
+            .mt(px(14.))
+            .mb(px(6.))
+            .py(px(4.))
+            .text_size(px(15.))
+            .child(
+                glyph(if self.folded_home[section] {
+                    "\u{e76c}"
+                } else {
+                    "\u{e70d}"
+                })
+                .text_size(px(10.))
+                .text_color(rgb(p.sub)),
+            )
+            .child(tr(title))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.folded_home[section] = !this.folded_home[section];
+                cx.notify();
+            }))
+    }
+
+    fn home(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut content = div()
+            .id("home-content")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(20.))
+            .pb(px(20.));
+        for (section, (title, items)) in [("クイック アクセス", &self.places), ("PC", &self.drives)]
+            .into_iter()
+            .enumerate()
+        {
+            if section == 0 && !self.general.quick {
+                continue;
+            }
+            content = content.child(self.home_header(section, title, p, cx));
+            if self.folded_home[section] {
+                continue;
+            }
+            let mut cards = div().flex().flex_wrap().gap(px(9.));
+            for (i, item) in items.iter().enumerate() {
+                let path = item.path.clone();
+                let mut card = div()
+                    .id(("card", section * 100 + i))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(8.))
+                    .w(px(if section == 0 { 115. } else { 218. }))
+                    .h(px(if section == 0 { 101. } else { 91. }))
+                    .px(px(if section == 0 { 5. } else { 12. }))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .bg(rgb(p.bar))
+                    .border_1()
+                    .border_color(rgb(p.line))
+                    .hover(|s| s.bg(rgb(p.hover)))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .when(section == 0, |d| d.flex_col().gap(px(12.)))
+                            .child(
+                                glyph(place_icon(item))
+                                    .when(section == 0, |d| {
+                                        d.size(px(32.)).text_size(px(28.)).line_height(px(32.))
+                                    })
+                                    .text_color(rgb(p.accent)),
+                            )
+                            .child(div().truncate().child(item.label.clone())),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus_list(window, cx);
+                        this.go(Action::Visit(path.clone()), cx);
+                    }));
+                if let Some((free, total)) = item.capacity {
+                    let used = 1. - free as f32 / total.max(1) as f32;
+                    card = card
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded(px(2.))
+                                .bg(rgb(p.line))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(used.clamp(0., 1.)))
+                                        .rounded(px(2.))
+                                        .bg(rgb(p.accent)),
+                                ),
+                        )
+                        .child(div().text_xs().text_color(rgb(p.sub)).child(format!(
+                            "空き {:.1} GB / {:.1} GB",
+                            free as f64 / 1073741824.,
+                            total as f64 / 1073741824.
+                        )));
+                }
+                cards = cards.child(card);
+            }
+            content = content.child(cards);
+        }
+        if self.general.network {
+            content = content.child(self.home_header(2, "ネットワークの場所", p, cx));
+            if !self.folded_home[2] {
+                content = content.child(
+                    div()
+                        .id("network-home")
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(14.))
+                        .h(px(54.))
+                        .rounded_md()
+                        .bg(rgb(p.bar))
+                        .border_1()
+                        .border_color(rgb(p.line))
+                        .hover(|s| s.bg(rgb(p.hover)))
+                        .cursor_pointer()
+                        .child(glyph("\u{e774}").text_color(rgb(p.accent)))
+                        .child(tr("ネットワーク"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.focus_list(window, cx);
+                            this.go(Action::Visit(navigation::NETWORK.into()), cx);
+                        })),
+                );
+            }
+        }
+        content.child(self.recent_view(p, cx))
+    }
+
+    fn status(&self, p: Palette) -> Div {
+        let tab = self.tab();
+        let count = tab.selection_count();
+        let status = if let Some(err) = &self.profile.warning {
+            err.clone()
+        } else if tab.history.special().is_some() {
+            self.special.status()
+        } else if let Some(s) = self.ops.status() {
+            s.to_owned()
+        } else if let Some(err) = &tab.error {
+            err.clone()
+        } else if tab.loading {
+            "読み込み中…".into()
+        } else if tab.history.is_home() {
+            "ホーム".into()
+        } else if count > 0 {
+            format!(
+                "{}　　 {}",
+                crate::language::item_count(tab.len()),
+                crate::language::selected_count(count)
+            )
+        } else {
+            crate::language::item_count(tab.len())
+        };
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .h(px(27.))
+            .bg(rgb(p.bar))
+            .border_t_1()
+            .border_color(rgb(p.line))
+            .px(px(11.))
+            .gap(px(12.))
+            .text_color(rgb(p.sub))
+            .child(div().flex_1().truncate().child(status))
+            .when(!tab.filter.is_empty(), |d| d.child("絞り込み中"))
+    }
+
+    pub fn scrollbar(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        // End などによる移動は uniform_list のレイアウト中に確定する。
+        // 描画とマウス判定のそれぞれで最新の位置を参照し、前のフレームの座標を使わない。
+        let scroll = self.pages[self.active].scroll.clone();
+        let color = rgb(p.sub).opacity(if self.dragging.is_some() { 0.85 } else { 0.48 });
+        div()
+            .absolute()
+            .right_0()
+            .top_0()
+            .bottom_0()
+            .w(px(10.))
+            .child(
+                div()
+                    .id("scroll-track")
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                            let Some(thumb) = ScrollThumb::read(&this.pages[this.active].scroll)
+                            else {
+                                return;
+                            };
+                            let y = f32::from(e.position.y);
+                            let pos = if (thumb.top..=thumb.top + thumb.height).contains(&y) {
+                                thumb.offset
+                            } else {
+                                ((y - thumb.origin - thumb.height / 2.) / thumb.scale)
+                                    .clamp(0., thumb.max)
+                            };
+                            this.dragging = Some((y, pos, thumb.scale));
+                            this.scroll_to(pos, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            move |bounds, (), window, _| {
+                                if let Some(thumb) = ScrollThumb::read(&scroll) {
+                                    let rect = gpui::Bounds::new(
+                                        gpui::point(bounds.right() - px(7.), px(thumb.top)),
+                                        gpui::size(px(5.), px(thumb.height)),
+                                    );
+                                    window
+                                        .paint_quad(gpui::fill(rect, color).corner_radii(px(2.5)));
+                                }
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+    }
+    pub(super) fn scroll_to(&self, y: f32, cx: &mut Context<Self>) {
+        let state = self.pages[self.active].scroll.0.borrow();
+        let handle = &state.base_handle;
+        handle.set_offset(gpui::point(
+            px(0.),
+            px(-y.clamp(0., f32::from(handle.max_offset().y).max(0.))),
+        ));
+        cx.notify();
+    }
+}
+
+struct ScrollThumb {
+    origin: f32,
+    top: f32,
+    height: f32,
+    scale: f32,
+    offset: f32,
+    max: f32,
+}
+
+impl ScrollThumb {
+    fn read(scroll: &gpui::UniformListScrollHandle) -> Option<Self> {
+        let state = scroll.0.borrow();
+        let handle = &state.base_handle;
+        let viewport = f32::from(handle.bounds().size.height);
+        let max = f32::from(handle.max_offset().y);
+        if viewport <= 0. || max <= 0. {
+            return None;
+        }
+        let height = (viewport * viewport / (viewport + max))
+            .max(24.)
+            .min(viewport);
+        let scale = (viewport - height).max(1.) / max;
+        let offset = (-f32::from(handle.offset().y)).clamp(0., max);
+        let origin = f32::from(handle.bounds().origin.y);
+        Some(Self {
+            origin,
+            top: origin + offset * scale,
+            height,
+            scale,
+            offset,
+            max,
+        })
+    }
+}
+
+impl Render for Explorer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_identity(window, false);
+        self.columns.use_tab(&self.pages[self.active].list_style);
+        self.watch_folder(cx);
+        self.sync_background(cx);
+        if self.tab().history.special().is_none() {
+            self.special.reset()
+        }
+        self.layout.bounds = Some(window.window_bounds());
+        let mut p = Palette::new(self.dark.unwrap_or(matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        )));
+        if !p.dark {
+            p.rail = self.scheme.main.0;
+            p.bar = self.scheme.bar.0;
+            p.select = self.scheme.secondary.0;
+        }
+        let mut main = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .child(self.pathbar(p, cx))
+            .when(self.general.toolbar, |d| d.child(self.commands(p, cx)));
+        let mut body = div().flex_1().min_h_0().flex();
+        if self.vertical {
+            body = body
+                .child(self.tabs(p, cx))
+                .child(self.splitter(Divider::Tabs, p, cx));
+        } else {
+            main = main.child(self.tabs(p, cx));
+        }
+        let mut right = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .bg(rgb(p.surface))
+            .relative()
+            .overflow_hidden()
+            .child(self.background.layer());
+        right = if self.tab().history.is_home() {
+            right.child(self.home(p, cx))
+        } else if self.tab().history.special().is_some() {
+            right.child(self.special_view(p, cx))
+        } else {
+            let list = self.listing(p, cx);
+            right.child(self.with_preview(list, p, cx))
+        };
+        body = body.child(right.child(self.status(p)));
+        let main = self.with_right(main.child(body), p, cx);
+        div()
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(p.surface))
+            .font_family("Yu Gothic UI")
+            .text_size(px(13.))
+            .line_height(px(19.))
+            .text_color(rgb(p.text))
+            .on_key_down(cx.listener(Self::key))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    if !this.dialog_open() {
+                        this.focus_list(window, cx);
+                        this.go(this.tab().mouse_back(this.general.mouse_history), cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    if !this.dialog_open() {
+                        this.focus_list(window, cx);
+                        this.go(Action::Forward, cx);
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, window, cx| {
+                this.resize_pane(e, window, cx);
+                if let Some((start, offset, scale)) = this.dragging {
+                    if e.dragging() {
+                        this.scroll_to(offset + (f32::from(e.position.y) - start) / scale, cx);
+                    } else {
+                        this.dragging = None;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.end_resize();
+                    if this.dragging.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .when(!self.layout.secondary, |d| {
+                d.child(self.title(p, window, cx))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .when(!self.layout.secondary, |d| {
+                        d.child(self.sidebar(p, cx)).when(self.sidebar, |d| {
+                            d.child(self.splitter(Divider::Side, p, cx))
+                        })
+                    })
+                    .child(main),
+            )
+            .children(self.tab_overlay(p, cx))
+            .children(self.panel_overlay(p, cx))
+            .children(self.operation_overlay(p, cx))
+            .children(self.archive_overlay(p, cx))
+            .when_some(
+                self.identity
+                    .visible_number()
+                    .filter(|_| self.background.show_border()),
+                |d, id| {
+                    let hue = ((id.saturating_sub(1) as f64 * 137.507764) % 360.) as f32 / 360.;
+                    // 枠を上に重ねて描き、複数ウィンドウになっても一覧の位置をずらさない。
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .border_2()
+                            .border_color(gpui::hsla(hue, 0.665, 0.5525, 1.)),
+                    )
+                },
+            )
+    }
+}

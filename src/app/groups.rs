@@ -1,22 +1,7 @@
 //! グループの所属と並び順。描画する方向が変わっても同じ順番を使う。
 use super::*;
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Group {
-    pub name: String,
-    pub color: [u8; 3],
-    pub expanded: bool,
-}
-
-impl Default for Group {
-    fn default() -> Self {
-        Self {
-            name: "新しいグループ".into(),
-            color: [30, 144, 255],
-            expanded: true,
-        }
-    }
-}
+pub use crate::interop::values::Group;
 
 pub type Groups = std::collections::BTreeMap<u64, Group>;
 

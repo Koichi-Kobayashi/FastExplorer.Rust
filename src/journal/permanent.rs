@@ -43,8 +43,7 @@ impl Plan {
             {
                 return None;
             }
-            let version = handle(&folder.join(&row.name), false)
-                .and_then(|file| Version::inspect_entry(&file, true))
+            let version = Version::read_entry(&folder.join(&row.name))
                 .ok()
                 .filter(|v| {
                     (v.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0) == row.directory

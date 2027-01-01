@@ -1,0 +1,996 @@
+//! 一覧の選択をコマンド実行時に確定し、Shell と履歴の処理はワーカーで行う。
+mod properties;
+mod sort_file;
+mod transfer;
+use super::{
+    Explorer,
+    input::{InputEvent, TextInput},
+    model::{Action, Tab},
+    view::Palette,
+};
+use crate::journal::{self, Group, History, ParentCache, Step, Version, permanent};
+use crate::language::{fill, tr};
+use fast_explorer::{
+    entries::Entry,
+    shell::{self, NewItem, Operation},
+};
+use gpui::{
+    Context, Div, Entity, Focusable, KeyDownEvent, ScrollStrategy, Window, div, prelude::*, px,
+    rgb, rgba,
+};
+use std::{
+    collections::HashSet,
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use transfer::Paste;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Command {
+    Copy,
+    Cut,
+    Paste,
+    CopyPath,
+    Rename,
+    SortFile,
+    NewFile,
+    NewFolder,
+    Properties,
+    Recycle,
+    DeletePermanently,
+    Undo,
+    Redo,
+}
+
+struct Rename {
+    id: u64,
+    row: usize,
+    path: PathBuf,
+    hint: journal::rename::Hint,
+}
+
+// 一覧の実体と表示順を共有し、同じパス・同じ行番号でも再列挙後なら区別する。
+#[cfg_attr(test, derive(Clone))]
+struct Selection {
+    tab: u64,
+    folder: PathBuf,
+    entries: Arc<Vec<Entry>>,
+    visible: Arc<Vec<usize>>,
+    indices: Vec<usize>,
+}
+
+impl Selection {
+    fn capture(tab: &Tab) -> Self {
+        let (entries, indices) = tab.selection_snapshot();
+        Self {
+            tab: tab.id,
+            folder: tab.path().to_owned(),
+            entries,
+            visible: tab.visible_snapshot().1,
+            indices,
+        }
+    }
+
+    fn unchanged(&self, current: &Self) -> bool {
+        self.tab == current.tab
+            && self.folder == current.folder
+            && Arc::ptr_eq(&self.entries, &current.entries)
+            && Arc::ptr_eq(&self.visible, &current.visible)
+            && !self.indices.is_empty()
+            && self.indices == current.indices
+    }
+}
+
+const SELECTION_CHANGED: &str = "一覧または選択が変わったため削除を中止しました";
+
+// 確認と実行には同じ対象を使う。現在の選択は照合にのみ使用する。
+enum Question {
+    Properties(Box<properties::Dialog>),
+    Sort(Box<sort_file::Dialog>),
+    Recycle(journal::RecyclePlan, Selection),
+    Permanent(Selection, permanent::Plan),
+    Transfer(Box<Paste>),
+}
+
+enum Effect {
+    Notice(String),
+    Ask(Question),
+    Changed {
+        folders: HashSet<PathBuf>,
+        record: Group,
+        // 置換を伴う移動はタグだけ追随させ、取り消し履歴には入れない。
+        replaced_moves: Vec<Step>,
+        note: String,
+        select: Option<(PathBuf, bool)>,
+    },
+    Replayed(bool, journal::Report),
+}
+
+type Result = std::result::Result<Effect, String>;
+
+pub(super) struct Operations {
+    editor: Entity<TextInput>,
+    rename: Option<Rename>,
+    history: History,
+    question: Option<Question>,
+    confirm: bool,
+    busy: bool,
+    status: Option<String>,
+    sequence: u64,
+    select: Option<(u64, PathBuf, bool)>,
+    last_space: Option<sort_file::Press>,
+    sort_scroll: gpui::ScrollHandle,
+}
+
+impl Operations {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Explorer>) -> Self {
+        let editor = cx.new(TextInput::new);
+        cx.observe_window_activation(window, |this, window, cx| {
+            // IME の候補ウィンドウに一時的に移った場合は、編集中の内容を維持する。
+            if !window.is_window_active() && !this.ops.editor.read(cx).composing() {
+                this.cancel_rename(window, cx);
+            }
+        })
+        .detach();
+        cx.on_blur(&editor.read(cx).focus_handle(cx), window, |this, _, cx| {
+            if this.ops.rename.take().is_some() {
+                this.ops.status = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe_in(&editor, window, |this, field, event, window, cx| {
+            match event {
+                InputEvent::Changed => return,
+                InputEvent::Cancel => {
+                    this.ops.rename = None;
+                    this.ops.status = None;
+                }
+                InputEvent::Submit => {
+                    let name = field.read(cx).text().to_owned();
+                    if let Err(error) = shell::validate_name(&name) {
+                        this.ops.status = Some(error.to_string());
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(edit) = this.ops.rename.take()
+                        && edit.id == this.tab().id
+                        && edit.path.parent() == Some(this.tab().path())
+                        && edit.path.file_name() != Some(name.as_ref())
+                        && this
+                            .tab()
+                            .entry(edit.row)
+                            .is_some_and(|e| edit.path.file_name() == Some(e.name.as_os_str()))
+                    {
+                        this.run_operation(move || rename(edit.path, name, edit.hint), cx);
+                    }
+                }
+            }
+            this.focus_list(window, cx);
+        })
+        .detach();
+        Self {
+            editor,
+            rename: None,
+            history: History::default(),
+            question: None,
+            confirm: false,
+            busy: false,
+            status: None,
+            sequence: 0,
+            select: None,
+            last_space: None,
+            sort_scroll: gpui::ScrollHandle::new(),
+        }
+    }
+
+    pub(super) fn status(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    pub(super) fn modal(&self) -> bool {
+        self.question.is_some()
+    }
+
+    pub(super) fn blocks_refresh(&self) -> bool {
+        self.modal() || self.busy || self.rename.is_some()
+    }
+}
+
+impl Explorer {
+    /// コマンドで名前を明示した時は自動採番せず、既存の項目があれば失敗する。
+    pub(super) fn create_named(&mut self, name: String, folder: bool, cx: &mut Context<Self>) {
+        let parent = self.tab().path().to_owned();
+        self.run_operation(
+            move || {
+                shell::validate_name(&name).map_err(|e| e.to_string())?;
+                let path = parent.join(&name);
+                let kind = if folder {
+                    NewItem::Folder
+                } else {
+                    NewItem::TextFile
+                };
+                let file = kind.create_exact(&path).map_err(|e| e.to_string())?;
+                Ok(Effect::Changed {
+                    folders: HashSet::from([parent]),
+                    record: Step::created(&path, file),
+                    replaced_moves: Vec::new(),
+                    note: format!("「{name}」を作成しました"),
+                    select: Some((path, false)),
+                })
+            },
+            cx,
+        );
+    }
+
+    /// /ren も F2 の編集欄で対象と新しい名前を確認してから確定する。
+    pub(super) fn suggest_rename(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.operation(Command::Rename, window, cx);
+        if self.ops.rename.is_some() {
+            self.ops
+                .editor
+                .update(cx, |field, cx| field.set_text(name, cx));
+        }
+    }
+
+    /// ドロップではクリップボードに触れず、競合がない場合も確認してから実行する。
+    pub(super) fn confirm_drop(
+        &mut self,
+        paths: Vec<PathBuf>,
+        folder: PathBuf,
+        moving: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ops.blocks_refresh() || self.packing.modal() || paths.is_empty() {
+            return;
+        }
+        self.focus_list(window, cx);
+        self.run_operation(
+            move || Paste::prepare(paths, folder, moving, transfer::Origin::Drop),
+            cx,
+        );
+    }
+
+    pub(super) fn selected_paths(&self) -> Vec<PathBuf> {
+        let tab = self.tab();
+        let (entries, indices) = tab.selection_snapshot();
+        indices
+            .into_iter()
+            .map(|i| tab.path().join(&entries[i].name))
+            .collect()
+    }
+
+    pub(super) fn can_operate(&self, command: Command) -> bool {
+        use Command::*;
+        if self.ops.blocks_refresh() || self.packing.modal() {
+            return false;
+        }
+        let tab = self.tab();
+        match command {
+            Undo | Redo => self.ops.history.can_replay(command == Redo),
+            _ if tab.loading || tab.history.is_home() || !tab.path().is_absolute() => false,
+            Paste | NewFolder | NewFile | Properties => true,
+            Rename | SortFile => tab.selection_count() == 1,
+            _ => tab.selection_count() > 0,
+        }
+    }
+
+    pub(super) fn operation(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use Command::*;
+        if !self.can_operate(command) {
+            return;
+        }
+        self.focus_list(window, cx);
+        let folder = self.tab().path().to_owned();
+        match command {
+            Rename => self.start_rename(window, cx),
+            SortFile => self.open_sort_file(cx),
+            // 複数選択時は従来どおり Windows のプロパティに任せる。
+            Properties if self.tab().selection_count() < 2 => self.open_properties(cx),
+            Properties => self.windows_properties(None, window, cx),
+            Undo | Redo => {
+                let redo = command == Redo;
+                if let Some(job) = self.ops.history.job(redo) {
+                    self.run_operation(move || Ok(Effect::Replayed(redo, job())), cx);
+                }
+            }
+            NewFile | NewFolder => self.run_operation(
+                move || {
+                    let kind = if command == NewFolder {
+                        NewItem::Folder
+                    } else {
+                        NewItem::TextFile
+                    };
+                    let (name, file) = kind.create_open(&folder).map_err(|e| e.to_string())?;
+                    let path = folder.join(&name);
+                    Ok(Effect::Changed {
+                        folders: HashSet::from([folder]),
+                        record: Step::created(&path, file),
+                        replaced_moves: Vec::new(),
+                        note: format!("「{}」を作成しました", name.to_string_lossy()),
+                        select: Some((path, true)),
+                    })
+                },
+                cx,
+            ),
+            Paste => self.run_operation(move || self::Paste::read(folder), cx),
+            _ => {
+                let selected = Selection::capture(self.tab());
+                self.run_operation(
+                    move || {
+                        let rows = selected.indices.iter().map(|&i| &selected.entries[i]);
+                        if command == DeletePermanently {
+                            let plan = permanent::Plan::capture(&folder, rows)
+                                .ok_or("完全削除の対象を確認できませんでした")?;
+                            return Ok(Effect::Ask(Question::Permanent(selected, plan)));
+                        }
+                        let paths: Vec<_> = rows.map(|e| folder.join(&e.name)).collect();
+                        let count = paths.len();
+                        let verb = match command {
+                            Recycle => {
+                                // 確認前の対象と親の ID を保存し、Shell への送出直前にも照合する。
+                                let plan = journal::prepare_recycle(paths, || false)?;
+                                if !plan.matches_rows(
+                                    selected.indices.iter().map(|&i| &selected.entries[i]),
+                                ) {
+                                    return Err(SELECTION_CHANGED.into());
+                                }
+                                return Ok(Effect::Ask(Question::Recycle(plan, selected)));
+                            }
+                            Copy | Cut => {
+                                Operation::Clipboard(paths, command == Cut).run()?;
+                                if command == Cut {
+                                    "を切り取りました"
+                                } else {
+                                    "をコピーしました"
+                                }
+                            }
+                            CopyPath => {
+                                shell::menu::Command::CopyPaths
+                                    .run(&paths)
+                                    .map_err(|e| e.to_string())?;
+                                "のパスをコピーしました"
+                            }
+                            _ => return Err("この項目には使用できません".into()),
+                        };
+                        Ok(Effect::Notice(format!("{count} 件{verb}")))
+                    },
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.tab();
+        let Some(row) = tab
+            .cursor
+            .filter(|&i| tab.selected(i))
+            .or_else(|| (0..tab.len()).find(|&i| tab.selected(i)))
+        else {
+            return;
+        };
+        let Some(entry) = tab.entry(row) else { return };
+        // 置換文字を含んだ別のファイル名を保存しない。
+        let Some(name) = entry.name.to_str() else {
+            self.ops.status = Some("この名前はテキストとして編集できません".into());
+            return;
+        };
+        self.ops.editor.update(cx, |input, cx| {
+            input.set_text(name.into(), cx);
+            input.select_name(entry.directory, cx);
+            window.focus(&input.focus_handle(cx), cx);
+        });
+        self.ops.rename = Some(Rename {
+            id: tab.id,
+            row,
+            path: tab.path().join(&entry.name),
+            hint: entry.into(),
+        });
+        self.ops.status = None;
+        self.pages[self.active]
+            .scroll
+            .scroll_to_item(row / self.columns.items_per_row(), ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    pub(super) fn rename_input(&self, row: usize) -> Option<Entity<TextInput>> {
+        let edit = self.ops.rename.as_ref()?;
+        (edit.id == self.tab().id
+            && edit.row == row
+            && edit.path.parent() == Some(self.tab().path())
+            && edit.path.file_name() == Some(self.tab().entry(row)?.name.as_os_str()))
+        .then(|| self.ops.editor.clone())
+    }
+
+    // キャプチャ時に編集中の状態だけを解除する。押された列・タブ等のイベントはそのまま通す。
+    pub(super) fn dismiss_rename(
+        &mut self,
+        _: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_rename(window, cx);
+    }
+
+    fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ops.rename.take().is_some() {
+            self.ops.status = None;
+            self.focus_list(window, cx);
+        }
+    }
+
+    fn run_operation(
+        &mut self,
+        job: impl FnOnce() -> Result + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.tab().id;
+        let folder = self.tab().path().to_owned();
+        self.ops.busy = true;
+        self.ops.sequence = self.ops.sequence.wrapping_add(1);
+        self.ops.status = Some(tr("処理中…").into());
+        cx.notify();
+        let task = cx.background_spawn(async move { job() });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.ops.busy = false;
+                this.ops.status = None;
+                match outcome {
+                    Err(note) | Ok(Effect::Notice(note)) => this.ops.status = Some(note),
+                    Ok(Effect::Ask(question)) => {
+                        // ネットワーク上での事前確認中に移動した場合、別の一覧で確認を出さない。
+                        if !question.matches_selection(this.tab()) {
+                            this.ops.status = Some(SELECTION_CHANGED.into());
+                        } else if this.tab().id == id && this.tab().path() == folder {
+                            this.ops.question = Some(question);
+                            this.ops.confirm = false;
+                        } else {
+                            this.ops.status = Some("表示先が変わったため操作を中止しました".into());
+                        }
+                    }
+                    Ok(Effect::Changed {
+                        folders,
+                        record,
+                        replaced_moves,
+                        note,
+                        select,
+                    }) => {
+                        let changed_tags = {
+                            let mut library = this.library.borrow_mut();
+                            let replaced = !replaced_moves.is_empty()
+                                && library.follow_tag_moves(&replaced_moves, true);
+                            (!record.is_empty() && library.follow_tag_moves(&record, true))
+                                || replaced
+                        };
+                        if changed_tags {
+                            this.sync_appearance(cx);
+                        }
+                        if !record.is_empty() {
+                            this.ops.history.record(record);
+                        } else if !note.is_empty() {
+                            this.ops.history.invalidate_redo();
+                        }
+                        this.ops.status = (!note.is_empty()).then_some(note);
+                        this.ops.select = select.map(|(path, rename)| (id, path, rename));
+                        this.reload_folders(&folders, cx);
+                    }
+                    Ok(Effect::Replayed(redo, report)) => {
+                        // 部分成功では完了した項目だけが対象。別ファイルに差し替わった項目には触れない。
+                        if this
+                            .library
+                            .borrow_mut()
+                            .follow_tag_moves(&report.done, redo)
+                        {
+                            this.sync_appearance(cx);
+                        }
+                        this.ops.history.finish(redo, &report);
+                        this.ops.status = Some(report.note());
+                        this.reload_folders(&report.affected.keys().cloned().collect(), cx);
+                    }
+                }
+                // 処理通知が常時選択件数を隠さないようにする。新しい処理の表示は消さない。
+                if this.ops.status.is_some() {
+                    let sequence = this.ops.sequence;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(6)).await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.ops.sequence == sequence && this.ops.rename.is_none() {
+                                this.ops.status = None;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reload_folders(&mut self, folders: &HashSet<PathBuf>, cx: &mut Context<Self>) {
+        for page in &mut self.pages {
+            if folders.contains(page.tab.path())
+                && let Some(job) = page.tab.request(Action::Refresh)
+            {
+                Self::receive(cx.background_spawn(async move { job.run() }), cx);
+            }
+        }
+    }
+
+    pub(super) fn operation_loaded(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // ワーカーの完了前に別のタブに移った利用者からフォーカスを奪わない。
+        let Some((_, path, edit)) = self.ops.select.take_if(|(pending, ..)| *pending == id) else {
+            return;
+        };
+        let tab = self.tab();
+        if tab.id != id || path.parent() != Some(tab.path()) {
+            return;
+        }
+        let Some(row) = (0..tab.len()).find(|&i| {
+            tab.entry(i)
+                .is_some_and(|e| Some(e.name.as_os_str()) == path.file_name())
+        }) else {
+            return;
+        };
+        let page = &mut self.pages[self.active];
+        page.tab.select(row, false, false);
+        page.scroll
+            .scroll_to_item(row / self.columns.items_per_row(), ScrollStrategy::Nearest);
+        if edit && self.focus.is_focused(window) && self.can_operate(Command::Rename) {
+            self.start_rename(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn operation_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = &event.keystroke;
+        if self.property_key(event, window, cx) {
+            cx.stop_propagation();
+            return true;
+        }
+        if self.sort_file_key(event, window, cx) {
+            cx.stop_propagation();
+            return true;
+        }
+        if self.ops.modal() {
+            if !event.is_held {
+                if let Some(Question::Transfer(plan)) = &mut self.ops.question
+                    && plan.picker_key(&key.key)
+                {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
+                let reviewing =
+                    matches!(&self.ops.question, Some(Question::Transfer(plan)) if plan.choosing());
+                match key.key.as_str() {
+                    "escape" => self.answer(false, window, cx),
+                    "enter" if reviewing => self.answer(true, window, cx),
+                    _ if reviewing => {}
+                    "left" | "right" | "tab" => {
+                        self.ops.confirm = !self.ops.confirm;
+                        cx.notify();
+                    }
+                    "enter" | "space" => self.answer(self.ops.confirm, window, cx),
+                    _ => {}
+                }
+            }
+        } else {
+            if !self.focus.is_focused(window) {
+                return false;
+            }
+            let m = key.modifiers;
+            if key.key == "e" && m.control && !m.alt {
+                if !event.is_held {
+                    use crate::archive::Mode;
+                    self.start_archive(
+                        if m.shift { Mode::Smart } else { Mode::Choose },
+                        window,
+                        cx,
+                    );
+                }
+                cx.stop_propagation();
+                return true;
+            }
+            let Some(command) = shortcut(&key.key, m.control, m.alt, m.shift) else {
+                return false;
+            };
+            if !event.is_held {
+                self.operation(command, window, cx);
+            }
+        }
+        cx.stop_propagation();
+        true
+    }
+
+    fn answer(&mut self, accepted: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Question::Properties(dialog)) = &mut self.ops.question
+            && dialog.review(accepted)
+        {
+            self.ops.confirm = false;
+            cx.notify();
+            return;
+        }
+        if accepted
+            && let Some(Question::Sort(dialog)) = &mut self.ops.question
+            && !dialog.advance()
+        {
+            self.ops.confirm = false;
+            cx.notify();
+            return;
+        }
+        if accepted
+            && let Some(Question::Transfer(plan)) = &mut self.ops.question
+            && !plan.advance()
+        {
+            self.ops.confirm = false;
+            cx.notify();
+            return;
+        }
+        let Some(question) = self.ops.question.take() else {
+            return;
+        };
+        self.focus_list(window, cx);
+        if accepted && !question.matches_selection(self.tab()) {
+            self.ops.status = Some(SELECTION_CHANGED.into());
+            cx.notify();
+        } else if accepted {
+            self.run_operation(move || question.execute(), cx);
+        }
+    }
+
+    pub(super) fn operation_overlay(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let question = self.ops.question.as_ref()?;
+        let (title, body, action) = match question {
+            Question::Properties(dialog) if !dialog.confirming() => {
+                return Some(dialog.overlay(p, cx));
+            }
+            Question::Properties(dialog) => dialog.question(),
+            Question::Sort(dialog) if dialog.choosing() => {
+                return Some(dialog.overlay(&self.ops.sort_scroll, p, cx));
+            }
+            Question::Sort(dialog) => dialog.question(),
+            Question::Recycle(plan, _) => {
+                let paths = plan.paths();
+                let question = match paths {
+                    [path] => fill(
+                        "「{0}」をごみ箱に移動しますか？",
+                        path.file_name()?.to_string_lossy(),
+                    ),
+                    _ => format!("選択した {} 件の項目をごみ箱に移動しますか？", paths.len()),
+                };
+                ("ごみ箱に移動", question, "移動")
+            }
+            Question::Permanent(_, plan) => {
+                let (title, text) = plan.question();
+                (
+                    title,
+                    format!("{text} この操作は元に戻せません。"),
+                    "完全に削除する",
+                )
+            }
+            Question::Transfer(plan) if plan.choosing() => return Some(plan.overlay(p, cx)),
+            Question::Transfer(plan) => plan.question(),
+        };
+        let button = |name: &'static str, accepted| {
+            div()
+                .id(name)
+                .px(px(18.))
+                .py(px(7.))
+                .rounded_md()
+                .bg(rgb(p.bar))
+                .border_1()
+                .border_color(rgb(p.line))
+                .when(self.ops.confirm == accepted, |d| {
+                    d.bg(rgb(p.select)).border_color(rgb(p.accent))
+                })
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(p.hover)))
+                .child(tr(name))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.answer(accepted, window, cx);
+                }))
+        };
+        // 覆われた一覧でのクリック、ドラッグ、ホイールをすべて遮断する。
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x00000055))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(400.))
+                        .max_w_full()
+                        .max_h_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(15.))
+                        .p(px(20.))
+                        .rounded_lg()
+                        .bg(rgb(p.surface))
+                        .border_1()
+                        .border_color(rgb(p.line))
+                        .text_color(rgb(p.text))
+                        .child(div().text_size(px(17.)).child(tr(title)))
+                        .child(
+                            div()
+                                .id("operation-body")
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(body),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(10.))
+                                .child(button(action, true))
+                                .child(button("キャンセル", false)),
+                        ),
+                ),
+        )
+    }
+}
+
+fn shortcut(key: &str, ctrl: bool, alt: bool, shift: bool) -> Option<Command> {
+    use Command::*;
+    Some(match (key, ctrl, alt, shift) {
+        ("c", true, false, false) => Copy,
+        ("x", true, false, false) => Cut,
+        ("v", true, false, false) => Paste,
+        ("c", true, false, true) => CopyPath,
+        ("z", true, false, false) => Undo,
+        ("y", true, false, false) | ("z", true, false, true) => Redo,
+        ("n", true, false, false) => NewFolder,
+        ("n", true, false, true) => NewFile,
+        ("f2", false, false, false) => Rename,
+        ("enter", false, true, false) => Properties,
+        ("delete", false, false, false) => Recycle,
+        ("delete", false, false, true) => DeletePermanently,
+        _ => return None,
+    })
+}
+
+// 確認画面や編集欄を開いている間に、同名の別項目に差し替わっていないか照合する。
+fn check_identity(path: &Path, created: u64) -> std::result::Result<(), String> {
+    if created != 0
+        && path
+            .symlink_metadata()
+            .map_err(|e| e.to_string())?
+            .creation_time()
+            != created
+    {
+        return Err("対象が変更されています。一覧を更新してください".into());
+    }
+    Ok(())
+}
+
+fn rename(path: PathBuf, name: String, hint: journal::rename::Hint) -> Result {
+    let plan = journal::rename::Pending::capture(&path, &name, hint)
+        .map_err(|error| shell::rename_error(&path, error))?;
+    let target = path.with_file_name(&name);
+    let folder = path
+        .parent()
+        .ok_or("親フォルダーが見つかりません")?
+        .to_owned();
+    let record = crate::app::watch::during_rename(&path, plan.directory(), || plan.execute())
+        .map_err(|error| shell::rename_error(&path, error))?;
+    Ok(Effect::Changed {
+        folders: HashSet::from([folder]),
+        record,
+        replaced_moves: Vec::new(),
+        note: format!("「{name}」に名前を変更しました"),
+        select: Some((target, false)),
+    })
+}
+
+fn prepare_move(from: &Path, to: &Path, parents: &mut ParentCache) -> Option<Step> {
+    parents.prepare(from, to, Version::read(from).ok()?)
+}
+
+impl Question {
+    fn matches_selection(&self, tab: &Tab) -> bool {
+        match self {
+            Self::Recycle(_, selected) | Self::Permanent(selected, _) => {
+                !tab.loading && selected.unchanged(&Selection::capture(tab))
+            }
+            _ => true,
+        }
+    }
+
+    fn execute(self) -> Result {
+        match self {
+            Self::Properties(dialog) => dialog.execute(),
+            Self::Sort(dialog) => dialog.execute(),
+            Self::Recycle(plan, _) => {
+                let folders = plan
+                    .paths()
+                    .iter()
+                    .filter_map(|p| p.parent().map(Path::to_owned))
+                    .collect();
+                let done = plan.execute();
+                let note = done.failure.unwrap_or_else(|| {
+                    completed(
+                        "ごみ箱に移動",
+                        done.record.len() + done.unrecorded,
+                        done.unrecorded,
+                    )
+                });
+                Ok(Effect::Changed {
+                    folders,
+                    record: done.record,
+                    replaced_moves: Vec::new(),
+                    note,
+                    select: None,
+                })
+            }
+            Self::Permanent(selected, plan) => {
+                let report = plan.execute();
+                let mut note = format!("{} 件を完全に削除しました", report.done);
+                if let Some((name, error)) = report.first_error {
+                    note.push_str(&format!(
+                        " / {} 件失敗  {} ({error})",
+                        report.failed,
+                        name.to_string_lossy()
+                    ));
+                }
+                Ok(Effect::Changed {
+                    folders: HashSet::from([selected.folder]),
+                    record: Group::default(),
+                    replaced_moves: Vec::new(),
+                    note,
+                    select: None,
+                })
+            }
+            Self::Transfer(paste) => paste.execute(),
+        }
+    }
+}
+
+fn completed(verb: &str, count: usize, unrecorded: usize) -> String {
+    let mut note = format!("{count} 件を{verb}しました");
+    if unrecorded != 0 {
+        note.push_str(&format!("（{unrecorded} 件は元に戻せません）"));
+    }
+    note
+}
+
+// 元フォルダーの子に作業用フォルダーを作ってからコピーを始めると、
+// その中にコピー元が再帰的に含まれる。ジャンクションも解決した上で事前に断る。
+fn nested(source: &Path, destination: &Path) -> bool {
+    destination
+        .ancestors()
+        .any(|p| p.as_os_str().eq_ignore_ascii_case(source.as_os_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_checks_the_listed_file_and_replays_in_both_directions() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("資料.txt");
+        let target = temp.path().join("確認中.txt");
+        std::fs::write(&path, b"abc").unwrap();
+        let hint = |size| journal::rename::Hint::from(&Entry::new("資料.txt".into(), 0, size, 0));
+        assert!(rename(path.clone(), "確認中.txt".into(), hint(2)).is_err());
+        assert!(path.exists() && !target.exists());
+        let Effect::Changed { record, .. } =
+            rename(path.clone(), "確認中.txt".into(), hint(3)).unwrap()
+        else {
+            panic!("名前変更が記録されませんでした");
+        };
+        let mut history = History::default();
+        history.record(record);
+        for redo in [false, true] {
+            assert!(history.can_replay(redo));
+            let job = history.job(redo).unwrap();
+            assert!(!history.can_replay(redo));
+            let report = job();
+            history.finish(redo, &report);
+            assert_eq!(path.exists(), !redo);
+            assert_eq!(target.exists(), redo);
+        }
+    }
+
+    #[test]
+    fn delete_rejects_a_changed_selection_or_reloaded_listing() {
+        let original = Selection {
+            tab: 4,
+            folder: PathBuf::from(r"C:\test"),
+            entries: Arc::new(vec![
+                Entry::new("one".into(), 0, 0, 0),
+                Entry::new("two".into(), 0, 0, 0),
+            ]),
+            visible: Arc::new(vec![0, 1]),
+            indices: vec![1],
+        };
+        let mut current = original.clone();
+        assert!(original.unchanged(&current));
+        current.indices = vec![0];
+        assert!(!original.unchanged(&current));
+        current = original.clone();
+        current.tab += 1;
+        assert!(!original.unchanged(&current));
+        current = original.clone();
+        current.folder.push("child");
+        assert!(!original.unchanged(&current));
+        current = original.clone();
+        current.visible = Arc::new(vec![1, 0]);
+        assert!(!original.unchanged(&current));
+        current = original.clone();
+        current.entries = Arc::new(vec![
+            Entry::new("one".into(), 0, 0, 0),
+            Entry::new("two".into(), 0, 0, 0),
+        ]);
+        assert!(!original.unchanged(&current));
+    }
+
+    #[test]
+    fn creation_keys_match_the_existing_file_manager() {
+        assert_eq!(shortcut("n", true, false, false), Some(Command::NewFolder));
+        assert_eq!(shortcut("n", true, false, true), Some(Command::NewFile));
+        assert_eq!(shortcut("n", false, false, true), None);
+    }
+
+    #[test]
+    fn permanent_delete_requires_only_shift_and_delete() {
+        assert_eq!(
+            shortcut("delete", false, false, false),
+            Some(Command::Recycle)
+        );
+        assert_eq!(
+            shortcut("delete", false, false, true),
+            Some(Command::DeletePermanently)
+        );
+        assert_eq!(shortcut("delete", true, false, true), None);
+        assert_eq!(shortcut("delete", false, true, true), None);
+        assert_eq!(shortcut("backspace", false, false, true), None);
+    }
+
+    #[test]
+    fn copying_a_folder_into_itself_is_rejected_by_component() {
+        let source = Path::new(r"C:\写真");
+        assert!(nested(source, Path::new(r"c:\写真")));
+        assert!(nested(source, Path::new(r"C:\写真\2026")));
+        assert!(!nested(source, Path::new(r"C:\写真集")));
+    }
+
+    #[test]
+    fn partial_history_is_not_reported_as_fully_undoable() {
+        assert_eq!(completed("コピー", 3, 0), "3 件をコピーしました");
+        assert!(completed("移動", 4, 2).contains("2 件は元に戻せません"));
+    }
+}

@@ -1,11 +1,7 @@
 //! 一覧の読み込みなど、時間のかかる処理を画面とは別のスレッドに渡す。
 use crate::app::Message;
 use eframe::egui;
-use std::sync::{
-    Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
-    mpsc,
-};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::{
     cell::RefCell,
     time::{Duration, Instant},
@@ -26,22 +22,8 @@ impl Wake {
     }
 }
 
-#[derive(Clone, Default)]
-pub struct Task(Arc<AtomicBool>);
-
-impl Task {
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-
-    // 共有の読み込みでは、完了・期限切れ・キャンセルのうち最初の1件だけを採用する。
-    fn finish_once(&self) -> bool {
-        !self.0.swap(true, Ordering::Relaxed)
-    }
-}
+mod task;
+pub use task::Task;
 
 struct Waiting {
     task: Task,

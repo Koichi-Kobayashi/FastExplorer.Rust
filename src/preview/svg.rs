@@ -1,26 +1,26 @@
 //! SVGを一覧の右側で表示するための静止画に変換する。ブラウザーは使わない。
-use super::*;
 use resvg::{tiny_skia, usvg};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::{fs, io::Read, path::Path};
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 const SIDE: f32 = 800.;
 
 pub(super) struct Rendered {
-    pub pixels: egui::ColorImage,
+    pub pixels: tiny_skia::Pixmap,
     pub skipped_images: bool,
 }
 
 pub(super) fn render(
     input: impl Read,
-    task: &Task,
+    cancelled: impl Fn() -> bool,
 ) -> Result<Option<Rendered>, Box<dyn std::error::Error>> {
     let mut bytes = Vec::new();
     input.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err("2 MB を超えるSVGです".into());
     }
-    if task.is_cancelled() {
+    if cancelled() {
         return Ok(None);
     }
 
@@ -54,7 +54,7 @@ pub(super) fn render(
     }
     let tree = usvg::Tree::from_data(&bytes, &options)
         .map_err(|_| "SVGの形式または画像サイズを確認してください。")?;
-    if task.is_cancelled() {
+    if cancelled() {
         return Ok(None);
     }
     let size = tree.size();
@@ -72,10 +72,7 @@ pub(super) fn render(
         &mut canvas.as_mut(),
     );
     Ok(Some(Rendered {
-        pixels: egui::ColorImage::from_rgba_premultiplied(
-            [width as usize, height as usize],
-            canvas.data(),
-        ),
+        pixels: canvas,
         skipped_images: skipped.load(Ordering::Relaxed),
     }))
 }
@@ -90,12 +87,12 @@ mod tests {
             <rect width="20000" height="20000" fill="#00ff00"/>
             <image x="20000" width="20000" height="20000" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%3E%3Crect%20width='100'%20height='100'/%3E%3C/svg%3E"/>
         </svg>"##;
-        let result = render(&svg[..], &Task::default()).unwrap().unwrap();
+        let result = render(&svg[..], || false).unwrap().unwrap();
         assert!(result.skipped_images);
         let image = result.pixels;
-        assert_eq!(image.resolution(), [800, 400]);
-        assert_eq!(image.pixels()[50], egui::Color32::GREEN);
-        assert_eq!(image.pixels()[750], egui::Color32::TRANSPARENT);
+        assert_eq!([image.width(), image.height()], [800, 400]);
+        assert_eq!(&image.data()[200..204], &[0, 255, 0, 255]);
+        assert_eq!(&image.data()[3000..3004], &[0, 0, 0, 0]);
     }
 
     #[test]
@@ -113,22 +110,24 @@ mod tests {
                     <path d="M0 0H10V10H0Z" fill="url(#shade)"/>{element}
                 </svg>"##
             );
-            let image = render(source.as_bytes(), &Task::default())
-                .unwrap()
-                .unwrap();
+            let image = render(source.as_bytes(), || false).unwrap().unwrap();
             assert_eq!(image.skipped_images, omitted);
             let pixels = image.pixels.pixels();
-            assert!(pixels[50].r() > pixels[50].b());
-            assert!(pixels[750].b() > pixels[750].r());
+            assert!(pixels[50].red() > pixels[50].blue());
+            assert!(pixels[750].blue() > pixels[750].red());
         }
     }
 
     #[test]
     fn invalid_oversized_and_cancelled_inputs_never_create_a_texture() {
-        let task = Task::default();
-        assert!(render("壊れたSVG".as_bytes(), &task).is_err());
-        assert!(render(std::io::repeat(b' '), &task).is_err());
+        let task = crate::worker::Task::default();
+        assert!(render("壊れたSVG".as_bytes(), || task.is_cancelled()).is_err());
+        assert!(render(std::io::repeat(b' '), || task.is_cancelled()).is_err());
         task.cancel();
-        assert!(render("".as_bytes(), &task).unwrap().is_none());
+        assert!(
+            render("".as_bytes(), || task.is_cancelled())
+                .unwrap()
+                .is_none()
+        );
     }
 }

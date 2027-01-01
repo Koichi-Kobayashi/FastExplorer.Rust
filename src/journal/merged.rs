@@ -534,6 +534,8 @@ mod tests {
         Ok(())
     }
 
+    // 通常版の転送プランと操作結果メッセージを使う、専用スクリプト向けの結合試験。
+    #[cfg(not(feature = "gpui"))]
     #[test]
     #[ignore = "scripts/Test-MergedPermissions.ps1 で異なる継承元を用意する"]
     fn moved_inherited_acl_survives_merge_and_undo() -> io::Result<()> {

@@ -1,7 +1,7 @@
 //! 共有タグの正本は WPF の data.db。個人用は表示・編集せず、確認できた移動時のみパスを追従する。
 use super::{Edit, Relocations, Tag, Tags, key};
 use crate::interop::{file::invalid, tabs::color};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use std::{
     collections::BTreeMap,
     io,
@@ -10,7 +10,9 @@ use std::{
 };
 
 mod private;
+mod reading;
 mod retry;
+use reading::{db, ordinal, stored_path, version};
 
 fn busy(e: &rusqlite::Error) -> bool {
     matches!(
@@ -19,83 +21,15 @@ fn busy(e: &rusqlite::Error) -> bool {
     )
 }
 
-fn db(e: rusqlite::Error) -> io::Error {
-    io::Error::other(e)
-}
 const DDL: &str = include_str!("../../docs/interoperability/data-v1.sql");
-
-// WPF の GetTaggedItemsAsync と同じく、引用符や Win32 で無効な C0 だけを除去。
-// 絵文字をつなぐ U+200D は有効。拡張パスの末尾空白とルートの区切りは残す。
-fn stored_path(raw: &str) -> std::borrow::Cow<'_, str> {
-    use std::borrow::Cow;
-    let path = if raw.starts_with(r"\\?\") {
-        raw
-    } else {
-        raw.trim().trim_matches('"')
-    };
-    let mut result = if path.bytes().any(|b| b < b' ' || b == b'/') {
-        Cow::Owned(
-            path.chars()
-                .filter(|c| *c >= ' ')
-                .map(|c| if c == '/' { '\\' } else { c })
-                .collect::<String>(),
-        )
-    } else {
-        Cow::Borrowed(path)
-    };
-    if result.ends_with('\\') && Path::new(result.as_ref()).parent().is_some() {
-        let len = result.trim_end_matches('\\').len();
-        result.to_mut().truncate(len);
-    }
-    result
-}
-
-fn ordinal(a: &str, b: &str) -> std::cmp::Ordering {
-    let a: Vec<_> = a.encode_utf16().collect();
-    let b: Vec<_> = b.encode_utf16().collect();
-    let result = unsafe { windows::Win32::Globalization::CompareStringOrdinal(&a, &b, true) };
-    result.0.cmp(&2)
-}
 
 fn open(path: &Path) -> io::Result<Connection> {
     std::fs::create_dir_all(path.parent().ok_or_else(invalid)?)?;
     let c = Connection::open(path).map_err(db)?;
     c.busy_timeout(Duration::from_secs(2)).map_err(db)?;
     c.execute_batch("PRAGMA foreign_keys=ON;").map_err(db)?;
-    for name in ["WINDOWS_PATH", "ORDINAL_NOCASE"] {
-        c.create_collation(name, ordinal).map_err(db)?;
-    }
-    // 旧データの解除時だけ明示的に使う。WPF の照合順序・テーブル・索引は変えない。
-    c.create_collation("TAG_PATH", |a, b| ordinal(&stored_path(a), &stored_path(b)))
-        .map_err(db)?;
+    reading::register(&c)?;
     Ok(c)
-}
-
-fn version(c: &Connection) -> io::Result<bool> {
-    // 2回の問い合わせの間に他方が初期化を完了すると、正しい DB も未知と誤判定してしまう。
-    let (meta, any): (bool, bool) = c
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'),
-                EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(db)?;
-    if !meta {
-        return if any { Err(invalid()) } else { Ok(false) };
-    }
-    let v: Option<String> = c
-        .query_row(
-            "SELECT value FROM meta WHERE key='schema_version'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(db)?;
-    if v.as_deref() != Some("1") {
-        return Err(invalid());
-    }
-    Ok(true)
 }
 
 fn connect(path: &Path) -> io::Result<Connection> {
@@ -176,23 +110,7 @@ fn load_definitions(c: &Connection) -> io::Result<Tags> {
 
 fn load(c: &Connection) -> io::Result<Tags> {
     let mut tags = load_definitions(c)?;
-    let mut stmt = c.prepare(
-        "SELECT a.path,t.tag_key_id FROM tag_assignments a JOIN tags t USING(tag_id) WHERE t.owner IS NULL",
-    ).map_err(db)?;
-    let mut rows = stmt.query([]).map_err(db)?;
-    while let Some(row) = rows.next().map_err(db)? {
-        let raw: String = row.get(0).map_err(db)?;
-        let cleaned = stored_path(&raw);
-        tags.aliases |= cleaned != raw;
-        let path = PathBuf::from(cleaned.as_ref());
-        if path.is_absolute() {
-            tags.assign(
-                u64::try_from(row.get::<_, i64>(1).map_err(db)?).map_err(|_| invalid())?,
-                path,
-                true,
-            )?;
-        }
-    }
+    tags.aliases = reading::assignments(c, |id, path| tags.assign(id, path, true))?;
     Ok(tags)
 }
 

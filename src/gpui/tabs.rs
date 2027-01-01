@@ -1,0 +1,1297 @@
+//! ペイン単位のタブ操作。縦横で同じ表示順と履歴を使い、操作対象は不変の ID で識別する。
+#[path = "../tab_history.rs"]
+mod history;
+
+use super::{
+    Explorer, Page,
+    input::{InputEvent, TextInput},
+    model::Action,
+    view::{Palette, glyph},
+};
+use fast_explorer::navigation::{self, Direction};
+use gpui::{
+    AnyElement, Context, Div, Entity, EntityId, Focusable, KeyDownEvent, MouseButton,
+    MouseDownEvent, Pixels, Point, ScrollHandle, Stateful, Window, anchored, deferred, div,
+    prelude::*, px, rgb,
+};
+use history::TabHistory;
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+};
+
+const COLORS: [[u8; 3]; 8] = [
+    [30, 144, 255],
+    [125, 89, 207],
+    [211, 73, 152],
+    [214, 69, 69],
+    [226, 137, 11],
+    [60, 157, 73],
+    [12, 156, 164],
+    [106, 123, 142],
+];
+
+fn color([r, g, b]: [u8; 3]) -> u32 {
+    u32::from_be_bytes([0, r, g, b])
+}
+
+pub(super) use crate::interop::values::Group;
+
+struct Closed {
+    page: Page,
+    index: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unit {
+    Tab(u64),
+    Group(u64),
+}
+
+struct Editor {
+    target: Unit,
+    name: Entity<TextInput>,
+    color: [u8; 3],
+}
+
+enum Popup {
+    Menu(Unit),
+    Closed,
+    Edit(Editor),
+}
+
+pub(super) struct TabUi {
+    pub groups: BTreeMap<u64, Group>,
+    history: TabHistory,
+    closed: Vec<Closed>,
+    redirects: HashMap<u64, Page>,
+    popup: Option<(Point<Pixels>, Popup)>,
+    scroll: ScrollHandle,
+}
+
+impl TabUi {
+    pub fn new(active: u64) -> Self {
+        Self {
+            groups: BTreeMap::new(),
+            history: TabHistory::new(active),
+            closed: Vec::new(),
+            redirects: HashMap::new(),
+            popup: None,
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    // 最初の所属タブの位置にグループを集め、各グループ内でロック済みを手前に置く。
+    fn normalize(&mut self, pages: &mut [Page], active: u64) -> usize {
+        let mut ranks = HashMap::new();
+        let mut first = HashMap::new();
+        for (i, page) in pages.iter_mut().enumerate() {
+            let tab = &mut page.tab;
+            tab.group = tab.group.filter(|g| self.groups.contains_key(g));
+            let rank = match tab.group {
+                Some(g) => *first.entry(g).or_insert(i + 1),
+                None if tab.locked => 0,
+                None => i + 1,
+            };
+            ranks.insert(tab.id, rank);
+        }
+        pages.sort_by_key(|p| (ranks[&p.tab.id], !p.tab.locked));
+        self.groups.retain(|id, _| {
+            first.contains_key(id) || self.closed.iter().any(|c| c.page.tab.group == Some(*id))
+        });
+        index(pages, active).unwrap_or(0)
+    }
+
+    fn items(&self, pages: &[Page]) -> Vec<Unit> {
+        let mut result = Vec::new();
+        let mut last = None;
+        for page in pages {
+            let group = page.tab.group;
+            if let Some(id) = group
+                && group != last
+            {
+                result.push(Unit::Group(id));
+            }
+            last = group;
+            if group
+                .and_then(|id| self.groups.get(&id))
+                .is_none_or(|g| g.expanded)
+            {
+                result.push(Unit::Tab(page.tab.id));
+            }
+        }
+        result
+    }
+
+    // 添字は変更後に別のページを指し得る。先にIDを控えて並べ替え後に引き直す。
+    fn edit_order(
+        &mut self,
+        pages: &mut [Page],
+        active: usize,
+        edit: impl FnOnce(&mut Self, &mut [Page]),
+    ) -> usize {
+        let id = pages[active].tab.id;
+        edit(self, pages);
+        self.normalize(pages, id)
+    }
+
+    fn assign(&mut self, pages: &mut [Page], tab: u64, group: Option<u64>) {
+        let Some(from) = index(pages, tab) else {
+            return;
+        };
+        if let Some(g) = group {
+            let Some(target) = self.groups.get_mut(&g) else {
+                return;
+            };
+            target.expanded = true;
+        }
+        let old = pages[from].tab.group;
+        if old == group {
+            return;
+        }
+        // 既存グループの末尾に挿入。グループから外す場合は元グループの直後へ。
+        let dest = pages.iter().rposition(|p| p.tab.group == group.or(old));
+        pages[from].tab.group = group;
+        if let Some(at) = dest {
+            slide(pages, from..from + 1, at + 1);
+        }
+    }
+
+    fn reorder(&mut self, pages: &mut [Page], unit: Unit, target: Option<Unit>) {
+        if target == Some(unit) {
+            return;
+        }
+        match unit {
+            Unit::Tab(id) => {
+                let Some(from) = index(pages, id) else { return };
+                match target {
+                    Some(Unit::Tab(other)) => {
+                        let Some(to) = index(pages, other) else {
+                            return;
+                        };
+                        if pages[from].tab.locked != pages[to].tab.locked {
+                            return;
+                        }
+                        pages[from].tab.group = pages[to].tab.group;
+                        slide(pages, from..from + 1, to + usize::from(to > from));
+                    }
+                    Some(Unit::Group(g)) => self.assign(pages, id, Some(g)),
+                    None => {
+                        pages[from].tab.group = None;
+                        let end = pages.len();
+                        slide(pages, from..from + 1, end);
+                    }
+                }
+            }
+            Unit::Group(g) => {
+                let Some(range) = group_range(pages, g) else {
+                    return;
+                };
+                // グループをドラッグした場合、移動先のグループも分断しない。
+                let dest = match target {
+                    Some(Unit::Group(group)) => group_range(pages, group),
+                    Some(Unit::Tab(id)) => index(pages, id).and_then(|i| {
+                        pages[i]
+                            .tab
+                            .group
+                            .map_or(Some(i..i + 1), |id| group_range(pages, id))
+                    }),
+                    None => Some(pages.len()..pages.len()),
+                };
+                if let Some(to) = dest {
+                    slide(
+                        pages,
+                        range.clone(),
+                        if range.start < to.start {
+                            to.end
+                        } else {
+                            to.start
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn remember(&mut self, mut page: Page, index: usize, selected: u64) {
+        self.redirects.remove(&page.tab.id);
+        self.history.close(page.tab.id, selected);
+        page.tab.suspend();
+        self.closed.insert(0, Closed { page, index });
+        self.closed.truncate(20);
+    }
+}
+
+fn index(pages: &[Page], id: u64) -> Option<usize> {
+    pages.iter().position(|p| p.tab.id == id)
+}
+
+fn group_range(pages: &[Page], group: u64) -> Option<std::ops::Range<usize>> {
+    let member = |p: &Page| p.tab.group == Some(group);
+    Some(pages.iter().position(member)?..pages.iter().rposition(member)? + 1)
+}
+
+// コピーせずに連続したタブを挿入境界まで移動する。
+fn slide(pages: &mut [Page], range: std::ops::Range<usize>, to: usize) {
+    if to < range.start {
+        pages[to..range.end].rotate_right(range.len());
+    } else if to > range.end {
+        pages[range.start..to].rotate_left(range.len());
+    }
+}
+
+impl Explorer {
+    pub(super) fn reset_tabs(&mut self) {
+        let active = self.tab().id;
+        let groups = std::mem::take(&mut self.tab_ui.groups);
+        self.tab_ui = TabUi::new(active);
+        self.tab_ui.groups = groups;
+        self.normalize_pages();
+        self.reveal_tab();
+    }
+
+    fn normalize_pages(&mut self) {
+        let id = self.tab().id;
+        self.active = self.tab_ui.normalize(&mut self.pages, id);
+    }
+
+    fn reveal_tab(&self) {
+        if let Some(i) = self
+            .tab_ui
+            .items(&self.pages)
+            .iter()
+            .position(|u| *u == Unit::Tab(self.tab().id))
+        {
+            self.tab_ui
+                .scroll
+                .scroll_to_item(i + usize::from(self.vertical));
+        }
+    }
+
+    fn select_page(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(page) = self.pages.get(i) else {
+            return;
+        };
+        self.active = i;
+        self.completion.clear();
+        self.tab_ui.history.select(page.tab.id);
+        if let Some(id) = page.tab.group
+            && let Some(group) = self.tab_ui.groups.get_mut(&id)
+        {
+            group.expanded = true;
+        }
+        self.filter
+            .update(cx, |field, cx| field.set_text(page.tab.filter.clone(), cx));
+        self.tab_ui.popup = None;
+        self.editing = false;
+        self.reveal_tab();
+        if self.tab().needs_load() {
+            self.go(Action::Refresh, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_page(i, cx);
+        self.focus_list(window, cx);
+    }
+
+    pub(super) fn insert_page(&mut self, at: usize, page: Page, cx: &mut Context<Self>) {
+        self.active = at.min(self.pages.len());
+        self.pages.insert(self.active, page);
+        self.normalize_pages();
+        self.select_page(self.active, cx);
+    }
+
+    pub(super) fn add(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let page = Page::new(self.next_id, path);
+        self.next_id += 1;
+        let at = if self.vertical && self.general.after {
+            self.active + 1
+        } else {
+            self.pages.len()
+        };
+        self.insert_page(at, page, cx);
+        self.focus_list(window, cx);
+    }
+
+    pub(super) fn close(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if i >= self.pages.len() {
+            return;
+        }
+        if self.pages.len() == 1 {
+            self.close_pane(window, cx);
+            return;
+        }
+        let page = self.pages.remove(i);
+        self.active = (self.active - usize::from(i < self.active)).min(self.pages.len() - 1);
+        self.tab_ui
+            .remember(page, i, self.pages[self.active].tab.id);
+        self.normalize_pages();
+        self.activate(self.active, window, cx);
+    }
+
+    fn reopen(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self
+            .tab_ui
+            .closed
+            .iter()
+            .position(|entry| entry.page.tab.id == id)
+        {
+            let Closed { mut page, index } = self.tab_ui.closed.remove(i);
+            // 閉じる直前の非同期処理が遅れて戻っても、復元後のタブとは混同しない。
+            page.tab.id = self.next_id;
+            self.next_id += 1;
+            self.insert_page(index, page, cx);
+            self.focus_list(window, cx);
+        }
+    }
+
+    // ロック中のタブの履歴は変更しない。移動先を読み込めたときだけ新しいタブを開く。
+    pub(super) fn redirect_locked(&mut self, action: &Action, cx: &mut Context<Self>) -> bool {
+        let Some(path) = self.tab().locked_target(action) else {
+            return false;
+        };
+        let source = self.tab().id;
+        let mut page = Page::new(self.next_id, path);
+        self.next_id += 1;
+        page.tab.group = self.tab().group;
+        let id = page.tab.id;
+        self.tab_ui.redirects.remove(&source);
+        let load = if matches!(action, Action::Reveal(_)) {
+            action.clone()
+        } else {
+            Action::Refresh
+        };
+        let Some(job) = page.tab.request(load) else {
+            self.insert_page(self.active + 1, page, cx);
+            return true;
+        };
+        self.tab_ui.redirects.insert(source, page);
+        let task = cx.background_spawn(async move { job.run() });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(pending) = this.tab_ui.redirects.get_mut(&source) else {
+                    return;
+                };
+                if pending.tab.id != id || !pending.tab.apply(outcome) {
+                    return;
+                }
+                let Some(mut page) = this.tab_ui.redirects.remove(&source) else {
+                    return;
+                };
+                let Some(i) = index(&this.pages, source) else {
+                    return;
+                };
+                if !this.pages[i].tab.locked {
+                    return;
+                }
+                if let Some(error) = page.tab.error.take() {
+                    this.pages[i].tab.error = Some(error);
+                } else {
+                    page.tab.group = this.pages[i].tab.group;
+                    if this.active == i {
+                        this.insert_page(i + 1, page, cx);
+                    } else {
+                        let active = this.tab().id;
+                        this.pages.insert(i + 1, page);
+                        this.active = this.tab_ui.normalize(&mut this.pages, active);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    fn switch_history(
+        &mut self,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.tab_ui.history.peek(direction)
+            && let Some(i) = index(&self.pages, id)
+        {
+            self.tab_ui.history.step(direction);
+            self.activate(i, window, cx);
+        }
+    }
+
+    pub(super) fn tab_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = event.keystroke.key.as_str();
+        let m = event.keystroke.modifiers;
+        if let Some((_, popup)) = &self.tab_ui.popup {
+            // 入力欄の変換確定や Esc は TextInput の処理を優先する。
+            if matches!(popup, Popup::Edit(_)) {
+                return true;
+            }
+            if key == "escape" {
+                self.tab_ui.popup = None;
+                self.focus_list(window, cx);
+            }
+        } else if m.control && m.shift && key == "t" {
+            if let Some(entry) = self.tab_ui.closed.first() {
+                self.reopen(entry.page.tab.id, window, cx);
+            }
+        } else if m.control
+            && !m.alt
+            && matches!(key, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+        {
+            let i = if key == "9" {
+                self.pages.len() - 1
+            } else {
+                usize::from(key.as_bytes()[0] - b'1')
+            };
+            self.activate(i, window, cx);
+        } else {
+            return false;
+        }
+        cx.stop_propagation();
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Cmd {
+    Lock,
+    Duplicate,
+    Close,
+    Before,
+    After,
+    Others,
+    GroupEdit,
+    Assign(Option<u64>),
+    Ungroup,
+    AddMember,
+    OtherPane(bool),
+    NewWindow,
+    Layout,
+    Restore(u64),
+    Clear,
+}
+
+impl Explorer {
+    fn commands_for(&self, popup: &Popup) -> Vec<(String, Cmd)> {
+        use Cmd::*;
+        let mut items = Vec::new();
+        match popup {
+            Popup::Menu(Unit::Tab(id)) => {
+                let Some(i) = index(&self.pages, *id) else {
+                    return items;
+                };
+                let tab = &self.pages[i].tab;
+                items.push((
+                    if tab.locked {
+                        "ロックを解除"
+                    } else {
+                        "タブをロック"
+                    }
+                    .into(),
+                    Lock,
+                ));
+                items.push(("タブを複製".into(), Duplicate));
+                items.push(("新しいウィンドウで開く".into(), NewWindow));
+                items.push(("反対のペインに複製".into(), OtherPane(true)));
+                if !tab.locked && !tab.loading {
+                    items.push(("反対のペインに移動".into(), OtherPane(false)));
+                }
+                items.push(("新しいグループを作成…".into(), GroupEdit));
+                for (&g, group) in &self.tab_ui.groups {
+                    if tab.group != Some(g) && group_range(&self.pages, g).is_some() {
+                        items.push((format!("「{}」に追加", group.name), Assign(Some(g))));
+                    }
+                }
+                if tab.group.is_some() {
+                    items.push(("グループから外す".into(), Assign(None)));
+                }
+                items.push((
+                    if self.vertical {
+                        "横タブに切り替え"
+                    } else {
+                        "縦タブに切り替え"
+                    }
+                    .into(),
+                    Layout,
+                ));
+                if self.pages[..i].iter().any(|p| !p.tab.locked) {
+                    items.push((
+                        if self.vertical {
+                            "上のタブを閉じる"
+                        } else {
+                            "左のタブを閉じる"
+                        }
+                        .into(),
+                        Before,
+                    ));
+                }
+                if self.pages[i + 1..].iter().any(|p| !p.tab.locked) {
+                    items.push((
+                        if self.vertical {
+                            "下のタブを閉じる"
+                        } else {
+                            "右のタブを閉じる"
+                        }
+                        .into(),
+                        After,
+                    ));
+                }
+                if self.pages.iter().any(|p| p.tab.id != *id && !p.tab.locked) {
+                    items.push(("ほかのタブを閉じる".into(), Others));
+                }
+                items.push(("タブを閉じる".into(), Close));
+            }
+            Popup::Menu(Unit::Group(_)) => {
+                items.push(("グループの名前と色を変更…".into(), GroupEdit));
+                items.push(("グループに新しいタブを追加".into(), AddMember));
+                items.push(("グループを解除".into(), Ungroup));
+            }
+            Popup::Closed => {
+                for closed in &self.tab_ui.closed {
+                    let tab = &closed.page.tab;
+                    let label = if tab.history.is_home() {
+                        "ホーム".into()
+                    } else {
+                        tab.path().to_string_lossy().into_owned()
+                    };
+                    items.push((label, Restore(tab.id)));
+                }
+                if !items.is_empty() {
+                    items.push(("閉じたタブの履歴を消去".into(), Clear));
+                }
+            }
+            Popup::Edit(_) => {}
+        }
+        items
+    }
+
+    fn tab_command(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((position, popup)) = self.tab_ui.popup.take() else {
+            return;
+        };
+        self.focus_list(window, cx);
+        match (popup, cmd) {
+            (Popup::Closed, Cmd::Restore(id)) => self.reopen(id, window, cx),
+            (Popup::Closed, Cmd::Clear) => {
+                self.tab_ui.closed.clear();
+                self.normalize_pages();
+            }
+            (Popup::Menu(target), Cmd::GroupEdit) => self.edit_group(target, position, window, cx),
+            (Popup::Menu(Unit::Group(g)), Cmd::Ungroup) => {
+                self.tab_ui.groups.remove(&g);
+                for closed in &mut self.tab_ui.closed {
+                    if closed.page.tab.group == Some(g) {
+                        closed.page.tab.group = None
+                    }
+                }
+                self.normalize_pages();
+            }
+            (Popup::Menu(Unit::Group(g)), Cmd::AddMember) => {
+                if let Some(range) = group_range(&self.pages, g) {
+                    let mut page = Page::new(self.next_id, PathBuf::new());
+                    self.next_id += 1;
+                    page.tab.group = Some(g);
+                    self.insert_page(range.end, page, cx);
+                }
+            }
+            (Popup::Menu(Unit::Tab(id)), cmd) => {
+                let Some(i) = index(&self.pages, id) else {
+                    return;
+                };
+                match cmd {
+                    Cmd::Duplicate => {
+                        let tab = &self.pages[i].tab;
+                        let mut page = Page::new(self.next_id, tab.path().to_owned());
+                        self.next_id += 1;
+                        page.tab.group = tab.group;
+                        page.tab.by = tab.by;
+                        page.list_style = self.pages[i].list_style.duplicate();
+                        page.tab.filter = tab.filter.clone();
+                        page.tab.sort = tab.sort;
+                        page.tab.show_hidden = tab.show_hidden;
+                        self.insert_page(i + 1, page, cx);
+                    }
+                    Cmd::Lock => {
+                        self.pages[i].tab.locked = !self.pages[i].tab.locked;
+                        self.tab_ui.redirects.remove(&id);
+                        self.normalize_pages();
+                    }
+                    Cmd::Assign(group) => {
+                        self.active =
+                            self.tab_ui
+                                .edit_order(&mut self.pages, self.active, |ui, pages| {
+                                    ui.assign(pages, id, group)
+                                });
+                    }
+                    Cmd::Layout => {
+                        self.vertical = !self.vertical;
+                        self.tab_ui.scroll = ScrollHandle::new();
+                        self.sync_appearance(cx);
+                    }
+                    Cmd::Close => return self.close(i, window, cx),
+                    Cmd::Others | Cmd::Before | Cmd::After => {
+                        // まとめて閉じてもロック中のタブは残す。最後に一度だけ一覧を更新する。
+                        let close = |n: usize| match cmd {
+                            Cmd::Before => n < i,
+                            Cmd::After => n > i,
+                            _ => n != i,
+                        };
+                        let selected = if close(self.active) && !self.tab().locked {
+                            id
+                        } else {
+                            self.tab().id
+                        };
+                        for n in (0..self.pages.len()).rev() {
+                            if close(n) && !self.pages[n].tab.locked {
+                                self.tab_ui.remember(self.pages.remove(n), n, selected);
+                            }
+                        }
+                        self.active = self.tab_ui.normalize(&mut self.pages, selected);
+                        self.activate(self.active, window, cx);
+                    }
+                    Cmd::OtherPane(copy) => return self.send_tab(i, copy, cx),
+                    Cmd::NewWindow => return self.open_window(i, cx),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        self.reveal_tab();
+        cx.notify();
+    }
+
+    fn edit_group(
+        &mut self,
+        target: Unit,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (value, color) = match target {
+            Unit::Tab(_) => (
+                "新しいグループ".to_owned(),
+                COLORS[self.tab_ui.groups.len() % COLORS.len()],
+            ),
+            Unit::Group(g) => {
+                let Some(group) = self.tab_ui.groups.get(&g) else {
+                    return;
+                };
+                (group.name.clone(), group.color)
+            }
+        };
+        let name = cx.new(TextInput::new);
+        name.update(cx, |field, cx| {
+            field.set_text(value, cx);
+            field.select_all(cx);
+            window.focus(&field.focus_handle(cx), cx);
+        });
+        cx.subscribe_in(&name, window, |this, _, event, window, cx| match event {
+            InputEvent::Submit => this.save_group(window, cx),
+            InputEvent::Cancel => this.dismiss_tabs(window, cx),
+            InputEvent::Changed => cx.notify(),
+        })
+        .detach();
+        self.tab_ui.popup = Some((
+            position,
+            Popup::Edit(Editor {
+                target,
+                name,
+                color,
+            }),
+        ));
+        cx.notify();
+    }
+
+    fn save_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, Popup::Edit(editor))) = &self.tab_ui.popup else {
+            return;
+        };
+        let name = editor.name.read(cx).text().trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        let color = editor.color;
+        match editor.target {
+            Unit::Tab(tab) => {
+                let Some(id) = (1..=u64::MAX).find(|id| !self.tab_ui.groups.contains_key(id))
+                else {
+                    return;
+                };
+                self.tab_ui.groups.insert(
+                    id,
+                    Group {
+                        name,
+                        color,
+                        expanded: true,
+                    },
+                );
+                self.active = self
+                    .tab_ui
+                    .edit_order(&mut self.pages, self.active, |ui, pages| {
+                        ui.assign(pages, tab, Some(id))
+                    });
+            }
+            Unit::Group(g) => {
+                if let Some(group) = self.tab_ui.groups.get_mut(&g) {
+                    group.name = name;
+                    group.color = color;
+                }
+            }
+        }
+        self.reveal_tab();
+        self.dismiss_tabs(window, cx);
+    }
+
+    fn dismiss_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_ui.popup = None;
+        self.focus_list(window, cx);
+    }
+
+    pub(super) fn tab_overlay(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (position, popup) = self.tab_ui.popup.as_ref()?;
+        let mut menu = div()
+            .id("tab-popup")
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                this.dismiss_tabs(window, cx);
+                cx.stop_propagation();
+            }))
+            .flex()
+            .flex_col()
+            .bg(rgb(p.surface))
+            .text_color(rgb(p.text))
+            .border_1()
+            .border_color(rgb(p.line))
+            .rounded(px(8.))
+            .shadow_md()
+            .p(px(6.))
+            .w(px(248.))
+            .max_h(px(390.))
+            .overflow_y_scroll();
+        if let Popup::Edit(editor) = popup {
+            let enabled = !editor.name.read(cx).text().trim().is_empty();
+            let colors = COLORS.into_iter().enumerate().map(|(i, c)| {
+                div()
+                    .id(("tab-color", i))
+                    .size(px(23.))
+                    .rounded(px(12.))
+                    .bg(rgb(color(c)))
+                    .when(editor.color == c, |d| {
+                        d.border_2().border_color(rgb(p.text))
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some((_, Popup::Edit(e))) = &mut this.tab_ui.popup {
+                            e.color = c;
+                            cx.notify();
+                        }
+                    }))
+            });
+            menu =
+                menu.p(px(12.))
+                    .gap(px(10.))
+                    .child("グループ名")
+                    .child(
+                        div()
+                            .h(px(30.))
+                            .px(px(6.))
+                            .border_1()
+                            .border_color(rgb(p.accent))
+                            .rounded(px(4.))
+                            .child(editor.name.clone()),
+                    )
+                    .child(div().flex().justify_between().children(colors))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(
+                                menu_item(0, p)
+                                    .flex_1()
+                                    .justify_center()
+                                    .child("キャンセル")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dismiss_tabs(window, cx)
+                                    })),
+                            )
+                            .child(
+                                menu_item(1, p)
+                                    .flex_1()
+                                    .justify_center()
+                                    .bg(rgb(p.select))
+                                    .child("保存")
+                                    .when(!enabled, |d| d.opacity(0.5))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_group(window, cx)
+                                    })),
+                            ),
+                    );
+        } else {
+            if matches!(popup, Popup::Closed) {
+                menu = menu
+                    .w(px(360.))
+                    .child(div().p(px(7.)).text_color(rgb(p.sub)).child("閉じたタブ"));
+            }
+            for (i, (label, cmd)) in self.commands_for(popup).into_iter().enumerate() {
+                menu = menu.child(
+                    menu_item(i, p)
+                        .when_some(
+                            match cmd {
+                                Cmd::Assign(Some(g)) => self.tab_ui.groups.get(&g).map(|g| g.color),
+                                _ => None,
+                            },
+                            |d, c| d.child(dot(c)),
+                        )
+                        .child(div().flex_1().truncate().child(label))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.tab_command(cmd, window, cx);
+                        })),
+                );
+            }
+        }
+        Some(
+            deferred(
+                anchored()
+                    .position(*position)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(menu),
+            )
+            .priority(3)
+            .into_any_element(),
+        )
+    }
+}
+
+fn menu_item(i: usize, p: Palette) -> Stateful<Div> {
+    div()
+        .id(("tab-menu-item", i))
+        .flex_none()
+        .h(px(29.))
+        .px(px(7.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .hover(move |style| style.bg(rgb(p.hover)))
+}
+fn dot(c: [u8; 3]) -> Div {
+    div()
+        .flex_none()
+        .size(px(8.))
+        .rounded(px(4.))
+        .bg(rgb(color(c)))
+}
+
+#[derive(Clone)]
+struct Drag {
+    owner: EntityId,
+    unit: Unit,
+    label: String,
+    palette: Palette,
+}
+
+impl Render for Drag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded(px(5.))
+            .shadow_md()
+            .bg(rgb(self.palette.select))
+            .text_color(rgb(self.palette.text))
+            .text_size(px(13.))
+            .py(px(5.))
+            .px(px(12.))
+            .max_w(px(220.))
+            .truncate()
+            .child(self.label.clone())
+    }
+}
+
+fn icon_button(id: impl Into<gpui::ElementId>, code: &'static str, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .rounded(px(4.))
+        .hover(move |s| s.bg(rgb(p.hover)))
+        .child(glyph(code))
+}
+
+impl Explorer {
+    pub(super) fn tab_history_controls(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let mut bar = div().flex().items_center().gap(px(2.));
+        for (id, code, direction) in [
+            ("tab-back", "\u{e72b}", Direction::Back),
+            ("tab-forward", "\u{e72a}", Direction::Forward),
+        ] {
+            let button = icon_button(id, code, p);
+            bar = bar.child(if self.tab_ui.history.peek(direction).is_some() {
+                button.on_click(cx.listener(move |this, _, window, cx| {
+                    this.switch_history(direction, window, cx)
+                }))
+            } else {
+                button.opacity(0.4)
+            });
+        }
+        let button = icon_button("closed-tabs", "\u{e81c}", p);
+        bar.child(if self.tab_ui.closed.is_empty() {
+            button.opacity(0.4)
+        } else {
+            button.on_click(cx.listener(|this, _, window, cx| {
+                this.tab_ui.popup = Some((window.mouse_position(), Popup::Closed));
+                this.focus_list(window, cx);
+                cx.stop_propagation();
+            }))
+        })
+    }
+
+    fn tab_drop(
+        row: Stateful<Div>,
+        target: Option<Unit>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let owner = cx.entity_id();
+        row.drag_over::<Drag>(move |s, drag, _, _| {
+            if drag.owner == owner {
+                s.bg(rgb(p.select))
+            } else {
+                s
+            }
+        })
+        .on_drop(cx.listener(move |this, drag: &Drag, _, cx| {
+            // 左右のペインでは同じ数値のタブ ID があり得る。
+            if drag.owner == cx.entity_id() {
+                this.active = this
+                    .tab_ui
+                    .edit_order(&mut this.pages, this.active, |ui, pages| {
+                        ui.reorder(pages, drag.unit, target)
+                    });
+                this.reveal_tab();
+                cx.notify();
+            }
+        }))
+    }
+
+    fn tab_row(
+        &self,
+        unit: Unit,
+        label: String,
+        active: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let id = match unit {
+            Unit::Tab(id) => ("tab", id),
+            Unit::Group(id) => ("tab-group", id),
+        };
+        let drag = Drag {
+            owner: cx.entity_id(),
+            unit,
+            label,
+            palette: p,
+        };
+        let row = div()
+            .id(id)
+            .flex()
+            .items_center()
+            .flex_none()
+            .rounded(px(5.))
+            .gap(px(5.))
+            .h(px(31.))
+            .when(!self.vertical, |d| d.w(px(164.)))
+            .px(px(3.))
+            .when(active, |d| d.bg(rgb(p.select)))
+            .when(!active, |d| d.hover(move |s| s.bg(rgb(p.hover))))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(3.))
+                    .h(px(16.))
+                    .rounded(px(2.))
+                    .when(active, |d| d.bg(rgb(p.accent))),
+            )
+            .on_drag(drag, |item, _, _, cx| cx.new(|_| item.clone()))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.tab_ui.popup = Some((event.position, Popup::Menu(unit)));
+                    this.focus_list(window, cx);
+                    cx.stop_propagation();
+                }),
+            );
+        Self::tab_drop(row, Some(unit), p, cx)
+    }
+
+    pub(super) fn tabs(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut tabs = div()
+            .id("tabs")
+            .flex()
+            .flex_none()
+            .gap(px(3.))
+            .bg(rgb(p.bar))
+            .p(px(6.))
+            .border_color(rgb(p.line))
+            .track_scroll(&self.tab_ui.scroll)
+            .when(self.vertical, |d| {
+                d.flex_col()
+                    .w(px(self.layout.tab_width))
+                    .border_r_1()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .flex_none()
+                            .h(px(31.))
+                            .px(px(7.))
+                            .pt(px(4.))
+                            .text_color(rgb(p.sub))
+                            .child("タブ"),
+                    )
+            })
+            .when(!self.vertical, |d| {
+                d.h(px(44.)).border_b_1().overflow_x_scroll()
+            });
+        let mut last_group = None;
+        for (i, page) in self.pages.iter().enumerate() {
+            let tab = &page.tab;
+            let group = tab.group.and_then(|id| self.tab_ui.groups.get(&id));
+            let first = last_group != tab.group;
+            last_group = tab.group;
+            if let (Some(id), Some(group)) = (tab.group, group) {
+                if first {
+                    let active = !group.expanded && self.tab().group == Some(id);
+                    let code = if group.expanded {
+                        "\u{e70d}"
+                    } else {
+                        "\u{e76c}"
+                    };
+                    tabs = tabs.child(
+                        self.tab_row(Unit::Group(id), group.name.clone(), active, p, cx)
+                            .child(glyph(code).text_size(px(10.)).text_color(rgb(p.sub)))
+                            .child(dot(group.color))
+                            .child(div().flex_1().truncate().child(group.name.clone()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(group) = this.tab_ui.groups.get_mut(&id) {
+                                    group.expanded = !group.expanded;
+                                    this.focus_list(window, cx);
+                                }
+                            })),
+                    );
+                }
+                if !group.expanded {
+                    continue;
+                }
+            }
+            let active = i == self.active;
+            let id = tab.id;
+            let tag_key = navigation::tag_key(tab.path());
+            let text = tag_key
+                .map(|key| self.library.borrow().tag_label(key).to_owned())
+                .unwrap_or_else(|| navigation::location_name(tab.path()).into_owned());
+            let icon_color = tag_key
+                .map(|key| self.library.borrow().tag_color(key))
+                .unwrap_or(if active { p.accent } else { p.sub });
+            let code = match tab.history.special() {
+                Some(navigation::Virtual::Tag) => "\u{e8ec}",
+                Some(navigation::Virtual::RecycleBin) => "\u{e74d}",
+                Some(navigation::Virtual::Server | navigation::Virtual::Network) => "\u{e774}",
+                None if tab.history.is_home() => "\u{e80f}",
+                None => "\u{e8b7}",
+            };
+            let button = if tab.locked {
+                icon_button(("unlock", id), "\u{e72e}", p)
+                    .size(px(21.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(i) = index(&this.pages, id) {
+                            this.pages[i].tab.locked = false;
+                            this.tab_ui.redirects.remove(&id);
+                            this.normalize_pages();
+                            this.reveal_tab();
+                            cx.notify();
+                        }
+                    }))
+            } else {
+                icon_button(("close", id), "\u{e711}", p)
+                    .size(px(21.))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(i) = index(&this.pages, id) {
+                            this.close(i, window, cx);
+                        }
+                    }))
+            };
+            let row = self
+                .tab_row(Unit::Tab(id), text.clone(), active, p, cx)
+                .when_some(group, |d, g| {
+                    let d = d.border_color(rgb(color(g.color)));
+                    if self.vertical {
+                        d.ml(px(7.)).border_l_2()
+                    } else {
+                        d.border_b_2()
+                    }
+                })
+                .child(glyph(code).text_size(px(13.)).text_color(rgb(icon_color)))
+                .child(div().flex_1().truncate().child(text))
+                .child(button)
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, window, cx| {
+                        if let Some(i) = index(&this.pages, id) {
+                            this.close(i, window, cx);
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(i) = index(&this.pages, id) {
+                        this.activate(i, window, cx);
+                    }
+                }));
+            tabs = tabs.child(row);
+        }
+        let add = div()
+            .id("add")
+            .flex()
+            .items_center()
+            .flex_none()
+            .gap(px(8.))
+            .h(px(31.))
+            .px(px(9.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(p.hover)))
+            .rounded(px(5.))
+            .text_color(rgb(p.accent))
+            .child(glyph("\u{e710}"))
+            .when(self.vertical, |d| d.child("新しいタブ"))
+            .on_click(cx.listener(|this, _, window, cx| this.add(PathBuf::new(), window, cx)));
+        tabs.child(Self::tab_drop(add, None, p, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Unit::{Group as Header, Tab};
+
+    fn setup() -> (Vec<Page>, TabUi) {
+        let mut tabs = TabUi::new(2);
+        let mut pages: Vec<_> = (1..=5).map(|i| Page::new(i, PathBuf::new())).collect();
+        tabs.groups.insert(
+            10,
+            Group {
+                name: "仕事".into(),
+                color: COLORS[0],
+                expanded: true,
+            },
+        );
+        pages[1].tab.group = Some(10);
+        pages[2].tab.group = Some(10);
+        (pages, tabs)
+    }
+
+    #[test]
+    fn moving_active_tab_and_changing_group_preserve_its_identity() {
+        let (mut pages, mut tabs) = setup();
+        let selected = tabs.edit_order(&mut pages, 0, |ui, p| ui.reorder(p, Tab(1), None));
+        assert_eq!(pages[selected].tab.id, 1);
+        assert_eq!(selected, 4);
+        let selected = tabs.edit_order(&mut pages, selected, |ui, p| ui.assign(p, 1, Some(10)));
+        assert_eq!(pages[selected].tab.id, 1);
+        assert_eq!(pages[selected].tab.group, Some(10));
+    }
+
+    #[test]
+    fn locks_and_collapse_keep_the_selected_id_and_order() {
+        let (mut pages, mut tabs) = setup();
+        pages[2].tab.locked = true;
+        pages[4].tab.locked = true;
+        let selected = tabs.normalize(&mut pages, 2);
+        assert_eq!(pages[selected].tab.id, 2);
+        assert_eq!(
+            tabs.items(&pages),
+            [Tab(5), Tab(1), Header(10), Tab(3), Tab(2), Tab(4)]
+        );
+        tabs.groups.get_mut(&10).unwrap().expanded = false;
+        assert_eq!(tabs.items(&pages), [Tab(5), Tab(1), Header(10), Tab(4)]);
+        assert_eq!(pages[selected].tab.id, 2);
+    }
+
+    #[test]
+    fn restored_locked_tag_keeps_its_selection_if_promoted() {
+        let mut saved = super::super::profile::Saved::load(
+            &serde_json::json!({
+                "TabPaths":[null, r"C:\資料", "tag:品質"],
+                "TabLocks":[false, false, true],
+                "SelectedTabIndex":2
+            }),
+            "",
+        )
+        .unwrap();
+        let id = saved.pages[saved.active].tab.id;
+        let active = TabUi::new(id).normalize(&mut saved.pages, id);
+        assert_eq!(active, 0);
+        assert_eq!(saved.pages[active].tab.path().to_str(), Some("tag:品質"));
+    }
+
+    #[test]
+    fn drag_moves_entire_group_and_tab_assignment_keeps_group_contiguous() {
+        let (mut pages, mut tabs) = setup();
+        tabs.reorder(&mut pages, Header(10), Some(Tab(5)));
+        assert_eq!(
+            tabs.items(&pages),
+            [Tab(1), Tab(4), Tab(5), Header(10), Tab(2), Tab(3)]
+        );
+        tabs.reorder(&mut pages, Tab(1), Some(Header(10)));
+        assert_eq!(
+            tabs.items(&pages),
+            [Tab(4), Tab(5), Header(10), Tab(2), Tab(3), Tab(1)]
+        );
+        tabs.assign(&mut pages, 3, None);
+        assert_eq!(
+            tabs.items(&pages),
+            [Tab(4), Tab(5), Header(10), Tab(2), Tab(1), Tab(3)]
+        );
+        tabs.reorder(&mut pages, Tab(2), Some(Tab(4)));
+        assert_eq!(
+            tabs.items(&pages),
+            [Tab(2), Tab(4), Tab(5), Header(10), Tab(1), Tab(3)]
+        );
+    }
+
+    #[test]
+    fn closed_group_metadata_survives_until_last_member_leaves_history() {
+        let (mut pages, mut tabs) = setup();
+        pages[1].tab.locked = true;
+        tabs.history.select(3);
+        tabs.remember(pages.remove(2), 2, 2);
+        assert!(tabs.history.peek(Direction::Forward).is_none());
+        tabs.remember(pages.remove(1), 1, 1);
+        tabs.normalize(&mut pages, 1);
+        assert!(tabs.groups.contains_key(&10));
+        assert!(tabs.closed[0].page.tab.locked);
+        assert_eq!(tabs.closed[0].index, 1);
+        let closed = tabs.closed.remove(0);
+        pages.insert(closed.index, closed.page);
+        let selected = tabs.normalize(&mut pages, 2);
+        assert_eq!(pages[selected].tab.group, Some(10));
+        tabs.remember(pages.remove(selected), selected, 1);
+        for i in 6..=25 {
+            tabs.remember(Page::new(i, PathBuf::new()), 0, 1);
+        }
+        tabs.normalize(&mut pages, 1);
+        assert_eq!(tabs.closed.len(), 20);
+        assert!(tabs.groups.is_empty());
+    }
+}

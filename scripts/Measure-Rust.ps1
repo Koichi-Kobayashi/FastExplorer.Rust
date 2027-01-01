@@ -1,15 +1,31 @@
 #requires -Version 7.0
-# egui版専用。通常のプロファイルを読み書きせず、同じサイズのウィンドウで比較する。
+# egui 版の起動計測。Compare-Gpui.ps1 からは GPUI 版も同じ観測点で計測する。
 param(
     [Parameter(Mandatory)][string]$Folder,
     [ValidateRange(1,100)][int]$Repeats = 5,
     [switch]$RestoreSession,
-    [switch]$BeforeInterop
+    [switch]$BeforeInterop,
+    [string]$EguiExe,
+    [string]$GpuiExe,
+    [ValidateSet('egui','GPUI')][string]$First = 'egui'
 )
 
 $ErrorActionPreference = 'Stop'
+if ($GpuiExe -and ($RestoreSession -or $BeforeInterop)) {
+    throw 'GPUI 比較には両方の EXE に同じフォルダーを引数で渡します。'
+}
 $build = if ($BeforeInterop) { 'interop-before' } else { 'release' }
-$exe = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\target\$build\FastExplorer.exe")).Path
+if (!$EguiExe) { $EguiExe = Join-Path $PSScriptRoot "..\target\$build\FastExplorer.exe" }
+$targets = @{ egui = (Resolve-Path -LiteralPath $EguiExe).Path }
+if ($GpuiExe) {
+    $targets.GPUI = (Resolve-Path -LiteralPath $GpuiExe).Path
+    if ($targets.GPUI -eq $targets.egui) { throw '比較する EXE が同一です。' }
+}
+foreach ($binary in $targets.Values) {
+    if (![IO.File]::Exists($binary) -or [IO.Path]::GetExtension($binary) -ne '.exe') {
+        throw '計測対象の EXE が見つかりません。'
+    }
+}
 $path = (Resolve-Path -LiteralPath $Folder).Path
 if (-not [IO.Directory]::Exists($path)) { throw 'フォルダーを指定してください' }
 $root = Join-Path $PSScriptRoot ('..\measurements\rust-' + [guid]::NewGuid().ToString('N'))
@@ -22,25 +38,30 @@ function Read-RustMetrics([string]$Path) {
     try {
         $reader = [IO.StreamReader]::new($stream)
         try {
-            $reader.ReadToEnd() -split "\n" | Where-Object { $_ }
+            # writeln! の完了前に最後の列を途中まで読み取らない。
+            $text = $reader.ReadToEnd()
+            $text.Substring(0, $text.LastIndexOf([char]10) + 1) -split "\n" | Where-Object { $_ }
         } finally { $reader.Dispose() }
     } finally { $stream.Dispose() }
 }
 
-function Measure-RustLaunch([int]$Index) {
-    $log = Join-Path $root "$Index.csv"
+function Measure-RustLaunch([int]$Index, [string]$Engine = 'egui') {
+    $exe = $targets[$Engine]
+    $id = if ($GpuiExe) { "$Engine-$Index" } else { "$Index" }
+    $log = Join-Path $root "$id.csv"
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
     $start.UseShellExecute = $false
-    $profileDir = Join-Path $root "profile-$Index"
+    $profileDir = Join-Path $root "profile-$id"
+    $null = [IO.Directory]::CreateDirectory($profileDir)
     if ($RestoreSession) {
         # 起動要求の前に測定用の設定を準備する。通常の設定フォルダーは使用しない。
-        $null = [IO.Directory]::CreateDirectory($profileDir)
         $session = "0 true false`n-`n0`tfalse`t13`t$path`t`n"
         [IO.File]::WriteAllText((Join-Path $profileDir 'session-v1.txt'), $session)
     } else {
         $start.ArgumentList.Add($path)
     }
     $start.Environment['FAST_EXPLORER_SETTINGS_DIR'] = $profileDir
+    $start.Environment['FAST_EXPLORER_ERROR_LOG'] = Join-Path $root "$id.error"
     $start.Environment['FAST_EXPLORER_METRICS'] = $log
     $start.Environment['FAST_EXPLORER_BENCHMARK'] = 'startup'
     $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -63,7 +84,7 @@ function Measure-RustLaunch([int]$Index) {
             if ($null -ne $window -and $null -ne $published) { break }
             [Threading.Thread]::Sleep(2)
         }
-        if ($app.HasExited -or $null -eq $published -or $null -eq $window) { throw "一覧を観測できませんでした ($Index)" }
+        if ($app.HasExited -or $null -eq $published -or $null -eq $window) { throw "一覧を観測できませんでした ($id)" }
         [Threading.Thread]::Sleep(1000)
         $app.Refresh()
         $sample = $timer.Elapsed.TotalMilliseconds
@@ -82,7 +103,10 @@ function Measure-RustLaunch([int]$Index) {
             } catch [ArgumentException] { $child = $null }
         }
         $cols = $event.Split(',')
-        [pscustomobject]@{
+        if ($GpuiExe -and ([int]$cols[3] -lt 1 -or [int]$cols[9] -le [int]$cols[8])) {
+            throw "比較には少なくとも1件の項目を表示できるフォルダーが必要です ($id)"
+        }
+        $result = [pscustomobject]@{
             Run = $Index
             Count = [int]$cols[3]
             Rows = [int]$cols[9] - [int]$cols[8]
@@ -108,31 +132,52 @@ function Measure-RustLaunch([int]$Index) {
             WorkerCpuMs = if ($child) { $child.TotalProcessorTime.TotalMilliseconds }
             ExeBytes = [IO.FileInfo]::new($exe).Length
         }
+        if ($GpuiExe) { $result | Add-Member -NotePropertyName Engine -NotePropertyValue $Engine }
+        $result
     } finally {
         if ($child) { $child.Dispose() }
         # 自動終了するのは起動引数と環境変数を渡した測定用インスタンスだけ。
-        $exited = $app.WaitForExit(10000)
-        $app.Dispose()
-        if (-not $exited) { throw '測定対象が終了しませんでした' }
+        try {
+            if (!$app.WaitForExit(10000)) {
+                $null = $app.CloseMainWindow()
+                if (!$app.WaitForExit(3000)) { throw "測定対象が終了しませんでした ($id, PID $($app.Id))" }
+            }
+            if ($app.ExitCode -ne 0) { throw "測定対象が異常終了しました ($id, code $($app.ExitCode))" }
+        } finally { $app.Dispose() }
     }
 }
 
-$null = Measure-RustLaunch 0
-$rows = @(foreach ($i in 1..$Repeats) { Measure-RustLaunch $i })
-if (@($rows | Where-Object { $_.Count -ne $rows[0].Count }).Count) {
-    throw 'フォルダー内の件数が測定中に変化しました'
+$engines = @('egui')
+if ($GpuiExe) {
+    $engines = @('egui','GPUI')
+    if ($First -eq 'GPUI') { [Array]::Reverse($engines) }
 }
+# 各版の初回を除外し、以後は一組ごとに先に起動する版を入れ替える。
+foreach ($engine in $engines) { $null = Measure-RustLaunch 0 $engine }
+$rows = @(foreach ($i in 1..$Repeats) {
+    foreach ($engine in $engines) { Measure-RustLaunch $i $engine }
+    [Array]::Reverse($engines)
+})
 $rows | Export-Csv -NoTypeInformation -LiteralPath (Join-Path $root 'samples.csv')
-foreach ($field in $rows[0].PSObject.Properties.Name) {
-    if ($field -eq 'Run') { continue }
-    $values = @($rows | ForEach-Object { $_.$field } | Where-Object { $null -ne $_ } | Sort-Object)
-    $n = $values.Count
-    if (!$n) { continue }
-    [pscustomobject]@{
-        Metric = $field
-        N = $n
-        Median = [math]::Round(($values[[math]::Floor(($n-1)/2)] + $values[[math]::Floor($n/2)]) / 2, 3)
-        P95 = [math]::Round([double]$values[[math]::Ceiling($n*0.95)-1], 3)
-        Max = [math]::Round([double]$values[-1], 3)
+if (@($rows | Where-Object { $_.Count -ne $rows[0].Count }).Count) {
+    throw '一覧件数が一致しません。フォルダー内の変更や非表示ファイルの設定を確認してください。'
+}
+$summary = foreach ($field in $rows[0].PSObject.Properties.Name) {
+    if ($field -in 'Run','Engine') { continue }
+    foreach ($engine in $engines) {
+        $values = @($rows | Where-Object { !$GpuiExe -or $_.Engine -eq $engine } |
+            ForEach-Object { $_.$field } | Where-Object { $null -ne $_ } | Sort-Object)
+        $n = $values.Count
+        if (!$n) { continue }
+        $stats = [ordered]@{}
+        if ($GpuiExe) { $stats.Engine = $engine }
+        $stats.Metric = $field
+        $stats.N = $n
+        $stats.Median = [math]::Round(($values[[math]::Floor(($n-1)/2)] + $values[[math]::Floor($n/2)]) / 2, 3)
+        $stats.P95 = [math]::Round([double]$values[[math]::Ceiling($n*0.95)-1], 3)
+        $stats.Max = [math]::Round([double]$values[-1], 3)
+        [pscustomobject]$stats
     }
 }
+$summary | Export-Csv -NoTypeInformation -LiteralPath (Join-Path $root 'summary.csv')
+$summary

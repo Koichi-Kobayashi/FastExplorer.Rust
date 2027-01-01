@@ -142,6 +142,54 @@ pub fn current() -> Language {
     CURRENT.get()
 }
 
+pub fn column_title(column: fast_explorer::entries::Column) -> &'static str {
+    use fast_explorer::entries::Column;
+    match column {
+        Column::Name => tr("名前"),
+        Column::Size => tr("サイズ"),
+        Column::Kind => tr("種類"),
+        Column::Modified => tr("更新日時"),
+        Column::Created => tr("作成日時"),
+        Column::Cloud => tr("状態"),
+        Column::Tags => tr("タグ"),
+    }
+}
+
+// 一覧のKB列は切り上げ表示だが、ステータスバーは元のバイト数を合計してから変換する。
+pub fn status_size(bytes: u128) -> String {
+    let (size, unit) = scaled_size(bytes as f64);
+    let digits = if size >= 100.0 {
+        0
+    } else if size >= 10.0 {
+        1
+    } else {
+        2
+    };
+    let mut text = format!("{size:.digits$} {unit}");
+    if digits != 0
+        && matches!(
+            crate::language::current().code(),
+            "de-DE" | "fr-FR" | "es-ES"
+        )
+        && let Some(pos) = text.find('.')
+    {
+        text.replace_range(pos..pos + 1, ",");
+    }
+    text
+}
+
+pub fn scaled_size(mut size: f64) -> (f64, &'static str) {
+    let mut unit = "B";
+    for next in ["KB", "MB", "GB", "TB"] {
+        if size < 1024.0 {
+            break;
+        }
+        size /= 1024.0;
+        unit = next;
+    }
+    (size, unit)
+}
+
 pub fn item_count(n: usize) -> String {
     if n == 1 {
         tr("1 項目").to_owned()
@@ -277,7 +325,7 @@ mod tests {
                 "de-DE" | "fr-FR" | "es-ES" => "6,03 KB",
                 _ => "6.03 KB",
             };
-            lang.with_active(|| assert_eq!(crate::view::status_size(6170), expected));
+            lang.with_active(|| assert_eq!(status_size(6170), expected));
         }
     }
 
@@ -480,10 +528,7 @@ mod tests {
     fn localized_controls_leave_substitutions_untouched() {
         let previous = Language::parse("en-US").activate();
         assert_eq!(tr("設定"), "Settings");
-        assert_eq!(
-            crate::columns::title(fast_explorer::entries::Column::Name),
-            "Name"
-        );
+        assert_eq!(column_title(fast_explorer::entries::Column::Name), "Name");
         assert!(fill("「{0}」に追加", "ホーム{0}").contains("ホーム{0}"));
         assert_eq!(tr("未登録"), "未登録");
         previous.activate();

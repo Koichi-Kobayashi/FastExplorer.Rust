@@ -1,9 +1,9 @@
 //! パスワードを設定・履歴やメッセージに残さず、その操作だけに渡す。
+use super::seven::available_memory;
 use super::{Job, Mode, extraction::Collision};
 use crate::language::tr;
 use eframe::egui;
 use std::time::{Duration, Instant};
-use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use zeroize::Zeroizing;
 
 const SEVEN_LEVELS: [u32; 6] = [0, 1, 3, 5, 7, 9];
@@ -76,16 +76,6 @@ impl Resources {
             );
         }
     }
-}
-
-pub(super) fn available_memory() -> Option<u64> {
-    let mut status = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: dwLength を設定した書き込み可能な構造体を呼び出し中保持する。
-    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
-    Some(status.ullAvailPhys)
 }
 
 pub struct Options {
@@ -179,8 +169,6 @@ impl Options {
         }
         let mut job = Job::new(self.effective_mode());
         if self.mode.packing() {
-            job.stem = (!self.name.is_empty()).then(|| self.name.into());
-            job.part_size = u64::from(self.split) * MIB;
             if let Mode::Seven(level) = job.mode {
                 job.seven = self.seven;
                 let settings = self.resources.as_ref().map_or(self.seven, |resources| {
@@ -197,7 +185,11 @@ impl Options {
             job.extraction.choose_destination = !self.single && self.choose_destination;
             job.extraction.collision = Some(self.collision);
         }
-        job.password = self.password;
+        job.configure(
+            self.password,
+            self.split,
+            (!self.name.is_empty()).then(|| self.name.into()),
+        );
         Some(job)
     }
 

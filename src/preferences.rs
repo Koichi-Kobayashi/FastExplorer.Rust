@@ -1,5 +1,6 @@
 //! 一覧と外観の設定。サイドメニューの幅はドラッグ終了時にも保存する。
 pub mod colors;
+type SchemeColor = eframe::egui::Color32;
 pub mod menu;
 pub mod toolbar;
 use crate::background::Design;
@@ -9,24 +10,8 @@ use std::{fs, io, path::Path};
 pub const SIDEBAR_MIN: u16 = 160;
 pub const SIDEBAR_MAX: u16 = 480;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Density {
-    Compact,
-    #[default]
-    Standard,
-    Comfortable,
-}
-
-impl Density {
-    // WPF版の行高、フォント、アイコンの基準値。倍率はタブごとに掛ける。
-    pub fn sizes(self) -> (f32, f32, f32) {
-        match self {
-            Self::Compact => (20.0, 10.5, 16.0),
-            Self::Standard => (24.0, 13.0, 18.0),
-            Self::Comfortable => (30.0, 14.0, 20.0),
-        }
-    }
-}
+pub mod density;
+pub use density::Density;
 
 /// 非表示タブはタブ数が多いときだけ更新を休むのがWPF版の既定動作。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

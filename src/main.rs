@@ -3,6 +3,8 @@
 
 mod app;
 mod archive;
+#[path = "archive/egui.rs"]
+mod archive_ui;
 mod background;
 mod cloud;
 mod columns;

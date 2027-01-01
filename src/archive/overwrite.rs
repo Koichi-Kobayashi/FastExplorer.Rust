@@ -7,149 +7,30 @@ use crate::{
         self, Version,
         publication::{Batch, TargetVersion, VerifiedTarget},
     },
-    language::{fill, tr},
+    language::fill,
 };
-use eframe::egui::{self, Button, Label, RichText, Ui, vec2};
 use fast_explorer::shell::move_without_replace;
 use std::{collections::HashSet, sync::mpsc};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY};
 
 #[derive(Clone, Copy)]
-pub(super) enum Answer {
+pub(crate) enum Answer {
     Replace,
     Number,
     Cancel,
 }
 
-pub(super) struct Question {
+pub(crate) struct Question {
     pub lines: Vec<String>,
     pub sender: mpsc::Sender<Answer>,
     pub first: bool,
 }
 
-const PATH_SEPARATOR: &str = "\n→ ";
+pub(crate) const PATH_SEPARATOR: &str = "\n→ ";
 
-fn comparison(archive: &Path, target: &Path) -> String {
+pub(crate) fn comparison(archive: &Path, target: &Path) -> String {
     // 同じ名前の書庫やファイルも判別できるよう、両方の絶対パスを残す。
     format!("{}{PATH_SEPARATOR}{}", archive.display(), target.display())
-}
-
-fn file_heading(ui: &mut Ui, path: &str, icon: char, destination: bool) {
-    let file = Path::new(path);
-    ui.horizontal(|ui| {
-        if destination {
-            ui.label("→");
-        }
-        let (_, area) = ui.allocate_space(vec2(22., 22.));
-        crate::view::glyph(ui, area, icon, ui.visuals().hyperlink_color, 18.);
-        let name = file.file_name().and_then(OsStr::to_str).unwrap_or(path);
-        ui.add(Label::new(RichText::new(name).strong()).truncate())
-            .on_hover_text(path);
-        // 長い共通パスの末尾にある同名ファイルも、横にスクロールせずに見分けられる。
-        if ui.available_width() > 32.
-            && let Some(parent) = file
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(OsStr::to_str)
-        {
-            ui.add(Label::new(RichText::new(parent).weak()).truncate())
-                .on_hover_text(path);
-        }
-    });
-}
-
-fn conflicts(ui: &mut Ui, lines: &[String]) {
-    ui.weak(tr("書庫名 → 上書き先"));
-    // 見出しと選択可能な絶対パス2行を固定高で仮想化する。表示行だけを文字組みする。
-    let row = ui.spacing().interact_size.y.max(22.)
-        + ui.text_style_height(&egui::TextStyle::Body) * 2.
-        + 12.;
-    egui::ScrollArea::both()
-        .id_salt("archive-overwrite-paths")
-        .max_height((ui.ctx().content_rect().height() - 270.).clamp(row, 340.))
-        .auto_shrink([false, true])
-        .show_rows(ui, row, lines.len(), |ui, range| {
-            let width = ui.available_width();
-            for i in range {
-                let text = &lines[i];
-                ui.allocate_ui(vec2(width, row), |ui| {
-                    ui.set_min_height(row);
-                    ui.spacing_mut().item_spacing.y = 4.;
-                    if i != 0 {
-                        ui.painter().hline(
-                            ui.max_rect().x_range(),
-                            ui.cursor().top() - 6.,
-                            ui.visuals().window_stroke,
-                        );
-                    }
-                    if let Some((archive, target)) = text.split_once(PATH_SEPARATOR) {
-                        ui.columns_const(|[left, right]| {
-                            file_heading(left, archive, '\u{f012}', false);
-                            file_heading(right, target, '\u{e7c3}', true);
-                        });
-                    }
-                    ui.add(
-                        Label::new(RichText::new(text).size(13.))
-                            .extend()
-                            .selectable(true),
-                    )
-                    .on_hover_text(text);
-                });
-            }
-        });
-}
-
-impl Question {
-    pub fn show(&mut self, ui: &mut Ui) -> bool {
-        ui.set_width((ui.ctx().content_rect().width() - 72.).clamp(420., 640.));
-        ui.spacing_mut().item_spacing = vec2(8., 8.);
-        ui.strong(tr("ファイルの上書き確認"));
-        ui.label(fill(
-            "同じ名前のファイルが {0} 件あります。上書きしますか？",
-            self.lines.len(),
-        ));
-        egui::Frame::group(ui.style())
-            .inner_margin(10)
-            .corner_radius(6)
-            .show(ui, |ui| conflicts(ui, &self.lines));
-        ui.horizontal(|ui| {
-            let (_, area) = ui.allocate_space(vec2(18., 18.));
-            crate::view::glyph(ui, area, '\u{e7ba}', ui.visuals().text_color(), 16.);
-            ui.label(tr("置換は元に戻せません。"));
-        });
-        // Enter の押しっぱなしや Esc と同じフレームのクリックでは上書きしない。
-        let mut answer = ui.columns_const(|[replace, number, cancel]| {
-            let button = |ui: &mut Ui, text: &str| {
-                ui.add_sized(
-                    vec2(ui.available_width(), 34.),
-                    Button::new(tr(text)).wrap(),
-                )
-            };
-            let cancel = button(cancel, "キャンセル");
-            if std::mem::take(&mut self.first) {
-                cancel.request_focus();
-            }
-            let number = button(number, "連番を付ける");
-            let replace = button(replace, "上書きする");
-            if cancel.clicked() {
-                Some(Answer::Cancel)
-            } else if number.clicked() {
-                Some(Answer::Number)
-            } else if replace.clicked() {
-                Some(Answer::Replace)
-            } else {
-                None
-            }
-        });
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            answer = Some(Answer::Cancel);
-        }
-        if let Some(answer) = answer {
-            let _ = self.sender.send(answer);
-            return true;
-        }
-        false
-    }
 }
 
 struct Item<T> {
@@ -534,153 +415,6 @@ impl Job {
 mod tests {
     use super::*;
 
-    #[test]
-    fn long_overwrite_paths_keep_both_parents_and_default_to_cancellation() {
-        let common = r"C:\一時\繰り返しの長いフォルダー名".to_owned() + &r"\共通".repeat(40);
-        let source = PathBuf::from(r"D:\元の場所\データ.zip");
-        let names = ["親その一", "親その二"];
-        let lines: Vec<_> = names
-            .iter()
-            .map(|name| {
-                let target = PathBuf::from(&common).join(name).join("同じ📁.txt");
-                let line = comparison(&source, &target);
-                assert_eq!(
-                    line,
-                    format!("{}\n→ {}", source.display(), target.display())
-                );
-                line
-            })
-            .collect();
-        for key in [egui::Key::Enter, egui::Key::Escape] {
-            let ctx = egui::Context::default();
-            crate::view::install_fonts(&ctx);
-            let (sender, response) = mpsc::channel();
-            let mut q = Question {
-                lines: lines.clone(),
-                sender,
-                first: true,
-            };
-            let mut draw = |events| {
-                let mut frame = ctx.run_ui(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            egui::vec2(480., 460.),
-                        )),
-                        events,
-                        ..Default::default()
-                    },
-                    |ui| {
-                        ui.set_width(420.);
-                        q.show(ui);
-                    },
-                );
-                frame.textures_delta.clear();
-                frame
-            };
-            draw(vec![]);
-            let frame = draw(vec![]);
-            for line in &lines {
-                assert!(frame.shapes.iter().any(|s| matches!(&s.shape,
-                    egui::Shape::Text(t) if t.galley.text() == line && !t.galley.elided)));
-            }
-            for label in ["データ.zip", "同じ📁.txt", "親その一", "親その二"] {
-                assert!(
-                    frame.shapes.iter().any(|s| matches!(&s.shape,
-                    egui::Shape::Text(t) if t.galley.text() == label && !t.galley.elided)),
-                    "{label}"
-                );
-            }
-            assert!(response.try_recv().is_err());
-            draw(vec![egui::Event::Key {
-                key,
-                physical_key: None,
-                modifiers: egui::Modifiers::NONE,
-                pressed: true,
-                repeat: false,
-            }]);
-            assert!(matches!(response.try_recv(), Ok(Answer::Cancel)), "{key:?}");
-        }
-    }
-
-    #[test]
-    fn overwrite_buttons_stay_visible_for_large_batches_and_escape_wins() {
-        use egui::{Event, Key, Modifiers};
-        let ctx = egui::Context::default();
-        crate::view::install_fonts(&ctx);
-        let (sender, response) = mpsc::channel();
-        let line = comparison(Path::new(r"C:\data.zip"), Path::new(r"D:\old.txt"));
-        let mut question = Question {
-            lines: vec![line.clone(); 10_000],
-            sender,
-            first: true,
-        };
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(480., 440.));
-        let mut draw = |events| {
-            let mut frame = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    question.show(ui);
-                },
-            );
-            frame.textures_delta.clear();
-            frame
-        };
-        let _ = draw(vec![]);
-        let frame = draw(vec![]);
-        let visible = frame
-            .shapes
-            .iter()
-            .filter(|s| {
-                matches!(&s.shape,
-            egui::Shape::Text(t) if t.galley.text() == line)
-            })
-            .count();
-        assert!((1..10).contains(&visible));
-        let position = |label: &str| {
-            frame
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if t.galley.text() == tr(label) => {
-                        assert!(screen.contains(t.pos + t.galley.size()));
-                        Some(t.pos + t.galley.size() * 0.5)
-                    }
-                    _ => None,
-                })
-                .unwrap()
-        };
-        let pos = position("上書きする");
-        assert!(
-            pos.x < position("連番を付ける").x
-                && position("連番を付ける").x < position("キャンセル").x
-        );
-        let press = |pressed| Event::PointerButton {
-            pos,
-            pressed,
-            button: egui::PointerButton::Primary,
-            modifiers: Modifiers::NONE,
-        };
-        let _ = draw(vec![Event::PointerMoved(pos), press(true)]);
-        assert!(response.try_recv().is_err());
-        let _ = draw(vec![
-            press(false),
-            Event::Key {
-                key: Key::Escape,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: Modifiers::NONE,
-            },
-        ]);
-        assert!(matches!(response.try_recv(), Ok(Answer::Cancel)));
-        assert!(response.try_recv().is_err());
-    }
-
     fn confirmed(path: &Path) -> io::Result<VerifiedTarget> {
         TargetVersion::capture(path, Version::read(path)?, || Ok(()))?.lock(path, || Ok(()))
     }
@@ -836,7 +570,7 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(job.output_report().is_some());
+        assert!(job.take_report().is_some());
         assert!(
             error.contains("テスト用の中断") && error.contains("tree"),
             "{error}"

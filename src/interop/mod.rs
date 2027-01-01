@@ -8,6 +8,7 @@ mod quick_access;
 pub(crate) mod tabs;
 #[cfg(test)]
 mod tests;
+pub(crate) mod values;
 use crate::{
     background::Design,
     library::{Edit, Favorite, Library},
@@ -29,23 +30,7 @@ pub fn directory() -> io::Result<PathBuf> {
         .ok_or_else(invalid)
 }
 
-// 共有 JSON は PascalCase の Value を項目ごとに読む。互換のある文字列表現も
-// 受け付けるが、読み込んだだけでは元のノードを置き換えない。
-pub fn unsigned(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| value.as_str()?.parse().ok())
-}
-
-pub fn boolean(value: &Value) -> Option<bool> {
-    value.as_bool().or_else(|| match value.as_str() {
-        Some(s) if s.eq_ignore_ascii_case("true") => Some(true),
-        Some(s) if s.eq_ignore_ascii_case("false") => Some(false),
-        _ => match unsigned(value) {
-            Some(0) => Some(false),
-            Some(1) => Some(true),
-            _ => None,
-        },
-    })
-}
+pub use values::{boolean, unsigned};
 
 pub fn ticks() -> i64 {
     let duration = std::time::SystemTime::now()

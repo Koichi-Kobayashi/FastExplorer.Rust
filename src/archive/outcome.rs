@@ -1,22 +1,23 @@
 //! 展開先へ移動できた名前だけを一覧へ返す。作業用フォルダーの名前は返さない。
 use super::*;
-use crate::{
-    app::ItemChange,
-    language::{fill, tr},
-    transfer::IssueReport,
-};
+use crate::language::{fill, tr};
 use std::{
     collections::HashSet,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 #[derive(Default)]
 pub(super) struct Published {
     selection: OnceLock<Selection>,
-    report: OnceLock<Arc<IssueReport>>,
+    report: Mutex<Option<Report>>,
 }
 
-enum Selection {
+pub(crate) struct Report {
+    pub(crate) rows: Vec<(String, String)>,
+    pub(crate) omitted: usize,
+}
+
+pub(crate) enum Selection {
     NewFolders(Arc<HashSet<OsString>>),
     MergedOnly,
 }
@@ -64,10 +65,10 @@ impl Batch {
     pub(super) fn finish(self, job: &Job, failed: bool) {
         if (failed || self.renamed) && self.count > 0 {
             let skipped = self.count - self.examples.len();
-            let _ = job
-                .output
-                .report
-                .set(IssueReport::extracted(self.examples, skipped));
+            job.set_report(Report {
+                rows: self.examples,
+                omitted: skipped,
+            });
         }
         if !failed && !self.names.is_empty() {
             let _ = job
@@ -91,28 +92,36 @@ impl Job {
                 (target.display().to_string(), detail)
             })
             .collect();
-        let _ = self
-            .output
-            .report
-            .set(IssueReport::extracted(rows, remaining.omitted));
+        self.set_report(Report {
+            rows,
+            omitted: remaining.omitted,
+        });
     }
 
     pub(super) fn merged_only(&self) {
         let _ = self.output.selection.set(Selection::MergedOnly);
     }
 
-    pub(crate) fn published_change(&self, first: OsString) -> Option<ItemChange> {
-        match self.output.selection.get() {
-            Some(Selection::NewFolders(names)) => Some(ItemChange::Transferred(names.clone())),
-            // 既存フォルダー配下だけが変化したときは、通常の再読込で元の選択を維持する。
-            Some(Selection::MergedOnly) => None,
-            // 圧縮した書庫や、直下に展開した単独ファイル。
-            None => Some(ItemChange::Published(first)),
-        }
+    pub(crate) fn published_selection(&self) -> Option<&Selection> {
+        self.output.selection.get()
     }
 
-    pub(crate) fn output_report(&self) -> Option<Arc<IssueReport>> {
-        self.output.report.get().cloned()
+    fn set_report(&self, report: Report) {
+        let _ = self
+            .output
+            .report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(report);
+    }
+
+    // 終了時に結果をUIへ一度だけ引き渡し、長い出力パスを複製しない。
+    pub(crate) fn take_report(&self) -> Option<Report> {
+        self.output
+            .report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 }
 
@@ -175,7 +184,7 @@ mod tests {
             extraction::Collision::Number,
         );
         assert!(result.is_err() && job.output.selection.get().is_none());
-        assert!(job.output_report().is_some());
+        assert!(job.take_report().is_some());
         assert_eq!(fs::read(dir.path().join("先頭"))?, b"first");
         assert!(!dir.path().join("次").exists());
         Ok(())

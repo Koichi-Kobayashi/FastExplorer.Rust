@@ -6,6 +6,8 @@ use crate::{
 };
 use eframe::egui::{self, Pos2, Ui};
 pub mod ole;
+mod paths;
+pub use paths::{blocked, same_folder};
 mod tab;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -64,17 +66,6 @@ impl DragPolicy {
         }
         count - paths.len()
     }
-}
-
-pub fn same_folder(a: &Path, b: &Path) -> bool {
-    a == b || a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
-}
-
-pub fn blocked(path: &Path, destination: &Path) -> bool {
-    // 元の場所、自分自身、自分の配下への転送は受け付けない。
-    path.parent()
-        .is_none_or(|parent| same_folder(parent, destination))
-        || destination.ancestors().any(|dir| same_folder(dir, path))
 }
 
 // 準備が終わってWindowsに処理を渡した時点で印を付ける。

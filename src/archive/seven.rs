@@ -12,6 +12,17 @@ const DECODER_KIB: usize = 128 * 1024;
 mod codecs;
 mod solid;
 
+pub(super) fn available_memory() -> Option<u64> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: dwLength を設定した書き込み可能な構造体を呼び出し中保持する。
+    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+    Some(status.ullAvailPhys)
+}
+
 fn failure(error: sevenz_rust2::Error) -> io::Error {
     match error {
         sevenz_rust2::Error::PasswordRequired => {
@@ -158,7 +169,7 @@ impl Job {
                     level,
                     true,
                     self.active_threads.load(Relaxed),
-                    super::options::available_memory(),
+                    available_memory(),
                     self.size.load(Relaxed),
                 )
             } else {
