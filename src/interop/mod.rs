@@ -1,4 +1,5 @@
 //! 共有ファイルは WPF と同じディレクトリ。Rust 固有の情報は従来の保存先に残す。
+mod favorites;
 pub(crate) mod file;
 pub(crate) mod initial_favorites;
 mod preferences;
@@ -58,6 +59,7 @@ pub struct Shared {
     pub data: Value,
     pub(crate) baseline: tabs::Baseline,
     previous: Value,
+    favorite_baseline: favorites::Baseline,
     read_error: Option<String>,
     // 復元できなかった要素を含む配列は、部分的な表示結果で書き戻さない。
     pub session_warning: Option<String>,
@@ -86,6 +88,7 @@ impl Shared {
             orphan_groups: Vec::new(),
             warnings,
             previous: Value::Null,
+            favorite_baseline: favorites::Baseline::default(),
         }
     }
 
@@ -264,24 +267,10 @@ impl Shared {
         if path.try_exists()? {
             let data = file::read(&path, json!([]))
                 .map_err(|e| io::Error::new(e.kind(), format!("favorites.json（{e}）")))?;
-            local.favorites.clear();
-            for (index, row) in data.as_array().ok_or_else(invalid)?.iter().enumerate() {
-                let Some(path) = row["Path"].as_str().map(PathBuf::from).filter(|p| {
-                    Favorite::accepts(p) && !p.as_os_str().as_encoded_bytes().contains(&0)
-                }) else {
-                    if self.warnings.len() < 6 {
-                        self.warnings
-                            .push(format!("favorites.json[{index}].Path（未対応のパスです）"));
-                    }
-                    continue;
-                };
-                let mut f = Favorite::new(&path);
-                if let Some(name) = row["Name"].as_str().filter(|n| !n.is_empty()) {
-                    f.name = name.into()
-                }
-                f.pinned = boolean(&row["IsPinned"]).unwrap_or(true);
-                local.favorites.push(f);
-            }
+            (local.favorites, self.favorite_baseline) =
+                favorites::restore(&data, &mut self.warnings)?;
+        } else {
+            self.favorite_baseline.clear();
         }
         match quick_access::folders(&self.data) {
             Ok(Some(folders)) => local.folders = folders,
@@ -291,43 +280,25 @@ impl Shared {
         Ok(local)
     }
 
-    pub fn save_library(&mut self, legacy: &Path, edit: Edit) -> io::Result<Library> {
+    pub fn save_library(&mut self, legacy: &Path, mut edit: Edit) -> io::Result<Library> {
         match &edit {
             Edit::Save(_) | Edit::Remove(_) => {
-                let existing = self.library(Library::read(legacy)?)?;
-                let mut next = existing;
-                next.apply(edit.clone())?;
+                // 旧形式の破損や入力エラーを、共有ファイルに変更を加える前に確認する。
+                let mut local = Library::read(legacy)?;
+                local.apply(edit.clone())?;
                 let path = match &edit {
                     Edit::Save(f) => &f.path,
                     Edit::Remove(p) => p,
                     _ => return Err(invalid()),
                 };
-                let id = file::upper(path.to_str().ok_or_else(invalid)?);
+                let mut edited = local.find(path).cloned();
                 file::update(&self.favorites(), json!([]), |d| {
-                    let list = d.as_array_mut().ok_or_else(invalid)?;
-                    let found = list
-                        .iter()
-                        .position(|row| row["Path"].as_str().is_some_and(|s| file::upper(s) == id));
-                    if let Some(f) = next.find(path) {
-                        let i = if let Some(i) = found {
-                            i
-                        } else {
-                            list.push(json!({"Id":file::guid()?,"Path":path.to_str().ok_or_else(invalid)?}));
-                            list.len() - 1
-                        };
-                        if list[i]["Name"] != f.name {
-                            list[i]
-                                .as_object_mut()
-                                .ok_or_else(invalid)?
-                                .remove("NameResourceKey");
-                        }
-                        list[i]["Name"] = json!(f.name);
-                        list[i]["IsPinned"] = json!(f.pinned);
-                    } else if let Some(i) = found {
-                        list.remove(i);
-                    }
-                    Ok(())
+                    favorites::update(d, path, edited.as_mut(), &self.favorite_baseline)
                 })?;
+                // 別の窓が変更したピンや名前も、旧形式へ反映する。
+                if let Some(item) = edited {
+                    edit = Edit::Save(item);
+                }
             }
             Edit::Folder(_) | Edit::ClearRecent => {
                 self.data = file::update(&self.path()?, json!({}), |d| {

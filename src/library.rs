@@ -70,7 +70,17 @@ fn same(a: &Path, b: &Path) -> bool {
             || ((!l.is_ascii() || !r.is_ascii())
                 && crate::interop::file::upper(l) == crate::interop::file::upper(r));
     }
-    a == b || matches!((a.to_str(),b.to_str()),(Some(l),Some(r)) if l.eq_ignore_ascii_case(r))
+    if a == b || a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) {
+        return true;
+    }
+    // 大文字小文字と区切りが同時に違うときも、JSON の照合と同じ結果にする。
+    let mut right = b.components();
+    a.components().all(|left| {
+        let Some(other) = right.next() else { return false };
+        let (l, r) = (left.as_os_str(), other.as_os_str());
+        left == other || l.eq_ignore_ascii_case(r) || ((!l.is_ascii() || !r.is_ascii())
+            && matches!((l.to_str(),r.to_str()),(Some(l),Some(r)) if crate::interop::file::upper(l) == crate::interop::file::upper(r)))
+    }) && right.next().is_none()
 }
 
 // 通常は読みやすい文字列で保存する。Unicodeに変換できないWindowsの名前だけ
