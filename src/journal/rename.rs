@@ -3,6 +3,8 @@ use super::*;
 use fast_explorer::{entries::Entry, shell};
 
 pub(crate) struct Hint {
+    // 失敗した改名の再入力では、最初に確認したファイルと親の ID を引き継ぐ。
+    pub(crate) retry: Option<Box<Pending>>,
     // タグ結果では列挙時に取得した親の経路と項目の ID も照合できる。
     source: Option<TransferSource>,
     directory: bool,
@@ -15,6 +17,7 @@ pub(crate) struct Hint {
 impl From<&Entry> for Hint {
     fn from(entry: &Entry) -> Self {
         Self {
+            retry: None,
             source: None,
             directory: entry.directory,
             hidden: entry.hidden,
@@ -149,6 +152,15 @@ impl Pending {
 
     pub(crate) fn capture(path: &Path, name: &str, hint: Hint) -> io::Result<Self> {
         shell::validate_name(name)?;
+        if let Some(mut pending) = hint.retry {
+            // 再試行時に同名の別ファイルを再取得しない。変更できるのは名前だけで、
+            // 実体と親の再照合は初回と同じく execute 内でハンドルを保持して行う。
+            if pending.step.from != path {
+                return Err(replaced());
+            }
+            pending.step.to.set_file_name(name);
+            return Ok(*pending);
+        }
         let version = entry(path)?;
         if !hint.matches(version) {
             return Err(replaced());

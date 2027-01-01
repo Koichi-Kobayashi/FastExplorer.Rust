@@ -79,6 +79,81 @@ fn invalid_rename_keeps_text_and_selection_until_corrected() {
 }
 
 #[test]
+fn locked_file_retries_only_the_original_item_even_when_the_name_is_corrected()
+-> std::io::Result<()> {
+    use std::{
+        fs::{self, File, FileTimes},
+        os::windows::fs::{FileTimesExt, OpenOptionsExt},
+    };
+    use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    for replace in [false, true] {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("資料.txt");
+        let saved = root.path().join("元の実体.txt");
+        let target = root.path().join("修正後.txt");
+        fs::write(&source, b"ORIGINAL")?;
+        let mut d = split_desktop();
+        d.left
+            .explorer
+            .update(Message::Navigate(root.path().to_owned()), &d.left.workers);
+        wait_for_folder(&mut d.left);
+        draw(&mut d, vec![press(Key::Home, Modifiers::NONE)]);
+        draw(&mut d, vec![press(Key::F2, Modifiers::NONE)]);
+        draw(&mut d, vec![]);
+        d.left
+            .explorer
+            .update(Message::EditText("変更先.txt".into()), &d.left.workers);
+        // Windows の共有違反を起こす。属性照合は許可し、削除・改名だけを拒否する。
+        let lock = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .open(&source)?;
+        draw(&mut d, vec![press(Key::Enter, Modifiers::NONE)]);
+        finish_change(&mut d.left);
+        assert_eq!(d.left.explorer.edit.as_ref().unwrap().text, "変更先.txt");
+        assert_eq!(
+            d.left.explorer.tabs[0].single_path().as_ref(),
+            Some(&source)
+        );
+        assert!(!d.left.explorer.note.is_empty());
+        assert!(!root.path().join("変更先.txt").try_exists()?);
+        drop(lock);
+        draw(&mut d, vec![]);
+        if replace {
+            // 別プロセスによる置換を再現。名前・サイズ・作成/更新日時がすべて同じでも
+            // 元ファイルを残しておけば実体の ID は必ず異なる。
+            fs::rename(&source, &saved)?;
+            let old = saved.metadata()?;
+            fs::write(&source, b"REPLACED")?;
+            File::options().write(true).open(&source)?.set_times(
+                FileTimes::new()
+                    .set_created(old.created()?)
+                    .set_modified(old.modified()?),
+            )?;
+            assert_eq!(source.metadata()?.created()?, old.created()?);
+            assert_eq!(source.metadata()?.modified()?, old.modified()?);
+        }
+        d.left
+            .explorer
+            .update(Message::EditText("修正後.txt".into()), &d.left.workers);
+        draw(&mut d, vec![press(Key::Enter, Modifiers::NONE)]);
+        finish_change(&mut d.left);
+        assert!(d.left.explorer.edit.is_none());
+        if replace {
+            assert!(!target.try_exists()?);
+            assert_eq!(fs::read(&source)?, b"REPLACED");
+            assert_eq!(fs::read(&saved)?, b"ORIGINAL");
+        } else {
+            assert_eq!(fs::read(&target)?, b"ORIGINAL");
+            assert!(!source.try_exists()?);
+            assert_eq!(d.left.explorer.tabs[0].single_path(), Some(target));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn second_enter_after_commit_opens_only_the_renamed_folder_and_selects_its_first_row() {
     for same_frame in [false, true] {
         let (root, mut d) = edit_first_folder("  Z  ");

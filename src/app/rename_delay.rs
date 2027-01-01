@@ -101,3 +101,22 @@ impl Explorer {
         }
     }
 }
+
+#[test]
+fn reclick_uses_the_windows_double_click_time_with_a_half_second_minimum() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+
+    let ctx = Workers::new(eframe::egui::Context::default());
+    let mut delay = Delay {
+        armed: true,
+        ..Default::default()
+    };
+    let now = Instant::now();
+    let interval = u64::from(unsafe { GetDoubleClickTime() });
+    delay.schedule(1, 2, 3, now, &ctx);
+    let due = delay.pending.as_ref().unwrap().due;
+    assert_eq!(due - now, Duration::from_millis((interval + 50).max(500)));
+    // 1 回の押下から予約できるのも 1 回。離す処理の重複で待ち時間を延ばさない。
+    delay.schedule(1, 2, 3, due, &ctx);
+    assert_eq!(delay.pending.as_ref().unwrap().due, due);
+}

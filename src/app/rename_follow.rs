@@ -244,3 +244,67 @@ impl Explorer {
         }
     }
 }
+
+#[test]
+fn rapid_arrows_then_f2_follow_the_same_neighbor_across_a_large_resort() {
+    const COUNT: usize = 100_000;
+    let mut app = Explorer::create(None);
+    let ctx = Workers::new(egui::Context::default());
+    let tab = &mut app.tabs[0];
+    tab.history.visit(PathBuf::from("合成一覧"));
+    tab.entries = Arc::new(
+        (0..COUNT)
+            .map(|i| Entry::new(format!("{i:05}.txt").into(), 0, 1, 0))
+            .collect(),
+    );
+    let order = |tab: &Tab, visible| {
+        Arc::new(ListOrder::new(
+            &tab.entries,
+            Arc::new(visible),
+            Sort::default(),
+            String::new(),
+            || false,
+        ))
+    };
+    tab.order = order(tab, (0..COUNT).collect());
+    tab.select(COUNT - 2, false, false);
+    // 押下直前の選択変更で、直前のスクロール要求が別の行を指す場合もある。
+    tab.reveal_position = Some(4);
+    let original = tab.single_path().unwrap();
+    app.rename_follow.begin(tab, &original);
+    let previous = tab.request;
+    let ticket = tab.request.advance();
+    tab.pending = Some(Destination::Reveal(ItemChange::Renamed(
+        original,
+        "変更後.txt".into(),
+        Default::default(),
+    )));
+    tab.loading = true;
+    app.rename_follow.reloading(tab, previous);
+
+    for delta in [-1; 100].into_iter().chain([1; 5]) {
+        assert!(app.follow_rename_key(Key::Move(Movement::By(delta), false)));
+    }
+    assert!(app.follow_rename_key(Key::Rename));
+    let tab = &mut app.tabs[0];
+    let expected = COUNT - 2 - 100 + 5;
+    assert_eq!(tab.single_index(), Some(expected));
+    let resume = app.rename_follow.before_load(tab, ticket).unwrap();
+
+    // 新しい列挙順・表示順では元の行番号も項目のインデックスも使えない。
+    let entries = Arc::get_mut(&mut tab.entries).unwrap();
+    entries[COUNT - 2] = Entry::new("変更後.txt".into(), 0, 1, 0);
+    entries.rotate_left(1);
+    tab.order = order(tab, (0..COUNT).rev().collect());
+    tab.invalidate_order();
+    tab.loading = false;
+    tab.pending = None;
+    tab.select(COUNT - 3, false, false);
+    app.resume_rename(resume, &ctx);
+    assert_eq!(app.tabs[0].single_index(), Some(expected - 1));
+    assert_eq!(app.tabs[0].reveal_position, Some(COUNT - expected));
+    assert_eq!(
+        app.edit.as_ref().unwrap().text,
+        format!("{expected:05}.txt")
+    );
+}

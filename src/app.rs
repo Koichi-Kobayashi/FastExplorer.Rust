@@ -249,7 +249,13 @@ pub enum Message {
     RowMenu(u64, u64, usize, POINT),
     RowMenuReady(Arc<()>, Result<Arc<crate::journal::RecyclePlan>, String>),
     OperationDone(u64, Generation, bool, Arc<OperationResult>),
-    RenameRejected(u64, Generation, PathBuf, String, String),
+    RenameRejected(
+        u64,
+        Generation,
+        Box<crate::journal::rename::Pending>,
+        String,
+        String,
+    ),
     WindowReady(
         Option<(u64, Generation)>,
         Result<(), crate::window_transfer::TransferError>,
@@ -1804,6 +1810,15 @@ impl Tab {
         self.last_click = None;
     }
 
+    // 改名確定直後の矢印連打や F2 で、同じ一覧をキーの数だけ先頭から探し直さない。
+    // 行番号は再ソートや選択変更で古くなるため、項目が一致したときだけ再利用する。
+    fn visible_position(&self, index: usize) -> Option<usize> {
+        let rows = &self.order.visible;
+        self.reveal_position
+            .filter(|&position| rows.get(position) == Some(&index))
+            .or_else(|| rows.iter().position(|&i| i == index))
+    }
+
     fn cursor_target(&self, movement: crate::keyboard::Movement) -> Option<(usize, usize)> {
         use crate::keyboard::Movement::*;
         let rows = &self.order.visible;
@@ -1811,15 +1826,15 @@ impl Tab {
             return None;
         }
         let last = rows.len() - 1;
-        let position = self
-            .cursor
-            .and_then(|cursor| rows.iter().position(|&i| i == cursor));
         let to = match movement {
             First => 0,
             Last => last,
-            By(delta) => position.map_or(if delta < 0 { last } else { 0 }, |pos| {
-                pos.saturating_add_signed(delta).min(last)
-            }),
+            By(delta) => self
+                .cursor
+                .and_then(|cursor| self.visible_position(cursor))
+                .map_or(if delta < 0 { last } else { 0 }, |pos| {
+                    pos.saturating_add_signed(delta).min(last)
+                }),
         };
         Some((to, rows[to]))
     }
@@ -3370,19 +3385,25 @@ impl Explorer {
                     }
                 }
             }
-            Message::RenameRejected(id, generation, path, attempted, error) => {
+            Message::RenameRejected(id, generation, pending, attempted, error) => {
                 self.rename_follow.cancel();
                 self.busy = false;
                 // 待っている間に移動・選択変更・別の編集があればフォーカスを奪わない。
                 let tab = &self.tabs[self.active];
+                let (path, _) = pending.paths();
                 if tab.accepts_operation(id, generation)
-                    && tab.single_path().as_ref() == Some(&path)
+                    && tab.single_path().as_deref() == Some(path)
                     && self.edit.is_none()
                     && !self.modal_open()
                 {
-                    self.start_rename(path);
-                    if let Some(edit) = &mut self.edit {
+                    self.start_rename(path.to_path_buf());
+                    if let (Some(edit), Some(RenameTarget::Folder(hint))) =
+                        (&mut self.edit, &mut self.rename_hint)
+                    {
                         edit.text = attempted;
+                        hint.retry = Some(pending);
+                    } else {
+                        self.cancel_edit();
                     }
                 }
                 self.note = crate::language::tr(&error).into();
@@ -4228,7 +4249,7 @@ impl Explorer {
         let tab = self.current();
         tab.reveal_position = tab
             .single_index()
-            .and_then(|index| tab.order.visible.iter().position(|&i| i == index));
+            .and_then(|index| tab.visible_position(index));
         tab.horizontal_offset = 0.0;
         self.begin_edit(EditKind::Rename(path), name);
     }
@@ -4355,7 +4376,13 @@ impl Explorer {
                     Err(error) => {
                         let error = shell::rename_error(&path, error);
                         if pending.still_current() {
-                            return Message::RenameRejected(id, generation, path, text, error);
+                            return Message::RenameRejected(
+                                id,
+                                generation,
+                                Box::new(pending),
+                                text,
+                                error,
+                            );
                         }
                         return done(Err(error));
                     }
