@@ -245,6 +245,7 @@ impl Profile {
                 "LeftSideTabWidth",
                 "RightSideTabWidth",
                 "QuickAccessRecentFolderPaths",
+                "QuickAccessRecentFoldersMaxCount",
                 "Width",
                 "Height",
                 "State",
@@ -855,6 +856,7 @@ mod tests {
         let favorites = dir.path().join("favorites.json");
         let shared = json!({
             "TabPaths":["tag:品質",null],"TabLocks":["1","false"],"SelectedTabIndex":"1",
+            "QuickAccessRecentFoldersMaxCount":"4",
             "ThemeColorName":"Blue","ThemeColorCode":"#FF123456",
             "ThemeSecondaryColorCode":"#334455","ThemeThirdColorCode":"#ABCDEF",
             "Left":"-1200.5","Top":54
@@ -877,6 +879,10 @@ mod tests {
         assert_eq!(pane.active, 1);
         assert_eq!(profile.data["X"], -1200.5);
         assert_eq!(profile.data["Y"], 54.0);
+        assert_eq!(
+            crate::gui::general::General::load(&profile.data).recent_folders,
+            4
+        );
         let color = Explorer::scheme(&profile.data);
         assert_eq!(
             (color.main.0, color.bar.0, color.secondary.0),

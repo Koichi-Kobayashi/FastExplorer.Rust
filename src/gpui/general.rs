@@ -14,6 +14,8 @@ pub struct General {
     pub after: bool,
     pub toolbar: bool,
     pub quick: bool,
+    pub pc: bool,
+    pub recent_folders: usize,
     pub network: bool,
     pub recent: bool,
     pub swipe: bool,
@@ -25,7 +27,20 @@ impl Default for General {
     }
 }
 impl General {
+    pub const MAX_RECENT_FOLDERS: usize = 10;
+
+    pub fn set_recent_folders(&mut self, count: usize) {
+        self.recent_folders = count.clamp(1, Self::MAX_RECENT_FOLDERS);
+    }
+
     pub fn load(d: &Value) -> Self {
+        // 通常版の QuickAccessRecentFoldersMaxCount は旧版由来の文字列や負数も受け付ける。
+        let limit = &d["QuickAccessRecentFoldersMaxCount"];
+        let recent_folders = limit
+            .as_i64()
+            .or_else(|| limit.as_str()?.parse().ok())
+            .map(|n| n.clamp(1, Self::MAX_RECENT_FOLDERS as i64) as usize)
+            .unwrap_or(Self::MAX_RECENT_FOLDERS);
         Self {
             menu: crate::preferences::menu::Favorites::parse(
                 &d["ContextMenuFavorites"]
@@ -49,6 +64,8 @@ impl General {
             ),
             toolbar: flag(&d["IsCommandBarVisible"], true),
             quick: flag(&d["IsQuickAccessWidgetEnabled"], true),
+            pc: flag(&d["GpuiShowPc"], true),
+            recent_folders,
             network: flag(&d["IsNetworkPlacesWidgetEnabled"], true),
             recent: flag(&d["IsRecentFilesWidgetEnabled"], true),
             swipe: flag(&d["IsTouchpadHistorySwipeEnabled"], false),
@@ -70,6 +87,9 @@ impl General {
         d["SideTabInsertionPosition"] = json!(u8::from(self.after));
         d["IsCommandBarVisible"] = json!(self.toolbar);
         d["IsQuickAccessWidgetEnabled"] = json!(self.quick);
+        // PC の表示は通常版でも Rust 専用。共通のウィジェット設定とは分けて保存する。
+        d["GpuiShowPc"] = json!(self.pc);
+        d["QuickAccessRecentFoldersMaxCount"] = json!(self.recent_folders);
         d["IsNetworkPlacesWidgetEnabled"] = json!(self.network);
         d["IsRecentFilesWidgetEnabled"] = json!(self.recent);
         d["IsTouchpadHistorySwipeEnabled"] = json!(self.swipe);
@@ -153,6 +173,34 @@ mod tests {
         assert_eq!(prefs, General::load(&value));
         assert_eq!(value["Unknown"], 42);
         assert_eq!(value["KeepRunningInBackground"], true);
+    }
+    #[test]
+    fn home_settings_match_the_shared_folder_limit_and_keep_history() {
+        assert!(General::default().pc);
+        for (raw, expected) in [
+            (Value::Null, 10),
+            (json!("invalid"), 10),
+            (json!("3"), 3),
+            (json!(-1), 1),
+            (json!(42), 10),
+        ] {
+            let mut data = json!({
+                "QuickAccessRecentFoldersMaxCount":raw,
+                "QuickAccessRecentFolderPaths":["C:\\A","C:\\B","C:\\C"],
+                "GpuiShowPc":false,
+            });
+            let paths = data["QuickAccessRecentFolderPaths"].clone();
+            let mut prefs = General::load(&data);
+            assert_eq!(prefs.recent_folders, expected);
+            assert!(!prefs.pc);
+            prefs.set_recent_folders(usize::MAX);
+            assert_eq!(prefs.recent_folders, 10);
+            prefs.set_recent_folders(0);
+            prefs.save(&mut data);
+            assert_eq!(data["QuickAccessRecentFoldersMaxCount"], 1);
+            assert_eq!(data["QuickAccessRecentFolderPaths"], paths);
+            assert_eq!(General::load(&data), prefs);
+        }
     }
     #[test]
     fn only_one_navigation_per_swipe() {

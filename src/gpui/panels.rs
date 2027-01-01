@@ -220,6 +220,29 @@ fn line(id: usize, label: impl Into<String>, p: Palette) -> Stateful<Div> {
         .child(div().flex_1().min_w_0().truncate().child(label.into()))
 }
 
+// 表示用のスライスだけを短くする。設定で件数を減らしても元の履歴は残す。
+fn recent_sections<'a>(
+    general: &super::general::General,
+    lib: &'a super::profile::Library,
+) -> [(&'static str, &'a [PathBuf]); 2] {
+    let folders = if general.quick {
+        general.recent_folders
+    } else {
+        0
+    };
+    let files = if general.recent { 10 } else { 0 };
+    [
+        (
+            "最近使用したフォルダー",
+            &lib.recent[..lib.recent.len().min(folders)],
+        ),
+        (
+            "最近使用したファイル",
+            &lib.files[..lib.files.len().min(files)],
+        ),
+    ]
+}
+
 impl Explorer {
     pub fn row_tags(&self, i: usize) -> String {
         let lib = self.library.borrow();
@@ -320,21 +343,15 @@ impl Explorer {
     pub fn recent_view(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let lib = self.library.borrow();
         let mut section = div().flex().flex_col().gap(px(4.));
-        for (n, (title, paths)) in [
-            ("最近使用したフォルダー", &lib.recent),
-            ("最近使用したファイル", &lib.files),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if paths.is_empty() || (n == 1 && !self.general.recent) {
+        for (n, (title, paths)) in recent_sections(&self.general, &lib).into_iter().enumerate() {
+            if paths.is_empty() {
                 continue;
             }
             section = section.child(self.home_header(3 + n, title, p, cx));
             if self.folded_home[3 + n] {
                 continue;
             }
-            for (i, path) in paths.iter().take(10).enumerate() {
+            for (i, path) in paths.iter().enumerate() {
                 let target = path.clone();
                 section = section.child(
                     line(100 + n * 10 + i, path.to_string_lossy().into_owned(), p).on_click(
@@ -897,5 +914,34 @@ impl Explorer {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_recent_sections_have_independent_limits_and_keep_hidden_items() {
+        let mut lib = super::super::profile::Library::default();
+        lib.recent
+            .extend((0..12).map(|n| PathBuf::from(format!(r"C:\資料{n}"))));
+        lib.files
+            .extend((0..12).map(|n| PathBuf::from(format!(r"C:\文書{n}.txt"))));
+        let mut general = super::super::general::General::default();
+        general.set_recent_folders(3);
+        let [(_, folders), (_, files)] = recent_sections(&general, &lib);
+        assert_eq!(folders, &lib.recent[..3]);
+        assert_eq!(files, &lib.files[..10]);
+        general.quick = false;
+        assert!(recent_sections(&general, &lib)[0].1.is_empty());
+        assert_eq!(recent_sections(&general, &lib)[1].1.len(), 10);
+        general.quick = true;
+        general.recent = false;
+        general.set_recent_folders(10);
+        let [(_, folders), (_, files)] = recent_sections(&general, &lib);
+        assert_eq!(folders, &lib.recent[..10]);
+        assert!(files.is_empty());
+        assert_eq!((lib.recent.len(), lib.files.len()), (12, 12));
     }
 }

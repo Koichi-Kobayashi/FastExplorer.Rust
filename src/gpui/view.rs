@@ -372,11 +372,19 @@ impl Explorer {
             .overflow_y_scroll()
             .px(px(20.))
             .pb(px(20.));
+        if !(self.general.quick || self.general.pc || self.general.network || self.general.recent) {
+            return content.child(
+                div()
+                    .mt(px(18.))
+                    .text_color(rgb(p.sub))
+                    .child(tr("「設定」の「ホーム」で表示する項目を選べます。")),
+            );
+        }
         for (section, (title, items)) in [("クイック アクセス", &self.places), ("PC", &self.drives)]
             .into_iter()
             .enumerate()
         {
-            if section == 0 && !self.general.quick {
+            if (section == 0 && !self.general.quick) || (section == 1 && !self.general.pc) {
                 continue;
             }
             content = content.child(self.home_header(section, title, p, cx));

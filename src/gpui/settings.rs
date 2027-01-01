@@ -615,6 +615,40 @@ impl Explorer {
             ))
     }
 
+    fn recent_folder_limit(g: General, p: Palette, cx: &Context<Self>) -> Div {
+        let adjust = |id, label, delta: i32| {
+            let next = g.recent_folders.saturating_add_signed(delta as isize);
+            let enabled = (1..=General::MAX_RECENT_FOLDERS).contains(&next);
+            field_button(id, label, p, false)
+                .w(px(34.))
+                .when(enabled, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_general(cx, |g| g.set_recent_folders(next));
+                    }))
+                })
+                .when(!enabled, |d| d.opacity(0.45).cursor_default())
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(tr("最近使用したフォルダーの記憶数（1～10）")),
+            )
+            .child(adjust("recent-less", "−", -1))
+            .child(
+                div()
+                    .w(px(28.))
+                    .text_center()
+                    .child(g.recent_folders.to_string()),
+            )
+            .child(adjust("recent-more", "+", 1))
+    }
+
     fn settings_content(&self, dialog: &Dialog, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let section = dialog.page;
         let draft = &dialog.draft;
@@ -641,6 +675,8 @@ impl Explorer {
                     p,
                     cx,
                 ))
+                .when(g.quick, |d| d.child(Self::recent_folder_limit(g, p, cx)))
+                .child(Self::general_switch("PC", g, |g| &mut g.pc, p, cx))
                 .child(Self::general_switch(
                     "ネットワークの場所",
                     g,
