@@ -53,8 +53,33 @@ fn settings_switches_support_toggle_tab_and_space_without_saving() {
         assert!(node.supports_action(Action::Focus));
         assert!(node.supports_action(Action::Click));
     }
+    // 物理クリックの後も Space を押して同じスイッチを戻せる。
+    let &(resident, ref switch) = by_id(&initial, RESIDENT);
+    let area = switch.bounds().unwrap();
+    let pos = pos2(area.x0 as f32 + 18., ((area.y0 + area.y1) * 0.5) as f32);
+    for pressed in [true, false] {
+        draw(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    let clicked = draw(vec![]);
+    assert_eq!(clicked.focus, resident);
+    assert_eq!(
+        by_id(&clicked, RESIDENT).1.toggled(),
+        Some((!before.resident).into())
+    );
+    draw(press(Key::Space));
+    assert_eq!(
+        by_id(&draw(vec![]), RESIDENT).1.toggled(),
+        Some(before.resident.into())
+    );
     // accesskit_windows の IToggleProvider.Toggle は Click に変換される。
-    let resident = by_id(&initial, RESIDENT).0;
     draw(vec![Event::AccessKitActionRequest(ActionRequest {
         action: Action::Click,
         target_tree: TreeId::ROOT,

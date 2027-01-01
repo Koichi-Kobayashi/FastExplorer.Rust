@@ -663,8 +663,9 @@ fn heading(ui: &mut Ui, text: &str) {
 fn toggle(ui: &mut Ui, p: Palette, on: &mut bool, id: &'static str, text: &str) {
     let (r, mut b) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::click());
     // Windows の Toggle は AccessKit の Click として届く。Space と同じ経路で一度だけ反転する。
-    accessibility::focus_on_action(&b);
     if b.enabled() && b.clicked() {
+        // 通常のマウスクリックでも直後の Space と Tab をこのスイッチから始める。
+        b.request_focus();
         *on = !*on;
         b.mark_changed();
     }
