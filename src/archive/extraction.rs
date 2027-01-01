@@ -1,6 +1,8 @@
 //! 展開中の入力は書庫ごとに受け渡す。全書庫の検証が終わるまでは公開しない。
 use super::*;
+use crate::language::tr;
 use eframe::egui;
+use fast_explorer::shell::picker::{Owner, Target};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use zeroize::Zeroizing;
 
@@ -22,8 +24,125 @@ pub(super) struct Settings {
 }
 
 enum Prompt {
+    Destination(Destination, mpsc::Sender<Choice>),
     Password(Password),
     Overwrite(overwrite::Question),
+}
+
+pub(super) fn browse(owner: Owner, parent: &Path) -> Result<Option<PathBuf>, String> {
+    owner
+        .choose(Target::Extract(parent, tr("展開先を選択"), tr("開く")))
+        .map_err(|e| e.to_string())
+}
+
+// WPF の useExisting と同様、参照で選択したパスを編集したら「新規作成」に戻す。
+// 参照したままなら、画面表示用の文字列を経由せず OS のパスをそのまま使う。
+#[derive(Default)]
+struct Destination {
+    text: String,
+    picked: Option<PathBuf>,
+    error: String,
+    focus: bool,
+}
+
+enum Choice {
+    Browse(Destination),
+    Submit(Destination),
+}
+
+impl Destination {
+    fn new(archive: &Path) -> Self {
+        Self {
+            text: archive_path(archive)
+                .with_extension("")
+                .to_str()
+                .unwrap_or_default()
+                .to_owned(),
+            focus: true,
+            ..Default::default()
+        }
+    }
+
+    fn pick(&mut self, path: PathBuf) {
+        self.text = path.to_string_lossy().into_owned();
+        self.picked = Some(path);
+        self.error.clear();
+    }
+
+    fn edited(&mut self) {
+        self.picked = None;
+        self.error.clear();
+    }
+
+    // 親の存在確認はネットワークアクセスになり得るため、展開ワーカーからだけ呼ぶ。
+    fn resolve(&self) -> io::Result<(PathBuf, Option<OsString>)> {
+        use std::path::{Component, Prefix};
+        if let Some(path) = &self.picked {
+            return Ok((path.clone(), None));
+        }
+        let invalid = || io::Error::other("有効なパスを入力してください");
+        let path = Path::new(&self.text);
+        let mut components = path.components();
+        if !path.is_absolute()
+            || !matches!(components.next(), Some(Component::Prefix(p))
+                if matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(_, _)))
+            || self
+                .text
+                .split(['\\', '/'])
+                .any(|part| part == "." || part == "..")
+        {
+            return Err(invalid());
+        }
+        for component in components {
+            if let Component::Normal(name) = component {
+                validate_name(name.to_str().ok_or_else(invalid)?)?;
+            }
+        }
+        let name = path.file_name().ok_or_else(invalid)?;
+        let parent = path.parent().ok_or_else(invalid)?;
+        if !fs::metadata(parent)?.is_dir() {
+            return Err(invalid());
+        }
+        Ok((parent.to_owned(), Some(name.to_owned())))
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, sender: &mpsc::Sender<Choice>, stop: bool) -> bool {
+        ui.label(tr("展開先を選択"));
+        let edit = ui.add(egui::TextEdit::singleline(&mut self.text).desired_width(f32::INFINITY));
+        if std::mem::take(&mut self.focus) {
+            edit.request_focus();
+        }
+        if edit.changed() {
+            self.edited();
+        }
+        ui.weak(tr(if self.picked.is_some() {
+            "選択したフォルダー内に展開します。"
+        } else if stop {
+            "手入力すると新しいフォルダーを作成します。同名の場合は中止します。"
+        } else {
+            "手入力すると新しいフォルダーを作成します。同名の場合は連番を付けます。"
+        }));
+        if !self.error.is_empty() {
+            ui.colored_label(ui.visuals().error_fg_color, &self.error);
+        }
+        let valid = !self.text.trim().is_empty();
+        let enter = valid && edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.horizontal(|ui| {
+            if ui.button(tr("参照…")).clicked() {
+                let _ = sender.send(Choice::Browse(std::mem::take(self)));
+            } else if ui
+                .add_enabled(valid, egui::Button::new(tr("展開")))
+                .clicked()
+                || enter
+            {
+                let _ = sender.send(Choice::Submit(std::mem::take(self)));
+            } else if !ui.button(tr("キャンセル")).clicked() {
+                return false;
+            }
+            true
+        })
+        .inner
+    }
 }
 
 struct Password {
@@ -44,6 +163,36 @@ fn clear_input(ui: &egui::Ui) {
 }
 
 impl Job {
+    pub(super) fn ask_destination(
+        &self,
+        archive: &Path,
+        parent: &Path,
+        owner: Owner,
+    ) -> io::Result<(PathBuf, Option<OsString>)> {
+        let mut draft = Destination::new(archive);
+        loop {
+            let (sender, receiver) = mpsc::channel();
+            draft = match self.wait_for_answer(Prompt::Destination(draft, sender), receiver)? {
+                Choice::Browse(mut draft) => {
+                    match browse(owner, draft.picked.as_deref().unwrap_or(parent)) {
+                        Ok(Some(path)) => draft.pick(path),
+                        Ok(None) => {}
+                        Err(message) => draft.error = message,
+                    }
+                    draft
+                }
+                Choice::Submit(mut draft) => {
+                    match draft.resolve() {
+                        Ok(result) => return Ok(result),
+                        Err(error) => draft.error = tr(&error.to_string()).to_owned(),
+                    }
+                    draft
+                }
+            };
+            draft.focus = true;
+        }
+    }
+
     pub(super) fn enable_prompts(self: &Arc<Self>) {
         self.extraction.owner.get_or_init(|| Arc::downgrade(self));
     }
@@ -76,6 +225,7 @@ impl Job {
     fn wait_for_answer<T>(&self, prompt: Prompt, receiver: mpsc::Receiver<T>) -> io::Result<T> {
         let owner = self.extraction.owner.get().ok_or_else(|| {
             io::Error::other(match prompt {
+                Prompt::Destination(..) => "展開をキャンセルしました",
                 Prompt::Password(_) => "暗号化された書庫です。パスワードを指定してください",
                 Prompt::Overwrite(_) => "上書きを確認できないため中止しました",
             })
@@ -116,7 +266,6 @@ impl Job {
     }
 
     pub fn show_extract_prompt(&self, ui: &mut egui::Ui) -> bool {
-        use crate::language::tr;
         let mut pending = self
             .extraction
             .prompt
@@ -124,6 +273,16 @@ impl Job {
             .unwrap_or_else(|e| e.into_inner());
         let prompt = match pending.as_mut() {
             None => return false,
+            Some(Prompt::Destination(draft, sender)) => {
+                if draft.show(
+                    ui,
+                    sender,
+                    self.extraction.collision == Some(Collision::Stop),
+                ) {
+                    pending.take();
+                }
+                return true;
+            }
             Some(Prompt::Password(prompt)) => prompt,
             Some(Prompt::Overwrite(question)) => {
                 if question.show(ui) {
@@ -238,6 +397,80 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destination_switches_between_fresh_and_picked_and_rejects_invalid_names() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let parent = root.path();
+        let mut draft = Destination::new(&parent.join("資料😀.v1.zip.001"));
+        let leaf = OsString::from("資料😀.v1");
+        let child = parent.join(&leaf);
+        assert_eq!(draft.resolve()?, (parent.to_owned(), Some(leaf.clone())));
+        assert!(!child.exists());
+        fs::create_dir(&child)?;
+        draft.pick(child.clone());
+        assert_eq!(draft.resolve()?, (child.clone(), None));
+        draft.edited();
+        assert_eq!(draft.resolve()?, (parent.to_owned(), Some(leaf)));
+        for invalid in [
+            "CON.txt",
+            "末尾.",
+            "末尾 ",
+            "不正:名前",
+            r"未作成\子",
+            r"資料😀.v1\..\別",
+            r"資料😀.v1\.",
+        ] {
+            draft.text = parent.join(invalid).display().to_string();
+            assert!(draft.resolve().is_err(), "{invalid}");
+        }
+        for invalid in [
+            "",
+            "relative",
+            r"C:relative",
+            r"C:\",
+            r"\\.\C:\folder",
+            r"\\?\GLOBALROOT\Device",
+        ] {
+            draft.text = invalid.into();
+            assert!(draft.resolve().is_err(), "{invalid}");
+        }
+        assert_eq!(fs::read_dir(parent)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn typed_destination_publishes_only_valid_archives_and_never_reuses_a_folder() -> io::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let parent = root.path();
+        let source = parent.join("資料.txt");
+        fs::write(&source, b"original")?;
+        let archive = parent.join(Job::new(Mode::Zip(1)).process(vec![source])?);
+        let target = parent.join("新規😀");
+        let unpack = |archive: &Path, collision| {
+            let mut job = Job::new(Mode::Choose);
+            job.extraction.collision = collision;
+            job.process_at(&[archive.to_owned()], parent, Some("新規😀".into()))
+        };
+        let corrupt = parent.join("bad.zip");
+        fs::write(&corrupt, b"bad archive")?;
+        assert!(unpack(&corrupt, None).is_err());
+        assert!(!target.exists());
+        assert_eq!(unpack(&archive, None)?, "新規😀");
+        fs::write(target.join("資料.txt"), b"existing")?;
+        assert_eq!(
+            unpack(&archive, Some(Collision::Stop)).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(unpack(&archive, None)?, "新規😀 (1)");
+        assert_eq!(fs::read(target.join("資料.txt"))?, b"existing");
+        assert_eq!(
+            fs::read(parent.join("新規😀 (1)").join("資料.txt"))?,
+            b"original"
+        );
+        Ok(())
+    }
 
     // 実際の画面の代わりに、テスト用の回答だけを一件ずつ返す。
     fn answered(

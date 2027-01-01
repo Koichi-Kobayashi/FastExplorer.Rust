@@ -10,7 +10,7 @@ use windows::{
 pub struct Owner(isize);
 
 pub enum Target<'a> {
-    Extract(&'a Path),
+    Extract(&'a Path, &'a str, &'a str),
     Shortcut(&'a Path),
     Background,
 }
@@ -27,11 +27,11 @@ impl Owner {
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             let mut options =
                 dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT | FOS_NOCHANGEDIR;
-            if let Target::Extract(parent) | Target::Shortcut(parent) = target {
-                if matches!(target, Target::Extract(_)) {
+            if let Target::Extract(parent, ..) | Target::Shortcut(parent) = target {
+                if let Target::Extract(_, title, accept) = target {
                     options |= FOS_PICKFOLDERS;
-                    dialog.SetTitle(w!("アーカイブの展開先を選択"))?;
-                    dialog.SetOkButtonLabel(w!("ここに展開"))?;
+                    dialog.SetTitle(&HSTRING::from(title))?;
+                    dialog.SetOkButtonLabel(&HSTRING::from(accept))?;
                 } else {
                     options |= FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS;
                     dialog.SetTitle(w!("ショートカットのリンク先を選択"))?;

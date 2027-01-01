@@ -168,13 +168,18 @@ impl Job {
                 .first()
                 .and_then(|p| p.parent())
                 .ok_or("親フォルダーがありません")?;
-            let destination = owner
-                .choose(fast_explorer::shell::picker::Target::Extract(parent))
-                .map_err(|e| e.to_string())?
-                .ok_or("展開をキャンセルしました")?;
+            let (destination, new_folder) = if self.mode == Mode::Choose {
+                self.ask_destination(&paths[0], parent, owner)
+                    .map_err(|e| e.to_string())?
+            } else {
+                (
+                    extraction::browse(owner, parent)?.ok_or("展開をキャンセルしました")?,
+                    None,
+                )
+            };
             let reveal = parent == destination;
             return self
-                .process_to(&paths, &destination)
+                .process_at(&paths, &destination, new_folder)
                 .map(|name| reveal.then_some(name))
                 .map_err(|e| e.to_string());
         }
@@ -190,7 +195,19 @@ impl Job {
     }
 
     fn process_to(&self, paths: &[PathBuf], destination: &Path) -> io::Result<OsString> {
+        self.process_at(paths, destination, None)
+    }
+
+    fn process_at(
+        &self,
+        paths: &[PathBuf],
+        destination: &Path,
+        new_folder: Option<OsString>,
+    ) -> io::Result<OsString> {
         self.check()?;
+        if new_folder.is_some() && (paths.len() != 1 || self.mode != Mode::Choose) {
+            return Err(io::Error::other("ZIPまたは7zファイルを1件選択してください"));
+        }
         let first = paths
             .first()
             .ok_or_else(|| io::Error::other("対象がありません"))?;
@@ -251,6 +268,19 @@ impl Job {
                 self.extract_seven(source, &output)?;
             } else {
                 return Err(io::Error::other("ZIPまたは7zファイルを選択してください"));
+            }
+            // 手入力時は検証済みの書庫全体をフォルダー単位で公開する。
+            // 同名があっても中身を混ぜず、書庫が壊れていれば空フォルダーも残さない。
+            if let Some(name) = new_folder {
+                return self.publish_new(
+                    vec![(index, output, name, String::new())],
+                    destination,
+                    if self.extraction.collision == Some(extraction::Collision::Stop) {
+                        extraction::Collision::Stop
+                    } else {
+                        extraction::Collision::Number
+                    },
+                );
             }
             let mut children = fs::read_dir(&output)?.peekable();
             let first_child = children.next().transpose()?;
