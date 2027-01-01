@@ -93,7 +93,8 @@ impl Explorer {
         let offset = source.offset_y();
         let pane = source.isolated_pane(&self.tab_ui);
         let owner = self.window;
-        let library = self.library.clone();
+        // 親や途中のウィンドウが先に閉じても、共有データの保存は最後の窓まで待つ。
+        let workspace = self.workspace.clone();
         let background = self.background.clone();
         let general = self.general;
         let scheme = self.scheme;
@@ -105,13 +106,9 @@ impl Explorer {
         let ratio = self.layout.ratio;
         let columns = self.columns.to_json();
         let options = self.columns.options;
-        let pending_import = library.borrow().tag_import_pending.then(|| cx.entity());
         let opening = cx.open_window(window_options(), move |window, cx| {
             cx.new(|cx| {
-                let mut child = Self::new(pane, Instant::now(), false, window, cx);
-                // お気に入りとタグは同じライブラリを参照する。保存先と他のタブは引き継がず、
-                // 子を閉じても元のウィンドウの保存内容を上書きしない。
-                child.library = library;
+                let mut child = Self::new(pane, Instant::now(), false, workspace, window, cx);
                 child.background = background;
                 child.general = general;
                 child.scheme = scheme;
@@ -129,17 +126,6 @@ impl Explorer {
                     "RightPaneGPUIColumns": columns,
                 });
                 child.install_window(window, cx);
-                if let Some(source) = pending_import {
-                    // 取り込み直後だけ再描画する。以後は元ウィンドウの毎フレームに連動させない。
-                    let mut waiting = true;
-                    cx.observe(&source, move |child, _, cx| {
-                        if waiting && !child.library.borrow().tag_import_pending {
-                            waiting = false;
-                            cx.notify();
-                        }
-                    })
-                    .detach();
-                }
                 // 未読タブも、受領確認までは元の条件と同じ状態にしておく。
                 child
             })

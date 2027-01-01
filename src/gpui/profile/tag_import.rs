@@ -53,11 +53,13 @@ impl Explorer {
                 read(&source)
             }
         });
-        cx.spawn(async move |this, cx| {
+        // 開始した窓の寿命に依存せず、最後の窓を閉じた後の結果は捨てる。
+        let workspace = self.workspace.downgrade();
+        cx.spawn(async move |_, cx| {
             let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.library.borrow_mut().finish_tag_import(result);
-                this.sync_appearance(cx);
+            let _ = workspace.update(cx, |shared, cx| {
+                shared.library.borrow_mut().finish_tag_import(result);
+                cx.notify();
             });
         })
         .detach();

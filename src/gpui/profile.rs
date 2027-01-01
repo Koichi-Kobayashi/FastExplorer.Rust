@@ -10,9 +10,11 @@ use fast_explorer::{
 use gpui::{App, Bounds, DisplayId, Pixels, Size, WindowBounds, point, px, size};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     io,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -25,6 +27,52 @@ pub struct Profile {
     original: Value,
     pub data: Value,
     pub warning: Option<String>,
+}
+
+// 窓を分けても共有するのはライブラリと元の窓の保存情報だけ。
+// Explorer 本体、一覧や監視ジョブは、各ウィンドウと共に解放する。
+#[derive(Default)]
+pub(super) struct Workspace {
+    pub(super) library: Rc<RefCell<Library>>,
+    session: Option<Profile>,
+}
+
+impl Workspace {
+    pub(super) fn new(library: Library, cx: &mut gpui::Context<Self>) -> Self {
+        cx.on_release(|shared, _| {
+            if let Err(e) = shared.flush() {
+                super::startup_error(format!(
+                    "GPUI 版の設定を保存できませんでした。既存ファイルはそのままです。\n{e}"
+                ));
+            }
+        })
+        .detach();
+        Self {
+            library: Rc::new(RefCell::new(library)),
+            session: None,
+        }
+    }
+
+    fn capture(&mut self, profile: Profile) -> io::Result<()> {
+        if self.session.is_some() {
+            return Err(io::Error::other(
+                "元のウィンドウの設定はすでに確定しています。",
+            ));
+        }
+        self.session = Some(profile);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let Some(mut profile) = self.session.take() else {
+            return Ok(());
+        };
+        let library = self.library.try_borrow().map_err(io::Error::other)?;
+        let mut data = std::mem::take(&mut profile.data);
+        library.save(&mut data)?;
+        // 起動時の original を保持し、JSON の排他取得後に外部更新を再確認する。
+        profile.save_with_tags(data, &library)
+    }
 }
 
 pub(super) fn root() -> Option<PathBuf> {
@@ -686,11 +734,11 @@ impl Explorer {
         }] = json!(self.layout.tab_width);
         Ok(())
     }
-    pub fn save_session(&mut self, cx: &App) -> io::Result<()> {
+    pub fn capture_session(&mut self, cx: &mut App) -> io::Result<()> {
         if self.layout.secondary || self.profile.path.is_none() {
             return Ok(());
         }
-        let mut d = self.profile.data.clone();
+        let mut d = std::mem::take(&mut self.profile.data);
         self.background.write_shared(&mut d);
         self.general.save(&mut d);
         d["TabDisplayMode"] = json!(u8::from(self.vertical));
@@ -729,9 +777,10 @@ impl Explorer {
         if let Some(right) = &self.layout.right {
             right.read(cx).save_pane(&mut d, "RightPane")?;
         }
-        let library = self.library.borrow();
-        library.save(&mut d)?;
-        self.profile.save_with_tags(d, &library)
+        self.profile.data = d;
+        let snapshot = std::mem::replace(&mut self.profile, Profile::empty());
+        self.workspace
+            .update(cx, |shared, _| shared.capture(snapshot))
     }
     pub fn setup_appearance(&mut self, d: &Value) {
         self.general = super::general::General::load(d);
@@ -778,6 +827,50 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_detached_window_saves_shared_changes_with_the_original_panes() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut root = Profile::read(dir.path())?;
+        root.data = json!({
+            "IsSplitPaneEnabled": true, "LeftPaneTabPaths": ["C:\\a"], "RightPaneTabPaths": ["C:\\b"]
+        });
+        let mut shared = Workspace::default();
+        let child = shared.library.clone();
+        let grandchild = child.clone();
+        shared.capture(root)?;
+        child
+            .borrow_mut()
+            .favorites
+            .push((r"C:\work".into(), "資料".into(), true));
+        drop(child);
+        grandchild
+            .borrow_mut()
+            .tags
+            .insert("品質".into(), Arc::new(vec![r"C:\work".into()]));
+        drop(grandchild);
+        assert!(!dir.path().join(FILE).exists());
+        shared.flush()?;
+        let saved = Profile::read(dir.path())?;
+        assert_eq!(saved.data["LeftPaneTabPaths"][0], r"C:\a");
+        assert_eq!(saved.data["RightPaneTabPaths"][0], r"C:\b");
+        assert_eq!(saved.data["Favorites"][0]["Name"], "資料");
+        assert_eq!(saved.data["Tags"]["品質"][0], r"C:\work");
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_save_rejects_replacement_and_a_newer_session_on_disk() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut shared = Workspace::default();
+        shared.capture(Profile::read(dir.path())?)?;
+        assert!(shared.capture(Profile::empty()).is_err());
+        Profile::read(dir.path())?.write(json!({"Theme":"Dark"}))?;
+        assert!(shared.flush().is_err());
+        shared.flush()?;
+        assert_eq!(Profile::read(dir.path())?.data, json!({"Theme":"Dark"}));
+        Ok(())
+    }
 
     #[test]
     fn saved_window_size_uses_the_matching_monitor_and_rejects_offscreen_coordinates() {

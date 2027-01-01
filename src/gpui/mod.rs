@@ -82,6 +82,8 @@ struct Explorer {
     columns: columns::Columns,
     profile: profile::Profile,
     library: Rc<std::cell::RefCell<profile::Library>>,
+    workspace: Entity<profile::Workspace>,
+    _workspace_subscription: gpui::Subscription,
     scheme: crate::preferences::colors::Scheme,
     panels: panels::Panels,
     window: gpui::AnyWindowHandle,
@@ -109,9 +111,13 @@ impl Explorer {
         saved: profile::Saved,
         start: Instant,
         secondary: bool,
+        workspace: Entity<profile::Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let library = workspace.read(cx).library.clone();
+        // 読み込み完了時だけ、残っているすべてのペインにタグを反映する。
+        let workspace_subscription = cx.observe(&workspace, |_, _, cx| cx.notify());
         let focus = cx.focus_handle();
         if !secondary {
             window.focus(&focus, cx);
@@ -226,7 +232,9 @@ impl Explorer {
             packing: Default::default(),
             special: Default::default(),
             preview: Default::default(),
-            library: Default::default(),
+            library,
+            workspace,
+            _workspace_subscription: workspace_subscription,
             next_id: saved.pages.len() as u64 + 1,
             pages: saved.pages,
             active: saved.active,
@@ -625,11 +633,10 @@ pub(super) fn run() {
         };
         let opening = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
-                let mut app = Explorer::new(saved, start, false, window, cx);
+                let library = tags.unwrap_or_else(|| profile::Library::load(&profile.data));
+                let workspace = cx.new(|cx| profile::Workspace::new(library, cx));
+                let mut app = Explorer::new(saved, start, false, workspace, window, cx);
                 app.setup_appearance(&profile.data);
-                app.library = Rc::new(std::cell::RefCell::new(
-                    tags.unwrap_or_else(|| profile::Library::load(&profile.data)),
-                ));
                 app.profile = profile;
                 app.import_shared_tags(cx);
                 app.install_window(window, cx);
@@ -640,7 +647,7 @@ pub(super) fn run() {
                     }
                 }
                 cx.on_release(|this, cx| {
-                    if let Err(e) = this.save_session(cx) {
+                    if let Err(e) = this.capture_session(cx) {
                         startup_error(format!(
                             "GPUI 版の設定を保存できませんでした。既存ファイルはそのままです。\n{e}"
                         ));

@@ -43,12 +43,18 @@ impl Explorer {
         let data = &self.profile.data;
         let saved = Saved::load(data, "RightPane").unwrap_or_else(|| Saved::new(PathBuf::new()));
         let right = cx.new(|cx| {
-            let mut pane = Self::new(saved, Instant::now(), true, window, cx);
+            let mut pane = Self::new(
+                saved,
+                Instant::now(),
+                true,
+                self.workspace.clone(),
+                window,
+                cx,
+            );
             pane.setup_appearance(data);
             pane.background = self.background.clone();
             pane.general = self.general;
             pane.columns.options = self.columns.options;
-            pane.library = self.library.clone();
             pane.scheme = self.scheme;
             pane.dark = self.dark;
             pane.vertical = self.vertical;
