@@ -28,22 +28,22 @@ pub(crate) fn restore_existing(path: Option<&std::path::Path>) -> bool {
         if unsafe { IsWindowVisible(hwnd) }.as_bool() {
             continue;
         }
-        let Ok((_mapping, id)) = request::prepare(hwnd, path) else {
+        let Ok(request) = request::prepare(hwnd, path) else {
             continue;
         };
-        let mut shown = 0;
         unsafe {
             let _ = SendMessageTimeoutW(
                 hwnd,
                 RESTORE,
                 WPARAM(std::process::id() as usize),
-                LPARAM(id as isize),
+                LPARAM(request.id as isize),
                 SMTO_ABORTIFHUNG | SMTO_BLOCK,
                 350,
-                Some(&mut shown),
+                None,
             );
         }
-        if shown == 1 && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        // 受理直後に ShowWindow が遅れた場合でも二重起動しない。
+        if request.finish() && unsafe { IsWindow(Some(hwnd)) }.as_bool() {
             return true;
         }
     }

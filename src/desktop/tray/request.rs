@@ -9,14 +9,22 @@ use std::{
     io,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        io::{FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
 };
 use windows::{
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, INVALID_HANDLE_VALUE},
-        System::Memory::*,
+        Foundation::{
+            ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
+        },
+        System::{
+            Memory::*,
+            Threading::{
+                CreateEventW, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
+            },
+        },
         UI::WindowsAndMessaging::GetWindowThreadProcessId,
     },
     core::HSTRING,
@@ -31,12 +39,30 @@ pub fn take() -> Option<PathBuf> {
 
 fn name(sender: u32, target: u32, id: u64) -> io::Result<HSTRING> {
     Ok(HSTRING::from(format!(
-        "{}.Wake.Rust.{sender}.{target}.{id}",
+        "{}.Wake.Rust.v2.{sender}.{target}.{id}",
         scope()?
     )))
 }
 
-pub fn prepare(hwnd: HWND, path: Option<&Path>) -> io::Result<(OwnedHandle, u64)> {
+pub struct Request {
+    pub id: u64,
+    _mapping: OwnedHandle,
+    once: OwnedHandle,
+}
+
+impl Request {
+    // 初期状態でシグナル済みの自動リセットイベントを、送信側か受信側の一方だけが取れる。
+    // タイムアウト時にここで取れた場合は撤回成立。遅れた受信側は復帰を実行できない。
+    pub fn finish(self) -> bool {
+        unsafe { WaitForSingleObject(HANDLE(self.once.as_raw_handle()), 0) == WAIT_TIMEOUT }
+    }
+}
+
+fn once(name: &HSTRING) -> HSTRING {
+    HSTRING::from(format!("{name}.Once"))
+}
+
+pub fn prepare(hwnd: HWND, path: Option<&Path>) -> io::Result<Request> {
     let mut target = 0;
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut target));
@@ -44,6 +70,10 @@ pub fn prepare(hwnd: HWND, path: Option<&Path>) -> io::Result<(OwnedHandle, u64)
     peer::verify(target)?;
     let id = windows::core::GUID::new()?.to_u128() as u64;
     let name = name(std::process::id(), target, id)?;
+    publish(&name, id, path)
+}
+
+fn publish(name: &HSTRING, id: u64, path: Option<&Path>) -> io::Result<Request> {
     let data: Vec<u16> = path
         .unwrap_or(Path::new(""))
         .as_os_str()
@@ -59,7 +89,7 @@ pub fn prepare(hwnd: HWND, path: Option<&Path>) -> io::Result<(OwnedHandle, u64)
             PAGE_READWRITE,
             0,
             BYTES as u32,
-            &name,
+            name,
         )?;
         let owner = OwnedHandle::from_raw_handle(handle.0);
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -74,7 +104,17 @@ pub fn prepare(hwnd: HWND, path: Option<&Path>) -> io::Result<(OwnedHandle, u64)
         start.write(data.len() as u16);
         std::ptr::copy_nonoverlapping(data.as_ptr(), start.add(1), data.len());
         UnmapViewOfFile(view)?;
-        Ok((owner, id))
+        let event_name = once(name);
+        let event = CreateEventW(None, false, true, &event_name)?;
+        let once = OwnedHandle::from_raw_handle(event.0);
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return Err(invalid());
+        }
+        Ok(Request {
+            id,
+            _mapping: owner,
+            once,
+        })
     }
 }
 
@@ -82,9 +122,13 @@ pub fn accept(sender: u32, id: u64) -> io::Result<()> {
     // 同一セッション、ユーザー、設定ディレクトリ、実行ファイルの送信元に限定する。
     peer::verify(sender)?;
     let name = name(sender, std::process::id(), id)?;
+    receive(&name)
+}
+
+fn receive(name: &HSTRING) -> io::Result<()> {
     let mut data = vec![0u16; WORDS];
     unsafe {
-        let h = OpenFileMappingW(FILE_MAP_READ.0, false, &name)?;
+        let h = OpenFileMappingW(FILE_MAP_READ.0, false, name)?;
         let _file = OwnedHandle::from_raw_handle(h.0);
         let view = MapViewOfFile(h, FILE_MAP_READ, 0, 0, BYTES);
         if view.Value.is_null() {
@@ -95,12 +139,137 @@ pub fn accept(sender: u32, id: u64) -> io::Result<()> {
         UnmapViewOfFile(view)?;
     }
     let words = data.get(1..1 + data[0] as usize).ok_or_else(invalid)?;
-    if !words.is_empty() {
-        let path = PathBuf::from(OsString::from_wide(words));
-        if !path.is_absolute() || words.contains(&0) {
+    let path = (!words.is_empty()).then(|| PathBuf::from(OsString::from_wide(words)));
+    if path.as_ref().is_some_and(|p| !p.is_absolute()) || words.contains(&0) {
+        return Err(invalid());
+    }
+    // パスと送信元を検証してから受理する。共有メモリを既に読めていても、
+    // 送信側が独立起動を決めた後ならここで止まる。
+    unsafe {
+        let h = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &once(name))?;
+        let _event = OwnedHandle::from_raw_handle(h.0);
+        if WaitForSingleObject(h, 0) != WAIT_OBJECT_0 {
             return Err(invalid());
         }
+    }
+    if let Some(path) = path {
         FOLDER.set(Some(path));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique() -> HSTRING {
+        HSTRING::from(format!(
+            r"Local\FastExplorer.Tests.Wake.{}",
+            windows::core::GUID::new().unwrap().to_u128()
+        ))
+    }
+
+    #[test]
+    fn only_one_receiver_can_open_the_requested_folder() {
+        let name = unique();
+        let path = Path::new(r"C:\資料\試験📂");
+        let request = publish(&name, 1, Some(path)).unwrap();
+        receive(&name).unwrap();
+        assert_eq!(take().as_deref(), Some(path));
+        assert!(receive(&name).is_err());
+        assert!(take().is_none());
+        assert!(request.finish());
+        assert!(receive(&name).is_err());
+    }
+
+    #[test]
+    fn invalid_path_or_timeout_does_not_consume_the_launch() {
+        let name = unique();
+        let request = publish(&name, 1, Some(Path::new("relative"))).unwrap();
+        assert!(receive(&name).is_err());
+        assert!(!request.finish());
+        let request = publish(&name, 2, None).unwrap();
+        // 遅い受信側が両方のハンドルを開き終えていても、撤回済みなら受理不可。
+        let (_mapping, _event) = unsafe {
+            let file = OpenFileMappingW(FILE_MAP_READ.0, false, &name).unwrap();
+            let event = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &once(&name)).unwrap();
+            (
+                OwnedHandle::from_raw_handle(file.0),
+                OwnedHandle::from_raw_handle(event.0),
+            )
+        };
+        assert!(!request.finish());
+        assert!(receive(&name).is_err());
+        assert!(take().is_none());
+    }
+
+    #[test]
+    fn timeout_racing_a_busy_receiver_has_exactly_one_winner() {
+        // 常駐窓や実プロファイルを使わず、送受信の終了順を変えて競合させる。
+        for i in 0..32 {
+            let name = unique();
+            let request = publish(&name, i, None).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                let job = s.spawn(|| {
+                    barrier.wait();
+                    receive(&name).is_ok()
+                });
+                barrier.wait();
+                let accepted = request.finish();
+                assert_eq!(accepted, job.join().unwrap());
+            });
+        }
+    }
+
+    #[test]
+    fn concurrent_processes_accept_the_same_launch_only_once() -> io::Result<()> {
+        use std::{
+            os::windows::process::CommandExt,
+            process::{Command, Stdio},
+        };
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        const CHILD: &str = "FAST_EXPLORER_TEST_WAKE_KEY";
+        let path = Path::new(r"C:\試験用\資料📁");
+        if let Ok(key) = std::env::var(CHILD) {
+            // GUID の数値だけを受け付け、通常の待機名を絶対に参照しない。
+            let id = key.parse::<u128>().map_err(|_| invalid())?;
+            let name = HSTRING::from(format!(r"Local\FastExplorer.Tests.Wake.{id}"));
+            if receive(&name).is_ok() {
+                assert_eq!(take().as_deref(), Some(path));
+                println!("wake-accepted");
+            } else {
+                assert!(take().is_none());
+                println!("wake-rejected");
+            }
+            return Ok(());
+        }
+        let name = unique();
+        let key = name.to_string();
+        let request = publish(&name, 1, Some(path))?;
+        let mut children = Vec::new();
+        for _ in 0..3 {
+            children.push(Command::new(std::env::current_exe()?)
+                .args(["--exact", "desktop::tray::request::tests::concurrent_processes_accept_the_same_launch_only_once", "--nocapture"])
+                .env(CHILD, key.rsplit('.').next().unwrap())
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?);
+        }
+        let mut accepted = 0;
+        for child in children {
+            let out = child.wait_with_output()?;
+            let log = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success()
+                    && (log.contains("wake-accepted") || log.contains("wake-rejected")),
+                "{out:?}"
+            );
+            accepted += usize::from(log.contains("wake-accepted"));
+        }
+        assert_eq!(accepted, 1);
+        assert!(request.finish());
+        Ok(())
+    }
 }

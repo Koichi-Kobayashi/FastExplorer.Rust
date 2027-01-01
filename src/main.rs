@@ -89,6 +89,21 @@ fn main() {
             std::process::exit(2)
         };
         (req.path, req.new_window)
+    } else if arg.as_deref() == Some(std::ffi::OsStr::new(window_transfer::SINGLE_TAB)) {
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
+        let Ok((path, position)) = window_transfer::single_tab(std::env::args_os().skip(2), dpi)
+        else {
+            std::process::exit(2);
+        };
+        drop_position = position;
+        // 既存の常駐窓を復帰させず、指定の場所だけを別窓で開く。
+        (Some(path), true)
+    } else if matches!(
+        arg.as_deref().and_then(std::ffi::OsStr::to_str),
+        Some("--position" | "--startup-task" | "--shell-overlay-worker")
+    ) {
+        // WPF 専用の起動要求を、作業ディレクトリ配下のフォルダー名として渡さない。
+        std::process::exit(2);
     } else {
         (
             arg.map(|path| std::path::absolute(&path).unwrap_or_else(|_| path.into())),

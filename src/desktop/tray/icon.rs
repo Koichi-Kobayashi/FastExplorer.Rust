@@ -124,6 +124,67 @@ mod tests {
         }
     }
 
+    // 実際の通知領域を変更せず、Windows の描画結果を明暗 2 色の背景で調べる。
+    fn composite(icon: HICON, side: i32, gray: u8) -> Vec<[u8; 4]> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: side,
+                biHeight: -side,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let count = (side * side) as usize;
+        unsafe {
+            let bitmap = Owned::new(
+                CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap(),
+            );
+            assert!(!bits.is_null());
+            let bgra = bits.cast::<[u8; 4]>();
+            std::slice::from_raw_parts_mut(bgra, count).fill([gray, gray, gray, 255]);
+            let dc = CreateCompatibleDC(None);
+            assert!(!dc.is_invalid());
+            let old = SelectObject(dc, (*bitmap).into());
+            let drawn = !old.is_invalid()
+                && DrawIconEx(dc, 0, 0, icon, side, side, 0, None, DI_NORMAL).is_ok()
+                && GdiFlush().as_bool();
+            let _ = DeleteDC(dc);
+            assert!(drawn);
+            std::slice::from_raw_parts(bgra, count).to_vec()
+        }
+    }
+
+    #[test]
+    fn notification_draws_visible_folder_on_light_and_dark_backgrounds() {
+        for dpi in [96, 120, 144, 192] {
+            let icon = load(dpi).unwrap();
+            let side = (dpi / 6) as usize;
+            for gray in [32, 244] {
+                let data = composite(*icon, side as i32, gray);
+                let blue = |[b, g, r, _]: [u8; 4]| b.saturating_sub(r) > 32 && g > r;
+                let colored = data.iter().filter(|&&pixel| blue(pixel)).count();
+                assert!(
+                    colored > side * side / 3,
+                    "{dpi} DPI, gray={gray}: {colored}"
+                );
+                // 上部の見出しと本体の両方で、背景との明度・色の差が残っている。
+                for (x, y) in [(side / 4, side / 6), (side / 2, side / 2)] {
+                    let [b, g, r, _] = data[y * side + x];
+                    assert!(
+                        [b, g, r].iter().any(|c| c.abs_diff(gray) >= 24),
+                        "{dpi} DPI, gray={gray}: ({x},{y})={:?}",
+                        [b, g, r]
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "ほかのテストが同時に GUI リソースを使用しない状態で実行する"]
     fn repeated_icon_loads_release_user_and_gdi_handles() {
