@@ -802,7 +802,7 @@ fn transfer_items(
         if result.is_ok() {
             if finished.issues.interrupted != 0 {
                 result = Err("ファイル操作が中断されました。一覧を更新しました".into());
-            } else if finished.issues.failed != 0 {
+            } else if finished.issues.failed != 0 || finished.issues.child_errors != 0 {
                 result = Err("ファイル転送を完了できませんでした".into());
             }
         }

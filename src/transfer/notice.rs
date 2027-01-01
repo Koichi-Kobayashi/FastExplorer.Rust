@@ -310,6 +310,7 @@ pub(crate) fn completion(
         submitted.saturating_sub(confirmed + issues.failed + issues.interrupted + issues.skipped);
     if result.is_ok()
         && issues.failed == 0
+        && issues.child_errors == 0
         && issues.interrupted == 0
         && waiting == 0
         && unknown == 0
@@ -323,6 +324,7 @@ pub(crate) fn completion(
     for (label, count) in [
         ("転送先で確認した項目 {0} 件", confirmed),
         ("{0} 件失敗", issues.failed),
+        ("フォルダー内のエラー通知 {0} 件", issues.child_errors),
         ("中断 {0} 件", issues.interrupted),
         (
             "スキップ {0} 件",
@@ -333,6 +335,16 @@ pub(crate) fn completion(
     ] {
         if count > 0 {
             parts.push(fill(label, count));
+        }
+    }
+    if let Some((path, reason)) = &issues.stopped {
+        if *reason == windows::Win32::Foundation::E_ABORT {
+            parts.push(fill(
+                "転送元の項目または親フォルダーを再確認できません。{0}",
+                path.display(),
+            ));
+        } else {
+            parts.push(path.display().to_string());
         }
     }
     for (source, hr) in &issues.examples {
@@ -616,6 +628,35 @@ mod tests {
     }
 
     #[test]
+    fn child_errors_are_not_subtracted_from_the_number_of_top_level_items() {
+        use windows::Win32::Foundation::{E_ABORT, E_ACCESSDENIED};
+        let folder = Path::new(r"C:\先");
+        let mut issues = fast_explorer::shell::TransferIssues {
+            child_errors: 1,
+            examples: vec![(r"C:\元\資料\子.txt".into(), E_ACCESSDENIED)],
+            ..Default::default()
+        };
+        // 親の成功通知だけでは中のすべてが転送されたと断定しない。
+        assert!(completion(Ok(()), 1, 1, 1, 0, &issues, folder).is_err());
+        issues.failed = 1;
+        issues.stopped = Some((r"C:\元\確認不可.txt".into(), E_ABORT));
+        for language in crate::language::Language::all() {
+            language.with_active(|| {
+                let message = completion(Ok(()), 4, 3, 1, 0, &issues, folder).unwrap_err();
+                for label in [
+                    "{0} 件失敗",
+                    "フォルダー内のエラー通知 {0} 件",
+                    "未着手 {0} 件",
+                    "結果未確認 {0} 件",
+                ] {
+                    assert!(message.contains(&fill(label, 1)), "{message}");
+                }
+                assert!(message.contains("子.txt") && message.contains("確認不可.txt"));
+            });
+        }
+    }
+
+    #[test]
     fn mixed_transfer_distinguishes_cancelled_failed_skipped_unknown_and_waiting() {
         use fast_explorer::shell::TransferIssues;
         let path = Path::new(r"C:\元\日本語😀.txt");
@@ -625,6 +666,7 @@ mod tests {
             interrupted: 1,
             skipped: 1,
             examples: vec![(path.into(), windows::Win32::Foundation::E_ACCESSDENIED)],
+            ..Default::default()
         };
         for language in crate::language::Language::all() {
             language.with_active(|| {

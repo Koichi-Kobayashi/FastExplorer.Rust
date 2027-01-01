@@ -62,10 +62,48 @@ pub struct TransferIssues {
     pub failed: usize,
     pub interrupted: usize,
     pub skipped: usize,
+    // 親の結果とは別に届く子の失敗。選択した項目数には足さない。
+    pub child_errors: usize,
+    // PreCopyItem / PreMoveItem で止めると Post が届かないこともある。
+    pub stopped: Option<(PathBuf, HRESULT)>,
     pub examples: Vec<(PathBuf, HRESULT)>,
 }
 
 impl TransferIssues {
+    fn stop(&mut self, source: &Path, reason: HRESULT) {
+        if self.stopped.is_some() {
+            return;
+        }
+        self.stopped = Some((source.to_owned(), reason));
+        if reason == windows::Win32::Foundation::E_ABORT {
+            // ここで E_ABORT を返すのは転送元の照合が通らなかった場合だけ。
+            self.failed += 1;
+        } else {
+            self.interrupted += 1;
+        }
+    }
+
+    fn post(&mut self, original: &Path, actual: &Path, hr: HRESULT) {
+        if self
+            .stopped
+            .as_ref()
+            .is_some_and(|(path, _)| path == original)
+        {
+            return;
+        }
+        if original
+            .as_os_str()
+            .eq_ignore_ascii_case(actual.as_os_str())
+        {
+            self.record(original, hr);
+        } else if hr.is_err() && actual.starts_with(original) {
+            self.child_errors += 1;
+            if self.examples.len() < 3 {
+                self.examples.push((actual.to_owned(), hr));
+            }
+        }
+    }
+
     fn record(&mut self, source: &Path, hr: HRESULT) {
         use windows::Win32::{
             Foundation::{E_ABORT, ERROR_CANCELLED},
@@ -97,6 +135,8 @@ impl TransferIssues {
         self.failed += other.failed;
         self.interrupted += other.interrupted;
         self.skipped += other.skipped;
+        self.child_errors += other.child_errors;
+        self.stopped = self.stopped.take().or(other.stopped);
         self.examples.extend(
             other
                 .examples
@@ -138,6 +178,17 @@ pub(super) struct Completed {
 }
 
 impl Completed_Impl {
+    fn before_transfer(&self) -> Result<()> {
+        let result = self.verify_source();
+        if let Err(reason) = &result
+            && let Some(source) = &self.original
+            && let Ok(mut receipt) = self.receipt.lock()
+        {
+            receipt.issues.stop(source, reason.code());
+        }
+        result
+    }
+
     fn verify_source(&self) -> Result<()> {
         if let Some(progress) = &self.progress_only {
             return progress.check();
@@ -173,12 +224,11 @@ impl Completed_Impl {
         if result.is_err() || result == windows::Win32::UI::Shell::COPYENGINE_S_USER_IGNORED {
             // 子の失敗を親の失敗として重ねて数えない。パス不明の場合は未確認とする。
             // 余計な Shell 問い合わせは失敗・スキップ時だけに限定する。
-            if let Some(source) = matching_source(
-                self.original.as_deref(),
-                item.as_ref().and_then(item_path).as_deref(),
-            ) && let Ok(mut receipt) = self.receipt.lock()
+            if let (Some(source), Some(actual)) =
+                (self.original.as_deref(), item.as_ref().and_then(item_path))
+                && let Ok(mut receipt) = self.receipt.lock()
             {
-                receipt.issues.record(source, result);
+                receipt.issues.post(source, &actual, result);
             }
             return;
         }
@@ -257,7 +307,7 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
         _psidestinationfolder: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
     ) -> Result<()> {
-        self.verify_source()
+        self.before_transfer()
     }
     fn PostMoveItem(
         &self,
@@ -279,7 +329,7 @@ impl IFileOperationProgressSink_Impl for Completed_Impl {
         _psidestinationfolder: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
     ) -> Result<()> {
-        self.verify_source()
+        self.before_transfer()
     }
     fn PostCopyItem(
         &self,
@@ -455,6 +505,31 @@ fn delete_guard_rejects_permanent_or_unverified_targets() {
 }
 
 #[test]
+fn transfer_keeps_child_failures_and_counts_a_rejected_source_only_once() {
+    use windows::Win32::Foundation::{E_ABORT, E_ACCESSDENIED, ERROR_CANCELLED};
+    let folder = Path::new(r"C:\元\資料");
+    let child = folder.join("未完.txt");
+    let mut issues = TransferIssues::default();
+    issues.post(folder, &child, E_ACCESSDENIED);
+    issues.post(folder, Path::new(r"C:\元\資料別\他.txt"), E_ACCESSDENIED);
+    assert_eq!((issues.child_errors, issues.failed), (1, 0));
+    assert_eq!(issues.examples[0].0, child);
+    issues.post(folder, folder, E_ACCESSDENIED);
+    let mut second = TransferIssues::default();
+    second.stop(folder, E_ABORT);
+    second.post(folder, folder, E_ABORT);
+    issues.append(second);
+    assert_eq!(
+        (issues.failed, issues.interrupted, issues.child_errors),
+        (2, 0, 1)
+    );
+    let mut cancelled = TransferIssues::default();
+    cancelled.stop(folder, ERROR_CANCELLED.to_hresult());
+    cancelled.post(folder, folder, E_ABORT);
+    assert_eq!((cancelled.failed, cancelled.interrupted), (0, 1));
+}
+
+#[test]
 fn shell_rechecks_sources_before_copy_and_move() -> std::io::Result<()> {
     use std::fs;
     let root = tempfile::tempdir()?;
@@ -479,6 +554,11 @@ fn shell_rechecks_sources_before_copy_and_move() -> std::io::Result<()> {
             .is_err()
         );
         assert!(receipt.moves.is_empty() && receipt.copies.is_empty() && receipt.names.is_empty());
+        assert_eq!((receipt.issues.failed, receipt.issues.interrupted), (1, 0));
+        assert_eq!(
+            receipt.issues.stopped.as_ref().map(|(p, _)| p),
+            Some(&source)
+        );
         assert_eq!(fs::read(&source)?, b"replacement");
         assert_eq!(fs::read_dir(&target)?.count(), 0);
     }
