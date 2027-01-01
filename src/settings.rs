@@ -217,12 +217,30 @@ impl Store {
                     ))));
                     ctx.request_repaint();
                 };
-                let widths = crate::columns::shared::widths(&shared.root).unwrap_or_else(|e| {
-                    // フォルダー固有の幅が読めない場合も、先に渡した共通設定を残す。
-                    report_width(e);
-                    Vec::new()
-                });
-                let _ = tx.send(ResultMessage::Widths(widths));
+                // 共通幅は既に画面に渡した。別窓が占有中でも、ほかの設定を
+                // 読み書きしながら待つ。失敗が確定したときだけ警告と空の結果を返す。
+                let mut delays = [100, 400, 1000, 2000].into_iter();
+                let mut read_widths = |root: &Path| {
+                    let rows = match crate::columns::shared::widths(root) {
+                        Ok(rows) => rows,
+                        Err(error) => {
+                            if crate::columns::shared::busy(&error)
+                                && let Some(ms) = delays.next()
+                            {
+                                return Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_millis(ms),
+                                );
+                            }
+                            report_width(error);
+                            Vec::new()
+                        }
+                    };
+                    let _ = tx.send(ResultMessage::Widths(rows));
+                    ctx.request_repaint();
+                    None
+                };
+                let mut read_at = read_widths(&shared.root);
                 let mut tag_db = crate::tags::sqlite::Database::default();
                 let mut tag_stamp = Some(shared.stamp());
                 let _ = tx.send(ResultMessage::Tags(tag_db.startup(
@@ -235,20 +253,38 @@ impl Store {
                 let mut queued = std::collections::VecDeque::new();
                 let mut retry: Option<WidthRetry> = None;
                 loop {
+                    if read_at.is_some_and(|at| std::time::Instant::now() >= at) {
+                        read_at = read_widths(&shared.root);
+                    }
+                    let next = read_at
+                        .map(|at| at.saturating_duration_since(std::time::Instant::now()))
+                        .into_iter()
+                        .chain(retry.as_ref().map(WidthRetry::remaining))
+                        .min();
+                    let mut timed_out = false;
                     let edit = queued.pop_front().or_else(|| match &mut initial {
                         Some(pending) => pending.next_edit(&edits),
-                        None => match &retry {
-                            Some(wait) => edits.recv_timeout(wait.remaining()).ok(),
+                        None => match next {
+                            Some(wait) => match edits.recv_timeout(wait) {
+                                Ok(edit) => Some(edit),
+                                Err(e) => {
+                                    timed_out = e == mpsc::RecvTimeoutError::Timeout;
+                                    None
+                                }
+                            },
                             None => edits.recv().ok(),
                         },
                     });
+                    if timed_out && retry.as_ref().is_none_or(|r| !r.remaining().is_zero()) {
+                        continue;
+                    }
                     // 次の列幅変更や終了時には待機を早め、古い編集が後から反映されるのを防ぐ。
-                    if let Some(wait) = retry.take_if(|r| {
-                        r.remaining().is_zero()
-                            || matches!(edit, None | Some(Save::Width(..) | Save::Restart { .. }))
-                    }) {
-                        if let Err(e) = wait.finish() {
-                            report_width(e);
+                    let flush = !timed_out
+                        && matches!(edit, None | Some(Save::Width(..) | Save::Restart { .. }));
+                    if let Some(wait) = retry.take_if(|r| r.remaining().is_zero() || flush) {
+                        match wait.retry(!flush) {
+                            Ok(wait) => retry = wait,
+                            Err(e) => report_width(e),
                         }
                         if edit.is_none() {
                             continue;
@@ -432,7 +468,7 @@ impl Store {
                             }
                         }
                         Save::VisitWidths(folder, stamp) => {
-                            if retry.is_none() {
+                            if retry.is_none() && read_at.is_none() {
                                 // 保存済みの値が無ければ何もしない。参照順の更新だけで警告を出さない。
                                 let _ = crate::columns::shared::visit(&shared.root, &folder, stamp);
                             }
@@ -533,6 +569,46 @@ fn backup_skips_absent_profiles_and_never_publishes_a_partial_copy() -> io::Resu
     assert_eq!(fs::read(original.folder.join(window))?, b"{}");
     assert_eq!(fs::read(next.folder.join(window))?, b"{\"TabPaths\":[]}");
     Ok(())
+}
+
+#[test]
+fn locked_width_db_does_not_block_other_settings_and_is_reloaded_after_unlock() -> io::Result<()> {
+    use fast_explorer::entries::Column;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let dir = root.join("一覧");
+    let key = crate::columns::folder_key(&dir);
+    let edit = Change::Width(key, Column::Name, 252.5);
+    crate::columns::shared::save_width(root, &dir, edit, 1)?;
+    let peer = rusqlite::Connection::open(root.join("folder_column_widths.db")).unwrap();
+    peer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let db_error = crate::columns::shared::widths(root).unwrap_err();
+    assert!(crate::columns::shared::busy(&db_error));
+    fs::write(root.join("window_settings.json"), b"{}")?;
+    let store = Store::start_in(
+        crate::worker::Workers::prepare(),
+        false,
+        root.into(),
+        root.into(),
+    )?;
+    let (tx, rx) = mpsc::channel();
+    assert!(store.save(Save::Backup(tx)));
+    let timeout = std::time::Duration::from_secs(10);
+    // DB がロックされたままでも、設定スレッドで JSON の退避を完了できる。
+    assert!(rx.recv_timeout(timeout).unwrap()?.is_some());
+    peer.execute_batch("ROLLBACK").unwrap();
+    loop {
+        match store.results.recv_timeout(timeout).unwrap() {
+            ResultMessage::Widths(widths) => {
+                assert_eq!(widths.len(), 1);
+                assert_eq!(widths[0].0, key);
+                assert_eq!(widths[0].1[Column::Name as usize], 252.5);
+                return Ok(());
+            }
+            ResultMessage::Columns(Err(error)) => return Err(error),
+            _ => {}
+        }
+    }
 }
 
 #[test]

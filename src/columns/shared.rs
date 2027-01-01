@@ -166,6 +166,17 @@ const DDL: &str = include_str!("../../docs/interoperability/widths-v1.sql");
 fn db(c: rusqlite::Error) -> io::Error {
     io::Error::other(c)
 }
+
+pub(crate) fn busy(error: &io::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    matches!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<rusqlite::Error>())
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(DatabaseBusy | DatabaseLocked)
+    )
+}
 fn open(root: &Path) -> io::Result<Connection> {
     fs::create_dir_all(root)?;
     let c = Connection::open(root.join("folder_column_widths.db")).map_err(db)?;
@@ -179,7 +190,16 @@ pub fn widths(root: &Path) -> io::Result<Vec<(u64, Widths)>> {
     if !root.join("folder_column_widths.db").try_exists()? {
         return Ok(vec![]);
     }
-    let db_file = open(root)?;
+    // 起動時は読み取りだけに限定する。別窓のロック中にテーブル作成や
+    // SQLite 内の待機を挟まず、設定スレッドへ制御を戻す。
+    let db_file = Connection::open_with_flags(
+        root.join("folder_column_widths.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(db)?;
+    db_file
+        .busy_timeout(std::time::Duration::ZERO)
+        .map_err(db)?;
     let mut query = db_file
         .prepare("SELECT folder,column_id,width FROM folder_column_widths ORDER BY accessed DESC,folder,column_id LIMIT 90000")
         .map_err(db)?;
@@ -290,7 +310,7 @@ fn data_version(c: &Connection) -> io::Result<i64> {
         .map_err(db)
 }
 
-// SQLite の競合だけを一度再試行する。data_version は同じ接続でだけ比較できる。
+// SQLite の競合だけを再試行する。data_version は同じ接続でだけ比較できる。
 // 待機中はトランザクションを保持せず、設定スレッドはほかの保存を処理できる。
 pub struct Retry {
     connection: Connection,
@@ -299,6 +319,7 @@ pub struct Retry {
     stamp: i64,
     version: i64,
     deadline: std::time::Instant,
+    remaining_attempts: u8,
 }
 
 impl Retry {
@@ -310,12 +331,7 @@ impl Retry {
         let mut connection = open(root)?;
         let version = data_version(&connection)?;
         if let Err(error) = write(&mut connection, &folder, change, stamp, None) {
-            use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
-            let code = error
-                .get_ref()
-                .and_then(|e| e.downcast_ref::<rusqlite::Error>())
-                .and_then(rusqlite::Error::sqlite_error_code);
-            if !matches!(code, Some(DatabaseBusy | DatabaseLocked)) {
+            if !busy(&error) {
                 return Err(error);
             }
             return Ok(Some(Self {
@@ -325,6 +341,7 @@ impl Retry {
                 stamp,
                 version,
                 deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
+                remaining_attempts: 3,
             }));
         }
         Ok(None)
@@ -335,17 +352,23 @@ impl Retry {
             .saturating_duration_since(std::time::Instant::now())
     }
 
-    pub fn finish(mut self) -> io::Result<()> {
+    pub fn retry(mut self, allow_wait: bool) -> io::Result<Option<Self>> {
         self.connection
             .busy_timeout(std::time::Duration::ZERO)
             .map_err(db)?;
-        write(
+        let result = write(
             &mut self.connection,
             &self.folder,
             self.change,
             self.stamp,
             Some(self.version),
-        )
+        );
+        if allow_wait && self.remaining_attempts > 1 && result.as_ref().is_err_and(busy) {
+            self.remaining_attempts -= 1;
+            self.deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            return Ok(Some(self));
+        }
+        result.map(|()| None)
     }
 }
 
@@ -421,14 +444,17 @@ fn busy_width_retry_saves_after_unlock_but_never_revives_a_peer_reset() -> io::R
     let peer = open(root)?;
     peer.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
     let wait = Retry::save(root, &folder, change, 1)?.expect("一時的な競合は再試行する");
+    let wait = wait.retry(true)?.expect("競合が続くときは再度待機");
     peer.execute_batch("COMMIT").map_err(db)?;
-    wait.finish()?;
+    let wait = wait.retry(false)?;
+    assert!(wait.is_none());
     assert_eq!(widths(root)?[0].1[Column::Name as usize], 100.5);
     peer.execute_batch("BEGIN IMMEDIATE; DELETE FROM folder_column_widths")
         .map_err(db)?;
     let wait = Retry::save(root, &folder, change, 2)?.expect("競合中");
+    let wait = wait.retry(true)?.expect("別窓のリセット確定を待つ");
     peer.execute_batch("COMMIT").map_err(db)?;
-    assert!(wait.finish().is_err());
+    assert!(wait.retry(false).is_err());
     assert!(widths(root)?.is_empty());
     Ok(())
 }
