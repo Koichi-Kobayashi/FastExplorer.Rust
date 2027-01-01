@@ -663,7 +663,12 @@ impl Explorer {
         }
     }
 
-    pub(super) fn operation_overlay(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn operation_overlay(
+        &self,
+        p: Palette,
+        viewport: gpui::Size<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         let question = self.ops.question.as_ref()?;
         let (title, body, action) = match question {
             Question::Properties(dialog) if !dialog.confirming() => {
@@ -693,7 +698,9 @@ impl Explorer {
                     "完全に削除する",
                 )
             }
-            Question::Transfer(plan) if plan.choosing() => return Some(plan.overlay(p, cx)),
+            Question::Transfer(plan) if plan.choosing() => {
+                return Some(plan.overlay(p, viewport, cx));
+            }
             Question::Transfer(plan) => plan.question(),
         };
         let button = |name: &'static str, accepted| {
@@ -717,47 +724,65 @@ impl Explorer {
                 }))
         };
         // 覆われた一覧でのクリック、ドラッグ、ホイールをすべて遮断する。
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(rgba(0x00000055))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(400.))
-                        .max_w_full()
-                        .max_h_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(15.))
-                        .p(px(20.))
-                        .rounded_lg()
-                        .bg(rgb(p.surface))
-                        .border_1()
-                        .border_color(rgb(p.line))
-                        .text_color(rgb(p.text))
-                        .child(div().text_size(px(17.)).child(tr(title)))
-                        .child(
-                            div()
-                                .id("operation-body")
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .child(body),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap(px(10.))
-                                .child(button(action, true))
-                                .child(button("キャンセル", false)),
-                        ),
-                ),
-        )
+        let transfer = matches!(question, Question::Transfer(_));
+        let overlay = div()
+            .when(transfer, |d| {
+                d.flex_none().w(viewport.width).h(viewport.height)
+            })
+            .when(!transfer, |d| d.absolute().inset_0())
+            .occlude()
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_mouse_move(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .bg(rgba(0x00000055))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(400.))
+                    .max_w_full()
+                    .max_h_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(15.))
+                    .p(px(20.))
+                    .rounded_lg()
+                    .bg(rgb(p.surface))
+                    .border_1()
+                    .border_color(rgb(p.line))
+                    .text_color(rgb(p.text))
+                    .child(div().text_size(px(17.)).child(tr(title)))
+                    .child(
+                        div()
+                            .id("operation-body")
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(body),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(10.))
+                            .child(button(action, true))
+                            .child(button("キャンセル", false)),
+                    ),
+            );
+        // 分割時も比較画面と最終確認は同じ中心に表示し、両方のペインを覆う。
+        Some(if transfer {
+            div().absolute().inset_0().child(
+                gpui::deferred(
+                    gpui::anchored()
+                        .position(gpui::Point::default())
+                        .snap_to_window()
+                        .child(overlay),
+                )
+                .priority(5),
+            )
+        } else {
+            overlay
+        })
     }
 }
 

@@ -701,7 +701,7 @@ impl Render for Explorer {
             )
             .children(self.tab_overlay(p, cx))
             .children(self.panel_overlay(p, cx))
-            .children(self.operation_overlay(p, cx))
+            .children(self.operation_overlay(p, window.viewport_size(), cx))
             .children(self.archive_overlay(p, cx))
             .when_some(
                 self.identity

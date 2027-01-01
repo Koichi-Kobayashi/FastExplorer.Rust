@@ -241,6 +241,8 @@ pub(super) struct Paste {
     replacements: usize,
     phase: Phase,
     picker: Option<dialog::Picker>,
+    expanded: Option<usize>,
+    inspecting: Option<usize>,
 }
 
 impl Paste {
@@ -383,6 +385,8 @@ impl Paste {
             replacements: 0,
             phase,
             picker: None,
+            expanded: None,
+            inspecting: None,
         };
         if phase == Phase::Ready {
             plan.execute()
@@ -728,6 +732,8 @@ mod tests {
             pending: access.len(),
             replacements: 0,
             picker: None,
+            expanded: None,
+            inspecting: None,
             phase: if access.is_empty() {
                 Phase::Confirm
             } else {

@@ -6,7 +6,7 @@ use crate::{interop::file::upper, journal::guard_directory};
 pub(super) struct Plan {
     pub(super) active: bool,
     source: PathBuf,
-    target: PathBuf,
+    pub(super) target: PathBuf,
     layout: merge::Layout,
     versions: HashMap<PathBuf, Version>,
 }
@@ -153,6 +153,8 @@ impl Paste {
         self.conflicts.clear();
         self.replacements = 0;
         self.picker = None;
+        self.expanded = None;
+        self.inspecting = None;
         for file in files {
             let source = file.source;
             let target = plan.destination(&source)?;
