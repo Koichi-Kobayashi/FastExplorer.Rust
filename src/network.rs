@@ -18,6 +18,8 @@ const CACHE: Duration = Duration::from_secs(15);
 pub const ARG: &str = "--network-worker";
 const LIMIT: usize = 8 * 1024 * 1024;
 const INVALID: &str = "ネットワークの検索結果を確認できませんでした。";
+pub(crate) const OFFLINE_NOTE: &str =
+    "ネットワークに接続されていません。接続後に再試行してください。";
 const TIMEOUT_NOTE: &str = "検索がタイムアウトしました。接続を確認してF5で更新してください。";
 
 // 同じ実行ファイルの子プロセスとやり取りする。表示名に改行や区切り文字が
@@ -107,6 +109,16 @@ fn key(path: &Path) -> String {
         .to_lowercase()
 }
 
+// UNC の区切りを正規化する規則は Shell 固有の解析名には適用しない。
+// 同じ機器名でも「/」と「\」や末尾の「/」だけ違う別の機能を失わないようにする。
+fn item_key(item: &NetworkItem) -> String {
+    if item.is_device() {
+        item.path.to_string_lossy().to_lowercase()
+    } else {
+        key(&item.path)
+    }
+}
+
 fn disconnected_root(folder: &Path, code: i32) -> bool {
     virtual_place(folder) == Some(Virtual::Network)
         && matches!(code as u32, 0x800704c6 | 0x800704cf)
@@ -146,8 +158,9 @@ pub fn serve() -> io::Result<()> {
         },
     );
     match result {
-        // WPF版と同様、ネットワーク自体がない場合のルートは空。特定PCの失敗は通知する。
-        Err(e) if !disconnected_root(folder, e.code().0) => send(&format!("!{e}")),
+        // WPF版と同様にルートは空のまま開ける。「未検出」と「切断」は別に伝える。
+        Err(e) if disconnected_root(folder, e.code().0) => send("~"),
+        Err(e) => send(&format!("!{e}")),
         _ => send(""),
     }
 }
@@ -193,6 +206,15 @@ fn receive(job: &Request, input: impl Read) -> Result<(), Failure> {
             return Err(INVALID.into());
         }
         let name = std::str::from_utf8(&line).map_err(|_| INVALID)?;
+        if name == "~" {
+            // 特定サーバーのエラーは「空の共有一覧」に置き換えない。
+            if virtual_place(&job.folder) != Some(Virtual::Network)
+                || !reader.fill_buf()?.is_empty()
+            {
+                return Err(INVALID.into());
+            }
+            return Err(OFFLINE_NOTE.into());
+        }
         if name.is_empty() {
             return if reader.fill_buf()?.is_empty() {
                 Ok(())
@@ -211,7 +233,7 @@ fn receive(job: &Request, input: impl Read) -> Result<(), Failure> {
         if job.start.elapsed() >= TIMEOUT {
             return Err(TIMEOUT_NOTE.into());
         }
-        rows.entry(key(&item.path)).or_insert(item);
+        rows.entry(item_key(&item)).or_insert(item);
     }
 }
 
@@ -534,6 +556,14 @@ impl Browser {
         }
     }
 
+    pub(crate) fn disconnected(&self) -> bool {
+        self.job.result.get().is_some_and(|done| {
+            done.error
+                .as_ref()
+                .is_some_and(|error| error.0 == OFFLINE_NOTE)
+        })
+    }
+
     pub fn poll(&mut self) -> Option<(&[Row], Option<String>)> {
         let job = &self.job;
         let done = job.result.get().or_else(|| {
@@ -543,13 +573,18 @@ impl Browser {
             self.previous = None;
             return Some((&done.rows, None));
         };
+        if error.0 == OFFLINE_NOTE {
+            // 更新前の機器を接続中として操作できないようにする。再検索はキャッシュしない。
+            self.previous = None;
+            return Some((&[], Some(error.text())));
+        }
         if !self.merged
             && let Some(old) = &self.previous
             && !done.rows.is_empty()
         {
             let mut all = BTreeMap::new();
             for item in old.iter().chain(done.rows.iter()).filter_map(Row::item) {
-                all.insert(key(&item.path), item.clone());
+                all.insert(item_key(item), item.clone());
             }
             self.previous = Some(grouped(all));
             self.merged = true;
@@ -758,6 +793,38 @@ mod tests {
     }
 
     #[test]
+    fn device_identifiers_preserve_separators_and_skip_unknown_providers() {
+        use NetworkCategory::Printer;
+        let mut root = begin(NETWORK);
+        let ids = [
+            "uuid:one",
+            "UUID:one",
+            "uuid:one/",
+            "urn:test/print",
+            r"urn:test\print",
+            r"SWD\DAFUPnPProvider\device",
+            r"\\?\SWD#PRINTENUM#device",
+            r"shell:::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}\uuid:device",
+        ];
+        let items = ids.map(|id| entry(id, Printer));
+        complete(&root.job, &stream(&items));
+        let (rows, error) = root.poll().unwrap();
+        assert!(error.is_none());
+        let received: Vec<_> = rows
+            .iter()
+            .filter_map(Row::item)
+            .map(|item| item.path.to_str().unwrap())
+            .collect();
+        assert_eq!(received.len(), ids.len() - 1);
+        for id in ids.into_iter().filter(|v| *v != "UUID:one") {
+            assert!(received.contains(&id));
+        }
+        for other in ["other:printer", "https://example.invalid/", r"C:\tool.exe"] {
+            assert!(decode(Path::new(NETWORK), &encode(&entry(other, Printer)).unwrap()).is_err());
+        }
+    }
+
+    #[test]
     fn timeout_keeps_only_complete_rows_and_does_not_cache_or_replace_them() {
         use NetworkCategory::Computer;
         let mut tab = begin(NETWORK);
@@ -805,6 +872,26 @@ mod tests {
         let (rows, err) = tab.poll().unwrap();
         assert!(err.is_none());
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn offline_root_discards_stale_devices_and_does_not_hide_server_failures() {
+        let mut tab = begin(NETWORK);
+        let old = entry(r"\\old", NetworkCategory::Computer);
+        tab.previous = Some(Arc::from([Row::Entry(old)]));
+        let mut data = stream(&[entry(r"\\new", NetworkCategory::Computer)]);
+        data.pop();
+        data.extend_from_slice(b"~\0");
+        complete(&tab.job, &data);
+        assert!(tab.disconnected());
+        let (rows, note) = tab.poll().unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(note.as_deref(), Some(crate::language::tr(OFFLINE_NOTE)));
+        assert!(tab.previous.is_none() && !tab.job.reusable(Instant::now()));
+        for (folder, marker) in [(r"\\PC", b"~\0".as_slice()), (NETWORK, b"~\0\0")] {
+            let job = Request::new(Path::new(folder));
+            assert_eq!(receive(&job, marker).unwrap_err().0, INVALID);
+        }
     }
 
     #[test]

@@ -75,8 +75,10 @@ impl Explorer {
                 continue;
             };
             // 制限時間内に一部が返った場合は、その一覧と警告を一緒に表示する。
+            let empty = rows.is_empty();
             let result = match error {
-                Some(error) if rows.is_empty() => Err(io::Error::other(error)),
+                // ルートの切断は空の一覧内に案内と再試行ボタンを表示する。
+                Some(error) if empty && !browser.disconnected() => Err(io::Error::other(error)),
                 _ => Ok(Loaded::default()),
             };
             ready.push(Message::Loaded(tab.id, *ticket, Arc::new(result)));
@@ -171,6 +173,23 @@ mod tests {
         tab.pending_path = Some(path.into());
         tab.show_or_wait_for_network(ticket, path, browser, workers);
         ticket
+    }
+
+    #[test]
+    fn disconnected_network_opens_with_retry_and_keeps_history() {
+        let workers = Workers::new(egui::Context::default());
+        let mut app = Explorer::create(None);
+        let path = Path::new(fast_explorer::navigation::NETWORK);
+        let tab = app.current();
+        tab.history.visit(PathBuf::new());
+        let browser = Browser::simulated_server(path, Some(crate::network::OFFLINE_NOTE));
+        start_search(tab, path, browser, &workers);
+        app.poll_servers(&workers);
+        let tab = app.current();
+        assert_eq!(tab.history.location(), Some(path));
+        assert_eq!(tab.history.back(), Some(Path::new("")));
+        assert!(!tab.loading && tab.error.is_none());
+        assert!(tab.network.as_ref().is_some_and(Browser::disconnected));
     }
 
     #[test]
