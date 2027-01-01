@@ -1,11 +1,17 @@
 //! WPF版 DateFormatHelper と同じ境界で相対時刻を表示する。
 //! 時刻の比較はUTC、日付が今日かどうかはWindowsのローカル時刻で判定する。
 use fast_explorer::entries::local_time;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::LazyLock,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use windows::{
     Win32::{
         Foundation::SYSTEMTIME,
-        Globalization::{DATE_SHORTDATE, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS},
+        Globalization::{
+            DATE_SHORTDATE, GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx, LOCALE_SDATE,
+            LOCALE_STIME, TIME_FORMAT_FLAGS, TIME_NOSECONDS,
+        },
     },
     core::PCWSTR,
 };
@@ -25,6 +31,51 @@ pub struct Clock {
     format: Format,
     now: u64,
     pub(crate) today: SYSTEMTIME,
+}
+
+// WPF の yyyy/MM/dd HH:mm で「/」「:」は地域設定の区切り文字。
+// 一覧の行ごとに Windows に問い合わせず、システム形式を使うときだけ取得する。
+struct Separators {
+    date: String,
+    time: String,
+}
+
+static REGIONAL: LazyLock<Separators> = LazyLock::new(|| Separators::read(PCWSTR::null(), 0));
+
+impl Separators {
+    fn read(locale: PCWSTR, flags: u32) -> Self {
+        let read = |kind: u32, fallback: &str| {
+            let mut buffer = [0u16; 16];
+            let n = unsafe { GetLocaleInfoEx(locale, kind | flags, Some(&mut buffer)) };
+            if n > 1 {
+                String::from_utf16_lossy(&buffer[..n as usize - 1])
+            } else {
+                fallback.to_owned()
+            }
+        };
+        Self {
+            date: read(LOCALE_SDATE, "/"),
+            time: read(LOCALE_STIME, ":"),
+        }
+    }
+
+    fn format(&self, dt: &SYSTEMTIME, seconds: bool) -> String {
+        let (y, m, d) = (dt.wYear, dt.wMonth, dt.wDay);
+        let (h, min, s) = (dt.wHour, dt.wMinute, dt.wSecond);
+        let Self { date, time } = self;
+        if seconds {
+            format!("{y:04}{date}{m:02}{date}{d:02} {h:02}{time}{min:02}{time}{s:02}")
+        } else {
+            format!("{y:04}{date}{m:02}{date}{d:02} {h:02}{time}{min:02}")
+        }
+    }
+}
+
+// プロパティは一覧の相対時刻や秒の省略を適用しない。
+pub(crate) fn property_time(time: u64) -> String {
+    local_time(time)
+        .map(|dt| REGIONAL.format(&dt, true))
+        .unwrap_or_default()
 }
 
 pub fn today() -> String {
@@ -101,7 +152,7 @@ impl Clock {
         let (y, m, d) = (dt.wYear, dt.wMonth, dt.wDay);
         let (h, min, s) = (dt.wHour, dt.wMinute, dt.wSecond);
         match self.format {
-            Format::System => format!("{y:04}/{m:02}/{d:02} {h:02}:{min:02}"),
+            Format::System => REGIONAL.format(&dt, false),
             Format::Universal => format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}"),
             Format::App => self.app_date(&dt, short_time(&dt)),
         }
@@ -140,17 +191,13 @@ impl Clock {
 }
 
 fn short_time(dt: &SYSTEMTIME) -> String {
+    short_time_for(dt, PCWSTR::null(), TIME_NOSECONDS)
+}
+
+fn short_time_for(dt: &SYSTEMTIME, locale: PCWSTR, flags: TIME_FORMAT_FLAGS) -> String {
     let mut buffer = [0u16; 64];
     // ロケールと書式にNULLを指定すると、ユーザーが選んだ12/24時間制と区切り文字が使われる。
-    let n = unsafe {
-        GetTimeFormatEx(
-            PCWSTR::null(),
-            TIME_NOSECONDS,
-            Some(dt),
-            PCWSTR::null(),
-            Some(&mut buffer),
-        )
-    };
+    let n = unsafe { GetTimeFormatEx(locale, flags, Some(dt), PCWSTR::null(), Some(&mut buffer)) };
     if n > 1 {
         String::from_utf16_lossy(&buffer[..n as usize - 1])
     } else {
@@ -161,6 +208,37 @@ fn short_time(dt: &SYSTEMTIME) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_locales_use_their_own_short_clock_and_numeric_separators() {
+        use windows::{Win32::Globalization::LOCALE_NOUSEROVERRIDE, core::w};
+
+        let mut previous = SYSTEMTIME {
+            wYear: 2024,
+            wMonth: 12,
+            wDay: 31,
+            wHour: 23,
+            wMinute: 5,
+            wSecond: 6,
+            ..Default::default()
+        };
+        // Windows のユーザー設定を変更せず、実際の地域書式を指定して比較する。
+        let us = Separators::read(w!("en-US"), LOCALE_NOUSEROVERRIDE);
+        let de = Separators::read(w!("de-DE"), LOCALE_NOUSEROVERRIDE);
+        assert_eq!(us.format(&previous, false), "2024/12/31 23:05");
+        assert_eq!(de.format(&previous, true), "2024.12.31 23:05:06");
+        let flags = TIME_FORMAT_FLAGS(TIME_NOSECONDS.0 | LOCALE_NOUSEROVERRIDE);
+        for (hour, am_pm, time) in [
+            (23, "11:05PM", "23:05"),
+            (0, "12:05AM", "00:05"),
+            (12, "12:05PM", "12:05"),
+        ] {
+            previous.wHour = hour;
+            let english = short_time_for(&previous, w!("en-US"), flags);
+            assert_eq!(english.split_whitespace().collect::<String>(), am_pm);
+            assert_eq!(short_time_for(&previous, w!("de-DE"), flags), time);
+        }
+    }
 
     #[test]
     fn regional_clocks_are_independent_of_display_language_at_midnight() {
@@ -225,7 +303,8 @@ mod tests {
                     assert!(clock.example().contains("년"));
                 }
                 assert_eq!(Clock::new(Format::Universal).example().len(), 19);
-                assert_eq!(Clock::new(Format::System).example().len(), 16);
+                let clock = Clock::new(Format::System);
+                assert_eq!(clock.example(), clock.text(clock.now - 48 * 3600 * SECOND));
             });
         }
         assert!(fast_explorer::shell::validate_name(&today()).is_ok());
@@ -265,10 +344,18 @@ mod tests {
         assert!(c.text(c.now - 86400 * SECOND).contains('年'));
     }
     #[test]
-    fn numeric_formats_are_fixed_and_do_not_schedule_animation() {
+    fn numeric_formats_keep_field_order_and_do_not_schedule_animation() {
         let mut c = Clock::new(Format::System);
-        assert_eq!(c.text(c.now).len(), 16);
-        assert!(c.text(c.now).contains('/'));
+        let system = c.text(c.now);
+        assert_eq!(
+            system.len(),
+            13 + 2 * REGIONAL.date.len() + REGIONAL.time.len()
+        );
+        assert!(system.contains(&REGIONAL.date));
+        assert_eq!(
+            property_time(c.now),
+            format!("{system}{}{:02}", REGIONAL.time, c.today.wSecond)
+        );
         assert_eq!(c.refresh_after(c.now), None);
         c.format = Format::Universal;
         assert_eq!(c.text(c.now).len(), 19);

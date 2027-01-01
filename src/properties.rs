@@ -68,7 +68,12 @@ impl Info {
         let _parent = crate::journal::guard_directory(parent, expected).map_err(|_| changed())?;
         let file = open(path, true)?;
         let now = Version::inspect(&file)?;
-        if self.version != Some(now) {
+        // フォルダー直下の追加・削除ではフォルダー自身の更新日時も変わる。
+        // 実体・作成日時・属性が同じ場合に限って許可し、通常ファイルの変更は拒否する。
+        if !self
+            .version
+            .is_some_and(|expected| now == expected || now.same_directory(expected))
+        {
             return Err(changed());
         }
         let flags = (now.attrs & !(EDITABLE | FILE_ATTRIBUTE_NORMAL.0)) | (requested & EDITABLE);
@@ -253,12 +258,11 @@ impl Dialog {
                         }
                     }
                 } else if self.page == Page::Details {
-                    let clock = dates::Clock::new(dates::Format::Universal);
                     for (label, time) in [tr("作成日時"), tr("更新日時"), tr("アクセス日時")]
                         .into_iter()
                         .zip(data.times)
                     {
-                        line(ui, label, &clock.text(time).replace('-', "/"));
+                        line(ui, label, &dates::property_time(time));
                     }
                     ui.separator();
                     ui.weak(tr(
@@ -356,6 +360,61 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_root_is_readable_but_attribute_controls_stay_disabled() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().ancestors().last().unwrap();
+        assert!(root.has_root() && root.parent().is_none());
+        // 実ドライブに対しては取得だけを行い、書き込み要求は発行しない。
+        let info = Info::read(root)?;
+        assert_ne!(info.attributes & FILE_ATTRIBUTE_DIRECTORY.0, 0);
+        assert!(!info.editable());
+        Ok(())
+    }
+
+    #[test]
+    fn directory_contents_can_change_but_attributes_or_identity_cannot() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("対象");
+        std::fs::create_dir(&path)?;
+        // 即時作成時に時刻の分解能へ依存しないよう、テスト対象だけを過去に設定。
+        open(&path, true)?.set_modified(std::time::UNIX_EPOCH)?;
+        let before = Info::read(&path)?;
+        std::fs::write(path.join("追加.txt"), b"new child")?;
+        assert_ne!(Info::read(&path)?.times[1], before.times[1]);
+        before.apply(&path, before.attributes | FILE_ATTRIBUTE_HIDDEN.0)?;
+        let hidden = Info::read(&path)?;
+        assert_ne!(hidden.attributes & FILE_ATTRIBUTE_HIDDEN.0, 0);
+        assert!(before.apply(&path, before.attributes).is_err());
+        hidden.apply(&path, before.attributes)?;
+        let previous = Info::read(&path)?;
+        std::fs::rename(&path, temp.path().join("移動先"))?;
+        std::fs::create_dir(&path)?;
+        assert!(previous.apply(&path, FILE_ATTRIBUTE_HIDDEN.0).is_err());
+        assert_eq!(Info::read(&path)?.attributes & FILE_ATTRIBUTE_HIDDEN.0, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn all_four_file_attributes_round_trip_without_changing_content_or_write_time() -> io::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("対象.txt");
+        std::fs::write(&path, b"unchanged")?;
+        let original = Info::read(&path)?;
+        original.apply(&path, original.attributes ^ EDITABLE)?;
+        let toggled = Info::read(&path)?;
+        toggled.apply(&path, original.attributes)?;
+        let restored = Info::read(&path)?;
+        assert_eq!(toggled.attributes ^ original.attributes, EDITABLE);
+        assert_eq!(restored.attributes, original.attributes);
+        assert_eq!(restored.times[..2], original.times[..2]);
+        assert_eq!(std::fs::read(&path)?, b"unchanged");
+        std::fs::write(&path, b"different size")?;
+        assert!(restored.apply(&path, FILE_ATTRIBUTE_HIDDEN.0).is_err());
+        Ok(())
+    }
 
     #[test]
     fn sibling_changes_are_allowed_but_replaced_parent_is_not() -> io::Result<()> {
