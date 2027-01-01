@@ -17,6 +17,34 @@ string folder = Path.Combine(root, "日本語😀");
 string db = Path.Combine(root, "data.db");
 Directory.CreateDirectory(folder);
 void Check(bool result) { if (!result) throw new Exception("Interop assertion failed in " + args[0]); }
+if (args[0] == "favorites")
+{
+    // 通常プロファイルに接続し得る旧版は FavoriteService を生成する前に止める。
+    var persistence = typeof(FavoriteService).Assembly.GetType("FastExplorer.Services.SharedPersistence");
+    Check(persistence?.GetProperty("DirectoryPath", BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null) as string == root);
+    Check(File.Exists(Path.Combine(root, "favorites.json")));
+    var favorites = new FavoriteService();
+    var list = favorites.GetFavorites();
+    Check(list.Count == 5 && list.Select(f => f.Id).Distinct().Count() == 5);
+    Check(list[1].Name == "資料" && list[2].Name == "作業" && list[3].Name == "後発");
+    Console.WriteLine("loaded");
+    Check(Console.ReadLine() == "renamed");
+
+    // Rust の改名より古い一覧からピン留め・解除を保存する。
+    favorites.SetPinned(list[1].Id, true);
+    favorites.SetPinned(list[2].Id, true);
+    favorites.RemoveFavorite(list[4].Id);
+    var reloaded = new FavoriteService();
+    var later = reloaded.GetFavorites()[3];
+    Check(later.Name == "後発更新" && later.Id != "B");
+    reloaded.SetPinned(later.Id, true);
+    Console.WriteLine("saved");
+    Check(Console.ReadLine() == "verify");
+    var final = new FavoriteService().GetFavorites();
+    Check(final.Count == 4 && final.Skip(1).All(f => f.IsPinned));
+    Check(final[1].Name == "資料更新" && final[2].Name == "作業更新" && final[3].Name == "後発更新");
+    return;
+}
 WindowSettingsService Service() => (WindowSettingsService)Activator.CreateInstance(typeof(WindowSettingsService),
     BindingFlags.Instance | BindingFlags.NonPublic, null, [path,null], null)!;
 async Task<SqliteConnection> Open(bool create = false)

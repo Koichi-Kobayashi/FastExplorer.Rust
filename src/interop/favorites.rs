@@ -54,6 +54,11 @@ pub(super) fn restore(
     let mut baseline = Baseline::new();
     let mut ids = HashSet::new();
     for (index, row) in data.as_array().ok_or_else(invalid)?.iter().enumerate() {
+        // WPF の保存処理は、画面に出ない重複パスも含む元の配列を Id または Path で
+        // 先頭から探す。非表示の先行行と Id が重なると、そちらに編集が届いてしまう。
+        // Id はパスと違い大文字小文字を区別し、Id がない旧形式はそのまま扱う。
+        let id = row["Id"].as_str();
+        let duplicate_id = id.is_some_and(|s| s.trim().is_empty() || !ids.insert(s));
         let Some(path) = row["Path"]
             .as_str()
             .map(Path::new)
@@ -77,12 +82,10 @@ pub(super) fn restore(
             item.name = name.into();
         }
         item.pinned = boolean(&row["IsPinned"]).unwrap_or(true);
-        // WPF はパスと違い Id の大文字小文字を区別する。旧形式には Id がない。
-        let id = row["Id"].as_str();
         entry.insert(Row {
             index,
             id: id.map(str::to_owned),
-            duplicate_id: id.is_some_and(|s| s.trim().is_empty() || !ids.insert(s)),
+            duplicate_id,
             duplicate_path: false,
             name: item.name.clone(),
             pinned: item.pinned,
@@ -169,6 +172,99 @@ mod tests {
         library::{Edit, Library},
     };
     use std::fs;
+
+    fn shared_rows() -> Value {
+        json!([
+            {"Id":"X","Path":"shell:Future","Name":"未対応","Extra":[1,2]},
+            {"Id":"X","Path":"tag:資料","Name":"資料","IsPinned":false,"Extra":42},
+            {"Id":"A","Path":"tag:作業","Name":"作業","IsPinned":false},
+            {"Id":"B","Path":"TAG:作業","Name":"重複","IsPinned":false},
+            {"Id":"B","Path":"tag:後発","Name":"後発","IsPinned":false},
+            {"Id":"C","Path":"tag:解除","Name":"解除","IsPinned":true}
+        ])
+    }
+
+    #[test]
+    fn hidden_rows_reserve_ids_for_wpf_first_match() -> io::Result<()> {
+        let mut rows = shared_rows();
+        let mut expected = rows.clone();
+        let (visible, baseline) = restore(&rows, &mut Vec::new())?;
+        assert_eq!(visible.len(), 4);
+        for (item, index) in visible.into_iter().zip([1, 2, 4, 5]) {
+            let mut edited = item.clone();
+            edited.pinned = !item.pinned;
+            update(&mut rows, &item.path, Some(&mut edited), &baseline)?;
+            expected[index]["IsPinned"] = json!(edited.pinned);
+            if index == 1 || index == 4 {
+                assert_eq!(rows[index]["Id"].as_str().unwrap().len(), 36);
+                expected[index]["Id"] = rows[index]["Id"].clone();
+            }
+            assert_eq!(rows, expected);
+        }
+        Ok(())
+    }
+
+    // scripts/Prepare-Interop.ps1 -FavoritesOnly -Revision <WPFのコミット> で実 DLL を用意。
+    #[test]
+    #[ignore = "同じ一時プロファイルを WPF の FavoriteService と別プロセスで編集"]
+    fn concurrent_wpf_edits() -> io::Result<()> {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            process::{Command, Stdio},
+        };
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let legacy = root.join("library-v1.txt");
+        let mut shared = Shared::open(root.into());
+        let file = shared.favorites();
+        let original = shared_rows();
+        fs::write(root.join(".interop-test"), "favorites")?;
+        fs::write(&file, original.to_string())?;
+        let list = shared.library(Library::default())?;
+        let mut child = Command::new("dotnet")
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/wpf-favorites"))
+            .env("FAST_EXPLORER_SETTINGS_DIR", root)
+            .args([
+                "exec",
+                "--runtimeconfig",
+                "FastExplorer.runtimeconfig.json",
+                "--depsfile",
+                "FastExplorer.deps.json",
+                "Peer.dll",
+                "favorites",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut input = child.stdin.take().unwrap();
+        assert_eq!(output.next().transpose()?.as_deref(), Some("loaded"));
+        assert_eq!(fs::read_to_string(&file)?, original.to_string());
+        for index in [0, 2] {
+            let mut item = list.favorites[index].clone();
+            item.name.push_str("更新");
+            shared.save_library(&legacy, Edit::Save(item))?;
+        }
+        writeln!(input, "renamed")?;
+        assert_eq!(output.next().transpose()?.as_deref(), Some("saved"));
+        // 古い一覧からの改名でも WPF で解除した項目を復活させず、別項目のピンを残す。
+        let mut removed = list.favorites[3].clone();
+        removed.name.push_str("更新");
+        assert!(shared.save_library(&legacy, Edit::Save(removed)).is_err());
+        let mut item = list.favorites[1].clone();
+        item.name.push_str("更新");
+        let saved = shared.save_library(&legacy, Edit::Save(item))?;
+        writeln!(input, "verify")?;
+        assert!(child.wait()?.success());
+        assert_eq!(saved.favorites.len(), 3);
+        assert!(saved.favorites.iter().all(|item| item.pinned));
+        let result = file::read(&file, json!([]))?;
+        assert_eq!(result[0], original[0]);
+        assert_eq!(result[1]["Extra"], 42);
+        assert_ne!(result[1]["Id"], "X");
+        assert_eq!(result[3], original[3]);
+        Ok(())
+    }
 
     #[test]
     fn duplicate_paths_edit_only_the_first_visible_row() -> io::Result<()> {

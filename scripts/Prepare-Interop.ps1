@@ -5,6 +5,7 @@ param(
     [string]$WpfUi = "$PSScriptRoot/../../wpfui",
     [switch]$Offline,
     [switch]$PrepareStartup,
+    [switch]$FavoritesOnly,
     [string]$Revision = '6dd0b8c2b7ad0cd7ae19fb999ecd5caee72205d7'
 )
 $ErrorActionPreference='Stop'
@@ -21,6 +22,17 @@ $project=Join-Path $copy 'FastExplorer/FastExplorer.csproj'
 $content=[IO.File]::ReadAllText($project).Replace('..\..\wpfui\',($ui+'\'))
 [IO.File]::WriteAllText($project,$content)
 $source = if ($Offline) { @('--source',"$HOME/.nuget/packages",'-p:NuGetAudit=false') } else { @() }
+if ($FavoritesOnly) {
+    # 互換化済みの WPF には旧版向けのパッチを当てない。既存の比較用 DLL も残す。
+    if (!(Test-Path -LiteralPath "$copy/FastExplorer/Services/SharedPersistence.cs")) {throw 'WPF with SharedPersistence required'}
+    $bin = "$base/target/wpf-favorites"
+    dotnet build $project -c Release -o $bin -v:q @source
+    if ($LASTEXITCODE) {throw 'WPF build'}
+    dotnet build "$base/tests/interop/Peer.csproj" --artifacts-path "$base/target/favorites-peer" "-p:WpfBin=$bin" -c Release -o $bin -v:q @source
+    if ($LASTEXITCODE) {throw 'Favorites peer build'}
+    Write-Host "WPF $Revision 検証コピー $copy"
+    return
+}
 function Build-PersistenceProbe([string]$target){
     dotnet build "$copy/Tests/PersistenceRegression" -c Release -o $target -v:q @source
     if ($LASTEXITCODE) {throw 'WPF build'}
