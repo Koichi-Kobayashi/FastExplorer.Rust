@@ -6,6 +6,8 @@
     ./scripts/Publish-Release.ps1 -Version 0.3.2 -WhatIf
 .EXAMPLE
     ./scripts/Publish-Release.ps1 -Version 0.3.2
+.EXAMPLE
+    ./scripts/Publish-Release.ps1 -Version 0.4.0 -Prerelease -Sign
 .NOTES
     先に CHANGELOG.md の「## 未リリース」と翻訳をコミットします。詳しくは docs/release.md を参照。
 #>
@@ -13,7 +15,9 @@
 param(
     [Parameter(Mandatory)]
     [ValidatePattern('^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$')]
-    [string]$Version
+    [string]$Version,
+    [switch]$Prerelease,
+    [switch]$Sign
 )
 
 $ErrorActionPreference = 'Stop'
@@ -177,6 +181,8 @@ function Build-ReleaseBinary($Plan, [string]$Head) {
     $null = [IO.Directory]::CreateDirectory($work)
     Invoke-ReleaseGit archive --format=zip --output="$work/source.zip" $Head
     [IO.Compression.ZipFile]::ExtractToDirectory("$work/source.zip", $source)
+    # Cargo の出力先を分けても、試験が一時データを置く作業先直下の target は必要。
+    $null = [IO.Directory]::CreateDirectory("$source/target")
     foreach ($name in $releaseFiles) {
         [IO.File]::WriteAllText("$source/$name", $Plan.Files[$name])
     }
@@ -233,13 +239,15 @@ function Get-ReleaseDigest([string]$Exe) {
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
 }
 
-function Send-ReleaseCommit($Plan, [string]$Head) {
+function Send-ReleaseCommit($Plan, [string]$Head, [switch]$Sign = $script:Sign) {
     foreach ($name in $releaseFiles) {
         [IO.File]::WriteAllText("$root/$name", $Plan.Files[$name])
     }
     # 別の作業でステージされたファイルは含めない。
     Invoke-ReleaseGit diff --check '--' @releaseFiles
-    Invoke-ReleaseGit commit --only -m "v$Version に更新し、アプリと設定画面の更新履歴に反映" '--' @releaseFiles | Out-Host
+    $signCommit = @()
+    if ($Sign) { $signCommit = @('-S') }
+    Invoke-ReleaseGit commit @signCommit --only -m "v$Version に更新し、アプリと設定画面の更新履歴に反映" '--' @releaseFiles | Out-Host
     $commit = Invoke-ReleaseGit rev-parse HEAD
     Assert-ReleaseTree $commit
     if ((Invoke-ReleaseGit rev-parse 'HEAD^') -cne $Head) { throw 'コミットの親が変わりました。' }
@@ -249,7 +257,16 @@ function Send-ReleaseCommit($Plan, [string]$Head) {
         if ([IO.File]::ReadAllText("$root/$name") -cne $Plan.Files[$name]) { throw "検証後に $name が変わりました。" }
     }
     $tag = $Plan.Tag
-    Invoke-ReleaseGit tag -a $tag -m "Fast Explorer $tag" $commit
+    if ($Sign) {
+        Invoke-ReleaseGit verify-commit $commit | Out-Host
+        Invoke-ReleaseGit tag -s $tag -m "Fast Explorer $tag" $commit
+        Invoke-ReleaseGit verify-tag $tag | Out-Host
+    } else {
+        Invoke-ReleaseGit tag -a $tag -m "Fast Explorer $tag" $commit
+    }
+    if ((Invoke-ReleaseGit rev-parse "refs/tags/$tag^{}") -cne $commit) {
+        throw 'タグが検証したコミットを指していません。'
+    }
     # タグだけ、または main だけが更新されることを防ぐ。強制 Push はしない。
     Invoke-ReleaseGit push --atomic --no-follow-tags origin "$($commit):refs/heads/main" "refs/tags/$($tag):refs/tags/$tag" | Out-Host
     $commit
@@ -273,6 +290,8 @@ function Publish-ReleaseDraft($Plan, [string]$Commit, [string]$Exe, [string]$Dig
     $tag = $Plan.Tag
     $size = (Get-Item -LiteralPath $Exe).Length
     $title = "FastExplorer.Rust $Version"
+    $preview = [bool]$Prerelease
+    if ($preview) { $title += '（プレリリース）' }
     $notes = @"
 Windows 11 x64 向けです。下の Assets から **FastExplorer.exe** をダウンロードしてください。
 
@@ -280,23 +299,29 @@ $($Plan.Notes)
 
 **FastExplorer.exe SHA-256** ``$Digest``
 "@
-    $draft = Invoke-ReleaseApi '/releases' Post @{
+    $request = @{
         tag_name = $tag
         target_commitish = $Commit
         name = $title
         body = $notes
         draft = $true
-        prerelease = $false
+        prerelease = $preview
     }
+    if ($preview) { $request.make_latest = 'false' }
+    $draft = Invoke-ReleaseApi '/releases' Post $request
     $id = [long]$draft.id
-    if ($id -le 0 -or !$draft.draft -or $draft.tag_name -cne $tag) { throw '下書きの作成を確認できません。' }
+    if ($id -le 0 -or !$draft.draft -or $draft.tag_name -cne $tag -or $draft.prerelease -ne $preview) {
+        throw '下書きの作成を確認できません。'
+    }
     Write-Host "下書き ID $id を作成しました。https://github.com/$repository/releases"
     $asset = Invoke-ReleaseApi "/releases/$id/assets?name=FastExplorer.exe" Post -Asset $Exe
     Assert-ReleaseAsset $asset $Digest $size
 
     Write-Host "$repository  $tag  $Commit"
     Write-Host $notes
-    if ((Read-Host '正式な最新版として公開する場合は「公開」と入力') -cne '公開') {
+    $mode = if ($preview) { 'プレリリース' } else { '正式な最新版' }
+    $answer = if ($preview) { 'プレリリース公開' } else { '公開' }
+    if ((Read-Host "$mode として公開する場合は「$answer」と入力") -cne $answer) {
         Write-Host '公開を中止しました。Push 済みの main、タグ、下書きは残ります。'
         return
     }
@@ -305,35 +330,43 @@ $($Plan.Notes)
     Assert-ReleaseRefs $tag $Commit
     Assert-ReleaseAccess
     $check = Invoke-ReleaseApi "/releases/$id"
-    if (!$check.draft -or $check.tag_name -cne $tag -or $check.name -cne $title -or
+    if (!$check.draft -or $check.prerelease -ne $preview -or $check.tag_name -cne $tag -or $check.name -cne $title -or
         $check.body.Replace("`r",'') -cne $notes.Replace("`r",'') -or $check.assets.Count -ne 1) {
         throw '下書きが変更されています。公開を停止しました。'
     }
     Assert-ReleaseAsset $check.assets[0] $Digest $size
-    $published = Invoke-ReleaseApi "/releases/$id" Patch @{ draft = $false; prerelease = $false; make_latest = 'true' }
-    if ($published.draft -or $published.prerelease -or $published.tag_name -cne $tag) {
+    $latest = if ($preview) { 'false' } else { 'true' }
+    $published = Invoke-ReleaseApi "/releases/$id" Patch @{ draft = $false; prerelease = $preview; make_latest = $latest }
+    if ($published.draft -or $published.prerelease -ne $preview -or $published.tag_name -cne $tag) {
         throw '公開結果を確認できません。GitHub Releases を確認してください。'
     }
     Write-Host "公開済み $($published.html_url)"
-    Confirm-ReleaseDownload $tag $Digest
+    Confirm-ReleaseDownload $tag $Digest $size
 }
 
-function Confirm-ReleaseDownload([string]$Tag, [string]$Digest) {
+function Confirm-ReleaseDownload([string]$Tag, [string]$Digest, [long]$Size) {
     # 公開後は認証なしで実際のダウンロードを確認する。EXE を実行しない。
-    $latest = Invoke-RestMethod "https://api.github.com/repos/$repository/releases/latest" -TimeoutSec 30
-    if ($latest.tag_name -cne $Tag) {
-        throw '最新版への反映を確認できません。再公開せず GitHub Releases を確認してください。'
+    $escaped = [uri]::EscapeDataString($Tag)
+    # プレリリースは正式版専用の latest には含まれない。
+    $path = if ($Prerelease) { "tags/$escaped" } else { 'latest' }
+    $release = Invoke-RestMethod "https://api.github.com/repos/$repository/releases/$path" -TimeoutSec 30
+    if ($release.tag_name -cne $Tag -or $release.draft -or $release.prerelease -ne [bool]$Prerelease -or $release.assets.Count -ne 1) {
+        throw '公開種別または添付ファイルを確認できません。再公開せず GitHub Releases を確認してください。'
     }
-    $url = "https://github.com/$repository/releases/download/$([uri]::EscapeDataString($tag))/FastExplorer.exe"
+    Assert-ReleaseAsset $release.assets[0] $Digest $Size
+    $url = "https://github.com/$repository/releases/download/$escaped/FastExplorer.exe"
+    if ((Get-ReleaseDownloadDigest $url) -cne $Digest) { throw '公開済み EXE の SHA256 が一致しません。配布状態を確認してください。' }
+    Write-Host "公開ファイルの SHA256 を確認しました。$url"
+}
+
+function Get-ReleaseDownloadDigest([string]$Url) {
     $client = [Net.Http.HttpClient]::new()
     try {
         $stream = $client.GetStreamAsync($url).GetAwaiter().GetResult()
         try {
-            $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant()
+            [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant()
         } finally { $stream.Dispose() }
     } finally { $client.Dispose() }
-    if ($hash -cne $Digest) { throw '公開済み EXE の SHA256 が一致しません。配布状態を確認してください。' }
-    Write-Host "公開ファイルの SHA256 を確認しました。$url"
 }
 
 function Start-Release {
@@ -346,6 +379,7 @@ function Start-Release {
     $base = Assert-ReleaseAvailable $head
     $headers.Clear()
     Write-Host "公開先 $repository  main  $($plan.Tag)"
+    Write-Host "プレリリース $([bool]$Prerelease)  コミットとタグの署名を要求 $([bool]$Sign)"
     Invoke-ReleaseGit log --oneline "$base..$head" | Out-Host
     Write-Host $plan.Notes
     if (!$PSCmdlet.ShouldProcess("$repository $($plan.Tag)", '品質検査とビルドの後、確認を経て Push・公開')) { return }
@@ -365,7 +399,7 @@ function Start-Release {
         throw '確認中にリモートまたは EXE が変わりました。'
     }
     Assert-ReleaseTree $head
-    $commit = Send-ReleaseCommit $plan $head
+    $commit = Send-ReleaseCommit $plan $head -Sign:$Sign
     Assert-ReleaseRefs $plan.Tag $commit
     Publish-ReleaseDraft $plan $commit $exe $digest
 }
