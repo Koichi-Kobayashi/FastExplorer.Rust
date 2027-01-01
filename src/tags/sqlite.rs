@@ -244,9 +244,9 @@ fn relocate(
     c: &Connection,
     moves: Relocations<'_>,
     mut private: Option<&mut private::Moves<'_>>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     if moves.0.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let mut sources = Vec::new();
     // 移動先にもともとある割当 (None) が最優先。移動元同士の重複は最古の日時を残す。
@@ -295,6 +295,9 @@ fn relocate(
             sources.push((original, id));
         }
     }
+    if sources.is_empty() {
+        return Ok(false);
+    }
     let mut delete = c
         .prepare("DELETE FROM tag_assignments WHERE path=? AND tag_id=?")
         .map_err(db)?;
@@ -313,7 +316,7 @@ fn relocate(
             return Err(invalid());
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn apply(c: &Connection, mut tags: Tags, edit: Edit) -> io::Result<Tags> {
@@ -592,8 +595,11 @@ impl Database {
         // 「再試行でタグの移動を保存」の通知は実際に移動した場合だけ。
         let retried_move = moves.is_some() && guards.is_some();
         let (mut tags, _private_guards) = if let Some(moves) = moves {
-            let mut private = private::Moves::new(&edit, before, guards.as_ref());
-            relocate(&tx, moves, private.as_mut())?;
+            let mut private = private::Moves::new(&edit, guards.as_ref());
+            if !relocate(&tx, moves, private.as_mut())? && retried_move {
+                // 待機中の変更で全件が対象外になった場合に成功通知を出さない。
+                return Err(retry::conflict());
+            }
             (load(&tx)?, private)
         } else {
             let current = load(&tx)?;

@@ -15,7 +15,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
-fn conflict() -> io::Error {
+pub(super) fn conflict() -> io::Error {
     io::Error::other("タグが変更または削除されました。最新の一覧を確認してください")
 }
 
@@ -26,7 +26,18 @@ type Assignments = BTreeMap<(String, i64), (u64, String)>;
 pub(super) struct Retried {
     // 書き込み権を得てから再照合した実体を COMMIT まで保護する。
     _files: Vec<File>,
-    pub(super) database_unchanged: bool,
+    pub(super) private: Option<private::Pending>,
+}
+
+// タグのある子孫は親から一段ずつ確認する。ファイル本体を読まず、
+// 再解析ポイントは辿らない。呼び出し元がハンドルを保持している間だけ保護する。
+pub(super) fn protect_child(path: &Path) -> io::Result<(Version, File)> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(path)?;
+    Ok((Version::inspect(&file)?, file))
 }
 
 // data_version は同じ接続の待機前後だけで比較する。取得できないときは
@@ -171,7 +182,7 @@ fn retry_edit<'a>(
         tx,
         Some(Retried {
             _files: files,
-            database_unchanged: false,
+            private: None,
         }),
     ))
 }
@@ -190,21 +201,10 @@ pub(super) fn begin<'a>(
     };
     // 通常の busy_timeout の内側で待機が終わると、競合した事実を検出できない。
     // 履歴で確認できない移動は、後から同名の項目を根拠に再試行しない。
-    let retryable = movement.map_or(!matches!(edit, Edit::Rename(..)), |(steps, forward)| {
-        !before.paths.is_empty()
-            && steps.iter().any(|s| {
-                if !s.moves_tags() {
-                    return false;
-                }
-                let (from, to) = s.paths(forward);
-                let old = key(from);
-                from != to
-                    && before
-                        .paths
-                        .range(old.clone()..)
-                        .next()
-                        .is_some_and(|(path, _)| path.starts_with(&old))
-            })
+    // 個人用のパスを一覧へ読み込まない。使用中のタグがある場合だけ候補とし、
+    // 実際にロックと競合したときに限り該当する個人用の割当を探す。
+    let retryable = movement.map_or(!matches!(edit, Edit::Rename(..)), |(steps, _)| {
+        before.follows_move(steps, false)
     });
     let timeout: u32 = c
         .pragma_query_value(None, "busy_timeout", |row| row.get(0))
@@ -296,12 +296,14 @@ pub(super) fn begin<'a>(
         affected.insert(old.clone());
         affected.insert(key(&to));
     }
-    if targets.is_empty() {
-        return Err(db(first));
-    }
+    // 先に共有側でスキーマと割当を確認してから、個人用の子孫を照合する。
     let assignments = |db: &Connection| snapshot(db, before, Some(&moves), &affected, |_| true);
     let original = assignments(c)?;
-    if original.is_empty() {
+    let private = private::snapshot(c, edit, &moves)?;
+    if targets.is_empty() && private.is_empty() {
+        return Err(db(first));
+    }
+    if original.is_empty() && private.is_empty() {
         return Err(conflict());
     }
     // 親の一致だけで子の同一性を決めない。タグ付きの経路だけを親から順に開き、
@@ -315,12 +317,8 @@ pub(super) fn begin<'a>(
         }
         let mut versions = Vec::with_capacity(descendants.len());
         for path in &descendants {
-            let file = OpenOptions::new()
-                .access_mode(FILE_READ_ATTRIBUTES.0)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
-                .share_mode(FILE_SHARE_READ.0)
-                .open(path)?;
-            versions.push(Version::inspect(&file)?);
+            let (version, file) = protect_child(path)?;
+            versions.push(version);
             files.push(file);
         }
         Ok((versions, files))
@@ -334,12 +332,12 @@ pub(super) fn begin<'a>(
     if current != versions {
         return Err(conflict());
     }
-    let database_unchanged = baseline.is_some() && baseline == data_version(&tx);
+    let unchanged = !private.is_empty() && baseline.is_some() && baseline == data_version(&tx);
     Ok((
         tx,
         Some(Retried {
             _files: files,
-            database_unchanged,
+            private: unchanged.then_some(private),
         }),
     ))
 }

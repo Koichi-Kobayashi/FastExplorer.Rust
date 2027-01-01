@@ -168,7 +168,7 @@ fn private_assignment_changed_by_another_connection_is_preserved_during_move_ret
 }
 
 #[test]
-fn private_retry_requires_an_unchanged_database_and_the_rechecked_shared_path() -> io::Result<()> {
+fn private_retry_checks_each_sibling_and_requires_an_unchanged_database() -> io::Result<()> {
     for peer in ["rollback", "unlock", "owner", "unrelated"] {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
@@ -207,11 +207,129 @@ fn private_retry_requires_an_unchanged_database_and_the_rechecked_shared_path() 
             &from
         };
         check(&c, id, &expected.join(child), "2001")?;
-        check(&c, other, &from.join(sibling), "2002")?;
+        check(&c, other, &expected.join(sibling), "2002")?;
         check(&c, shared, &to.join(child), "2003")?;
         assert_eq!(saved.search(None, "").len(), 1);
         assert_eq!(saved.badges(&to.join(child)).count(), 1);
         assert_eq!(saved.badges(&to.join(sibling)).count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn private_only_paths_follow_verified_move_undo_and_redo_after_waiting() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let c = connect(&root.join("data.db"))?;
+    let from = root.join("元");
+    let to = root.join("先");
+    let child = Path::new(r"子\資料📁.txt");
+    fs::create_dir_all(from.join("子"))?;
+    fs::write(from.join(child), "移動")?;
+    let file = owner(&c, "alice")?;
+    let folder = owner(&c, "bob")?;
+    assign(&c, file, &from.join(child), "2001")?;
+    assign(&c, folder, &from, "2002")?;
+    let mut writer = Database::default();
+    let mut before = writer.read(root, &root.join("unused"))?;
+    let steps = prepare(&from, &to)?;
+    for forward in [true, false, true] {
+        let (source, target) = steps[0].paths(forward);
+        if !target.try_exists()? {
+            fs::rename(source, target)?;
+        }
+        c.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
+        let edit = Edit::Moved(steps.clone(), forward);
+        let (saved, retried) = writer.save_with_pause(root, &before, edit, || {
+            c.execute_batch("COMMIT").unwrap();
+        })?;
+        assert!(retried && saved.paths.is_empty() && saved.search(None, "").is_empty());
+        check(&c, file, &target.join(child), "2001")?;
+        check(&c, folder, target, "2002")?;
+        before = saved;
+    }
+    Ok(())
+}
+
+#[test]
+fn private_only_retry_rejects_replaced_descendants_and_other_commits() -> io::Result<()> {
+    for change in ["child", "owner", "unrelated"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let c = connect(&root.join("data.db"))?;
+        let from = root.join("元");
+        let to = root.join("先");
+        let child = Path::new(r"子\資料.txt");
+        fs::create_dir_all(from.join("子"))?;
+        fs::write(from.join(child), "移動")?;
+        let id = owner(&c, "alice")?;
+        assign(&c, id, &from.join(child), "2001")?;
+        let mut writer = Database::default();
+        let before = writer.read(root, &root.join("unused"))?;
+        let edit = Edit::Transferred(prepare(&from, &to)?, Arc::default());
+        c.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
+        let mut waited = false;
+        let result = writer.save_with_pause(root, &before, edit, || {
+            waited = true;
+            match change {
+                "child" => {
+                    // 待機中はハンドルを閉じる。同名・同じ本文でも別の実体は拒否する。
+                    fs::rename(to.join(child), root.join("退避")).unwrap();
+                    fs::write(to.join(child), "移動").unwrap();
+                }
+                "owner" => c
+                    .execute_batch("UPDATE tags SET owner='bob' WHERE owner='alice'")
+                    .unwrap(),
+                _ => c
+                    .execute_batch("INSERT INTO meta VALUES('other','change')")
+                    .unwrap(),
+            }
+            c.execute_batch("COMMIT").unwrap();
+        });
+        assert!(waited && result.is_err());
+        check(&c, id, &from.join(child), "2001")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn private_retry_never_follows_links_parent_references_or_conflicting_receipts() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let c = connect(&root.join("data.db"))?;
+    let from = root.join("元");
+    let to = root.join("先");
+    fs::create_dir(&from)?;
+    fs::write(root.join("外"), "保持")?;
+    fs::hard_link(root.join("外"), from.join("リンク"))?;
+    fs::write(from.join("子"), "移動")?;
+    let paths = [from.join("リンク"), from.join(r"..\外"), from.join("子")];
+    for (path, name) in paths.iter().zip(["alice", "bob", "carol"]) {
+        assign(&c, owner(&c, name)?, path, "2001")?;
+    }
+    let mut writer = Database::default();
+    let before = writer.read(root, &root.join("unused"))?;
+    let edit = Edit::Transferred(
+        prepare(&from, &to)?,
+        Arc::new(vec![(from.join("子"), to.join("別"))]),
+    );
+    c.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
+    assert!(
+        writer
+            .save_with_pause(root, &before, edit, || panic!("unexpected retry"))
+            .is_err()
+    );
+    c.execute_batch("ROLLBACK").map_err(db)?;
+    for path in paths {
+        assert_eq!(
+            c.query_row(
+                "SELECT count(*) FROM tag_assignments WHERE path=?",
+                [path.to_str().unwrap()],
+                |row| row.get::<_, i64>(0)
+            )
+            .map_err(db)?,
+            1
+        );
     }
     Ok(())
 }
