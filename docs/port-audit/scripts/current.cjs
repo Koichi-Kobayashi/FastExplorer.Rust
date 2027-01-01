@@ -444,6 +444,43 @@ p2check('24-12',partial,'ff440fc','隔離したWin32メッセージ専用窓で�
 const worked40=count(partial40,r=>r.current)
 const closed40=count(partial40,r=>r.status===done)
 if(partial40.length!==40 || worked40!==26 || closed40!==7)throw Error('P2の再検査範囲が一致しません')
+// e5c5c5b の集計を比較元に固定する。今回は追加実装と新しい検証だけを数える。
+const partial33=rows.filter(r=>r.p==='P2' && r.status===partial)
+for(const r of rows){
+  r.before=r.status
+  r.current=false
+}
+function p2d(id,status,hash,proof,action='',method='T'){
+  if(!partial33.includes(byId.get(id)))throw Error('前回の部分対応33件に含まれません '+id)
+  p2(id,status,hash,proof,action,method)
+}
+p2d('01-05',partial,'','隔離したRelease版で最大化ボタンのホバー表示を確認。タイトルバーの判定は引き続きHTMAXBUTTON','OSのスナップ候補そのものは取得画像・ウィンドウ一覧では判別できず','U')
+p2d('07-51',partial,'0b9afcf','角括弧付きフォルダーでWindows PowerShell 5.1が別の作業場所を開く現象を再現。環境変数とLiteralPathで修正し、標準配置の7と5.1で日本語・絵文字・記号を含む実パスを確認','PATHのみ・個人登録の候補を避けNoProfileを維持。UNCとターミナルの対話画面は未確認')
+p2d('08-03',partial,'e451a89','複製先に名前と種別の条件を引き継ぎ、複製先で解除しても元のタブに影響しないことを検査','Rustの仕様として絞り込み・ソート・スクロールの引き継ぎを維持')
+p2d('10-54',done,'bfbf8d0','親のないドライブルートを識別情報が取得できる場合だけ編集可にした。媒体やIDの差し替えと親照合不能時の拒否を試験。実ルートは読み取りのみ、4属性の書き込みは一時領域')
+p2d('12-11',done,'90e0c8b','右クリックの準備ワーカーでZIP・7zの先頭を確認。混在選択で1件の偽装でも展開を除外。実窓で通常のZIP・7zに展開が表示された。クラウドや確認不能な場合は実行時に確認','','TU')
+p2d('13-02',partial,'8b2a295','既存7-Zipで非ソリッドLZMA・暗号化LZMA2・UTF-8 ZIP・AES ZIPを含む相互展開に成功。キャンセルできるRustのLZMA2出力を維持','WPF同梱DLLの全コーデック組み合わせと圧縮結果の同一性は未確認')
+p2d('13-04',partial,'8b2a295','暗号化時の自動圧縮をCPU数・空き物理メモリ・入力の大きさで制限。実行直前に上限を再確認。無圧縮時の目安と進捗の並列数表示も更新','WPFと異なるエンコーダー用の推定式を維持。実際のピークメモリは未測定')
+p2d('13-09',done,'90e0c8b','ローカルの拡張子だけがZIPや7zのファイルを非同期で除外。短い先頭分割片と不一致を区別。実窓で拡張子だけが.zipのテキストに展開が出ないことを確認。件数・深さ・時間の上限を超えると展開時に検証','','TU')
+p2d('16-06',partial,'2219142','同期状態がオンライン・ローカル・常に保持の間で遷移する合成試験。矛盾する状態のバッジだけを外しWindows共有は維持','実際の同期中ファイルでの状態遷移は未確認')
+p2d('16-09',partial,'2219142','狭幅で隠れた共有・追加情報を同期マークの説明で補完。Windows共有と同期サービスの情報を区別','複数の共有プロバイダーとWindows共有を併用した実データは未確認')
+p2d('16-12',done,'2219142','同期とWindows共有を優先し、追加の印は収まる分だけ順に描画。同期末尾の画像位置と1物理ピクセル不足の境界をDPI・ズーム・複数バッジの合成試験で確認。実同期中の画像比較は別途')
+p2d('18-03',done,'e451a89','絞り込み欄の右クリックで種別を選択。実窓でフォルダーのみ1件・ファイルのみ2件・資料*併用1件・種別解除2件・全解除3件。選択と非同期更新も試験。種別は同じ窓のタブ限り','','TU')
+p2d('19-01',partial,'','既存の設定画面を変更せず、隔離したRelease版でAlt+F4により設定だけが閉じて元の一覧に戻ることを確認。設定値は操作していない','設定画面の形式と閉じ方による保存・取消、確定済みの言語とタグを維持','U')
+p2d('20-04',partial,'7fd3447','システムの配色・テーマ・設定変更の3通知でコントラストと配色の両キャッシュを破棄。色だけの変更で場所一覧を更新しない','OSのコントラストを切り替えた実機と全進捗表示の比較は未実施')
+p2d('21-03',partial,'93a834f','フォルダー以外への移動・列挙の取消・仕分け先・ドロップ開始の診断文を表示言語に対応。OSの詳細とパス文字列は維持','OS依存のメッセージやショートカット作成などに固定文が残る')
+p2d('21-04',partial,'93a834f e451a89','一覧の見出しと背景画像選択を表示言語に対応。見出しを翻訳しても開閉キーを保持。種別メニューを含め903キーの形式と空欄を検査','非日本語の実画面での省略や訳の自然さは未確認')
+p2d('21-06',partial,'7fd3447','Windows設定変更で地域の区切りを再取得。一覧のシステム形式とプロパティで再起動なしの更新をキャッシュ差し替え試験で確認','アプリ形式の日付順は表示言語別のまま。OSの地域設定を変更した実機比較は未実施')
+p2d('23-04',done,'53e82bc 81fd18c','非表示行のIDも予約し後発行を明示編集時に修復。現行WPFのFavoriteServiceとRustが古い一覧から改名・ピン留め・解除した結果を一時JSONで双方から再読込。読込だけでは書き換えない')
+p2d('24-07',partial,'099f65d','複数窓で識別枠が有効な場合のみ右下に同色の丸印を付ける。単独時の完全一致、明暗背景と4倍率の実HICON合成、反復時のハンドル数を検査','実トレイ上の倍率別表示とExplorer再起動後の印は未確認')
+p2d('24-12',partial,'81fd18c','未消費の復帰先を次の要求で上書きしない。16件連続の受理競合と実WPF・Rust間の待機枠の譲渡・再取得を隔離して検査','高負荷の実ウィンドウでの遅延は未確認。WPFとは待機枠を交代し実装間で窓を共用しない')
+// 画面・安全策・操作性に関する意図的な差異を、これから実装する項目と区別する。
+// WPF との一致率の比較を保つため、完了数には加算しない。
+const retained = new Set('05-01 06-02 06-13 06-14 08-03 10-11 10-12 10-23 13-22 14-03 18-15 19-01'.split(' '))
+const keepRust = r=>retained.has(r.id) && r.p==='P2' && r.status===partial
+const worked33=count(partial33,r=>r.current)
+const closed33=count(partial33,r=>r.status===done)
+if(partial33.length!==33 || worked33!==20 || closed33!==6)throw Error('P2の再検査範囲が一致しません')
 const quote=v=>'"'+String(v).replaceAll('"','""')+'"'
 const lines=[['監査ID','優先度','カテゴリ','機能','初回判定','前回までの判定','現在の状態','必要な対応','検証方法','結果','コミットID','今回の対応','実画面の根拠あり','関連試験成功あり','初回の差分','初回の未検証事項','初回のRust参照先']]
 for(const r of rows){
@@ -461,18 +498,27 @@ const pending=main.filter(r=>r.status!==done)
 const md=s=>s.replaceAll('|','／').replace(/[\r\n]/g,' ')
 const t=a=>'| '+a.map(v=>md(String(v))).join(' | ')+' |'
 const open=['# 残件と次に確認する操作','','[全件と履歴](current-feature-comparison.csv) ・ [集計](final-remediation-ja.md) ・ [実機手順](manual-verification-ja.md)','','完全対応以外の '+pending.length+' 件。表の「初回判定を維持」は今回新しい証拠を得ていない。再現条件はCSVの検証方法を参照。初回の仕様差異は、解消を確認できたものを除き部分対応に含めた。']
-for(const [title,states] of [['実装・不具合',[partial,absent,broken]],['実装済みで検証が不足',[unproven]],['環境依存',[external]],['仕様判断・意図的な差',[different,review]]]){
-  const group=pending.filter(r=>states.includes(r.status)).sort((a,b)=>a.p.localeCompare(b.p)||a.id.localeCompare(b.id))
+const keptCount=count(pending,keepRust)
+const rustNote='P2の部分対応'+count(pending,r=>r.p==='P2' && r.status===partial)+'件のうち、'+keptCount+'件はRust版の操作性や安全策を維持するための差異。WPF版との比較では部分対応のまま集計し、実装・追加確認の候補と分けた。'
+open.push('',rustNote)
+for(const [title,states,kept=false] of [
+  ['実装・不具合と追加確認',[partial,absent,broken]],
+  ['Rust版で維持する動作',[partial],true],
+  ['実装済みで検証が不足',[unproven]],
+  ['環境依存',[external]],
+  ['仕様判断・意図的な差',[different,review]]
+]){
+  const group=pending.filter(r=>states.includes(r.status) && keepRust(r)===kept).sort((a,b)=>a.p.localeCompare(b.p)||a.id.localeCompare(b.id))
   open.push('','## '+title+'（'+group.length+'件）','','| 優先度 | ID | 機能 | 状態 | 結果と制約 | 次の対応 |','|---|---|---|---|---|---|')
   for(const r of group)open.push(t([r.p,r.id,r.name,r.status,r.proof,r.action]))
 }
 save('remaining-items-ja.md',open.join('\n'))
-const totals=['# 監査後の対応状況　2027-01-01','','[監査原本](final-feature-audit-ja.md) ・ [全417件のCSV](current-feature-comparison.csv) ・ [残件](remaining-items-ja.md) ・ [試験記録](remediation.md) ・ [公開判断](release-readiness-ja.md)','','初回はWPF a6c7cf7とRust 8a91342（監査資料fbfaa80）の比較で、前回はRust c88b8b8。WPF 0918f28を参照し、Rust 7a73f40 までで前回のP2部分対応'+partial40.length+'件のうち'+worked40+'件に追加実装・試験を行った。主条件を満たしたのは'+closed40+'件。今回差異が残った'+(worked40-closed40)+'件と判定を維持した'+(partial40.length-worked40)+'件を合わせて部分対応は'+(partial40.length-closed40)+'件。CSVのコミットID欄には確定済みの履歴だけを記載する。その他の項目は前回の判定を維持。初回のファイルは変更していない。','','## 機能単位の推移','','|対象|初回|前回|今回|','|---|---:|---:|---:|']
+const totals=['# 監査後の対応状況　2027-01-01','','[監査原本](final-feature-audit-ja.md) ・ [全417件のCSV](current-feature-comparison.csv) ・ [残件](remaining-items-ja.md) ・ [試験記録](remediation.md) ・ [公開判断](release-readiness-ja.md)','','初回はWPF a6c7cf7とRust 8a91342（監査資料fbfaa80）の比較で、前回はRust e5c5c5b。WPF 0918f28を参照し、Rust 099f65d までで前回のP2部分対応'+partial33.length+'件のうち'+worked33+'件に追加実装・試験を行った。主条件を満たしたのは'+closed33+'件。今回差異が残った'+(worked33-closed33)+'件と判定を維持した'+(partial33.length-worked33)+'件を合わせて部分対応は'+(partial33.length-closed33)+'件。CSVのコミットID欄には確定済みの履歴だけを記載する。その他の項目は前回の判定を維持。初回のファイルは変更していない。','','## 機能単位の推移','','|対象|初回|前回|今回|','|---|---:|---:|---:|']
 const isDone=r=>r.status===done
 for(const [k,list] of [['全体',main],['主要',major]]){
  totals.push(t([k,...[r=>r.initial==='完全対応',r=>r.before===done,isDone].map(f=>rate(count(list,f),list.length))]))
 }
-totals.push('','初回と同じく独自13件と対象外1件を除く。主要はカテゴリ02～13、17～18、23～24。完全対応は当該行の主条件を満たしたもの。部分対応・検証待ち・仕様変更を分子に含めない。優先度がない意図的変更20-18も全体に残す。','','- 一部以上の実画面観測は '+rate(count(main,r=>r.ui),main.length)+'（初回102）。','- 少なくとも一つの関連回帰試験に成功した機能は '+rate(count(main,r=>r.auto),main.length)+'（初回296）。','- [言語別の辞書充足率](localization-current-ja.md) は日本語以外の7言語で6,174 / 6,174。実画面での全訳確認は残る。','','実画面と試験の率は初回に対応が判明しているIDと追加で関連付けたIDの和集合。同じIDは1件。前回の実画面結果も含み、機能全体の成功率やコードの網羅率を表さない。初回の参照行番号と試験名は原本に残した。','','## 優先度ごとの監査指摘','','|優先度|初回件数|前回まで完了|今回新規完了|今回対応・再検証（内数）|部分・不良|未対応|検証不足|実機待ち|見送り・保留|未完合計|累計解消率|','|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
+totals.push('','初回と同じく独自13件と対象外1件を除く。主要はカテゴリ02～13、17～18、23～24。完全対応は当該行の主条件を満たしたもの。部分対応・検証待ち・仕様変更を分子に含めない。優先度がない意図的変更20-18も全体に残す。','','- 一部以上の実画面観測は '+rate(count(main,r=>r.ui),main.length)+'（初回102）。','- 少なくとも一つの関連回帰試験に成功した機能は '+rate(count(main,r=>r.auto),main.length)+'（初回296）。','- [言語別の辞書充足率](localization-current-ja.md) は日本語以外の7言語で6,321 / 6,321。実画面での全訳確認は残る。','','実画面と試験の率は初回に対応が判明しているIDと追加で関連付けたIDの和集合。同じIDは1件。前回の実画面結果も含み、機能全体の成功率やコードの網羅率を表さない。初回の参照行番号と試験名は原本に残した。','','## 優先度ごとの監査指摘','','|優先度|初回件数|前回まで完了|今回新規完了|今回対応・再検証（内数）|部分・不良|未対応|検証不足|実機待ち|見送り・保留|未完合計|累計解消率|','|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
 function cells(list){
   return [[partial,broken],[absent],[unproven],[external],[different,review]].map(s=>count(list,r=>s.includes(r.status)))
 }
@@ -481,7 +527,7 @@ for(const p of ['P0','P1','P2','P3']){
  if(cells(list).reduce((a,b)=>a+b,0)+d!==n) throw Error(p)
  totals.push(t([p,n,b,d-b,count(list,r=>r.current),...cells(list),n-d,rate(d,n)]))
 }
-totals.push('','今回対応・再検証は試験のみの項目を含む。単独の修正が複数IDに影響する場合もあり、コミット数とは異なる。','','## カテゴリ別','','|カテゴリ|対象|完全対応|部分・不良|未対応|未検証（実機含む）|見送り・保留|対応率|','|---|---:|---:|---:|---:|---:|---:|---:|')
+totals.push('',rustNote,'','今回対応・再検証は試験のみの項目を含む。単独の修正が複数IDに影響する場合もあり、コミット数とは異なる。','','## カテゴリ別','','|カテゴリ|対象|完全対応|部分・不良|未対応|未検証（実機含む）|見送り・保留|対応率|','|---|---:|---:|---:|---:|---:|---:|---:|')
 for(const cat of new Set(main.map(r=>r.cat))){
  const list=main.filter(r=>r.cat===cat), d=count(list,isDone)
  const [a,b,c,e,f]=cells(list)
