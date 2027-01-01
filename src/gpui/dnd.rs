@@ -1,6 +1,9 @@
 //! 内部と外部からのドロップは確認後に転送する。ウィンドウ外に出たときに初めて
 //! Windows Shell に引き渡す。どちらもクリップボードには触れない。
 use super::{Explorer, model::Tab, operations::Command, view::Palette};
+pub(super) mod inbound;
+#[path = "../transfer/roots.rs"]
+mod roots;
 use crate::language::{item_count, tr};
 use fast_explorer::shell::menu::Prepared;
 use gpui::{
@@ -155,8 +158,7 @@ impl Payload<'_> {
                 let paths = Arc::unwrap_or_clone(drag.paths.take());
                 allowed(&paths, folder).then_some((paths, action))
             }
-            // Windows 版 GPUI は送信元に DROPEFFECT_COPY を返す。
-            // 送信元の移動許可を取得できないので、Shift を押していてもコピー専用。
+            // GPUI の修飾キーでは移動を判定しない。OLE が検証した要求だけを後で採用する。
             Self::External(paths) => (fits_hdrop(paths, MAX_HDROP) && allowed(paths, folder))
                 .then(|| (paths.to_vec(), Intent::Copy)),
         }
@@ -473,13 +475,118 @@ impl Explorer {
             })
         })
     }
+}
 
+// ExternalPaths は GPUI が所有し、内部の FileDrag のようにタイマーを格納できない。
+// ペインごとに状態を保持し、ファイルやドラッグ元の参照は持ち越さない。
+#[derive(Clone, Default)]
+pub(super) struct ExternalHover(std::rc::Rc<RefCell<Hover>>);
+
+impl ExternalHover {
+    fn track(
+        &self,
+        target: (gpui::EntityId, u64),
+        inside: bool,
+        paths: &[PathBuf],
+    ) -> Option<Weak<()>> {
+        let timer = self.0.borrow_mut().track(target, inside)?;
+        // パスの走査は新しいタブに入ったときだけ。転送先はドロップ時に改めて検査する。
+        (fits_hdrop(paths, MAX_HDROP) && exportable(paths)).then_some(timer)
+    }
+
+    pub(super) fn cancel(&self) {
+        *self.0.borrow_mut() = Hover::default();
+    }
+
+    pub(super) fn watch_end(&self) -> gpui::Canvas<()> {
+        let hover = self.clone();
+        // on_file_drop_exit は最後にホバーした要素しか呼ばれない。別ペインへの移動や
+        // タブの再配置を挟んでも、ウィンドウの離脱・解放で両ペインの待機を取り消す。
+        gpui::canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let leaving = hover.clone();
+                window.on_mouse_event(move |event: &gpui::FileDropEvent, phase, _, _| {
+                    if phase == gpui::DispatchPhase::Capture
+                        && matches!(
+                            event,
+                            gpui::FileDropEvent::Exited | gpui::FileDropEvent::Ended
+                        )
+                    {
+                        leaving.cancel();
+                    }
+                });
+                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, _| {
+                    if phase == gpui::DispatchPhase::Capture
+                        && event.button == gpui::MouseButton::Left
+                    {
+                        hover.cancel();
+                    }
+                });
+            },
+        )
+        .absolute()
+    }
+}
+
+impl Explorer {
     fn tab_accepts_drop(&self) -> bool {
         !SENDING.get()
+            && !self.tab_ui.popup_open()
             && !self.dialog_open()
             && !self.ops.blocks_refresh()
             && !self.special.applying()
             && !self.editing
+    }
+
+    fn hover_file_tab<T>(
+        &self,
+        id: u64,
+        folder: &Arc<Path>,
+        event: &gpui::DragMoveEvent<T>,
+        payload: Payload<'_>,
+        cx: &mut Context<Self>,
+    ) {
+        let target = (cx.entity_id(), id);
+        let bounds = event.bounds;
+        let inside = bounds.contains(&event.event.position)
+            && self.tab_strip().contains(&event.event.position)
+            && self.tab().id != id
+            && self.tab_accepts_drop();
+        let timer = match payload {
+            Payload::Internal(drag) => {
+                let eligible = inside
+                    && !drag.paths.borrow().is_empty()
+                    && !drag.source.get().is_some_and(|s| s.external_only);
+                drag.hover.borrow_mut().track(target, eligible)
+            }
+            Payload::External(paths) => self.tab_ui.external_hover.track(target, inside, paths),
+        };
+        let Some(timer) = timer else { return };
+        let folder = folder.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(700))
+                .await;
+            if timer.upgrade().is_none() {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if cx.has_active_drag()
+                    && this.tab_accepts_drop()
+                    && bounds.contains(&window.mouse_position())
+                    && this.tab_under_pointer(id, window.mouse_position())
+                    && this.tab().id != id
+                    && let Some(i) = this
+                        .pages
+                        .iter()
+                        .position(|page| tab_matches(&page.tab, id, &folder))
+                {
+                    this.activate(i, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     // タブの並べ替えとは別の型で受け取る。選択中のタブがホームでも、
@@ -495,10 +602,10 @@ impl Explorer {
             return row;
         };
         let id = tab.id;
-        let target = (cx.entity_id(), id);
         let folder = Arc::<Path>::from(path);
         let internal = folder.clone();
         let external = folder.clone();
+        let incoming = folder.clone();
         row.drag_over::<FileDrag>(move |style, _, _, _| style.bg(rgb(p.select)))
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(rgb(p.select)))
             .on_drag_move(
@@ -506,41 +613,17 @@ impl Explorer {
                     let Some(drag) = event.dragged_item().downcast_ref::<FileDrag>() else {
                         return;
                     };
-                    let bounds = event.bounds;
-                    let inside = bounds.contains(&event.event.position)
-                        && this.tab_strip().contains(&event.event.position)
-                        && this.tab().id != id
-                        && !drag.paths.borrow().is_empty()
-                        && !drag.source.get().is_some_and(|s| s.external_only);
-                    let Some(timer) = drag.hover.borrow_mut().track(target, inside) else {
-                        return;
-                    };
-                    let folder = folder.clone();
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(700))
-                            .await;
-                        if timer.upgrade().is_none() {
-                            return;
-                        }
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            if cx.has_active_drag()
-                                && this.tab_accepts_drop()
-                                && bounds.contains(&window.mouse_position())
-                                && this.tab_under_pointer(id, window.mouse_position())
-                                && this.tab().id != id
-                                && let Some(i) = this
-                                    .pages
-                                    .iter()
-                                    .position(|page| tab_matches(&page.tab, id, &folder))
-                            {
-                                this.activate(i, window, cx);
-                            }
-                        });
-                    })
-                    .detach();
+                    this.hover_file_tab(id, &folder, event, Payload::Internal(drag), cx);
                 }),
             )
+            .on_drag_move(cx.listener(
+                move |this, event: &gpui::DragMoveEvent<ExternalPaths>, _, cx| {
+                    let Some(drag) = event.dragged_item().downcast_ref::<ExternalPaths>() else {
+                        return;
+                    };
+                    this.hover_file_tab(id, &incoming, event, Payload::External(drag.paths()), cx);
+                },
+            ))
             .on_drop(cx.listener(move |this, drag: &FileDrag, window, cx| {
                 cx.stop_propagation();
                 this.receive_tab_drop(id, &internal, Payload::Internal(drag), window, cx);
@@ -564,10 +647,8 @@ impl Explorer {
                 .pages
                 .iter()
                 .any(|page| tab_matches(&page.tab, id, folder))
-            && let Some((paths, action)) = payload.accept(folder, window.modifiers())
         {
-            // 実体の照合と同名の確認は一覧へのドロップと同じワーカーで行う。
-            self.confirm_drop(paths, folder.to_owned(), action == Intent::Move, window, cx);
+            self.deliver(payload, folder.to_owned(), true, window, cx);
         }
     }
 
@@ -618,7 +699,27 @@ impl Explorer {
         } else {
             tab.path().to_owned()
         };
-        if let Some((paths, action)) = payload.accept(&folder, window.modifiers()) {
+        self.deliver(payload, folder, false, window, cx);
+    }
+
+    fn deliver(
+        &mut self,
+        payload: Payload<'_>,
+        folder: PathBuf,
+        tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let external = matches!(payload, Payload::External(_));
+        let Some((paths, action)) = payload.accept(&folder, window.modifiers()) else {
+            return;
+        };
+        if external {
+            let Some(sources) = inbound::claim(cx, &paths, &folder, tab) else {
+                return;
+            };
+            self.confirm_external(paths, folder, sources, window, cx);
+        } else {
             self.confirm_drop(paths, folder, action == Intent::Move, window, cx);
         }
     }
@@ -860,5 +961,30 @@ mod tests {
         assert_eq!(drag.paths.take().len(), 2);
         assert!(drag.paths.take().is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn external_hover_cancels_on_exit_release_or_crossing_panes() {
+        let left = ExternalHover::default();
+        let right = ExternalHover::default();
+        let paths = [PathBuf::from(r"C:\作業\資料😀.txt")];
+        let a = (gpui::EntityId::from(1), 4);
+        let b = (gpui::EntityId::from(2), 4);
+        let first = left.track(a, true, &paths).unwrap();
+        assert!(left.track(a, true, &paths).is_none());
+        assert!(left.track(a, false, &paths).is_none());
+        assert!(first.upgrade().is_none());
+        let second = right.track(b, true, &paths).unwrap();
+        let listener = right.clone();
+        listener.cancel();
+        assert!(second.upgrade().is_none());
+        let third = right.track(b, true, &paths).unwrap();
+        left.cancel();
+        assert!(third.upgrade().is_some());
+        listener.cancel();
+        assert!(third.upgrade().is_none());
+        assert!(right.track(b, true, &[]).is_none());
+        right.cancel();
+        assert!(right.track(b, true, &[PathBuf::from("tag:品質")]).is_none());
     }
 }

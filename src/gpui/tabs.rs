@@ -65,6 +65,7 @@ enum Popup {
 
 pub(super) struct TabUi {
     pub groups: BTreeMap<u64, Group>,
+    pub(super) external_hover: super::dnd::ExternalHover,
     history: TabHistory,
     closed: Vec<Closed>,
     redirects: HashMap<u64, Page>,
@@ -76,12 +77,17 @@ impl TabUi {
     pub fn new(active: u64) -> Self {
         Self {
             groups: BTreeMap::new(),
+            external_hover: Default::default(),
             history: TabHistory::new(active),
             closed: Vec::new(),
             redirects: HashMap::new(),
             popup: None,
             scroll: ScrollHandle::new(),
         }
+    }
+
+    pub(super) fn popup_open(&self) -> bool {
+        self.popup.is_some()
     }
 
     // 最初の所属タブの位置にグループを集め、各グループ内でロック済みを手前に置く。
@@ -303,6 +309,7 @@ impl Explorer {
             return;
         };
         self.active = i;
+        self.tab_ui.external_hover.cancel();
         self.completion.clear();
         self.tab_ui.history.select(page.tab.id);
         if let Some(id) = page.tab.group
@@ -1241,6 +1248,7 @@ impl Explorer {
             .when(self.vertical, |d| d.child(tr("新しいタブ")))
             .on_click(cx.listener(|this, _, window, cx| this.add(PathBuf::new(), window, cx)));
         tabs.child(Self::tab_drop(add, None, p, cx))
+            .child(self.tab_ui.external_hover.watch_end())
     }
 }
 

@@ -251,6 +251,25 @@ impl Paste {
         Self::prepare(paths, folder, cut, Origin::Clipboard(sequence))
     }
 
+    // ドロップ前に取得したファイルと親の ID を、通常の確認処理が保持する ID と照合する。
+    // Origin::Drop は競合のない場合も必ず確認を挟む。未照合の計画は UI へ渡さない。
+    pub(super) fn prepare_external_move(
+        paths: Vec<PathBuf>,
+        folder: PathBuf,
+        expected: &[TransferSource],
+    ) -> Result {
+        let result = Self::prepare(paths, folder, true, Origin::Drop)?;
+        if let Effect::Ask(Question::Transfer(plan)) = &result
+            && plan.paths.len() == expected.len()
+            && plan.paths.iter().zip(expected).all(|(path, source)| {
+                plan.sources.get(path).and_then(Option::as_ref) == Some(source)
+            })
+        {
+            return Ok(result);
+        }
+        Err(tr("ドラッグ中に移動元が変更されたため移動を中止しました。").into())
+    }
+
     pub(super) fn prepare(
         paths: Vec<PathBuf>,
         folder: PathBuf,
@@ -753,6 +772,29 @@ mod tests {
                 Phase::Choose
             },
         }
+    }
+
+    #[test]
+    fn external_move_requires_a_stable_source_and_always_asks_before_writing() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let dest = root.path().join("移動先");
+        std::fs::create_dir(&dest)?;
+        let path = root.path().join("元.txt");
+        std::fs::write(&path, b"old")?;
+        let sources = [TransferSource::capture(&path, &mut ParentCache::default()).unwrap()];
+        let request = || Paste::prepare_external_move(vec![path.clone()], dest.clone(), &sources);
+        let Ok(Effect::Ask(Question::Transfer(plan))) = request() else {
+            panic!("確認が必要")
+        };
+        assert!(plan.cut && plan.sequence.is_none() && plan.phase == Phase::Confirm);
+        drop(plan);
+        assert_eq!(std::fs::read(&path)?, b"old");
+        std::fs::rename(&path, root.path().join("退避.txt"))?;
+        std::fs::write(&path, b"new")?;
+        assert!(request().is_err());
+        assert_eq!(std::fs::read(&path)?, b"new");
+        assert!(std::fs::read_dir(dest)?.next().is_none());
+        Ok(())
     }
 
     #[test]

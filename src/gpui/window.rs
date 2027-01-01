@@ -33,6 +33,12 @@ impl Explorer {
 
     pub(super) fn install_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_identity(window, true);
+        if let Err(e) = super::dnd::inbound::install(window, cx) {
+            self.pages[self.active].tab.error = Some(format!(
+                "{} ({e})",
+                crate::language::tr("ドラッグを準備できませんでした")
+            ));
+        }
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             weak.update(cx, |this, cx| {

@@ -259,6 +259,28 @@ impl Explorer {
         );
     }
 
+    pub(super) fn confirm_external(
+        &mut self,
+        paths: Vec<PathBuf>,
+        folder: PathBuf,
+        sources: Option<Arc<Vec<journal::TransferSource>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sources) = sources {
+            if self.ops.blocks_refresh() || self.packing.modal() || paths.is_empty() {
+                return;
+            }
+            self.focus_list(window, cx);
+            self.run_operation(
+                move || Paste::prepare_external_move(paths, folder, &sources),
+                cx,
+            );
+        } else {
+            self.confirm_drop(paths, folder, false, window, cx);
+        }
+    }
+
     pub(super) fn selected_paths(&self) -> Vec<PathBuf> {
         let tab = self.tab();
         let (entries, indices) = tab.selection_snapshot();
