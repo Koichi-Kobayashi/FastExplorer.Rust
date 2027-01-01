@@ -1978,8 +1978,7 @@ impl Columns {
             } else {
                 match c {
                     Column::Name => 350.0,
-                    // 状態列は境界の操作領域を引いても、同期・追加バッジ・共有が並ぶ幅にする。
-                    Column::Cloud => 76.0,
+                    Column::Cloud => 56.0,
                     Column::Size => (82.0 * scale).max(100.0),
                     Column::Kind => 90.0,
                     Column::Modified => (137.0 * scale).max(200.0),

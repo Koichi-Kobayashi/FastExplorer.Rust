@@ -103,6 +103,9 @@ pub(super) fn draw(
     if cell.width() <= 2. || cell.height() < 1. {
         return;
     }
+    // 見出しは境界の両側に4 DIPずつ確保するが、行内にはつまみがない。
+    // 境界まで1 DIPを残し、WPF既定の56 DIPでも3個を等倍で描画する。
+    let cell = cell.expand2(vec2(3., 0.));
     let slots = slots(cell, ui.pixels_per_point(), zoom, state, strip);
     let image = |area: Rect, id, count: usize| {
         let painter = ui.painter_at(cell);
@@ -173,6 +176,38 @@ pub(super) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_status_column_fits_three_badges_between_header_dividers() {
+        let layout = Layout::default().for_cloud(true);
+        for start in [0., 0.25, 0.5, 0.75] {
+            let row = rect(start, 0., 960., 22.);
+            let columns = Columns::new(row, 13., layout, Default::default(), false);
+            assert_eq!(columns.width[Column::Cloud as usize], 56.);
+            let cell = columns.cell(row, Column::Cloud).expand2(vec2(3., 0.));
+            for scale in [1., 1.25, 1.5, 2.] {
+                for sync_last in [false, true] {
+                    let strip = Strip {
+                        image: (),
+                        count: 1,
+                        labels: String::new(),
+                        sync_last,
+                        includes_sync: true,
+                    };
+                    let shown = slots(cell, scale, 1., Status(130), Some(&strip));
+                    let main = shown.sync.unwrap();
+                    let extra = shown.custom.unwrap();
+                    let shared = shown.shared.unwrap();
+                    assert_eq!(main.left() > extra.left(), sync_last);
+                    assert!(main.union(extra).right() < shared.left());
+                    for image in [main, extra, shared] {
+                        assert!((image.width() - 16.).abs() < 0.001);
+                        assert!(cell.expand(0.51).contains_rect(image));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn provider_badges_and_windows_sharing_have_independent_hovers() {
