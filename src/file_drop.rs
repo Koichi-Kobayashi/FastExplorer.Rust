@@ -30,7 +30,8 @@ impl DragPolicy {
     pub fn from_keys(ctrl: bool, shift: bool, alt: bool, tab: bool) -> Option<Self> {
         // WPF 同様、タブではリンク操作や別ドライブへの移動指定を受け付けない。
         // 一覧での Ctrl+Shift は Ctrl を優先。Shift でも別ドライブの元は残す。
-        if tab && (alt || (ctrl && shift)) {
+        // 一覧でもリンク指定を同じドライブへの移動に読み替えない。
+        if (alt && !ctrl) || (tab && (alt || (ctrl && shift))) {
             None
         } else if ctrl {
             Some(Self::Copy)
@@ -90,6 +91,7 @@ pub enum Items {
     Paths(Vec<PathBuf>),
     External {
         files: fast_explorer::shell::drop_data::Files,
+        origins: Option<ole::Origins>,
         policy: DragPolicy,
         tab: bool,
     },
@@ -181,6 +183,7 @@ impl Transfer {
         let mut skipped = 0;
         let mut sequence = None;
         let mut failed = Outcome::failed(destination.clone());
+        let mut incoming = None;
         let paths = match self.items {
             Items::Command(path) if !destination.is_dir() => {
                 return transfer_as(path, destination, moving, track_moves, progress);
@@ -196,7 +199,13 @@ impl Transfer {
                 selected.paths()
             }
             Items::Paths(paths) => paths,
-            Items::External { files, policy, tab } => {
+            Items::External {
+                files,
+                policy,
+                tab,
+                origins,
+            } => {
+                incoming = origins;
                 // 先頭が別ドライブでも、後続に同じドライブの項目が含まれる場合がある。
                 moving = policy != DragPolicy::Copy;
                 let mut paths = files.paths().collect();
@@ -251,15 +260,21 @@ impl Transfer {
             } else {
                 sequence.map_or(Source::Explicit, Source::Cut)
             };
-            if let Some(probe) = self.tab_probe {
+            let mut plan = if let Some(probe) = self.tab_probe {
                 match probe.plan(paths, destination, moving, source, progress) {
-                    Ok(plan) => return plan.start(track_moves),
-                    Err(e) => failed.result = Err(e),
+                    Ok(plan) => plan,
+                    Err(e) => {
+                        failed.result = Err(e);
+                        return Message::DropDone(Arc::new(failed));
+                    }
                 }
             } else {
-                return Plan::prepare(paths, destination, moving, source, progress)
-                    .start(track_moves);
+                Plan::prepare(paths, destination, moving, source, progress)
+            };
+            if let Some(origins) = incoming {
+                plan.preserve_drop_sources(&origins);
             }
+            return plan.start(track_moves);
         }
         Message::DropDone(Arc::new(failed))
     }
@@ -440,6 +455,8 @@ mod tests {
         assert_eq!(choose(remote, false, true, false, true), None);
         assert_eq!(choose(local, true, true, false, true), None);
         assert_eq!(choose(local, false, false, true, true), None);
+        assert_eq!(choose(local, false, false, true, false), None);
+        assert_eq!(choose(local, false, true, true, false), None);
     }
 
     #[test]

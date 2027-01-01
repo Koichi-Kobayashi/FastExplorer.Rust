@@ -89,7 +89,7 @@ impl Conflict {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Originals {
     // 取得できなかったパスも記録し、後から同名の項目で補わない。
     entries: HashMap<PathBuf, Option<TransferSource>>,
@@ -170,6 +170,16 @@ impl Plan {
     pub(crate) fn checked_tab(mut self, location: crate::journal::DropLocation) -> Self {
         self.drop_location = Some(location);
         self
+    }
+
+    // OLE の Drop はワーカーの実行より先に戻る。その間に同名の別物が
+    // 作られても実行・競合解決・Shell 委譲の各段階で元の ID と照合する。
+    pub(crate) fn preserve_drop_sources(&mut self, origins: &crate::file_drop::ole::Origins) {
+        let selected = self.originals.get_or_insert_with(Arc::default);
+        let selected = Arc::make_mut(selected);
+        for (path, source) in origins.iter() {
+            selected.entries.insert(path.clone(), source.clone());
+        }
     }
 
     pub(crate) fn prepare(

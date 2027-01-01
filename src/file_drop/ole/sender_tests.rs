@@ -85,10 +85,10 @@ impl IDataObject_Impl for ReadOnlySender_Impl {
     }
 }
 
-struct Apartment;
+pub(super) struct Apartment;
 
 impl Apartment {
-    fn enter() -> Result<Self> {
+    pub(super) fn enter() -> Result<Self> {
         unsafe { OleInitialize(None)? };
         Ok(Self)
     }
@@ -155,6 +155,7 @@ fn external_drop_rejects_changed_second_item_or_refused_move_but_allows_explicit
             hover.confirm(Path::new(r"C:\先"), false),
             Some(Effect::Copy)
         );
+        wait_origins(&hover.drag);
         changed.set(change);
         effect = allowed;
         unsafe { receiver.Drop(&source, keys, point, &mut effect)? };
@@ -219,6 +220,9 @@ fn shell_sender_roundtrips_unicode_paths_without_deleting_sources_on_rejection_o
             &folder
         };
         assert_eq!(hover.confirm(target, false), expected);
+        if expected.is_some() {
+            wait_origins(&hover.drag);
+        }
         effect = allowed;
         unsafe { receiver.DragOver(keys, point, &mut effect)? };
         assert_eq!(effect, expected.map_or(DROPEFFECT_NONE, native));
@@ -283,6 +287,7 @@ fn mixed_volume_shell_drop_does_not_ask_the_sender_to_delete_either_file() -> Re
         };
         // 先頭の表示はコピーでも、後続の同一ドライブだけが移動になる。
         assert_eq!(hover.confirm(&folder, false), Some(Effect::Copy));
+        wait_origins(&hover.drag);
         effect = allowed;
         unsafe { receiver.Drop(&source, keys, point, &mut effect)? };
         let mixed = keys == MK_SHIFT;
@@ -378,6 +383,7 @@ fn tagged_drop_uses_final_ctrl_state_after_the_last_preview() -> Result<()> {
             released: false,
         };
         let initial = hover.confirm(&folder, false).unwrap();
+        wait_origins(&hover.drag);
         let preview = hover.transfer(folder.clone(), false, initial).unwrap();
         let probe = TabProbe::start_checked(&preview, &ctx, Some(tagged));
         hover.set_probe(probe.clone());

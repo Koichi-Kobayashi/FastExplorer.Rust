@@ -12,6 +12,10 @@ path = "src/main.rs"
 find-msvc-tools = "=0.1.18"
 image = { version = "0.25", default-features = false, features = ["ico", "png"] }
 
+# 別プロセスのテスト用 IDataObject とやり取りするための COM マーシャリング。
+[dev-dependencies]
+windows = { version = "0.61.3", features = ["Win32_System_Com_Marshal"] }
+
 [dependencies]
 serde_json = { version = "=1.0.157", features = ["arbitrary_precision"] }
 rusqlite = { version = "=0.44.0", features = ["bundled", "collation"] }

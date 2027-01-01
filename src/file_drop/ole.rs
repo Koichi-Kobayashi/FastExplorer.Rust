@@ -3,9 +3,11 @@ use super::{DragPolicy, Effect, Items, Transfer, blocked};
 use eframe::egui::{Context, Pos2, pos2};
 use fast_explorer::shell::drop_data::{self, Files};
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::{Arc, OnceLock},
 };
 use windows::{
     Win32::{
@@ -91,9 +93,36 @@ struct Landing {
     check: Option<super::TabProbe>,
 }
 
+pub(crate) type Origins = Arc<HashMap<PathBuf, Option<crate::journal::TransferSource>>>;
+
+// CF_HDROP はパスだけを渡す。送信側へ制御を返す前の実体を別スレッドで
+// 記録し、単独の移動でも同じパスに作り直されたファイルを巻き込まない。
+fn capture_origins(files: Files, ctx: Context) -> Arc<OnceLock<Origins>> {
+    let result = Arc::new(OnceLock::new());
+    let pending = Arc::downgrade(&result);
+    crate::worker::Workers::probe_drop(move || {
+        let mut parents = crate::journal::ParentCache::default();
+        let mut origins = HashMap::new();
+        for path in files.paths() {
+            if pending.strong_count() == 0 || !path.is_absolute() || path.file_name().is_none() {
+                return;
+            }
+            let source = crate::journal::TransferSource::capture(&path, &mut parents);
+            origins.insert(path, source);
+        }
+        if let Some(result) = pending.upgrade() {
+            let _ = result.set(Arc::new(origins));
+            ctx.request_repaint();
+        }
+    });
+    result
+}
+
 #[derive(Clone)]
 struct Drag {
     files: Files,
+    ctx: Context,
+    origins: Rc<OnceCell<Arc<OnceLock<Origins>>>>,
     first: PathBuf,
     intent: Intent,
     point: POINTL,
@@ -118,6 +147,13 @@ impl Hover {
                 return None;
             }
         } else {
+            // ウィンドウを横切っただけでは転送元を開かない。解放直前に
+            // Ctrl が外れる場合を含め、移動可能な送信元だけを検査する。
+            if self.drag.intent.allowed.contains(DROPEFFECT_MOVE) {
+                self.drag.origins.get_or_init(|| {
+                    capture_origins(self.drag.files.clone(), self.drag.ctx.clone())
+                });
+            }
             *landing = Some(Landing {
                 check: None,
                 folder: folder.into(),
@@ -134,16 +170,33 @@ impl Hover {
     }
 
     pub fn transfer(&self, destination: PathBuf, tab: bool, effect: Effect) -> Option<Transfer> {
+        let policy = self.drag.intent.policy(tab)?;
+        let origins = if self.released && self.drag.needs_origins(effect, policy) {
+            Some(self.drag.origins.get()?.get()?.clone())
+        } else {
+            None
+        };
         Some(Transfer {
             tab_probe: None,
             items: Items::External {
                 files: self.drag.files.clone(),
-                policy: self.drag.intent.policy(tab)?,
+                policy,
+                origins,
                 tab,
             },
             destination,
             effect,
         })
+    }
+}
+
+impl Drag {
+    fn needs_origins(&self, action: Effect, policy: DragPolicy) -> bool {
+        owns_move(action, policy, self.files.paths().nth(1).is_some())
+    }
+
+    fn ready(&self) -> bool {
+        self.origins.get().is_some_and(|v| v.get().is_some())
     }
 }
 
@@ -174,6 +227,8 @@ impl Receiver_Impl {
             if let Some(target) = drag.landing.borrow().as_ref()
                 && !target.check.as_ref().is_some_and(super::TabProbe::rejected)
                 && let Some(action) = drag.intent.choose(&drag.first, &target.folder, target.tab)
+                && let Some(policy) = drag.intent.policy(target.tab)
+                && (!drag.needs_origins(action, policy) || drag.ready())
             {
                 *effect = native(action);
             }
@@ -197,12 +252,15 @@ impl IDropTarget_Impl for Receiver_Impl {
             }
             let files = Files::read(data)?;
             let first = files.paths().next()?;
+            let preferred = drop_data::preferred(data)?;
             Some(Drag {
                 files,
+                ctx: self.ctx.clone(),
+                origins: Default::default(),
                 first,
                 intent: Intent {
                     allowed: DROPEFFECT_NONE,
-                    preferred: drop_data::preferred(data)?,
+                    preferred,
                     keys,
                 },
                 point: *point,
@@ -265,11 +323,15 @@ impl IDropTarget_Impl for Receiver_Impl {
             return Ok(());
         };
         // 途中で内容が入れ替わったデータを処理しない。借用を解いてから外部COMを呼ぶ。
-        if self.state.borrow().dropped.is_some() || Files::read(data).as_ref() != Some(&drag.files)
+        let take_move = drag.needs_origins(action, policy);
+        if (take_move && !drag.ready())
+            || self.state.borrow().dropped.is_some()
+            || Files::read(data).as_ref() != Some(&drag.files)
+            || drop_data::preferred(data) != Some(drag.intent.preferred)
         {
             return Ok(());
         }
-        if owns_move(action, policy, drag.files.paths().nth(1).is_some()) {
+        if take_move {
             // 移動時は戻り値とPerformed DropEffectの両方をNONEにする。
             // 送信側が通知を拒んだら転送を開始しない。
             if drop_data::own_move(data).is_err() {
@@ -278,7 +340,13 @@ impl IDropTarget_Impl for Receiver_Impl {
         } else if !tab {
             *effect = DROPEFFECT_COPY;
         }
-        self.state.borrow_mut().dropped = Some(drag);
+        // GetData / SetData は他プロセスに制御を渡す。再入時に先行の受付を上書きしない。
+        let mut state = self.state.borrow_mut();
+        if state.dropped.is_some() || state.current.is_some() {
+            *effect = DROPEFFECT_NONE;
+            return Ok(());
+        }
+        state.dropped = Some(drag);
         self.ctx.request_repaint();
         Ok(())
     }
@@ -337,6 +405,18 @@ impl Drop for Listener {
 }
 
 #[cfg(test)]
+fn wait_origins(drag: &Drag) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !drag.ready() {
+        assert!(
+            std::time::Instant::now() < until,
+            "転送元の事前確認が完了しません"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(test)]
 pub fn test_drop(pos: Pos2, file: &PathBuf, folder: &Path, moving: bool) -> Hover {
     simulate_drop(pos, file, folder, moving, None).unwrap()
 }
@@ -384,6 +464,7 @@ fn simulate_drop(
             drag: state.borrow().current.clone().unwrap(),
         };
         assert!(over.confirm(folder, false).is_some());
+        wait_origins(&over.drag);
         if let Some(probe) = rejected {
             assert!(probe.rejected());
             over.set_probe(probe);
@@ -464,6 +545,12 @@ fn rejected_tag_destination_reports_no_effect_to_the_ole_sender() -> std::io::Re
 
 #[cfg(test)]
 mod sender_tests;
+
+#[cfg(test)]
+mod peer;
+
+#[cfg(test)]
+mod inbound;
 
 #[cfg(test)]
 mod tests {

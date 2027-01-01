@@ -28,7 +28,9 @@ impl Check {
                 }
                 paths
             }
-            Items::External { files, policy, tab } => {
+            Items::External {
+                files, policy, tab, ..
+            } => {
                 let mut paths = files.paths().collect();
                 policy.filter(&mut paths, &self.folder, *tab);
                 paths
@@ -104,9 +106,12 @@ impl TabProbe {
                 (Items::Paths(a), Items::Paths(b)) => a == b,
                 (Items::Selection(a), Items::Selection(b)) => a.same_selection(b),
                 (Items::Tagged(a), Items::Tagged(b)) => a.same_drag(b),
-                (_, Items::External { files, policy, tab }) => {
-                    self.matches_external(files, *policy, *tab)
-                }
+                (
+                    _,
+                    Items::External {
+                        files, policy, tab, ..
+                    },
+                ) => self.matches_external(files, *policy, *tab),
                 _ => false,
             }
     }
@@ -121,6 +126,7 @@ impl TabProbe {
             files: previous,
             policy: old,
             tab: on_tab,
+            ..
         } = &self.0.items
         else {
             return false;
