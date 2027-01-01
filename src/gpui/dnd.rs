@@ -7,7 +7,7 @@ use gpui::{
     Bounds, Context, Div, ExternalPaths, Pixels, Point, Stateful, Window, div, prelude::*, px, rgb,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     path::{Component, Path, PathBuf, Prefix},
     sync::{Arc, Weak},
     time::Duration,
@@ -33,7 +33,8 @@ thread_local! {
 // 所有権を取り出すのはドロップ先の一度だけ。キャンセルならそのまま破棄される。
 #[derive(Default)]
 struct FileDrag {
-    paths: Cell<Vec<PathBuf>>,
+    paths: RefCell<Vec<PathBuf>>,
+    hover: RefCell<Hover>,
     ticket: Cell<Option<Arc<()>>>,
 }
 
@@ -44,6 +45,41 @@ impl FileDrag {
         self.ticket.set(Some(ticket));
         weak
     }
+}
+
+// ペインごとに同じ数字のタブIDがある。ポインターが離れた時とドラッグが
+// 終わった時に所有権を手放し、古いタイマーからの切り替えを無効にする。
+#[derive(Default)]
+struct Hover {
+    target: Option<(gpui::EntityId, u64)>,
+    timer: Option<Arc<()>>,
+}
+
+impl Hover {
+    fn track(&mut self, target: (gpui::EntityId, u64), inside: bool) -> Option<Weak<()>> {
+        if self.target == Some(target) {
+            if !inside {
+                *self = Self::default();
+            }
+            return None;
+        }
+        if !inside {
+            return None;
+        }
+        self.target = Some(target);
+        let timer = Arc::new(());
+        let weak = Arc::downgrade(&timer);
+        self.timer = Some(timer);
+        Some(weak)
+    }
+}
+
+fn tab_folder(tab: &Tab) -> Option<&Path> {
+    tab.history.current().filter(|path| file_path(path))
+}
+
+fn tab_matches(tab: &Tab, id: u64, folder: &Path) -> bool {
+    tab.id == id && tab_folder(tab) == Some(folder)
 }
 
 struct DragLabel {
@@ -286,7 +322,7 @@ impl Explorer {
                         }
                         this.export_drag(paths, drag.external_ticket(), window, cx);
                     } else {
-                        drag.paths.set(paths);
+                        drag.paths.replace(paths);
                     }
                     count
                 })
@@ -298,6 +334,112 @@ impl Explorer {
                 external,
             })
         })
+    }
+
+    fn tab_accepts_drop(&self) -> bool {
+        !SENDING.get()
+            && !self.dialog_open()
+            && !self.ops.blocks_refresh()
+            && !self.special.applying()
+            && !self.editing
+    }
+
+    // タブの並べ替えとは別の型で受け取る。選択中のタブがホームでも、
+    // ドロップ先のタブが実フォルダーであればその場所を転送先にできる。
+    pub(super) fn file_tab_target(
+        &self,
+        row: Stateful<Div>,
+        tab: &Tab,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let Some(path) = tab_folder(tab).filter(|_| self.tab_accepts_drop()) else {
+            return row;
+        };
+        let id = tab.id;
+        let target = (cx.entity_id(), id);
+        let folder = Arc::<Path>::from(path);
+        let internal = folder.clone();
+        let external = folder.clone();
+        row.drag_over::<FileDrag>(move |style, _, _, _| style.bg(rgb(p.select)))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(rgb(p.select)))
+            .on_drag_move(
+                cx.listener(move |this, event: &gpui::DragMoveEvent<FileDrag>, _, cx| {
+                    let Some(drag) = event.dragged_item().downcast_ref::<FileDrag>() else {
+                        return;
+                    };
+                    let bounds = event.bounds;
+                    let inside = bounds.contains(&event.event.position)
+                        && this.tab().id != id
+                        && !drag.paths.borrow().is_empty();
+                    let Some(timer) = drag.hover.borrow_mut().track(target, inside) else {
+                        return;
+                    };
+                    let folder = folder.clone();
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(700))
+                            .await;
+                        if timer.upgrade().is_none() {
+                            return;
+                        }
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if cx.has_active_drag()
+                                && this.tab_accepts_drop()
+                                && bounds.contains(&window.mouse_position())
+                                && this.tab().id != id
+                                && let Some(i) = this
+                                    .pages
+                                    .iter()
+                                    .position(|page| tab_matches(&page.tab, id, &folder))
+                            {
+                                this.activate(i, window, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }),
+            )
+            .on_drop(cx.listener(move |this, drag: &FileDrag, window, cx| {
+                cx.stop_propagation();
+                let m = window.modifiers();
+                if !(m.alt || m.control && m.shift) {
+                    this.receive_tab_drop(
+                        id,
+                        &internal,
+                        drag.paths.take(),
+                        moving(m.control, m.shift),
+                        window,
+                        cx,
+                    );
+                }
+            }))
+            .on_drop(cx.listener(move |this, files: &ExternalPaths, window, cx| {
+                cx.stop_propagation();
+                // 外部へ返す OLE の効果と同じく、ここもコピー専用。
+                this.receive_tab_drop(id, &external, files.paths().to_vec(), false, window, cx);
+            }))
+    }
+
+    fn receive_tab_drop(
+        &mut self,
+        id: u64,
+        folder: &Path,
+        paths: Vec<PathBuf>,
+        moving: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tab_accepts_drop()
+            && self
+                .pages
+                .iter()
+                .any(|page| tab_matches(&page.tab, id, folder))
+            && allowed(&paths, folder)
+        {
+            // 実体の照合と同名の確認は一覧へのドロップと同じワーカーで行う。
+            self.confirm_drop(paths, folder.to_owned(), moving, window, cx);
+        }
     }
 
     pub(super) fn drop_target(
@@ -365,6 +507,38 @@ impl Explorer {
 mod tests {
     use super::*;
     use crate::gui::model::Action;
+
+    #[test]
+    fn hover_only_survives_continuous_drag_on_the_same_pane_and_tab() {
+        let mut hover = Hover::default();
+        let left = (gpui::EntityId::from(1), 7);
+        let right = (gpui::EntityId::from(2), 7);
+        let first = hover.track(left, true).unwrap();
+        assert!(hover.track(left, true).is_none());
+        assert!(hover.track(right, false).is_none());
+        assert!(first.upgrade().is_some());
+        let second = hover.track(right, true).unwrap();
+        assert!(first.upgrade().is_none());
+        hover.track(right, false);
+        assert!(second.upgrade().is_none());
+        let third = hover.track(right, true).unwrap();
+        drop(hover);
+        assert!(third.upgrade().is_none());
+    }
+
+    #[test]
+    fn only_unchanged_real_folder_tabs_are_drop_targets() {
+        let folder = Path::new(r"C:\資料");
+        let mut tab = Tab::new(4, folder.into());
+        tab.locked = true;
+        assert!(tab_matches(&tab, 4, folder));
+        assert!(!tab_matches(&tab, 5, folder));
+        tab.history.visit(PathBuf::from(r"C:\別"));
+        assert!(!tab_matches(&tab, 4, folder));
+        for path in ["", "tag:品質", "recycle:", "network:", r"\\server"] {
+            assert!(tab_folder(&Tab::new(1, path.into())).is_none());
+        }
+    }
 
     #[test]
     fn only_explicit_shift_moves_an_internal_selection() {
@@ -442,7 +616,7 @@ mod tests {
         tab.select(0, false, false);
         tab.select(1, true, false);
         let drag = FileDrag::default();
-        drag.paths.set(snapshot(&tab, 0));
+        drag.paths.replace(snapshot(&tab, 0));
         assert_eq!(snapshot(&tab, 2).len(), 1);
         tab.clear_selection();
         assert_eq!(drag.paths.take().len(), 2);

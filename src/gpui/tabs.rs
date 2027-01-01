@@ -1168,7 +1168,7 @@ impl Explorer {
                         this.activate(i, window, cx);
                     }
                 }));
-            tabs = tabs.child(row);
+            tabs = tabs.child(self.file_tab_target(row, tab, p, cx));
         }
         let add = div()
             .id("add")
