@@ -1,5 +1,16 @@
 <p align="center">
-  <img src="docs/readme/cover.png" width="100%" alt="Fast Explorer — A Rust file manager for Windows 11">
+  <strong>日本語</strong> &nbsp;·&nbsp;
+  <a href="README.en.md">English</a> &nbsp;·&nbsp;
+  <a href="README.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
+  <a href="README.es.md">Español</a> &nbsp;·&nbsp;
+  <a href="README.de.md">Deutsch</a> &nbsp;·&nbsp;
+  <a href="README.fr.md">Français</a> &nbsp;·&nbsp;
+  <a href="README.ko.md">한국어</a> &nbsp;·&nbsp;
+  <a href="README.hi.md">हिन्दी</a>
+</p>
+
+<p align="center">
+  <img src="docs/readme/ja/cover.jpg" width="100%" alt="Fast Explorer — Windows 11 向けの Rust 製ファイルマネージャー">
 </p>
 
 <p align="center">
@@ -15,7 +26,7 @@
 </p>
 
 <p align="center">
-  <a href="#試してみる"><strong>ビルドして試す</strong></a>　·　
+  <a href="#試してみる"><strong>ダウンロードとビルド</strong></a>　·　
   <a href="docs/guide.md">操作ガイド</a>　·　
   <a href="CHANGELOG.md">更新履歴</a>　·　
   <a href="#10万件のフォルダーを開く">性能計測</a>　·　
@@ -23,7 +34,7 @@
 </p>
 
 > [!IMPORTANT]
-> **WPF 版をお使いの方へ**　通常起動では設定、お気に入り、タブ、タグ、列幅を WPF 版と共有します。公開済みの WPF 版は同時書き込みの競合対策に未対応です。最初は[検証用の設定で起動](#試してみる)してください。
+> **WPF 版をお使いの方へ**　通常起動では設定、お気に入り、タブ、タグ、列幅を WPF 版と共有します。同時書き込みによる競合を防ぐため、バックグラウンドで待機中の WPF 版も終了し、設定をバックアップしてください。最初は[検証用の設定で起動](#試してみる)してください。
 
 ## タブを作業ごとにまとめる
 
@@ -39,7 +50,7 @@
 
 <img src="docs/readme/split.png" width="100%" alt="ダークテーマの Fast Explorer。左に上高地の写真、右に写真集の制作ファイルを表示した左右分割の例">
 
-ツールバーの分割ボタンで切り替えます。ファイル名を反対側へドラッグするときは <kbd>Ctrl</kbd> でコピー、<kbd>Shift</kbd> で移動を指定できます。[左右分割と別ウィンドウ](docs/guide.md#左右分割と別ウィンドウ)
+ツールバーの分割ボタンで切り替えます。反対側の一覧へドラッグするときは <kbd>Ctrl</kbd> でコピー、同一ドライブ内なら <kbd>Shift</kbd> で移動できます。別ドライブから Rust 版の一覧へドロップすると、<kbd>Shift</kbd> を押していてもコピーになります。[左右分割と別ウィンドウ](docs/guide.md#左右分割と別ウィンドウ)
 
 ## キーボードで試す
 
@@ -78,6 +89,15 @@ Windows 11 x64、Rust 版 `2ff73ad` の Release ビルド、詳細表示、タ�
 本体の Working Set は中央値 **151.4 MiB** でした。最新の WPF 版との同条件での比較は未完了です。[測定条件・全結果・再現手順](docs/performance.md) · [設定共有前後の計測](docs/interoperability/report.md#性能測定)
 
 ## 試してみる
+
+### [v0.4.0 プレリリース](https://github.com/Koichi-Kobayashi/FastExplorer.Rust/releases/tag/v0.4.0_%282027-01-01%29)
+
+`FastExplorer.exe` をダウンロードしたフォルダーで新しい PowerShell を開き、次のコマンドを実行します。普段の設定とは別に保存されます。ファイルの操作は実物に反映されるので、コピーでお試しください。使い終えたら、この PowerShell を閉じてください。
+
+```powershell
+$env:FAST_EXPLORER_SETTINGS_DIR = Join-Path $env:LOCALAPPDATA 'FastExplorer-Preview-0.4.0'
+.\FastExplorer.exe
+```
 
 ### 開発環境
 
