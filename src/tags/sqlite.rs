@@ -592,13 +592,7 @@ impl Database {
         // 「再試行でタグの移動を保存」の通知は実際に移動した場合だけ。
         let retried_move = moves.is_some() && guards.is_some();
         let (mut tags, _private_guards) = if let Some(moves) = moves {
-            // 個人用の行は画面のスナップショットに含めない。待機前の行と照合
-            // できないので、ロック待ちのなかった操作だけを対象にする。
-            let mut private = if guards.is_none() {
-                private::Moves::new(&edit)
-            } else {
-                None
-            };
+            let mut private = private::Moves::new(&edit, before, guards.as_ref());
             relocate(&tx, moves, private.as_mut())?;
             (load(&tx)?, private)
         } else {

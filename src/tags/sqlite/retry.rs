@@ -23,6 +23,19 @@ fn conflict() -> io::Error {
 // 個人用タグへの同時書き込みは再試行を妨げない。
 type Assignments = BTreeMap<(String, i64), (u64, String)>;
 
+pub(super) struct Retried {
+    // 書き込み権を得てから再照合した実体を COMMIT まで保護する。
+    _files: Vec<File>,
+    pub(super) database_unchanged: bool,
+}
+
+// data_version は同じ接続の待機前後だけで比較する。取得できないときは
+// 個人用の追従を許可しない。共有タグは従来どおり割当単位で再照合する。
+fn data_version(c: &Connection) -> Option<i64> {
+    c.pragma_query_value(None, "data_version", |row| row.get(0))
+        .ok()
+}
+
 fn snapshot(
     c: &Connection,
     before: &Tags,
@@ -91,7 +104,7 @@ fn retry_edit<'a>(
     before: &Tags,
     edit: &Edit,
     resume: impl FnOnce() -> io::Result<Transaction<'a>>,
-) -> io::Result<(Transaction<'a>, Option<Vec<File>>)> {
+) -> io::Result<(Transaction<'a>, Option<Retried>)> {
     let paths = match edit {
         Edit::Add(_, Some(targets)) | Edit::Assign(_, targets, _) | Edit::Toggle(_, targets) => {
             targets.clone().paths()
@@ -154,7 +167,13 @@ fn retry_edit<'a>(
         return Err(io::Error::other("選択内容を確認してください"));
     }
     check_selection(edit)?;
-    Ok((tx, Some(files)))
+    Ok((
+        tx,
+        Some(Retried {
+            _files: files,
+            database_unchanged: false,
+        }),
+    ))
 }
 
 pub(super) fn begin<'a>(
@@ -163,7 +182,7 @@ pub(super) fn begin<'a>(
     edit: &Edit,
     pause: impl FnOnce(),
     mut wait_if_idle: impl FnMut(Duration, bool) -> bool,
-) -> io::Result<(Transaction<'a>, Option<Vec<File>>)> {
+) -> io::Result<(Transaction<'a>, Option<Retried>)> {
     let movement = match edit {
         Edit::Moved(steps, forward) => Some((steps, *forward)),
         Edit::Transferred(steps, _) => Some((steps, true)),
@@ -193,14 +212,20 @@ pub(super) fn begin<'a>(
     let timeout = Duration::from_millis(timeout.into());
     // 失敗した接続を再利用するため共有参照で開始する。呼び出し元では接続を
     // 排他借用し、BEGIN に成功した後のエラーや COMMIT は再実行しない。
-    let attempt = || {
+    let mut baseline = None;
+    let mut attempt = |record_version: bool| {
         c.busy_timeout(Duration::ZERO)?;
+        if record_version {
+            // 競合を検出した直後に相手が COMMIT する場合も見落とさないよう、
+            // 再試行可能な移動の最初の BEGIN より前に一度だけ記録する。
+            baseline = data_version(c);
+        }
         let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate);
         c.busy_timeout(timeout)?;
         tx
     };
     let started = Instant::now();
-    let first = match attempt() {
+    let first = match attempt(retryable && movement.is_some()) {
         Ok(tx) => return Ok((tx, None)),
         Err(e) if retryable && busy(&e) => e,
         Err(e) => return Err(db(e)),
@@ -211,7 +236,7 @@ pub(super) fn begin<'a>(
         pause();
         let remaining = || Duration::from_secs(30).saturating_sub(started.elapsed());
         loop {
-            match attempt() {
+            match attempt(false) {
                 Ok(tx) => return Ok(tx),
                 Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
                     let interval = remaining().min(Duration::from_millis(125));
@@ -309,7 +334,14 @@ pub(super) fn begin<'a>(
     if current != versions {
         return Err(conflict());
     }
-    Ok((tx, Some(files)))
+    let database_unchanged = baseline.is_some() && baseline == data_version(&tx);
+    Ok((
+        tx,
+        Some(Retried {
+            _files: files,
+            database_unchanged,
+        }),
+    ))
 }
 
 #[cfg(test)]

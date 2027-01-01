@@ -166,3 +166,52 @@ fn private_assignment_changed_by_another_connection_is_preserved_during_move_ret
     check(&c, id, &from, "2003")?;
     check(&c, shared, &to, "2002")
 }
+
+#[test]
+fn private_retry_requires_an_unchanged_database_and_the_rechecked_shared_path() -> io::Result<()> {
+    for peer in ["rollback", "unlock", "owner", "unrelated"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let c = connect(&root.join("data.db"))?;
+        let from = root.join("元");
+        let to = root.join("先");
+        fs::create_dir(&from)?;
+        let child = "共通の子.txt";
+        let sibling = "別の子.txt";
+        fs::write(from.join(child), "共有")?;
+        fs::write(from.join(sibling), "個人用のみ")?;
+        let id = owner(&c, "alice")?;
+        let other = owner(&c, "bob")?;
+        assign(&c, id, &from.join(child), "2001")?;
+        assign(&c, other, &from.join(sibling), "2002")?;
+        let shared = c.query_row(
+            "SELECT tag_id FROM tags JOIN tag_keys USING(tag_key_id) WHERE key='work' AND owner IS NULL",
+            [], |row| row.get(0)).map_err(db)?;
+        assign(&c, shared, &from.join(child), "2003")?;
+        let before = load(&c)?;
+        let edit = Edit::Transferred(prepare(&from, &to)?, Arc::default());
+        c.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
+        let (saved, retried) = Database::default().save_with_pause(root, &before, edit, || {
+            c.execute_batch(match peer {
+                "rollback" => "UPDATE tags SET owner='temporary' WHERE owner='alice'; ROLLBACK",
+                "unlock" => "COMMIT",
+                "owner" => "UPDATE tags SET owner='different' WHERE owner='alice'; COMMIT",
+                _ => "INSERT INTO meta(key,value) VALUES('other','change'); COMMIT",
+            })
+            .unwrap();
+        })?;
+        assert!(retried);
+        let expected = if matches!(peer, "rollback" | "unlock") {
+            &to
+        } else {
+            &from
+        };
+        check(&c, id, &expected.join(child), "2001")?;
+        check(&c, other, &from.join(sibling), "2002")?;
+        check(&c, shared, &to.join(child), "2003")?;
+        assert_eq!(saved.search(None, "").len(), 1);
+        assert_eq!(saved.badges(&to.join(child)).count(), 1);
+        assert_eq!(saved.badges(&to.join(sibling)).count(), 0);
+    }
+    Ok(())
+}
