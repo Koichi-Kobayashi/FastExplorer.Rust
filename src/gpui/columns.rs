@@ -49,6 +49,14 @@ const MIN_WIDTHS: [u16; 7] = [120, 92, 60, 76, 92, 64, 64];
 const MAX_FOLDERS: usize = 10_000;
 pub const HEADER: f32 = 29.;
 
+// 通常版と同様、強調する列の範囲を広げてもファイルを開く範囲は広げない。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RowHit {
+    Item,
+    SelectOnly,
+    Background,
+}
+
 // パスを GPUI の列幅設定に書き込まない。幅の照合には egui と同じ識別値を使う。
 fn folder_key(path: &Path) -> u64 {
     let mut hash = DefaultHasher::new();
@@ -229,6 +237,24 @@ impl Columns {
                 };
                 (c, width)
             })
+    }
+
+    pub(super) fn row_hit(&self, x: Pixels, name_only: bool) -> RowHit {
+        // 名前列の幅 0 は残り幅に伸びる指定。ヘッダーと行は同じセル配置なので、
+        // 横スクロールや分割後も、描画済みの名前セルと同じウィンドウ座標で判定する。
+        if self.mode() != Mode::Details
+            || self
+                .bounds
+                .borrow()
+                .first()
+                .is_some_and(|name| x >= name.left() && x < name.right())
+        {
+            RowHit::Item
+        } else if name_only {
+            RowHit::Background
+        } else {
+            RowHit::SelectOnly
+        }
     }
 
     pub fn minimum_width(&self) -> f32 {
@@ -648,6 +674,32 @@ mod tests {
             restored.columns().find(|c| c.0 == Column::Size).unwrap().1,
             180.
         );
+    }
+
+    #[test]
+    fn name_hit_uses_rendered_bounds_for_auto_width_scrolled_and_split_lists() {
+        let mut c = Columns::from_json(&json!({}));
+        assert_eq!(c.columns().next(), Some((Column::Name, 0.)));
+        for (left, width) in [(375., 298.), (-82., 240.), (923., 182.5)] {
+            *c.bounds.borrow_mut() = vec![Bounds::new(
+                gpui::point(px(left), px(88.)),
+                gpui::size(px(width), px(HEADER)),
+            )];
+            let edge = left + width;
+            for name_only in [false, true] {
+                assert_eq!(c.row_hit(px(left), name_only), RowHit::Item);
+                assert_eq!(c.row_hit(px(edge - 0.5), name_only), RowHit::Item);
+                let other = if name_only {
+                    RowHit::Background
+                } else {
+                    RowHit::SelectOnly
+                };
+                assert_eq!(c.row_hit(px(edge), name_only), other);
+                assert_eq!(c.row_hit(px(edge + 90.), name_only), other);
+            }
+        }
+        c.toggle_icons();
+        assert_eq!(c.row_hit(px(1600.), true), RowHit::Item);
     }
 
     #[test]

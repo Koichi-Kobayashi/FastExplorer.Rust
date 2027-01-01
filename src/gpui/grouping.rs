@@ -96,6 +96,7 @@ impl Explorer {
             .hover(|s| s.bg(rgb(p.hover)))
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
                 glyph(if item.folded { "\u{e76c}" } else { "\u{e70d}" })
                     .text_size(px(11.))

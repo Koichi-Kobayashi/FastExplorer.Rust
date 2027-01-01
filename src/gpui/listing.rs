@@ -1,7 +1,7 @@
 //! 表示中の行だけを組み立てる。アイコン表示では横一列のタイルを仮想化の一行とする。
 use super::{
     Explorer,
-    columns::{Columns, HEADER, Mode},
+    columns::{Columns, HEADER, Mode, RowHit},
     model::{Action, Tab},
     view::{Palette, glyph},
 };
@@ -515,6 +515,7 @@ impl Explorer {
             .map_or_else(|| tab.selected(i), |m| m.selected(tab, i));
         let mode = self.columns.mode();
         let tile = mode != Mode::Details;
+        let highlight_name = !tile && self.general.name_only;
         let mut row = div()
             .id(("file", i))
             .h(px(self.columns.row_height()))
@@ -532,8 +533,10 @@ impl Explorer {
                 d.w(px(self.columns.tile_width())).flex_shrink_0()
             })
             .when(mode.vertical(), |d| d.flex_col().justify_center())
-            .when(selected, |d| d.bg(rgb(p.select)))
-            .when(!selected, |d| d.hover(|s| s.bg(rgb(p.hover))));
+            .when(!highlight_name && selected, |d| d.bg(rgb(p.select)))
+            .when(!highlight_name && !selected, |d| {
+                d.hover(|s| s.bg(rgb(p.hover)))
+            });
         let Some(entry) = tab.entry(i) else {
             return row;
         };
@@ -592,7 +595,19 @@ impl Explorer {
                 row = if editing {
                     row.child(name)
                 } else {
-                    row.child(self.drag_source(name.id(("drag-name", i)), i, p, cx))
+                    let name = name
+                        .id(("drag-name", i))
+                        .when(highlight_name && selected, |d| d.bg(rgb(p.select)))
+                        .when(highlight_name && !selected, |d| {
+                            d.hover(|s| s.bg(rgb(p.hover)))
+                        });
+                    let name = self.drag_source(name, i, p, cx);
+                    // サイズや日付の上にドロップしたファイルを子フォルダーに入れない。
+                    row.child(if entry.directory {
+                        self.drop_target(name, Some(i), p, cx)
+                    } else {
+                        name
+                    })
                 };
             }
             for (col, width) in columns {
@@ -614,7 +629,7 @@ impl Explorer {
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_click(|_, _, cx| cx.stop_propagation());
         }
-        if entry.directory {
+        if tile && entry.directory {
             row = self.drop_target(row, Some(i), p, cx);
         }
         row.when(entry.hidden, |d| d.opacity(0.68))
@@ -622,13 +637,16 @@ impl Explorer {
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.file_menu(Some(i), e.position, window, cx);
+                    let row = (this.row_hit(e.position) == RowHit::Item).then_some(i);
+                    this.file_menu(row, e.position, window, cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(move |this, _, window, cx| {
-                    if this.tab().entry(i).is_some_and(|e| e.directory) {
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    if this.row_hit(e.position) == RowHit::Item
+                        && this.tab().entry(i).is_some_and(|e| e.directory)
+                    {
                         this.open(i, true, window, cx);
                     }
                 }),
@@ -640,23 +658,20 @@ impl Explorer {
                 cx.stop_propagation();
                 this.focus_list(window, cx);
                 let mods = event.modifiers();
-                let name_column = this.columns.columns().next();
-                if this.general.name_only
-                    && this.columns.mode() == super::columns::Mode::Details
-                    && let Some((_, width)) = name_column
-                    && this.marquee_point(event.position()).x >= px(width)
-                {
+                let hit = this.row_hit(event.position());
+                let double = event.click_count() == 2 && !mods.control && !mods.shift;
+                if hit == RowHit::Background {
                     this.pages[this.active].tab.clear_selection();
-                    if event.click_count() == 2 {
-                        this.go(Action::Up, cx);
-                    }
-                    return;
+                } else {
+                    this.pages[this.active]
+                        .tab
+                        .select(i, mods.control, mods.shift);
                 }
-                this.pages[this.active]
-                    .tab
-                    .select(i, mods.control, mods.shift);
-                if event.click_count() == 2 && !mods.control && !mods.shift {
-                    this.open(i, false, window, cx);
+                if double {
+                    match hit {
+                        RowHit::Item => this.open(i, false, window, cx),
+                        RowHit::SelectOnly | RowHit::Background => this.go(Action::Up, cx),
+                    }
                 }
             }))
     }
@@ -768,12 +783,24 @@ impl Explorer {
         position - handle.bounds().origin - handle.offset()
     }
 
+    fn row_hit(&self, position: Point<Pixels>) -> RowHit {
+        self.columns.row_hit(position.x, self.general.name_only)
+    }
+
     fn start_selection(&mut self, e: &MouseDownEvent) {
         self.icons.file_drag = false;
+        self.icons.marquee = None;
         if self.tab().len() == 0 || self.tab().loading {
             return;
         }
         let start = self.marquee_point(e.position);
+        // 見出しは自身でマウス入力を消費する。最終行より下は両モードとも余白。
+        if self.columns.mode() == Mode::Details
+            && start.y < px(self.tab().lines() as f32 * self.columns.row_height())
+            && self.row_hit(e.position) != RowHit::Background
+        {
+            return;
+        }
         self.icons.marquee = Some(Marquee {
             start,
             end: start,
