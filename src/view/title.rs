@@ -271,13 +271,15 @@ unsafe extern "system" fn callback(
             // 通常描画時に保存済みのシーケンス番号との比較だけを行う。
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
         }
-        if matches!(msg, WM_DEVICECHANGE | WM_SETTINGCHANGE) {
+        if msg == WM_DEVICECHANGE || super::theme::settings_changed(msg) {
             if msg == WM_DEVICECHANGE {
                 crate::app::network_load::invalidate_drives();
-            } else {
-                super::theme::invalidate();
+            } else if msg == WM_SETTINGCHANGE {
+                crate::dates::invalidate_region();
             }
-            PLACES_CHANGED.set(true);
+            if matches!(msg, WM_DEVICECHANGE | WM_SETTINGCHANGE) {
+                PLACES_CHANGED.set(true);
+            }
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
         }
         if msg == WM_NCHITTEST

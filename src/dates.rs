@@ -2,7 +2,7 @@
 //! 時刻の比較はUTC、日付が今日かどうかはWindowsのローカル時刻で判定する。
 use fast_explorer::entries::local_time;
 use std::{
-    sync::LazyLock,
+    cell::RefCell,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use windows::{
@@ -40,7 +40,22 @@ struct Separators {
     time: String,
 }
 
-static REGIONAL: LazyLock<Separators> = LazyLock::new(|| Separators::read(PCWSTR::null(), 0));
+thread_local! {
+    static REGIONAL: RefCell<Option<Separators>> = const { RefCell::new(None) };
+}
+
+// Windows の設定変更通知を受けた UI スレッドで、次の表示時にだけ再取得する。
+pub(crate) fn invalidate_region() {
+    REGIONAL.with_borrow_mut(|current| *current = None);
+}
+
+fn regional_time(dt: &SYSTEMTIME, seconds: bool) -> String {
+    REGIONAL.with_borrow_mut(|current| {
+        current
+            .get_or_insert_with(|| Separators::read(PCWSTR::null(), 0))
+            .format(dt, seconds)
+    })
+}
 
 impl Separators {
     fn read(locale: PCWSTR, flags: u32) -> Self {
@@ -74,7 +89,7 @@ impl Separators {
 // プロパティは一覧の相対時刻や秒の省略を適用しない。
 pub(crate) fn property_time(time: u64) -> String {
     local_time(time)
-        .map(|dt| REGIONAL.format(&dt, true))
+        .map(|dt| regional_time(&dt, true))
         .unwrap_or_default()
 }
 
@@ -152,7 +167,7 @@ impl Clock {
         let (y, m, d) = (dt.wYear, dt.wMonth, dt.wDay);
         let (h, min, s) = (dt.wHour, dt.wMinute, dt.wSecond);
         match self.format {
-            Format::System => REGIONAL.format(&dt, false),
+            Format::System => regional_time(&dt, false),
             Format::Universal => format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}"),
             Format::App => self.app_date(&dt, short_time(&dt)),
         }
@@ -344,17 +359,35 @@ mod tests {
         assert!(c.text(c.now - 86400 * SECOND).contains('年'));
     }
     #[test]
+    fn refresh_region_updates_list_and_properties_without_restarting() {
+        let c = Clock::new(Format::System);
+        let old = Separators {
+            date: "~".into(),
+            time: "!".into(),
+        };
+        let (short, long) = (old.format(&c.today, false), old.format(&c.today, true));
+        REGIONAL.set(Some(old));
+        let cached = (c.text(c.now), property_time(c.now));
+        invalidate_region();
+        assert_eq!(cached, (short, long));
+        let current = Separators::read(PCWSTR::null(), 0);
+        assert_eq!(c.text(c.now), current.format(&c.today, false));
+        assert_eq!(property_time(c.now), current.format(&c.today, true));
+    }
+
+    #[test]
     fn numeric_formats_keep_field_order_and_do_not_schedule_animation() {
+        let expected = Separators::read(PCWSTR::null(), 0);
         let mut c = Clock::new(Format::System);
         let system = c.text(c.now);
         assert_eq!(
             system.len(),
-            13 + 2 * REGIONAL.date.len() + REGIONAL.time.len()
+            13 + 2 * expected.date.len() + expected.time.len()
         );
-        assert!(system.contains(&REGIONAL.date));
+        assert!(system.contains(&expected.date));
         assert_eq!(
             property_time(c.now),
-            format!("{system}{}{:02}", REGIONAL.time, c.today.wSecond)
+            format!("{system}{}{:02}", expected.time, c.today.wSecond)
         );
         assert_eq!(c.refresh_after(c.now), None);
         c.format = Format::Universal;

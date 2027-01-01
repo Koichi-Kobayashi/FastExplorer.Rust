@@ -6,7 +6,10 @@ use windows::Win32::{
     Graphics::Gdi::{COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor},
     UI::{
         Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-        WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW},
+        WindowsAndMessaging::{
+            SPI_GETHIGHCONTRAST, SystemParametersInfoW, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE,
+            WM_THEMECHANGED,
+        },
     },
 };
 
@@ -15,7 +18,20 @@ thread_local! {
     static PALETTE: Cell<Option<(bool, Scheme, Palette)>> = const { Cell::new(None) };
 }
 
-pub(super) fn invalidate() {
+// 配色だけが変わる通知でも、前のコントラスト設定を使い続けない。
+pub(super) fn settings_changed(message: u32) -> bool {
+    if matches!(
+        message,
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE
+    ) {
+        invalidate();
+        true
+    } else {
+        false
+    }
+}
+
+fn invalidate() {
     HIGH_CONTRAST.set(None);
     PALETTE.set(None);
 }
@@ -135,6 +151,20 @@ pub(super) fn palette(dark: bool, colors: Scheme) -> Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_color_notifications_discard_both_cached_values() {
+        for message in [WM_SETTINGCHANGE, WM_THEMECHANGED, WM_SYSCOLORCHANGE] {
+            HIGH_CONTRAST.set(Some(false));
+            let _ = Palette::themed(false, Scheme::default());
+            assert!(!settings_changed(0));
+            assert!(PALETTE.get().is_some());
+            assert_eq!(HIGH_CONTRAST.get(), Some(false));
+            assert!(settings_changed(message));
+            assert!(PALETTE.get().is_none());
+            assert!(HIGH_CONTRAST.get().is_none());
+        }
+    }
 
     #[test]
     fn wpf_palette_follows_system_changes_independently_in_two_windows() -> std::io::Result<()> {
