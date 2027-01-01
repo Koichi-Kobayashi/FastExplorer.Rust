@@ -654,196 +654,6 @@ impl Review {
             Message::DropDone(Arc::new(failed)),
         );
     }
-    pub fn show(&mut self, ui: &Ui, out: &mut Vec<Message>, icons: &mut crate::app::IconCache) {
-        if !self.acknowledged && self.plan.has_notice() {
-            self.show_notice(ui, out);
-            return;
-        }
-        // 詳細を読んでいる間は一覧の決定・キャンセル操作にキーを渡さない。
-        if let Some(index) = self.inspecting {
-            if self.show_comparison(ui, index) {
-                self.inspecting = None;
-            }
-            return;
-        }
-        let mut cancel = false;
-        let response =
-            egui::Modal::new(egui::Id::unique("transfer-conflicts")).show(ui.ctx(), |ui| {
-                let size = ui.ctx().content_rect().size();
-                ui.set_width((size.x - 74.).clamp(430., 896.));
-                ui.spacing_mut().item_spacing = egui::vec2(8., 6.);
-                ui.heading(review::summary(
-                    self.choices.len(),
-                    self.plan.layout.delegated().len() != 0,
-                ));
-                let verb = match self.plan.routing.mode {
-                    Mode::Move => tr("移動先"),
-                    Mode::Copy => tr("コピー先"),
-                    Mode::Mixed => tr("転送先"),
-                };
-                let path = format!("{verb}　{}", self.plan.destination.display());
-                ui.add(egui::Label::new(path.as_str()).truncate())
-                    .on_hover_text(&path);
-                // 一括操作は言語によって長くなる。比較行の高さを変えず、ここだけ折り返す。
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(tr("すべてに適用"));
-                    for (choice, text) in OPTIONS {
-                        if ui.button(tr(text)).clicked() {
-                            self.choices.fill(choice);
-                            self.pending = 0;
-                        }
-                    }
-                    if ui.button(tr("選択を解除")).clicked() {
-                        self.choices.fill(Choice::Pending);
-                        self.pending = self.choices.len();
-                    }
-                });
-                ui.separator();
-                let clock = crate::dates::Clock::new(crate::dates::Format::Universal);
-                // 展開は1件だけ。表示行を1つ差し込むことで、全件の高さの計算や再構成を避ける。
-                let expanded = self.expanded;
-                let count = self.choices.len() + usize::from(expanded.is_some());
-                crate::view::ScrollArea::vertical()
-                    .id_salt("transfer-list")
-                    .max_height((size.y - 254.).clamp(108., 520.))
-                    .show_rows(ui, 110., count, |ui, rows| {
-                        for pos in rows {
-                            let (index, detail) = review::row_at(pos, expanded);
-                            let conflict = &self.plan.conflicts[index];
-                            let source = &self.plan.paths[conflict.index];
-                            if detail {
-                                ui.push_id(("paths", index), |ui| {
-                                    review::inline_paths(ui, source, conflict);
-                                });
-                                continue;
-                            }
-                            let mut header = review::Header {
-                                expanded: expanded == Some(index),
-                                image: icons.file_image(source),
-                            };
-                            let choice = &mut self.choices[index];
-                            let pending = *choice == Choice::Pending;
-                            ui.push_id(index, |ui| {
-                                ui.allocate_ui(egui::vec2(ui.available_width(), 110.), |ui| {
-                                    if conflict.row(
-                                        ui,
-                                        source,
-                                        &self.plan.destination,
-                                        &clock,
-                                        choice,
-                                        &mut header,
-                                    ) {
-                                        self.inspecting = Some(index);
-                                    }
-                                });
-                            });
-                            if header.expanded != (expanded == Some(index)) {
-                                self.expanded = header.expanded.then_some(index);
-                            }
-                            if pending && *choice != Choice::Pending {
-                                self.pending -= 1;
-                            }
-                        }
-                    });
-                ui.separator();
-                ui.weak(tr("置換は元に戻せません。"));
-                ui.horizontal(|ui| {
-                    let ready = self.pending == 0 && self.plan.ready(&self.choices);
-                    if self.pending != 0 {
-                        ui.label(fill("未選択 {0} 件", self.pending));
-                    } else if !ready {
-                        ui.label(tr("比較情報を確認してください"));
-                    } else {
-                        ui.label(tr("すべて選択済み"));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(tr("キャンセル")).clicked() {
-                            cancel = true;
-                        }
-                        if ui
-                            .add_enabled(ready, egui::Button::new(tr("続行")))
-                            .clicked()
-                        {
-                            out.push(Message::ResolveTransfer(true));
-                        }
-                    });
-                });
-            });
-        if response.should_close() || cancel {
-            out.clear();
-            out.push(Message::ResolveTransfer(false));
-        }
-    }
-}
-
-const OPTIONS: [(Choice, &str); 3] = [
-    (Choice::Replace, "置換"),
-    (Choice::Skip, "スキップ"),
-    (Choice::Both, "両方保持"),
-];
-
-impl Conflict {
-    fn row(
-        &self,
-        ui: &mut Ui,
-        source: &Path,
-        root: &Path,
-        clock: &crate::dates::Clock,
-        choice: &mut Choice,
-        header: &mut review::Header,
-    ) -> bool {
-        ui.spacing_mut().item_spacing.y = 3.;
-        // 同名ファイルでもサブフォルダーで判別できる。ホバーで省略前のパスを示す。
-        let title = self
-            .target
-            .strip_prefix(root)
-            .unwrap_or(&self.target)
-            .display()
-            .to_string();
-        let from = tr("元");
-        let to = tr("先");
-        ui.horizontal(|ui| {
-            header.show(ui);
-            ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate())
-                .on_hover_text(format!(
-                    "{from}　{}\n{to}　{}",
-                    source.display(),
-                    self.target.display()
-                ));
-        });
-        match self.details.get() {
-            Some(Ok(Details(a, b, _))) => {
-                ui.add(egui::Label::new(review::line(clock, from, a, b)).truncate())
-                    .on_hover_text(source.display().to_string());
-                ui.add(egui::Label::new(review::line(clock, to, b, a)).truncate())
-                    .on_hover_text(self.target.display().to_string());
-            }
-            Some(Err(e)) => {
-                let message = tr("比較できません。スキップまたはキャンセルしてください。");
-                ui.add(egui::Label::new(message).truncate())
-                    .on_hover_text(format!("{message}\n{e}"));
-                ui.add_space(19.);
-            }
-            None => {
-                ui.label(tr("比較情報を取得中…"));
-                ui.add_space(19.);
-            }
-        }
-        ui.horizontal(|ui| {
-            for (action, text) in OPTIONS {
-                if action == Choice::Replace
-                    && let Some(Ok(Details(_, _, Err(error)))) = self.details.get()
-                {
-                    ui.add_enabled(false, egui::Button::selectable(false, tr(text)))
-                        .on_disabled_hover_text(error);
-                } else {
-                    ui.selectable_value(choice, action, tr(text));
-                }
-            }
-            ui.button(tr("詳細")).clicked()
-        })
-        .inner
-    }
 }
 
 #[cfg(test)]
@@ -917,21 +727,26 @@ mod tests {
             ctx.run_ui(input.clone(), &mut draw).textures_delta.clear();
             let mut frame = ctx.run_ui(input, draw);
             frame.textures_delta.clear();
-            let from = format!("{}　6 {}", tr("元"), tr("バイト"));
             for expected in [
                 fill("同じ名前のファイルが {0} 件あります", 1),
                 fill("未選択 {0} 件", 1),
                 tr("選択を解除").to_owned(),
                 tr("キャンセル").to_owned(),
                 name.to_owned(),
-                from.clone(),
-                format!("{}　4 {}", tr("先"), tr("バイト")),
+                tr("元のファイル").to_owned(),
+                tr("既存のファイル").to_owned(),
+                tr("新しい").to_owned(),
+                format!("6 {}", tr("バイト")),
+                format!("4 {}", tr("バイト")),
+                tr("元のファイルで上書き").to_owned(),
+                tr("既存のファイルを残す").to_owned(),
+                tr("別名で追加").to_owned(),
             ] {
                 assert!(
                     frame.shapes.iter().any(|shape| {
                         matches!(&shape.shape, egui::Shape::Text(t)
-                        if t.galley.text().starts_with(&expected)
-                            && (expected != from || t.galley.text().ends_with(tr("新しい")))
+                        if t.galley.text() == expected
+                            && screen.contains(t.pos + t.galley.size())
                             && screen.contains(t.pos)
                             && t.pos.x + t.galley.size().x <= screen.right())
                     }),

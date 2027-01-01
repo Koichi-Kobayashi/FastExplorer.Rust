@@ -492,11 +492,17 @@ Visual Studio Code で開く|Open in Visual Studio Code|在 Visual Studio Code �
 置換は元に戻せません。|Replacing files cannot be undone.|替换文件后无法撤销。|No se puede deshacer el reemplazo de archivos.|Das Ersetzen von Dateien kann nicht rückgängig gemacht werden.|Le remplacement des fichiers est irréversible.|파일 바꾸기는 실행 취소할 수 없습니다.|फ़ाइलें बदलने की क्रिया पूर्ववत नहीं की जा सकती।
 未選択 {0} 件|Undecided ({0})|尚未选择 {0} 项|Sin decidir ({0})|Noch offen ({0})|En attente d’un choix ({0})|미선택 {0}개|चयन बाकी है ({0})
 比較情報を確認してください|Check the file comparison.|请检查文件对比信息。|Revisa la comparación de archivos.|Bitte prüfen Sie den Dateivergleich.|Vérifiez la comparaison des fichiers.|파일 비교 정보를 확인하세요.|फ़ाइलों की तुलना की जानकारी जाँचें।
+置換できません|Cannot replace|无法替换|No se puede reemplazar|Ersetzen nicht möglich|Remplacement impossible|바꿀 수 없음|बदला नहीं जा सकता
 すべて選択済み|All choices made|已完成全部选择|Todo decidido|Alle Entscheidungen getroffen|Tous les choix sont faits|모두 선택됨|सभी विकल्प चुन लिए गए हैं
 元|Source|源|Origen|Quelle|Source|원본|स्रोत
 先|Destination|目标|Destino|Ziel|Destination|대상|गंतव्य
 バイト|bytes|字节|bytes|Bytes|octets|바이트|बाइट
 新しい|Newer|较新|Más reciente|Neuer|Plus récent|더 최신|ज़्यादा नया
+元のファイル|Source file|源文件|Archivo de origen|Quelldatei|Fichier source|원본 파일|स्रोत फ़ाइल
+既存のファイル|Existing file|现有文件|Archivo existente|Vorhandene Datei|Fichier existant|기존 파일|मौजूदा फ़ाइल
+元のファイルで上書き|Overwrite with the source|用源文件覆盖|Sobrescribir con el original|Mit der Quelle überschreiben|Écraser avec la source|원본 파일로 덮어쓰기|स्रोत फ़ाइल से बदलें
+既存のファイルを残す|Keep the existing file|保留现有文件|Conservar el archivo existente|Vorhandene Datei behalten|Garder le fichier existant|기존 파일 유지|मौजूदा फ़ाइल रखें
+別名で追加|Add under a new name|以新名称添加|Añadir con otro nombre|Unter neuem Namen ablegen|Ajouter sous un autre nom|다른 이름으로 추가|नए नाम से जोड़ें
 比較できません。スキップまたはキャンセルしてください。|Can’t compare files. Skip or cancel.|无法比较文件。请跳过或取消。|No se pueden comparar los archivos. Omite o cancela.|Dateivergleich nicht möglich. Überspringen oder abbrechen.|Comparaison impossible. Ignorez le fichier ou annulez.|파일을 비교할 수 없습니다. 건너뛰거나 취소하세요.|फ़ाइलों की तुलना नहीं की जा सकी। छोड़ें या रद्द करें।
 比較情報を取得中…|Getting file details…|正在获取比较信息…|Obteniendo datos para la comparación…|Vergleichsdaten werden abgerufen…|Récupération des données de comparaison…|비교 정보 가져오는 중…|तुलना के लिए जानकारी ली जा रही है…
 比較情報または選択が不足しています|Some comparison details or choices are missing.|缺少部分比较信息或选择。|Faltan datos de comparación o decisiones.|Vergleichsdaten oder Entscheidungen fehlen.|Il manque des informations de comparaison ou des choix.|비교 정보 또는 선택 사항이 누락되었습니다.|तुलना की कुछ जानकारी या विकल्प छूट गए हैं।

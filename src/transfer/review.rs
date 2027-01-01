@@ -1,5 +1,6 @@
 //! 競合の確認中にファイルを開き直さない。比較ワーカーの結果を一覧と詳細で共有する。
 use super::*;
+mod dialog;
 
 pub(super) fn summary(count: usize, incomplete: bool) -> String {
     if incomplete {
@@ -42,13 +43,13 @@ impl Header {
         if ui.small_button(arrow).on_hover_text(tr("詳細")).clicked() {
             self.expanded = !self.expanded;
         }
-        let (icon, _) = ui.allocate_exact_size(egui::vec2(18., 18.), egui::Sense::hover());
+        let (icon, _) = ui.allocate_exact_size(egui::vec2(24., 24.), egui::Sense::hover());
         if let Some(id) = self.image {
             let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.));
             ui.painter()
                 .image(id, icon.shrink(1.), uv, egui::Color32::WHITE);
         } else {
-            crate::view::glyph(ui, icon, '\u{e7c3}', ui.visuals().text_color(), 16.);
+            crate::view::glyph(ui, icon, '\u{e7c3}', ui.visuals().hyperlink_color, 20.);
         }
     }
 }
@@ -176,6 +177,207 @@ mod tests {
     #[test]
     fn inline_comparison_displays_both_paths_and_folds_without_changing_the_choice() {
         check_comparison(true);
+    }
+
+    #[test]
+    fn conflict_actions_allow_individual_changes_after_bulk_selection() -> std::io::Result<()> {
+        check_actions(2)
+    }
+
+    #[test]
+    fn single_conflict_choices_can_be_changed_or_cleared_without_submitting() -> std::io::Result<()>
+    {
+        check_actions(1)
+    }
+
+    // 文字のベースラインではなく、各ラベルを囲むパネルと選択欄の中央を比べる。
+    fn control_centers(frame: &egui::FullOutput, key: &str) -> Vec<f32> {
+        frame
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                let egui::Shape::Text(text) = &s.shape else {
+                    return None;
+                };
+                if text.galley.text() != tr(key) {
+                    return None;
+                }
+                let point = text.pos + text.galley.size() * 0.5;
+                frame
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Rect(r) if r.rect.contains(point) => Some(r.rect),
+                        _ => None,
+                    })
+                    .min_by(|a, b| a.area().total_cmp(&b.area()))
+                    .map(|r| r.center().y)
+            })
+            .collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn row_menus_align_with_comparison_panels_at_each_dpi() -> std::io::Result<()> {
+        let (_root, mut review) = sample_conflicts(2)?;
+        for scale in [1., 1.25, 1.5, 2.] {
+            let ctx = egui::Context::default();
+            crate::view::install_fonts(&ctx);
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(770., 600.),
+                )),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut draw = |ui: &mut Ui| review.show(ui, &mut Vec::new(), &mut Default::default());
+            ctx.run_ui(input.clone(), &mut draw).textures_delta.clear();
+            let mut frame = ctx.run_ui(input, draw);
+            frame.textures_delta.clear();
+            let panels = control_centers(&frame, "既存のファイル");
+            let menus = control_centers(&frame, "操作を選択…");
+            assert_eq!(panels.len(), 2);
+            assert_eq!(menus.len(), 3); // 先頭は一括操作
+            for (panel, menu) in panels.iter().zip(&menus[1..]) {
+                assert!((panel - menu).abs() * scale <= 1., "{scale} {panel} {menu}");
+            }
+        }
+        Ok(())
+    }
+
+    fn sample_conflicts(count: usize) -> std::io::Result<(tempfile::TempDir, Review)> {
+        let root = tempfile::tempdir()?;
+        let dest = root.path().join("受け取り");
+        std::fs::create_dir(&dest)?;
+        let paths = ["資料.pdf", "写真.jpg"].map(|name| root.path().join(name));
+        for path in &paths {
+            std::fs::write(path, b"source")?;
+            std::fs::write(dest.join(path.file_name().unwrap()), b"destination")?;
+        }
+        let plan = Plan::new(paths[..count].to_vec(), dest, false, None);
+        for conflict in &plan.conflicts {
+            conflict
+                .details
+                .set(conflict.read(&plan.paths[conflict.index]))
+                .unwrap();
+        }
+        let review = Review {
+            inspecting: None,
+            expanded: None,
+            extended: false,
+            retry: false,
+            plan: Arc::new(plan),
+            acknowledged: true,
+            choices: vec![Choice::Pending; count],
+            pending: count,
+            cancel: Arc::default(),
+        };
+        Ok((root, review))
+    }
+
+    fn check_actions(count: usize) -> std::io::Result<()> {
+        use egui::{Event, Pos2};
+        let (_root, mut review) = sample_conflicts(count)?;
+        let ctx = egui::Context::default();
+        crate::view::install_fonts(&ctx);
+        let draw = |review: &mut Review, events| {
+            let input = egui::RawInput {
+                events,
+                predicted_dt: 0.1,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(770., 600.),
+                )),
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let mut frame = ctx.run_ui(input, |ui| {
+                review.show(ui, &mut out, &mut Default::default())
+            });
+            frame.textures_delta.clear();
+            assert!(out.is_empty(), "選択だけでは転送しない");
+            frame
+        };
+        let click = |review: &mut Review, key: &str, index: usize| {
+            // 再び開いたメニューの配置が確定してから、移動・押下・解放を別フレームで送る。
+            let _ = draw(review, vec![]);
+            let frame = draw(review, vec![]);
+            let pos = frame
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == tr(key) => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .nth(index)
+                .unwrap_or_else(|| panic!("操作 {key} [{index}]"));
+            let _ = draw(review, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = draw(
+                    review,
+                    vec![Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+        click(&mut review, "続行", 0);
+        if count == 1 {
+            for (label, choice) in [
+                ("置換", Choice::Replace),
+                ("スキップ", Choice::Skip),
+                ("両方保持", Choice::Both),
+            ] {
+                click(&mut review, label, 0);
+                assert_eq!(review.choices, [choice]);
+                assert_eq!(review.pending, 0);
+            }
+            click(&mut review, "選択を解除", 0);
+            assert_eq!(review.choices, [Choice::Pending]);
+            assert_eq!(review.pending, 1);
+            click(&mut review, "続行", 0);
+            return Ok(());
+        }
+        click(&mut review, "操作を選択…", 0);
+        click(&mut review, "スキップ", 0);
+        assert_eq!(review.choices, [Choice::Skip, Choice::Skip]);
+        assert_eq!(review.pending, 0);
+        click(&mut review, "スキップ", 1);
+        click(&mut review, "選択を解除", 0);
+        assert_eq!(review.choices, [Choice::Skip, Choice::Pending]);
+        assert_eq!(review.pending, 1);
+        click(&mut review, "操作を選択…", 1);
+        click(&mut review, "両方保持", 0);
+        assert_eq!(review.choices, [Choice::Skip, Choice::Both]);
+        assert_eq!(review.pending, 0);
+        // サイズ・日時は表示できても置換できない行は一括選択後も特定できる。
+        let plan = Arc::get_mut(&mut review.plan).unwrap();
+        let data = plan.conflicts[1]
+            .details
+            .get_mut()
+            .unwrap()
+            .as_mut()
+            .unwrap();
+        data.2 = Err("確認できません".into());
+        click(&mut review, "操作を選択…", 0);
+        click(&mut review, "置換", 0);
+        assert_eq!(review.choices, [Choice::Replace, Choice::Replace]);
+        assert!(!review.plan.ready(&review.choices));
+        click(&mut review, "続行", 0);
+        click(&mut review, "置換できません", 0);
+        click(&mut review, "スキップ", 0);
+        assert_eq!(review.choices, [Choice::Replace, Choice::Skip]);
+        assert!(review.plan.ready(&review.choices));
+        Ok(())
     }
 
     fn check_comparison(inline: bool) {
