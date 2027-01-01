@@ -139,9 +139,6 @@ impl TaggedSelection {
                 return Operation::Clipboard(self.paths(), action == Action::Cut).run();
             }
             Action::CopyPath => Command::CopyPaths,
-            Action::GroupProperties if self.selection.count(self.rows.len()) > 1 => {
-                Command::Properties
-            }
             Action::OpenWith if self.selection.count(self.rows.len()) == 1 => Command::OpenWith,
             _ => return Err(invalid.into()),
         };

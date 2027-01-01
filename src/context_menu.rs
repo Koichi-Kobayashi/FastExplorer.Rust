@@ -53,6 +53,7 @@ pub enum RowCommand {
     // 右クリック前後で選択パスを取り直さず、表示前に取得した削除計画を使う。
     Recycle,
     Shell(Command),
+    Properties,
     Action(Action),
 }
 
@@ -159,7 +160,7 @@ fn entries(directory: bool, single: bool) -> Vec<(Item, RowCommand)> {
         items.push((Item::PinToStart, RowCommand::PinToStart));
     }
     items.push((Item::Delete, RowCommand::Recycle));
-    items.push((Item::Properties, Shell(Command::Properties)));
+    items.push((Item::Properties, RowCommand::Properties));
     items
 }
 

@@ -3,6 +3,7 @@
 use super::*;
 pub mod associations;
 pub mod extensions;
+mod properties;
 mod sharing;
 use windows::{
     Win32::{
@@ -16,7 +17,6 @@ use windows::{
 pub enum Command {
     OpenWith,
     CopyPaths,
-    Properties,
 }
 
 fn lines(paths: &[PathBuf]) -> OsString {
@@ -32,10 +32,6 @@ fn lines(paths: &[PathBuf]) -> OsString {
 }
 
 impl Command {
-    pub fn may_modify(self) -> bool {
-        matches!(self, Self::Properties)
-    }
-
     pub fn run(self, paths: &[PathBuf]) -> Result<()> {
         let Some(first) = paths.first() else {
             return Err(E_INVALIDARG.into());
@@ -62,11 +58,6 @@ impl Command {
                 };
                 unsafe { SHOpenWithDialog(None, &info) }
             }
-            Self::Properties => unsafe {
-                let items = Prepared::new(paths)?.items()?;
-                let data: IDataObject = items.BindToHandler(None, &BHID_DataObject)?;
-                SHMultiFileProperties(&data, 0)
-            },
             Self::CopyPaths => unreachable!(),
         };
         match result {

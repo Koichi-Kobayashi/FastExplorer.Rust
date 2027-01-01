@@ -1,5 +1,5 @@
 //! タグタブには異なる親フォルダーの項目が並ぶ。通常の一覧とは別に絶対パスを保持する。
-use super::{Explorer, Generation, Message, Tab, Tags, Task, Workers};
+use super::{Explorer, Generation, Message, ShellUi, Tab, Tags, Task, Workers};
 use crate::journal::{ParentCache, TransferSource, Version};
 use fast_explorer::{entries::Entry, navigation::tag_key};
 use std::{
@@ -415,17 +415,24 @@ impl Explorer {
                     );
                 }
             }
-            action @ (Action::Copy
-            | Action::Cut
-            | Action::CopyPath
-            | Action::OpenWith
-            | Action::GroupProperties) => {
+            Action::GroupProperties => {
+                let Some(selected) = pending.batch.clone() else {
+                    return;
+                };
+                if !selected.shared_menu_parent() {
+                    self.note =
+                        crate::language::tr("同じフォルダーの項目を選択してください").into();
+                    return;
+                }
+                self.prepare_shell(ShellUi::Properties, move || selected.prepare_menu(), ctx);
+            }
+            action @ (Action::Copy | Action::Cut | Action::CopyPath | Action::OpenWith) => {
                 let Some(selected) = pending.batch.clone() else {
                     return;
                 };
                 self.run_background(
                     move || selected.run_shell(action).map(|()| None),
-                    action == Action::GroupProperties,
+                    false,
                     ctx,
                 );
             }

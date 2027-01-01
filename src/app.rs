@@ -135,6 +135,13 @@ pub(crate) fn double_click_delay() -> Duration {
     Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }))
 }
 
+/// ワーカーで名前を解決した後、ウィンドウのあるスレッドで表示するもの。
+#[derive(Clone, Copy)]
+pub enum ShellUi {
+    Classic(POINT),
+    Properties,
+}
+
 /// 画面の操作や、バックグラウンド処理から返ってきた結果。
 #[derive(Clone)]
 pub enum Message {
@@ -261,10 +268,10 @@ pub enum Message {
         Option<(u64, Generation)>,
         Result<(), crate::window_transfer::TransferError>,
     ),
-    ClassicReady(
+    ShellReady(
         u64,
         Generation,
-        POINT,
+        ShellUi,
         Arc<Result<shell::menu::Prepared, String>>,
     ),
     PrepareDrag(std::sync::Weak<file_drop::DragTicket>, u64, u64, usize),
@@ -2351,7 +2358,7 @@ impl Explorer {
                 | Message::PropertyReady(..)
                 | Message::SecurityReady(..)
                 | Message::SortFolders(..)
-                | Message::ClassicReady(..)
+                | Message::ShellReady(..)
                 | Message::RowMenuReady(..)
         ) {
             self.pending_row_menu = None;
@@ -3319,10 +3326,8 @@ impl Explorer {
                             );
                         }
                     }
-                    Ok(Some(RowCommand::Shell(shell::menu::Command::Properties))) if single => {
-                        if let Some(path) = path {
-                            self.properties = Some(crate::properties::Dialog::load(path, context));
-                        }
+                    Ok(Some(RowCommand::Properties)) => {
+                        self.update(Message::Keyboard(Key::Properties), context);
                     }
                     Ok(Some(RowCommand::Shell(command))) => {
                         let Some(parent) = tab.history.current() else {
@@ -3336,7 +3341,7 @@ impl Explorer {
                                     .map(|()| None)
                                     .map_err(|e| e.to_string())
                             },
-                            command.may_modify(),
+                            false,
                             context,
                         );
                     }
@@ -3362,7 +3367,7 @@ impl Explorer {
                     Err(error) => self.note = error.to_string(),
                 }
             }
-            Message::ClassicReady(id, generation, point, prepared) => {
+            Message::ShellReady(id, generation, action, prepared) => {
                 self.busy = false;
                 if !self.current().accepts_operation(id, generation)
                     || self.modal_open()
@@ -3374,8 +3379,14 @@ impl Explorer {
                     .as_ref()
                     .as_ref()
                     .map_err(Clone::clone)
-                    .and_then(|menu| menu.show(point).map_err(|e| e.to_string()))
-                {
+                    .and_then(|menu| {
+                        match action {
+                            ShellUi::Classic(point) => menu.show(point),
+                            // 表示要求の受理は属性の変更ではない。再読込で複数選択を消さない。
+                            ShellUi::Properties => menu.show_properties().map(|()| false),
+                        }
+                        .map_err(|e| e.to_string())
+                    }) {
                     Ok(true) => self.current().load(Destination::Refresh, context),
                     Ok(false) => {}
                     Err(e) => self.note = e,
@@ -3676,14 +3687,9 @@ impl Explorer {
                     Action::Windows => {
                         let path = dialog.path.clone();
                         self.properties = None;
-                        self.run_background(
-                            move || {
-                                shell::menu::Command::Properties
-                                    .run(&[path])
-                                    .map(|()| None)
-                                    .map_err(|e| e.to_string())
-                            },
-                            true,
+                        self.prepare_shell(
+                            ShellUi::Properties,
+                            move || shell::menu::Prepared::new(&[path]),
                             context,
                         );
                     }
@@ -4176,14 +4182,9 @@ impl Explorer {
                 }
                 if tab.selection.count(tab.order.visible.len()) > 1 {
                     let paths = tab.selected_paths(folder.into());
-                    self.run_background(
-                        move || {
-                            shell::menu::Command::Properties
-                                .run(&paths.collect())
-                                .map(|()| None)
-                                .map_err(|e| e.to_string())
-                        },
-                        true,
+                    self.prepare_shell(
+                        ShellUi::Properties,
+                        move || shell::menu::Prepared::new(&paths.collect()),
                         context,
                     );
                     return;
@@ -4469,13 +4470,22 @@ impl Explorer {
         prepare: impl FnOnce() -> windows::core::Result<shell::menu::Prepared> + Send + 'static,
         context: &Workers,
     ) {
+        self.prepare_shell(ShellUi::Classic(point), prepare, context);
+    }
+
+    fn prepare_shell(
+        &mut self,
+        action: ShellUi,
+        prepare: impl FnOnce() -> windows::core::Result<shell::menu::Prepared> + Send + 'static,
+        context: &Workers,
+    ) {
         if self.busy {
             return;
         }
         self.busy = true;
         let tab = self.current();
         let (id, generation) = (tab.id, tab.request);
-        let done = move |result| Message::ClassicReady(id, generation, point, Arc::new(result));
+        let done = move |result| Message::ShellReady(id, generation, action, Arc::new(result));
         _ = context.submit(
             move |_| done(prepare().map_err(|e| e.to_string())),
             done(Err("メニューを準備できませんでした".into())),
