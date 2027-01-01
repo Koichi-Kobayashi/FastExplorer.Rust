@@ -795,6 +795,21 @@ mod tests {
     }
 
     #[test]
+    fn changed_volume_or_root_identity_rejects_attribute_save() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let id = Version::read(tmp.path())?;
+        assert!(!id.same_directory(Version {
+            volume: id.volume ^ 1,
+            ..id
+        }));
+        assert!(!id.same_directory(Version {
+            file: id.file ^ 1,
+            ..id
+        }));
+        Ok(())
+    }
+
+    #[test]
     fn only_successful_items_can_be_redone() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();

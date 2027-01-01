@@ -28,7 +28,30 @@ pub struct Info {
     times: [u64; 3],
     // リンクなど、同じ項目であると確認できない場合は読み取りだけ許可する。
     version: Option<Version>,
-    parent: Option<Version>,
+    location: Option<Location>,
+}
+
+// 親を照合できなかったときと、もともと親のないドライブルートを区別する。
+#[derive(Clone, Copy)]
+enum Location {
+    Parent(Version),
+    Drive(u8),
+}
+
+fn drive_root(path: &Path) -> Option<u8> {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    let Component::Prefix(prefix) = parts.next()? else {
+        return None;
+    };
+    match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)
+            if parts.next() == Some(Component::RootDir) && parts.next().is_none() =>
+        {
+            Some(letter.to_ascii_uppercase())
+        }
+        _ => None,
+    }
 }
 
 fn open(path: &Path, writing: bool) -> io::Result<File> {
@@ -44,7 +67,7 @@ fn open(path: &Path, writing: bool) -> io::Result<File> {
 
 impl Info {
     fn editable(self) -> bool {
-        self.version.is_some() && self.parent.is_some()
+        self.version.is_some() && self.location.is_some()
     }
 
     fn read(path: &Path) -> io::Result<Self> {
@@ -55,17 +78,26 @@ impl Info {
             attributes: m.file_attributes(),
             times: [m.creation_time(), m.last_write_time(), m.last_access_time()],
             version: Version::inspect(&file).ok(),
-            parent: path.parent().and_then(|p| Version::read(p).ok()),
+            location: match path.parent() {
+                Some(p) => Version::read(p).ok().map(Location::Parent),
+                None => drive_root(path).map(Location::Drive),
+            },
         })
     }
 
     fn apply(&self, path: &Path, requested: u32) -> io::Result<()> {
         let changed =
             || io::Error::other("対象か保存場所が変わりました。プロパティを開き直してください。");
-        let (parent, expected) = path.parent().zip(self.parent).ok_or_else(changed)?;
         // 隣の項目の追加で変わる親の更新時刻は比較しない。親のID・作成日時・属性を
         // 照合し、属性を書き終えるまで親の名前変更と削除を防ぐ。
-        let _parent = crate::journal::guard_directory(parent, expected).map_err(|_| changed())?;
+        // ルートはドライブ文字を確認し、以下で媒体とディレクトリ自体のIDも再照合する。
+        let _parent = match (self.location, path.parent()) {
+            (Some(Location::Parent(expected)), Some(parent)) => {
+                Some(crate::journal::guard_directory(parent, expected).map_err(|_| changed())?)
+            }
+            (Some(Location::Drive(letter)), None) if drive_root(path) == Some(letter) => None,
+            _ => return Err(changed()),
+        };
         let file = open(path, true)?;
         let now = Version::inspect(&file)?;
         // フォルダー直下の追加・削除ではフォルダー自身の更新日時も変わる。
@@ -362,14 +394,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drive_root_is_readable_but_attribute_controls_stay_disabled() -> io::Result<()> {
+    fn only_an_identifiable_drive_root_can_omit_the_parent_check() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().ancestors().last().unwrap();
         assert!(root.has_root() && root.parent().is_none());
         // 実ドライブに対しては取得だけを行い、書き込み要求は発行しない。
         let info = Info::read(root)?;
         assert_ne!(info.attributes & FILE_ATTRIBUTE_DIRECTORY.0, 0);
-        assert!(!info.editable());
+        assert_eq!(
+            info.editable(),
+            info.version.is_some() && drive_root(root).is_some()
+        );
+        assert!(
+            !Info {
+                version: None,
+                ..info
+            }
+            .editable()
+        );
+        assert_eq!(drive_root(Path::new(r"c:\")), Some(b'C'));
+        assert_eq!(drive_root(Path::new(r"\\?\D:\")), Some(b'D'));
+        for path in [
+            r"C:",
+            r"\",
+            r"\\server\share\",
+            r"\\.\PhysicalDrive0",
+            r"C:\dir",
+            r"C:\dir\..",
+        ] {
+            assert_eq!(drive_root(Path::new(path)), None);
+        }
+        // ルートを開いた後で対象パスが子フォルダーに変わった場合は、開く前に拒否する。
+        assert!(info.apply(temp.path(), 0).is_err());
         Ok(())
     }
 
@@ -436,7 +492,7 @@ mod tests {
         assert!(before.apply(&child, FILE_ATTRIBUTE_HIDDEN.0).is_err());
         assert_eq!(Info::read(&child)?.attributes & FILE_ATTRIBUTE_HIDDEN.0, 0);
         let no_parent = Info {
-            parent: None,
+            location: None,
             ..before
         };
         assert!(!no_parent.editable());
