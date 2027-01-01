@@ -587,6 +587,32 @@ fn shell_rechecks_sources_before_copy_and_move() -> std::io::Result<()> {
 }
 
 #[test]
+fn shell_moves_to_destination_with_mixed_separators() -> std::io::Result<()> {
+    use std::fs;
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("元.txt");
+    let folder = root.path().join("復元").join("Rust");
+    fs::create_dir_all(&folder)?;
+    fs::write(&source, b"mixed separators")?;
+
+    // 復元したタブの末尾だけが /Rust。Path の比較では区切りの違いを検出できない。
+    let destination = root.path().join("復元/Rust");
+    assert!(destination.is_absolute());
+    assert!(
+        destination
+            .as_os_str()
+            .as_encoded_bytes()
+            .ends_with(b"/Rust")
+    );
+    super::transfer(std::slice::from_ref(&source), &destination, true, false)
+        .map_err(std::io::Error::other)?;
+
+    assert!(!source.try_exists()?);
+    assert_eq!(fs::read(folder.join("元.txt"))?, b"mixed separators");
+    Ok(())
+}
+
+#[test]
 fn shell_reports_actual_move_paths_independently_of_the_undo_history() -> std::io::Result<()> {
     use std::fs;
     let root = tempfile::tempdir()?;

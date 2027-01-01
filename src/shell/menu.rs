@@ -100,7 +100,7 @@ impl Prepared {
             if cancelled() {
                 return Err(HRESULT::from_win32(ERROR_CANCELLED.0).into());
             }
-            let name = wide(path.as_os_str());
+            let name = shell_parsing_name(path);
             let mut id = std::ptr::null_mut();
             unsafe { SHParseDisplayName(PCWSTR(name.as_ptr()), None, &mut id, 0, None)? };
             ids.0.push(id);

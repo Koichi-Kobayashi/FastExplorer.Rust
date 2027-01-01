@@ -425,9 +425,51 @@ fn item_path(item: &IShellItem) -> Option<PathBuf> {
     }
 }
 
+// Rust で列挙できる「C:\親/子」も Shell の解析では E_INVALIDARG になる。
+// 設定や履歴は変更せず、Shell に渡す UTF-16 の通常パスだけ区切りを揃える。
+fn shell_parsing_name(path: &Path) -> Vec<u16> {
+    use std::path::Prefix;
+
+    let mut name = wide(path.as_os_str());
+    if !name.contains(&u16::from(b'/')) || !path.is_absolute() {
+        return name;
+    }
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return name;
+    };
+    match prefix.kind() {
+        Prefix::Disk(_) => {}
+        Prefix::UNC(server, _) if server != "." && server != "?" => {}
+        // 拡張パスやデバイス名では / の意味を変えない。
+        _ => return name,
+    }
+    for unit in &mut name {
+        if *unit == u16::from(b'/') {
+            *unit = u16::from(b'\\');
+        }
+    }
+    name
+}
+
 fn item(path: &Path) -> Result<IShellItem> {
-    // APIに渡すパスは末尾に0を付け、呼び出しが終わるまでメモリ上に残す。
-    unsafe { SHCreateItemFromParsingName(PCWSTR(wide(path.as_os_str()).as_ptr()), None) }
+    let name = shell_parsing_name(path);
+    unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None) }
+}
+
+#[test]
+fn shell_separators_preserve_unicode_and_special_names() {
+    for (input, expected) in [
+        (r"C:/親\子/🍀.txt", r"C:\親\子\🍀.txt"),
+        (r"\\server\share/親", r"\\server\share\親"),
+    ] {
+        assert_eq!(
+            shell_parsing_name(Path::new(input)),
+            wide(expected.as_ref())
+        );
+    }
+    for input in [r"\\?\C:\親/子", r"\\.\C:\親/子", "tag:品質/管理", "C:親/子"] {
+        assert_eq!(shell_parsing_name(Path::new(input)), wide(input.as_ref()));
+    }
 }
 
 /// WPF版と同じ順序で、アプリ内の履歴を優先し、残りをクイックアクセスから補う。
