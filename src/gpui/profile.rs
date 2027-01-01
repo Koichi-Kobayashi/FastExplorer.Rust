@@ -255,6 +255,7 @@ impl Profile {
                 "DetailsColumns",
                 "DisplayDensity",
                 "DateFormat",
+                "FolderSortMode",
                 "ShowVerticalGridLines",
                 "ShowHorizontalGridLines",
                 "BackgroundImagePath",
@@ -859,6 +860,7 @@ mod tests {
             "QuickAccessRecentFoldersMaxCount":"4",
             "ThemeColorName":"Blue","ThemeColorCode":"#FF123456",
             "ThemeSecondaryColorCode":"#334455","ThemeThirdColorCode":"#ABCDEF",
+            "FolderSortMode":"Explorer",
             "Left":"-1200.5","Top":54
         })
         .to_string();
@@ -878,6 +880,7 @@ mod tests {
         assert!(pane.pages[0].tab.locked);
         assert_eq!(pane.active, 1);
         assert_eq!(profile.data["X"], -1200.5);
+        assert!(crate::gui::general::General::explorer_order(&profile.data));
         assert_eq!(profile.data["Y"], 54.0);
         assert_eq!(
             crate::gui::general::General::load(&profile.data).recent_folders,

@@ -368,7 +368,9 @@ impl Explorer {
             page.scroll = UniformListScrollHandle::new();
         }
         if let Some(job) = job {
-            let job = job.with_tags(&self.library.borrow());
+            let job = job
+                .with_folder_order(self.general.explorer_order)
+                .with_tags(&self.library.borrow());
             Self::receive(cx.background_spawn(async move { job.run() }), cx);
         }
         cx.notify();
@@ -600,6 +602,7 @@ pub(super) fn run() {
         .tab
         .request(Action::Refresh)
         .and_then(|job| {
+            let job = job.with_folder_order(general::General::explorer_order(&profile.data));
             let job = if let Some(lib) = &tags {
                 job.with_tags(lib)
             } else {

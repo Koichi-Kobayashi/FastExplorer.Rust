@@ -46,15 +46,7 @@ pub fn read(d: &Value, p: &mut Preferences, design: &mut Design) {
         }
     }
     p.scheme = Scheme::read_shared(d, p.scheme);
-    let enumeration = |key: &str, names: &[&str]| {
-        super::unsigned(&d[key]).or_else(|| {
-            let name = d[key].as_str()?;
-            names
-                .iter()
-                .position(|n| n.eq_ignore_ascii_case(name))
-                .map(|i| i as u64)
-        })
-    };
+    let enumeration = |key: &str, names: &[&str]| super::values::enumeration(&d[key], names);
     if let Some(v) = enumeration("DisplayDensity", &["Compact", "Standard", "Comfortable"]) {
         p.density = match v {
             0 => Density::Compact,

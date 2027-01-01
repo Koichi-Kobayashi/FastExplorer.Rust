@@ -29,7 +29,7 @@ pub enum Action {
     Up,
     Refresh,
     Sort(Column),
-    UpdateTags,
+    UpdateOrder,
     Group(By),
     Fold(String),
     Filter(String),
@@ -50,6 +50,7 @@ struct Listing {
     downloads: Option<bool>,
     tag_stamp: tag_order::Stamp,
     sort: Sort,
+    files_first: bool,
     show_hidden: bool,
     filter: String,
 }
@@ -333,20 +334,23 @@ impl Tab {
         }
     }
 
-    pub fn needs_tag_sort(&self, source: &super::profile::Library) -> bool {
+    pub fn needs_order_update(
+        &self,
+        source: &super::profile::Library,
+        explorer_order: bool,
+    ) -> bool {
         !self.loading
-            && self.sort.column == Column::Tags
-            && self
-                .listing
-                .as_ref()
-                .is_some_and(|list| !list.tag_stamp.matches(source))
+            && self.listing.as_ref().is_some_and(|list| {
+                list.files_first != (explorer_order && self.sort.descending)
+                    || (self.sort.column == Column::Tags && !list.tag_stamp.matches(source))
+            })
     }
 
     pub fn request(&mut self, action: Action) -> Option<Job> {
         let reload = !matches!(
             action,
             Action::Sort(_)
-                | Action::UpdateTags
+                | Action::UpdateOrder
                 | Action::Filter(_)
                 | Action::ToggleHidden
                 | Action::Group(_)
@@ -389,7 +393,7 @@ impl Tab {
                     descending: self.sort.column == column && !self.sort.descending,
                 };
             }
-            Action::UpdateTags => {}
+            Action::UpdateOrder => {}
             Action::Filter(query) => {
                 if self.filter == query {
                     return None;
@@ -436,6 +440,7 @@ impl Tab {
             previous,
             reload,
             sort: self.sort,
+            files_first: false,
             tags: Default::default(),
             tags_changed: false,
             show_hidden: self.show_hidden,
@@ -598,6 +603,7 @@ pub struct Job {
     previous: Option<Listing>,
     reload: bool,
     sort: Sort,
+    files_first: bool,
     by: Option<By>,
     folded: Arc<BTreeSet<String>>,
     show_hidden: bool,
@@ -614,6 +620,11 @@ pub struct Outcome {
 }
 
 impl Job {
+    pub fn with_folder_order(mut self, explorer_order: bool) -> Self {
+        self.files_first = explorer_order && self.sort.descending;
+        self
+    }
+
     pub fn with_tags(mut self, source: &super::profile::Library) -> Self {
         if self.sort.column == Column::Tags {
             self.tags_changed = self
@@ -679,8 +690,23 @@ impl Job {
             } else if list.sort != self.sort {
                 list.sorted = Arc::new(entries::reverse_sections(&list.entries, &list.sorted));
             }
+            // 通常版と同じく、整列済みのフォルダーとファイルの区間だけを入れ替える。
+            // フィルターだけ変えた場合は添字配列も共有し、列挙や名前の比較を繰り返さない。
+            if let (Some(&first), Some(&last)) = (list.sorted.first(), list.sorted.last()) {
+                let dirs_first = list.entries[first].directory;
+                if dirs_first == self.files_first
+                    && dirs_first != list.entries[last].directory
+                    && !cancelled()
+                {
+                    let boundary = list
+                        .sorted
+                        .partition_point(|&i| list.entries[i].directory == dirs_first);
+                    Arc::make_mut(&mut list.sorted).rotate_left(boundary);
+                }
+            }
             sort_ms = start.elapsed().as_secs_f64() * 1000.;
             list.sort = self.sort;
+            list.files_first = self.files_first;
             list.show_hidden = self.show_hidden;
             list.filter = self.filter;
             list.visible =
@@ -867,6 +893,60 @@ mod tests {
     }
 
     #[test]
+    fn explorer_order_reuses_rows_and_keeps_selection_in_each_pane() {
+        let lib = crate::gui::profile::Library::default();
+        let mut tab = sample();
+        let order = |tab: &mut Tab, action, explorer_order| {
+            let outcome = tab
+                .request(action)
+                .unwrap()
+                .with_folder_order(explorer_order)
+                .run();
+            assert!(tab.apply(outcome));
+            assert!(!tab.needs_order_update(&lib, explorer_order));
+        };
+        assert!(!tab.needs_order_update(&lib, true));
+        tab.select(0, false, false);
+        order(&mut tab, Action::Sort(Column::Name), true);
+        assert!(tab.selected(3));
+        assert_eq!((tab.cursor, tab.anchor), (Some(3), Some(3)));
+        let descending = tab.listing.clone().unwrap();
+        assert_eq!(descending.visible.as_ref(), &[0, 1, 4, 2]);
+        let mut copy = tab.duplicate(7);
+        assert!(copy.needs_order_update(&lib, false));
+        order(&mut copy, Action::UpdateOrder, false);
+        assert_eq!(copy.cursor, Some(0));
+        assert_eq!(copy.entry(0).unwrap().name, "folder");
+        assert_eq!(tab.entry(0).unwrap().name, "file10");
+        assert!(Arc::ptr_eq(
+            &descending.entries,
+            &copy.listing.as_ref().unwrap().entries
+        ));
+        order(&mut tab, Action::Filter("file?".into()), true);
+        assert!(Arc::ptr_eq(
+            &descending.sorted,
+            &tab.listing.as_ref().unwrap().sorted
+        ));
+        order(&mut tab, Action::Filter(String::new()), true);
+        order(&mut tab, Action::Sort(Column::Name), true);
+        assert_eq!(
+            tab.listing.as_ref().unwrap().visible.as_ref(),
+            &[2, 4, 1, 0]
+        );
+        order(&mut tab, Action::Sort(Column::Size), true);
+        order(&mut tab, Action::Sort(Column::Size), true);
+        assert_eq!(
+            tab.listing.as_ref().unwrap().visible.as_ref(),
+            &[1, 0, 4, 2]
+        );
+        order(&mut tab, Action::ToggleHidden, true);
+        assert_eq!(
+            tab.listing.as_ref().unwrap().visible.as_ref(),
+            &[1, 0, 3, 4, 2]
+        );
+    }
+
+    #[test]
     fn duplicate_keeps_history_and_selection_without_sharing_pending_jobs() {
         let mut original = sample();
         original.history.visit(r"C:\次".into());
@@ -1036,7 +1116,7 @@ mod tests {
         let sort = |tab: &mut Tab, action, lib: &Library| {
             let result = tab.request(action).unwrap().with_tags(lib).run();
             assert!(tab.apply(result));
-            assert!(!tab.needs_tag_sort(lib));
+            assert!(!tab.needs_order_update(lib, false));
         };
         sort(&mut tab, Action::Sort(Column::Tags), &library);
         let listing = tab.listing_id();
@@ -1049,8 +1129,8 @@ mod tests {
             .insert("key1".into(), Arc::new(vec![tab.path().join("file1")]));
         library.tag_labels.insert("key1".into(), "Zulu".into());
         library.tag_labels.insert("key2".into(), "Alpha".into());
-        assert!(tab.needs_tag_sort(&library));
-        sort(&mut tab, Action::UpdateTags, &library);
+        assert!(tab.needs_order_update(&library, false));
+        sort(&mut tab, Action::UpdateOrder, &library);
         assert_eq!(tab.entry(1).unwrap().name, "file10");
         assert_eq!(tab.entry(3).unwrap().name, "file1");
         sort(&mut tab, Action::Sort(Column::Tags), &library);
@@ -1058,13 +1138,13 @@ mod tests {
         assert_eq!(tab.entry(1).unwrap().name, "file1");
         assert!(tab.selected(2));
         library.tag_labels.insert("key1".into(), "AAA".into());
-        assert!(tab.needs_tag_sort(&library));
-        sort(&mut tab, Action::UpdateTags, &library);
+        assert!(tab.needs_order_update(&library, false));
+        sort(&mut tab, Action::UpdateOrder, &library);
         assert_eq!(tab.cursor, Some(1));
         assert!(tab.selected(1));
         Arc::make_mut(library.tags.get_mut("key2").unwrap()).clear();
-        assert!(tab.needs_tag_sort(&library));
-        sort(&mut tab, Action::UpdateTags, &library);
+        assert!(tab.needs_order_update(&library, false));
+        sort(&mut tab, Action::UpdateOrder, &library);
         assert_eq!(tab.entry(1).unwrap().name, "file1");
         assert_eq!(listing, tab.listing_id());
     }

@@ -12,6 +12,7 @@ pub struct General {
     pub toggle_blank: bool,
     pub name_only: bool,
     pub after: bool,
+    pub explorer_order: bool,
     pub toolbar: bool,
     pub quick: bool,
     pub pc: bool,
@@ -31,6 +32,13 @@ impl General {
 
     pub fn set_recent_folders(&mut self, count: usize) {
         self.recent_folders = count.clamp(1, Self::MAX_RECENT_FOLDERS);
+    }
+
+    pub fn explorer_order(d: &Value) -> bool {
+        crate::interop::values::enumeration(
+            &d["FolderSortMode"],
+            &["AlwaysFoldersFirst", "Explorer"],
+        ) == Some(1)
     }
 
     pub fn load(d: &Value) -> Self {
@@ -60,8 +68,11 @@ impl General {
             name_only: flag(&d["IsRowSelectionFirstColumnOnly"], false),
             after: flag(
                 &d["SideTabInsertionPosition"],
-                d["SideTabInsertionPosition"] == "AfterSelected",
+                d["SideTabInsertionPosition"]
+                    .as_str()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("AfterSelected")),
             ),
+            explorer_order: Self::explorer_order(d),
             toolbar: flag(&d["IsCommandBarVisible"], true),
             quick: flag(&d["IsQuickAccessWidgetEnabled"], true),
             pc: flag(&d["GpuiShowPc"], true),
@@ -85,6 +96,7 @@ impl General {
         d["IsPaneToggleOnEmptySpaceEnabled"] = json!(self.toggle_blank);
         d["IsRowSelectionFirstColumnOnly"] = json!(self.name_only);
         d["SideTabInsertionPosition"] = json!(u8::from(self.after));
+        d["FolderSortMode"] = json!(u8::from(self.explorer_order));
         d["IsCommandBarVisible"] = json!(self.toolbar);
         d["IsQuickAccessWidgetEnabled"] = json!(self.quick);
         // PC の表示は通常版でも Rust 専用。共通のウィジェット設定とは分けて保存する。
@@ -162,6 +174,22 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sort_order_is_shared_and_defaults_to_folders_first() {
+        assert!(!General::default().explorer_order);
+        for raw in [json!(1), json!("1"), json!("eXplorer")] {
+            let mut data =
+                json!({"FolderSortMode": raw, "SideTabInsertionPosition":"AFTERSELECTED"});
+            let prefs = General::load(&data);
+            assert!(prefs.explorer_order && prefs.after);
+            prefs.save(&mut data);
+            assert_eq!(data["FolderSortMode"], 1);
+        }
+        assert!(!General::explorer_order(
+            &json!({"FolderSortMode":"future"})
+        ));
+    }
+
     #[test]
     fn general_options_use_compatible_keys_and_defaults() {
         let mut value = json!({"SideTabInsertionPosition":"AfterSelected","IsCommandBarVisible":0,"Unknown":42,"KeepRunningInBackground":true});

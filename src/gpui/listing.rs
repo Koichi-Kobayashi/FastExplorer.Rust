@@ -873,11 +873,15 @@ impl Explorer {
     }
 
     pub fn listing(&mut self, p: Palette, cx: &mut Context<Self>) -> Div {
-        // 別ペインでの編集や SQLite の読み込み後は、列挙・昇降順の変更なしで再ソート。
-        if self.tab().needs_tag_sort(&self.library.borrow())
-            && let Some(job) = self.pages[self.active].tab.request(Action::UpdateTags)
+        // 設定やタグが変わった場合だけ並べ替える。非表示タブは次回の表示まで処理しない。
+        if self
+            .tab()
+            .needs_order_update(&self.library.borrow(), self.general.explorer_order)
+            && let Some(job) = self.pages[self.active].tab.request(Action::UpdateOrder)
         {
-            let job = job.with_tags(&self.library.borrow());
+            let job = job
+                .with_folder_order(self.general.explorer_order)
+                .with_tags(&self.library.borrow());
             Self::receive(cx.background_spawn(async move { job.run() }), cx);
         }
         if !self.icons.release_registered {

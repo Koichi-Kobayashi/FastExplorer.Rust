@@ -359,6 +359,8 @@ impl Refresh {
             previous: None,
             reload: true,
             sort: tab.sort,
+            // 監視先で初めてファイルとフォルダーが混在した時も、表示中の並び順を引き継ぐ。
+            files_first: old.files_first,
             show_hidden: tab.show_hidden,
             by: if tab.details {
                 tab.by
@@ -543,6 +545,29 @@ mod tests {
             visible: Arc::new(order.to_vec()),
             ..Listing::default()
         }
+    }
+
+    #[test]
+    fn first_folder_added_to_a_descending_list_stays_after_existing_files() -> std::io::Result<()> {
+        use super::super::Action;
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("既存.txt"), b"test")?;
+        let mut tab = Tab::new(1, root.path().to_owned());
+        tab.sort.descending = true;
+        let job = tab
+            .request(Action::Refresh)
+            .unwrap()
+            .with_folder_order(true);
+        assert!(tab.apply(job.run()));
+        tab.select(0, false, false);
+        std::fs::create_dir(root.path().join("追加"))?;
+        let refresh = Refresh::capture(&tab, &Signal::default(), &Default::default()).unwrap();
+        let change = refresh.run().unwrap();
+        assert_eq!(change.restored.cursor, Some(0));
+        assert!(change.next.files_first);
+        assert_eq!(change.next.entries[change.next.visible[0]].name, "既存.txt");
+        assert_eq!(change.next.entries[change.next.visible[1]].name, "追加");
+        Ok(())
     }
 
     #[test]

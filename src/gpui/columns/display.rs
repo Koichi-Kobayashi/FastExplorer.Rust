@@ -2,7 +2,7 @@
 //! タブを閉じて開き直したときも、倍率・アイコン表示はそのタブと一緒に移動する。
 use super::super::profile::{flag, num};
 use super::{Columns, tr};
-use crate::{dates::Format, preferences::Density};
+use crate::{dates::Format, interop::values::enumeration, preferences::Density};
 use gpui::{ScrollHandle, point, px};
 use serde_json::{Value, json};
 use std::{cell::Cell, rc::Rc};
@@ -57,25 +57,17 @@ impl Options {
     pub fn from_json(data: &Value) -> Self {
         // WPF の列挙値はバージョンによって文字列と数値のどちらもあり得る。
         let density = &data["DisplayDensity"];
-        let dates = &data["DateFormat"];
         Self {
-            density: if density == "Compact" || density == 0 || density == "0" {
-                Density::Compact
-            } else if density == "Comfortable"
-                || density == 2
-                || density == "2"
-                || (density.is_null() && flag(&data["Spacious"], false))
-            {
-                Density::Comfortable
-            } else {
-                Density::Standard
+            density: match enumeration(density, &["Compact", "Standard", "Comfortable"]) {
+                Some(0) => Density::Compact,
+                Some(2) => Density::Comfortable,
+                None if density.is_null() && flag(&data["Spacious"], false) => Density::Comfortable,
+                _ => Density::Standard,
             },
-            dates: if dates == "System" || dates == 1 || dates == "1" {
-                Format::System
-            } else if dates == "Universal" || dates == 2 || dates == "2" {
-                Format::Universal
-            } else {
-                Format::App
+            dates: match enumeration(&data["DateFormat"], &["App", "System", "Universal"]) {
+                Some(1) => Format::System,
+                Some(2) => Format::Universal,
+                _ => Format::App,
             },
             horizontal: flag(&data["ShowHorizontalGridLines"], false),
             vertical: flag(&data["ShowVerticalGridLines"], false),
@@ -272,6 +264,18 @@ impl Columns {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_enums_accept_mixed_case_and_legacy_density() {
+        let options =
+            Options::from_json(&json!({"DisplayDensity":"CoMpAcT","DateFormat":"UNIVERSAL"}));
+        assert_eq!(options.density, Density::Compact);
+        assert_eq!(options.dates, Format::Universal);
+        assert_eq!(
+            Options::from_json(&json!({"Spacious":true})).density,
+            Density::Comfortable
+        );
+    }
+
     #[test]
     fn tabs_own_their_modes_zoom_and_scroll_anchor() {
         let a = TabStyle::default();

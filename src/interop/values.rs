@@ -15,6 +15,17 @@ pub fn unsigned(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
+// WPF は数値、数値文字列、列挙名のどの形式でも保存し得る。
+pub fn enumeration(value: &Value, names: &[&str]) -> Option<u64> {
+    unsigned(value).or_else(|| {
+        let name = value.as_str()?;
+        names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(name))
+            .map(|i| i as u64)
+    })
+}
+
 pub fn boolean(value: &Value) -> Option<bool> {
     value.as_bool().or_else(|| match value.as_str() {
         Some(s) if s.eq_ignore_ascii_case("true") => Some(true),

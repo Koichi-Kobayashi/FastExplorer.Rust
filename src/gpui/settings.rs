@@ -569,6 +569,17 @@ impl Explorer {
                 move |this, _, _, cx| this.edit_dialog(cx, |d| d.draft.options.dates = mode),
             )));
         }
+        let mut order = group().child(tr("フォルダーの並び順"));
+        for (label, explorer) in [
+            ("常にフォルダーを先頭に表示（既定）", false),
+            ("エクスプローラーと同じ順序にする", true),
+        ] {
+            order = order.child(
+                radio(label, draft.general.explorer_order == explorer, p).on_click(cx.listener(
+                    move |this, _, _, cx| this.edit_general(cx, |g| g.explorer_order = explorer),
+                )),
+            );
+        }
         let mut select = choices();
         for (label, name_only) in [("先頭列のみ", true), ("行全体", false)] {
             select = select.child(
@@ -597,6 +608,16 @@ impl Explorer {
                     this.edit_dialog(cx, |d| d.draft.options.vertical ^= true)
                 })),
             )
+            .child(rule(p))
+            .child(order)
+            .child(hint(
+                if draft.general.explorer_order {
+                    "昇順ではフォルダーを先頭、降順ではファイルを先頭に表示します。"
+                } else {
+                    "昇順・降順に関係なく、フォルダーを先頭に表示します。"
+                },
+                p,
+            ))
             .child(rule(p))
             .child(tr("選択する列"))
             .child(select)

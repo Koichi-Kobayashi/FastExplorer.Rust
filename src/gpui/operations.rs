@@ -525,7 +525,9 @@ impl Explorer {
             if folders.contains(page.tab.path())
                 && let Some(job) = page.tab.request(Action::Refresh)
             {
-                let job = job.with_tags(&self.library.borrow());
+                let job = job
+                    .with_folder_order(self.general.explorer_order)
+                    .with_tags(&self.library.borrow());
                 Self::receive(cx.background_spawn(async move { job.run() }), cx);
             }
         }
