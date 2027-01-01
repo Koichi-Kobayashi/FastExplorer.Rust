@@ -1713,9 +1713,17 @@ fn command_bar(
             out,
         );
     } else {
+        // 再起動後もタブごとの条件は残る。入力例と区別できるように、
+        // 確定済みの条件が効いている間も文字と枠を強調する。欄の寸法は変えない。
+        let active = !t.filter.trim().is_empty();
+        let (border, ink) = if active {
+            (p.accent, p.text)
+        } else {
+            (p.stroke, p.muted)
+        };
         ui.painter().rect_filled(field, 5, p.list);
         ui.painter()
-            .rect_stroke(field, 5, (1.0, p.stroke), egui::StrokeKind::Inside);
+            .rect_stroke(field, 5, (1.0, border), egui::StrokeKind::Inside);
         let mut text = filter_text(field);
         if t.filter.is_empty() {
             glyph(
@@ -1750,13 +1758,22 @@ fn command_bar(
         } else {
             &t.filter
         };
-        label(ui, text, value, p.muted, FILTER_FONT_SIZE);
+        label(ui, text, value, ink, FILTER_FONT_SIZE);
         let button = hit(ui, text, ui.scope_id().with("filter"), value);
         ui.ctx().accesskit_node_builder(button.id, |node| {
             node.set_author_id("FileListFilter");
             node.set_placeholder(tr("絞り込み（Ctrl+F）"));
         });
-        if button.on_hover_text(tr("絞り込み（Ctrl+F）")).clicked() {
+        if button
+            .on_hover_ui(|ui| {
+                ui.label(tr("絞り込み（Ctrl+F）"));
+                if active {
+                    // 分割表示で末尾が見切れるときも、編集せずに条件を確認できる。
+                    ui.add(egui::Label::new(value).wrap());
+                }
+            })
+            .clicked()
+        {
             out.push(Message::Filter);
         }
     }

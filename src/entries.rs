@@ -132,11 +132,26 @@ pub fn filter_indices(
     query: &str,
     cancelled: impl Fn() -> bool,
 ) -> std::sync::Arc<Vec<usize>> {
-    let pattern: Vec<u16> = query.trim().encode_utf16().collect();
+    let query = query.trim();
+    let mut pattern: Vec<u16> = query.encode_utf16().collect();
     if pattern.is_empty() {
         return order.clone();
     }
     let wildcard = pattern.iter().any(|&unit| matches!(unit, 42 | 63));
+    // WPF の部分一致と「*固定文字列」の後方一致は OrdinalIgnoreCase。
+    // その他のワイルドカードでは MatchesSimpleExpression が UTF-16 単位で比較する。
+    let ordinal = !wildcard
+        || query
+            .strip_prefix('*')
+            .is_some_and(|s| !s.contains(['*', '?']));
+    let pair_case = ordinal
+        && query
+            .chars()
+            .any(|c| c.len_utf16() == 2 && (c.is_uppercase() || c.is_lowercase()));
+    if pair_case {
+        uppercase_pairs(&mut pattern);
+    }
+    let mut scratch = Vec::new();
     let mut result = Vec::new();
     for &index in order.iter() {
         if cancelled() {
@@ -144,6 +159,16 @@ pub fn filter_indices(
         }
         let wide = &entries[index].wide_name;
         let name = &wide[..wide.len() - 1];
+        // FindStringOrdinal は補助平面の大小文字を同一視しない。
+        // 該当する検索時だけバッファを使い回し、通常の一覧では元の名前を直接参照する。
+        let name = if pair_case && name.iter().any(|u| (0xd800..=0xdbff).contains(u)) {
+            scratch.clear();
+            scratch.extend_from_slice(name);
+            uppercase_pairs(&mut scratch);
+            scratch.as_slice()
+        } else {
+            name
+        };
         let matches = if wildcard {
             wildcard_match(name, &pattern)
         } else {
@@ -155,6 +180,27 @@ pub fn filter_indices(
         }
     }
     result.into()
+}
+
+// 合成済み文字への正規化や不正なサロゲートの置換は行わない。
+fn uppercase_pairs(units: &mut [u16]) {
+    let mut i = 0;
+    while i + 1 < units.len() {
+        if (0xd800..=0xdbff).contains(&units[i])
+            && let Some(Ok(c)) = char::decode_utf16([units[i], units[i + 1]]).next()
+        {
+            let mut upper = c.to_uppercase();
+            if let Some(ch) = upper.next()
+                && ch.len_utf16() == 2
+                && upper.next().is_none()
+            {
+                ch.encode_utf16(&mut units[i..i + 2]);
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
 }
 
 fn wildcard_match(name: &[u16], pattern: &[u16]) -> bool {
@@ -672,6 +718,95 @@ mod tests {
         assert!(filter("*.zip").is_empty());
         assert!(std::sync::Arc::ptr_eq(&filter(" "), &order));
         assert!(filter_indices(&entries, &order, "*", || true).is_empty());
+    }
+
+    #[test]
+    fn filtering_matches_wpf_ordinal_names_and_utf16_wildcards() {
+        // WPF の SearchChecks と同じ文字を含む実ファイル名の例。
+        // 結合文字は分解したまま、? は UTF-16 の1単位だけを消費する。
+        let entries = [
+            "日本語1.Csv",
+            "名前",
+            "A\u{030a}😀",
+            "Å.txt",
+            "１２.Csv",
+            "12.Csv",
+            "😀12.Csv",
+            "A\u{030a}12.Csv",
+            "日本語02.Csv",
+            "2.Csv",
+            "12😀.Csv",
+            "資料",
+            "資料.Xyz",
+            "資料.v1",
+            "𐐀.TXT",
+            "𐐨.TXT",
+        ]
+        .map(|name| {
+            let attributes = if matches!(name, "A\u{030a}😀" | "資料" | "資料.v1") {
+                FILE_ATTRIBUTE_DIRECTORY.0
+            } else {
+                0
+            };
+            Entry::new(name.into(), attributes, 0, 0)
+        });
+        let order = std::sync::Arc::new((0..entries.len()).collect());
+        let cases: &[(&str, &[usize])] = &[
+            ("　日本語　", &[0, 8]),
+            ("*.csv", &[0, 4, 5, 6, 7, 8, 9, 10]),
+            ("日本語?.CsV", &[0]),
+            ("a\u{030a}", &[2, 7]),
+            ("å", &[3]),
+            ("😀", &[2, 6, 10]),
+            ("????", &[2]),
+            ("??.Csv", &[4, 5]),
+            ("?.Csv", &[9]),
+            ("??12.CSV", &[6, 7]),
+            ("?12.CSV", &[]),
+            ("12??.Csv", &[10]),
+            ("12?.Csv", &[]),
+            ("*１２*", &[4]),
+            ("𐐨", &[14, 15]),
+            ("𐐀", &[14, 15]),
+            ("*𐐨.txt", &[14, 15]),
+            ("𐐨.*", &[15]),
+            ("𐐀.*", &[14]),
+            ("資料", &[11, 12, 13]),
+            ("v1", &[13]),
+            ("xyz", &[12]),
+            (".xyz", &[12]),
+            ("*.XyZ", &[12]),
+        ];
+        for &(query, expected) in cases {
+            assert_eq!(
+                filter_indices(&entries, &order, query, || false).as_slice(),
+                expected,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn filtering_includes_named_folders_and_uses_the_actual_extension_in_each_enumerator()
+    -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("明細.一覧"))?;
+        fs::write(root.path().join("明細.Xyz"), [])?;
+        fs::write(root.path().join("名前"), [])?;
+        for method in [Method::Std, Method::Find, Method::Basic, Method::Large] {
+            let rows = enumerate(root.path(), method, || false)?;
+            let order = std::sync::Arc::new(sort_indices(&rows, Sort::default()));
+            let filter = |q| filter_indices(&rows, &order, q, || false);
+            let both = filter("明細");
+            assert_eq!(both.len(), 2);
+            assert!(rows[both[0]].directory && !rows[both[1]].directory);
+            assert_eq!(filter("一覧").as_slice(), &both[..1]);
+            for q in ["xyz", ".xyz", "*.XYZ"] {
+                assert_eq!(filter(q).as_slice(), &both[1..]);
+            }
+            assert_eq!(rows[both[1]].kind_extension(), "XYZ");
+        }
+        Ok(())
     }
 
     #[test]

@@ -110,6 +110,57 @@ fn paste_respects_input_and_selection_during_transfer_and_reload() -> io::Result
 }
 
 #[test]
+fn first_listing_restores_and_clears_empty_filter_only_at_the_same_wpf_location() -> io::Result<()>
+{
+    use crate::{interop::Shared, session::Session};
+    let root = tempfile::tempdir()?;
+    let local = root.path().join("session-v1.txt");
+    let shared = root.path().join("window_settings.json");
+    let original = root.path().join("初回");
+    let other = root.path().join("変更後");
+    for folder in [&original, &other] {
+        fs::create_dir(folder)?;
+        fs::write(folder.join("資料.txt"), b"test")?;
+    }
+    let ctx = Workers::new(egui::Context::default());
+    let mut app = Explorer::create(None);
+    app.navigate(original.clone(), &ctx);
+    wait(&mut app, &ctx);
+    app.current().filter = "*.log".into();
+    Session::capture(&app, None).save(&local)?;
+
+    for folder in [&other, &original] {
+        // WPF の共有設定は場所だけを持つ。別の場所に以前の検索条件を適用しない。
+        let ctx = Workers::new(egui::Context::default());
+        fs::write(
+            &shared,
+            serde_json::json!({"TabPaths":[folder],"SelectedTabIndex":0}).to_string(),
+        )?;
+        let mut store = Shared::open(root.path().into());
+        let state = store.restore(&local)?.unwrap();
+        let mut restored = Explorer::create(None);
+        restored.restore_session(state);
+        restored.activate_deferred(&ctx);
+        wait(&mut restored, &ctx);
+        let tab = restored.current();
+        assert_eq!(tab.history.current(), Some(folder.as_path()));
+        assert_eq!(tab.entries.len(), 1);
+        if folder == &original {
+            assert_eq!(tab.filter, "*.log");
+            assert!(tab.order.visible.is_empty());
+            restored.update(Message::ClearFilter, &ctx);
+            wait(&mut restored, &ctx);
+            let cleared = Session::capture(&restored, None);
+            store.persist_session(&cleared, &local)?;
+            assert!(store.restore(&local)?.unwrap().tabs[0].filter.is_empty());
+        }
+        assert!(restored.current().filter.is_empty());
+        assert_eq!(restored.current().order.visible.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn filter_entered_during_load_and_rename_out_of_results_keep_last_query() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     let folder = root.path();

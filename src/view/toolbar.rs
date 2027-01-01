@@ -195,6 +195,66 @@ pub(super) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_filter_is_distinct_and_can_be_cleared_in_a_narrow_pane() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut app = Explorer::create(None);
+        app.tabs[0].history.visit(r"C:\一覧".into());
+        let area = rect(10., 10., 340., COMMANDS);
+        for dark in [false, true] {
+            let p = Palette::new(dark);
+            let draw = |app: &Explorer, events| {
+                let mut actions = Vec::new();
+                let mut frame = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        command_bar(ui, app, p, area, false, true, &mut actions);
+                    },
+                );
+                frame.textures_delta.clear();
+                let (field, border) = frame
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(field)
+                            if field.rect.width() > 60.
+                                && field.rect.height() == 32.
+                                && field.stroke.width > 0. =>
+                        {
+                            Some((field.rect, field.stroke.color))
+                        }
+                        _ => None,
+                    })
+                    .expect("絞り込み欄");
+                (field, border, actions)
+            };
+            app.tabs[0].filter.clear();
+            let (before, normal, _) = draw(&app, vec![]);
+            assert_eq!(normal, p.stroke);
+            app.tabs[0].filter = "前回の長い検索条件で一致しない*.log".into();
+            let (field, border, _) = draw(&app, vec![]);
+            assert_eq!(before, field);
+            assert_eq!(border, p.accent);
+            let pos = pos2(field.right() - 15., field.center().y);
+            let click = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let (_, _, actions) = draw(
+                &app,
+                vec![egui::Event::PointerMoved(pos), click(true), click(false)],
+            );
+            assert!(matches!(actions.as_slice(), [Message::ClearFilter]));
+        }
+    }
+
     #[test]
     fn keeps_search_and_more_separate_in_split_view() {
         for width in [180., 250., 332., 470., 640., 960.] {
