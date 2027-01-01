@@ -34,6 +34,8 @@ pub struct Dialog {
     // Shiftで伸縮しても起点は固定し、移動した先の行だけを更新する。
     cursor: Option<usize>,
     offset: f32,
+    // 支援技術から位置の変更が届いた次のフレームだけ通常のスクロール位置を上書きする。
+    requested_offset: [Option<f32>; 2],
     pending: Option<Task>,
     request: Arc<()>,
     confirm: Option<Command>,
@@ -126,6 +128,18 @@ impl Dialog {
             self.explorer_order = explorer_order;
             self.reveal = self.anchor.filter(|i| self.selection.contains(i));
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_rows(rows: Vec<recycle::Row>) -> Self {
+        let data = Snapshot {
+            rows,
+            ..Default::default()
+        };
+        let mut dialog = Self::default();
+        dialog.order = Arc::new(Order::new(&data, None));
+        dialog.data = Arc::new(data);
+        dialog
     }
 
     #[cfg(test)]
@@ -465,209 +479,292 @@ impl Dialog {
                 selected_count(self.selection.len())
             ));
         });
-        let page = ScrollArea::horizontal()
-            .id_salt("bin-columns")
-            .show(ui, |ui| {
-                let width = (size.x - 18.).max(786.);
-                ui.set_min_width(width);
-                let bounds = |line: Rect| {
-                    let flexible = width - 452.;
-                    let mut x = line.left();
-                    [flexible * 0.46, flexible * 0.54, 144., 88., 76., 144.].map(|w| {
-                        let cell = rect(x + 5., line.top(), w - 10., line.height());
-                        x += w;
-                        cell
-                    })
-                };
-                let (_, header) = ui.allocate_space(vec2(width, 25.));
-                let sort = self.order.sort.unwrap_or_default();
-                for (r, (field, name)) in bounds(header).into_iter().zip([
-                    (Field::Name, tr("名前")),
-                    (Field::Origin, tr("元の場所")),
-                    (Field::Deleted, tr("削除日時")),
-                    (Field::Size, tr("サイズ")),
-                    (Field::Kind, tr("種類")),
-                    (Field::Modified, tr("更新日時")),
-                ]) {
-                    if idle && !self.stale {
-                        let response = hit(ui, r, ui.scope_id().with(("bin-column", field)), name);
-                        if response.hovered() {
-                            ui.painter().rect_filled(r, 3., palette.hover);
-                        }
-                        if response.clicked() {
-                            out.push(Message::BinSort(self.request.clone(), field));
-                        }
-                    }
-                    let title = if field == sort.field {
-                        r.with_max_x(r.right() - 16.)
+
+        let columns = [
+            (Field::Name, tr("名前"), "column-key/name"),
+            (Field::Origin, tr("元の場所"), "column-key/original"),
+            (Field::Deleted, tr("削除日時"), "column-key/deleted"),
+            (Field::Size, tr("サイズ"), "column-key/size"),
+            (Field::Kind, tr("種類"), "column-key/type"),
+            (Field::Modified, tr("更新日時"), "column-key/modified"),
+        ];
+        let accessible = ui.ctx().has_accesskit_node(ui.unique_id());
+        let mut horizontal = ScrollArea::horizontal().id_salt("bin-columns");
+        if let Some(x) = self.requested_offset[0].take() {
+            horizontal = horizontal.scroll_offset(vec2(x, 0.));
+        }
+        let page = horizontal.show(ui, |ui| {
+            if accessible {
+                ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+                    node.set_role(egui::accesskit::Role::Grid);
+                    node.set_author_id("FastDataGridTrial");
+                    node.set_label(tr("ごみ箱"));
+                    node.set_multiselectable();
+                    node.set_size_of_set(self.data.rows.len());
+                    node.set_row_count(self.data.rows.len());
+                    node.set_column_count(columns.len());
+                });
+            }
+            let width = (size.x - 18.).max(786.);
+            ui.set_min_width(width);
+            let bounds = |line: Rect| {
+                let flexible = width - 452.;
+                let mut x = line.left();
+                [flexible * 0.46, flexible * 0.54, 144., 88., 76., 144.].map(|w| {
+                    let cell = rect(x + 5., line.top(), w - 10., line.height());
+                    x += w;
+                    cell
+                })
+            };
+            let (_, header) = ui.allocate_space(vec2(width, 25.));
+            let sort = self.order.sort.unwrap_or_default();
+
+            let header_ui = child(ui, header, "column-headers");
+            if accessible {
+                accessibility::column_headers(&header_ui, header, columns.len());
+            }
+            for (number, (r, (field, name, key))) in
+                bounds(header).into_iter().zip(columns).enumerate()
+            {
+                let enabled = idle && !self.stale;
+                let id = ui.scope_id().with(("bin-column", field));
+                if enabled || accessible {
+                    let response = if enabled {
+                        hit(&header_ui, r, id, name)
                     } else {
-                        r
+                        let response = header_ui.interact(r, id, Sense::hover());
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, false, name)
+                        });
+                        response
                     };
-                    label(ui, title, name, palette.text, 13.);
-                    if field == sort.field {
-                        glyph(
-                            ui,
-                            rect(r.right() - 16., r.top(), 14., r.height()),
-                            if sort.descending {
-                                '\u{e70d}'
-                            } else {
-                                '\u{e70e}'
-                            },
-                            palette.accent,
-                            10.,
+                    if accessible {
+                        accessibility::column_header(
+                            &response,
+                            key,
+                            number,
+                            (field == sort.field).then_some(sort.descending),
+                            enabled,
                         );
                     }
+                    if enabled && response.clicked() {
+                        out.push(Message::BinSort(self.request.clone(), field));
+                    }
+                    if enabled && response.hovered() {
+                        ui.painter().rect_filled(r, 3., palette.hover);
+                    }
                 }
-                ui.separator();
-                let clock = dates::Clock::new(dates::Format::Universal);
-                let height = (ui.available_height() - 65.).max(64.);
-                let step = 24. + ui.spacing().item_spacing.y;
-                let mut rows = ScrollArea::vertical()
-                    .id_salt("bin-list")
-                    .max_height(height)
-                    .auto_shrink([false, false]);
-                if let Some(row) = self.reveal.take() {
-                    let index = self.order.position(row, self.explorer_order);
-                    // 既に見えている行は動かさず、画面の端を越えたときだけ追従する。
-                    let top = index as f32 * step;
-                    rows = rows.vertical_scroll_offset(
-                        self.offset.clamp((top + 24. - height).max(0.), top),
+                let title = if field == sort.field {
+                    r.with_max_x(r.right() - 16.)
+                } else {
+                    r
+                };
+                label(ui, title, name, palette.text, 13.);
+                if field == sort.field {
+                    glyph(
+                        ui,
+                        rect(r.right() - 16., r.top(), 14., r.height()),
+                        if sort.descending {
+                            '\u{e70d}'
+                        } else {
+                            '\u{e70e}'
+                        },
+                        palette.accent,
+                        10.,
                     );
                 }
-                let area = rect(
-                    ui.next_widget_position().x,
-                    ui.next_widget_position().y,
-                    width,
-                    height,
-                )
-                .intersect(ui.clip_rect());
-                focus.body = Some(area);
-                let result = rows.show_rows(ui, 24., self.data.rows.len(), |ui, range| {
-                    let origin = ui.max_rect().min.to_vec2() - vec2(0., range.start as f32 * step);
-                    let preview = self.band(ui, area, origin, step, (width - 452.) * 0.46);
-                    for position in range {
-                        let i = self.order.row(position, self.explorer_order);
-                        let (_, line) = ui.allocate_space(vec2(width, 24.));
-                        let [name, path, deleted, bytes, kind, modified] = bounds(line);
-                        // 再取得後に同じ行番号が別の項目を指しても、押した行とは区別する。
-                        let id = ui
-                            .scope_id()
-                            .with(("bin-row", i, Arc::as_ptr(&self.request)));
-                        let hit = ui.interact(line, id, Sense::click_and_drag());
-                        hit.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::Role::Button, true, "ごみ箱の項目")
-                        });
-                        if idle
-                            && !self.stale
-                            && hit.drag_started_by(egui::PointerButton::Primary)
-                            && ui.input(|i| {
-                                i.pointer.press_origin().is_some_and(|p| name.contains(p))
-                            })
-                            && let Some(pressed_at) = ui.input(|i| i.pointer.press_start_time())
-                        {
-                            self.begin_drag(position, pressed_at, out);
-                        }
-                        if idle
-                            && preview.is_none()
-                            && (hit.clicked()
-                                || (hit.secondary_clicked() && !self.selection.contains(&i)))
-                        {
-                            let keys = ui.input(|i| i.modifiers);
-                            self.select(position, keys.ctrl, keys.shift);
-                        }
-                        let selected = self.selection.contains(&i);
-                        let selected = preview
-                            .as_ref()
-                            .map_or(selected, |p| p.selected(position, selected));
-                        if selected || (preview.is_none() && hit.hovered()) {
-                            ui.painter().rect_filled(
-                                line,
-                                3.,
-                                if selected {
-                                    palette.selection
-                                } else {
-                                    palette.hover
-                                },
-                            );
-                        }
-                        let row = &self.data.rows[i];
-                        glyph(
-                            ui,
-                            name.with_max_x(name.left() + 16.),
-                            if row.directory {
-                                '\u{e8b7}'
+            }
+            ui.separator();
+            let clock = dates::Clock::new(dates::Format::Universal);
+            let height = (ui.available_height() - 65.).max(64.);
+            let step = 24. + ui.spacing().item_spacing.y;
+            let mut rows = ScrollArea::vertical()
+                .id_salt("bin-list")
+                .max_height(height)
+                .auto_shrink([false, false]);
+            if let Some(y) = self.requested_offset[1].take() {
+                rows = rows.vertical_scroll_offset(y);
+            }
+            if let Some(row) = self.reveal.take() {
+                let index = self.order.position(row, self.explorer_order);
+                // 既に見えている行は動かさず、画面の端を越えたときだけ追従する。
+                let top = index as f32 * step;
+                rows = rows
+                    .vertical_scroll_offset(self.offset.clamp((top + 24. - height).max(0.), top));
+            }
+            let area = rect(
+                ui.next_widget_position().x,
+                ui.next_widget_position().y,
+                width,
+                height,
+            )
+            .intersect(ui.clip_rect());
+            focus.body = Some(area);
+            let result = rows.show_rows(ui, 24., self.data.rows.len(), |ui, range| {
+                let origin = ui.max_rect().min.to_vec2() - vec2(0., range.start as f32 * step);
+                let preview = self.band(ui, area, origin, step, (width - 452.) * 0.46);
+                for position in range {
+                    let i = self.order.row(position, self.explorer_order);
+                    let (_, line) = ui.allocate_space(vec2(width, 24.));
+                    let cells = bounds(line);
+                    let name = cells[0];
+                    // 再取得後に同じ行番号が別の項目を指しても、押した行とは区別する。
+                    let id = ui
+                        .scope_id()
+                        .with(("bin-row", i, Arc::as_ptr(&self.request)));
+                    let hit = ui.interact(line, id, Sense::click_and_drag());
+                    if idle
+                        && !self.stale
+                        && hit.drag_started_by(egui::PointerButton::Primary)
+                        && ui.input(|i| i.pointer.press_origin().is_some_and(|p| name.contains(p)))
+                        && let Some(pressed_at) = ui.input(|i| i.pointer.press_start_time())
+                    {
+                        self.begin_drag(position, pressed_at, out);
+                    }
+                    if idle
+                        && preview.is_none()
+                        && (hit.clicked()
+                            || (hit.secondary_clicked() && !self.selection.contains(&i)))
+                    {
+                        let keys = accessibility::selection_modifiers(&hit);
+                        self.select(position, keys.ctrl, keys.shift);
+                    }
+                    let selected = self.selection.contains(&i);
+                    let selected = preview
+                        .as_ref()
+                        .map_or(selected, |p| p.selected(position, selected));
+                    if selected || (preview.is_none() && hit.hovered()) {
+                        ui.painter().rect_filled(
+                            line,
+                            3.,
+                            if selected {
+                                palette.selection
                             } else {
-                                '\u{e7c3}'
+                                palette.hover
                             },
-                            palette.text,
-                            14.,
                         );
-                        label(
-                            ui,
-                            name.with_min_x(name.left() + 22.),
-                            &row.display_name().to_string_lossy(),
-                            palette.text,
-                            13.,
-                        );
-                        label(ui, path, &row.origin.to_string_lossy(), palette.text, 13.);
-                        label(ui, deleted, &clock.text(row.deleted), palette.text, 13.);
-                        label(ui, kind, &row.kind().to_string_lossy(), palette.text, 13.);
-                        label(
-                            ui,
-                            modified,
-                            &clock.text(row.modified.unwrap_or(row.deleted)),
-                            palette.text,
-                            13.,
-                        );
-                        if let Some(size) = row.size {
-                            label(
+                    }
+                    let row = &self.data.rows[i];
+                    let title = row.display_name().to_string_lossy();
+                    let origin = row.origin.to_string_lossy();
+                    let deletion = clock.text(row.deleted);
+                    let amount = row
+                        .size
+                        .map(|size| format!("{} KB", size.div_ceil(1024)))
+                        .unwrap_or_default();
+                    let extension = row.kind().to_string_lossy();
+                    let modification = clock.text(row.modified.unwrap_or(row.deleted));
+                    let values: [&str; 6] = [
+                        &title,
+                        &origin,
+                        &deletion,
+                        &amount,
+                        &extension,
+                        &modification,
+                    ];
+                    hit.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::ListItem,
+                            idle,
+                            selected,
+                            title.as_ref(),
+                        )
+                    });
+                    let published = if accessible && hit.rect.is_positive() {
+                        if idle {
+                            accessibility::focus_on_action(&hit);
+                        }
+                        // 元のパスはごみ箱内で重複する。同じ日時でも個別の行として扱い、
+                        // 再取得時は古い操作を新しい行へ転用しない。
+                        Some(accessibility::GridRow::publish(
+                            &hit,
+                            format!("row-key/recycle/{}", id.value()),
+                            position,
+                            selected,
+                            Some(columns.len()),
+                        ))
+                    } else {
+                        None
+                    };
+                    glyph(
+                        ui,
+                        name.with_max_x(name.left() + 16.),
+                        if row.directory {
+                            '\u{e8b7}'
+                        } else {
+                            '\u{e7c3}'
+                        },
+                        palette.text,
+                        14.,
+                    );
+                    for (number, ((cell, (field, caption, key)), value)) in
+                        cells.into_iter().zip(columns).zip(values).enumerate()
+                    {
+                        let text = if field == Field::Name {
+                            cell.with_min_x(cell.left() + 22.)
+                        } else {
+                            cell
+                        };
+                        label(ui, text, value, palette.text, 13.);
+                        if let Some(item) = &published {
+                            item.cell(
                                 ui,
-                                bytes,
-                                &format!("{} KB", size.div_ceil(1024)),
-                                palette.text,
-                                13.,
+                                id.with(("cell", field)),
+                                number,
+                                cell,
+                                key,
+                                (caption, value),
                             );
                         }
-                        if idle && self.can_act() && self.selection.contains(&i) {
-                            hit.context_menu(|ui| {
-                                if ui.button(tr("復元…")).clicked() {
-                                    self.confirm = Some(Command::Restore);
-                                    ui.close();
-                                }
-                                if ui.button(tr("完全に削除…")).clicked() {
-                                    self.confirm = Some(Command::PermanentDelete);
-                                    ui.close();
-                                }
-                            });
-                        }
-                        hit.on_hover_text(format!(
-                            "{}\n{}",
-                            row.display_name().to_string_lossy(),
-                            row.origin.to_string_lossy()
-                        ));
                     }
-                    if let Some(preview) = preview {
-                        preview.paint(ui, area, palette);
-                    }
-                });
-                self.offset = result.state.clamped_offset().y;
-                // 表示中の行やスクロールバーと重ならない余白にだけ更新を出す。
-                let body = result.inner_rect.intersect(area);
-                let bottom = body.top() + self.data.rows.len() as f32 * step - self.offset;
-                if idle && bottom < body.bottom() {
-                    let empty =
-                        Rect::from_min_max(pos2(body.left(), bottom.max(body.top())), body.max);
-                    ui.interact(empty, ui.scope_id().with("bin-empty-menu"), Sense::click())
-                        .context_menu(|ui| {
-                            if ui.button(tr("更新")).clicked() {
-                                out.push(Message::BinRead(false));
+                    if idle && self.can_act() && self.selection.contains(&i) {
+                        hit.context_menu(|ui| {
+                            if ui.button(tr("復元…")).clicked() {
+                                self.confirm = Some(Command::Restore);
+                                ui.close();
+                            }
+                            if ui.button(tr("完全に削除…")).clicked() {
+                                self.confirm = Some(Command::PermanentDelete);
                                 ui.close();
                             }
                         });
+                    }
+                    hit.on_hover_text(format!("{}\n{}", title, origin));
                 }
-                ((result.inner_rect.height() / step).floor() as isize - 1).max(1)
-            })
-            .inner;
+                if let Some(preview) = preview {
+                    preview.paint(ui, area, palette);
+                }
+            });
+            self.offset = result.state.clamped_offset().y;
+            if accessible {
+                let mut position = result.state.clamped_offset();
+                accessibility::scrollbars(ui, &result, &mut position, step);
+                if position.y != self.offset {
+                    self.requested_offset[1] = Some(position.y);
+                }
+            }
+            // 表示中の行やスクロールバーと重ならない余白にだけ更新を出す。
+            let body = result.inner_rect.intersect(area);
+            let bottom = body.top() + self.data.rows.len() as f32 * step - self.offset;
+            if idle && bottom < body.bottom() {
+                let empty = Rect::from_min_max(pos2(body.left(), bottom.max(body.top())), body.max);
+                ui.interact(empty, ui.scope_id().with("bin-empty-menu"), Sense::click())
+                    .context_menu(|ui| {
+                        if ui.button(tr("更新")).clicked() {
+                            out.push(Message::BinRead(false));
+                            ui.close();
+                        }
+                    });
+            }
+            ((result.inner_rect.height() / step).floor() as isize - 1).max(1)
+        });
+        if accessible {
+            let mut position = page.state.clamped_offset();
+            accessibility::scrollbars(ui, &page, &mut position, 1.);
+            if position.x != page.state.clamped_offset().x {
+                self.requested_offset[0] = Some(position.x);
+            }
+        }
         if self.data.skipped > 0 {
             ui.label(fill(
                 "詳細を取得できなかった{0}件を除外しました。",
@@ -679,7 +776,7 @@ impl Dialog {
         } else {
             &self.notice
         });
-        page
+        page.inner
     }
 }
 

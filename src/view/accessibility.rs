@@ -7,7 +7,7 @@ use fast_explorer::entries::Sort;
 #[cfg(test)]
 mod tests;
 
-fn bounds(r: Rect) -> accesskit::Rect {
+pub(super) fn bounds(r: Rect) -> accesskit::Rect {
     accesskit::Rect {
         x0: r.left().into(),
         y0: r.top().into(),
@@ -190,35 +190,58 @@ pub(super) fn table(ui: &mut Ui, tab: &Tab, fields: &Columns, area: Rect) -> Opt
     Some(table)
 }
 
-pub(super) fn headers(ui: &Ui, area: Rect, fields: &Columns) -> bool {
+pub(super) fn column_headers(ui: &Ui, area: Rect, count: usize) -> bool {
     ui.ctx()
         .accesskit_node_builder(ui.unique_id(), |node| {
             node.set_role(Role::RowGroup);
             node.set_bounds(bounds(area));
             node.set_author_id("column-headers");
-            node.set_size_of_set(columns(fields).count());
+            node.set_size_of_set(count);
         })
         .is_some()
 }
 
+pub(super) fn headers(ui: &Ui, area: Rect, fields: &Columns) -> bool {
+    // 列の数え上げは支援技術の利用時に限る。
+    ui.ctx().has_accesskit_node(ui.unique_id()) && column_headers(ui, area, columns(fields).count())
+}
+
 pub(super) fn header(response: &Response, sort: Sort, fields: &Columns, column: Column) {
+    if response.ctx.has_accesskit_node(response.id)
+        && let Some(index) = columns(fields).position(|c| c == column)
+    {
+        column_header(
+            response,
+            column_key(fields, column),
+            index,
+            (sort.column == column).then_some(sort.descending),
+            column != Column::Cloud || fields.path_after.is_some(),
+        );
+    }
+}
+
+pub(super) fn column_header(
+    response: &Response,
+    key: &str,
+    index: usize,
+    descending: Option<bool>,
+    clickable: bool,
+) {
     response.ctx.accesskit_node_builder(response.id, |node| {
         node.set_role(Role::ColumnHeader);
-        node.set_author_id(column_key(fields, column));
-        if let Some(index) = columns(fields).position(|c| c == column) {
-            node.set_column_index(index);
-            node.set_position_in_set(index);
-            // Windows の AriaProperties には数値の index とは別に表示用の番号を渡す。
-            node.set_column_index_text((index + 1).to_string());
-        }
-        if sort.column == column {
-            node.set_sort_direction(if sort.descending {
+        node.set_author_id(key);
+        node.set_column_index(index);
+        node.set_position_in_set(index);
+        // Windows の AriaProperties には数値の index とは別に表示用の番号を渡す。
+        node.set_column_index_text((index + 1).to_string());
+        if let Some(descending) = descending {
+            node.set_sort_direction(if descending {
                 SortDirection::Descending
             } else {
                 SortDirection::Ascending
             });
         }
-        if column == Column::Cloud && fields.path_after.is_none() {
+        if !clickable {
             node.remove_action(Action::Click);
         }
     });
@@ -339,67 +362,114 @@ impl Rows<'_> {
         }
         let index = tab.order.visible[position];
         let details = self.columns.path_after.is_some() || tab.mode == grid::Mode::Details;
-        let key = row_key(path);
-        let row_number = (position + 1).to_string();
         if !self.editing {
             focus_on_action(response);
         }
-        ui.ctx().accesskit_node_builder(response.id, |node| {
-            // accesskit_windows は ListItem に SelectionItem を提供する。
-            // WidgetInfo::selected の既定値は Toggle なので、実際の行選択に置き換える。
-            node.clear_toggled();
-            node.set_selected(tab.selection.contains(index));
-            node.set_author_id(key.as_str());
-            node.set_position_in_set(position);
-            // Windows の SizeOfSet は親から取得する。行の総数は表が持ち、
-            // 各行と見出しグループには子のセル・見出しの総数を渡す。
-            if details {
-                node.set_size_of_set(columns(self.columns).count());
-            }
-            node.set_row_index(position);
-            node.set_row_index_text(row_number.as_str());
-            node.add_action(Action::ScrollIntoView);
-        });
+        let row = GridRow::publish(
+            response,
+            row_key(path),
+            position,
+            tab.selection.contains(index),
+            details.then(|| columns(self.columns).count()),
+        );
         if !details {
             return;
         }
         self.reveal_cell(ui, response.id, line);
-        let enabled = ui.is_enabled();
         for (number, column) in columns(self.columns).enumerate() {
-            let cell = self.columns.cell(line, column);
+            let title = if column == Column::Cloud && self.columns.path_after.is_some() {
+                tr("フルパス")
+            } else {
+                columns::title(column)
+            };
             let value = self.cell_text(tab, index, path, column);
-            let id = response.id.with(("cell", column));
-            let _cell = ui.new_child(
-                UiBuilder::new()
-                    .scope_id(id)
-                    .max_rect(cell)
-                    .accessibility_parent(response.id)
-                    .accessibility_role(Role::Cell),
+            row.cell(
+                ui,
+                response.id.with(("cell", column)),
+                number,
+                self.columns.cell(line, column),
+                column_key(self.columns, column),
+                (title, &value),
             );
-            ui.ctx().accesskit_node_builder(id, |node| {
-                node.set_bounds(bounds(cell));
-                node.set_author_id(format!("{key}/{}", column_key(self.columns, column)));
-                node.set_row_index(position);
-                node.set_column_index(number);
-                node.set_position_in_set(number);
-                node.set_row_index_text(row_number.as_str());
-                node.set_column_index_text((number + 1).to_string());
-                if enabled {
-                    node.add_action(Action::ScrollIntoView);
-                }
-                node.set_label(value.as_str());
-                let title = if column == Column::Cloud && self.columns.path_after.is_some() {
-                    tr("フルパス")
-                } else {
-                    columns::title(column)
-                };
-                node.set_description(title);
-                // accesskit_windows の HelpText は placeholder を参照する。
-                node.set_placeholder(title);
-                node.set_value(value);
-                node.set_read_only();
-            });
         }
+    }
+}
+
+// 通常一覧・タグ検索・ごみ箱で、選択状態と列の位置を同じ形式で通知する。
+// どのデータを表示し、どの行を操作するかは各一覧が管理する。
+pub(super) struct GridRow {
+    id: Id,
+    key: String,
+    position: usize,
+    number: String,
+}
+
+impl GridRow {
+    pub(super) fn publish(
+        response: &Response,
+        key: String,
+        position: usize,
+        selected: bool,
+        count: Option<usize>,
+    ) -> Self {
+        let number = (position + 1).to_string();
+        response.ctx.accesskit_node_builder(response.id, |node| {
+            // ListItem に SelectionItem を提供する。既定の Toggle を行選択で置き換える。
+            node.clear_toggled();
+            node.set_selected(selected);
+            node.set_author_id(key.as_str());
+            node.set_position_in_set(position);
+            // Windows の SizeOfSet は親から取得する。表には行数、行には列数を渡す。
+            if let Some(count) = count {
+                node.set_size_of_set(count);
+            }
+            node.set_row_index(position);
+            node.set_row_index_text(number.as_str());
+            node.add_action(Action::ScrollIntoView);
+        });
+        Self {
+            id: response.id,
+            key,
+            position,
+            number,
+        }
+    }
+
+    pub(super) fn cell(
+        &self,
+        ui: &mut Ui,
+        id: Id,
+        index: usize,
+        area: Rect,
+        key: &str,
+        (title, value): (&str, &str),
+    ) {
+        let _cell = ui.new_child(
+            UiBuilder::new()
+                .scope_id(id)
+                .max_rect(area)
+                .accessibility_parent(self.id)
+                .accessibility_role(Role::Cell),
+        );
+        let enabled = ui.is_enabled();
+        ui.ctx().accesskit_node_builder(id, |node| {
+            node.set_bounds(bounds(area));
+            node.set_author_id(format!("{}/{key}", self.key));
+            node.set_row_index(self.position);
+            node.set_column_index(index);
+            node.set_position_in_set(index);
+            node.set_row_index_text(self.number.as_str());
+            node.set_column_index_text((index + 1).to_string());
+            if enabled {
+                node.add_action(Action::ScrollIntoView);
+            }
+            node.set_label(value);
+            node.set_description(title);
+            // accesskit_windows の HelpText は placeholder を参照する。
+            node.set_placeholder(title);
+            node.set_value(value);
+            node.set_read_only();
+        });
     }
 }
 

@@ -4,6 +4,7 @@ use accesskit::{ActionRequest, Node, NodeId, TreeId, TreeUpdate};
 use std::sync::Arc;
 
 struct List {
+    width: f32,
     ctx: egui::Context,
     app: Explorer,
     screen: Screen,
@@ -26,6 +27,7 @@ impl List {
         Arc::get_mut(&mut tab.order).unwrap().visible = Arc::new((0..count).collect());
         let workers = Workers::new(ctx.clone());
         Self {
+            width: 1320.,
             ctx,
             app,
             screen: Screen::default(),
@@ -35,7 +37,7 @@ impl List {
 
     fn draw(&mut self, events: Vec<egui::Event>) -> TreeUpdate {
         let input = egui::RawInput {
-            screen_rect: Some(rect(0., 0., 1320., 660.)),
+            screen_rect: Some(rect(0., 0., self.width, 660.)),
             events,
             ..Default::default()
         };
@@ -364,6 +366,91 @@ fn tagged_results_expose_distinct_paths_and_virtual_scroll() {
         let item = by_id(&moved, &row_key(&path(index)));
         assert_eq!(position_and_total(&moved, item), (index + 1, 10_000));
     }
+}
+
+#[test]
+fn recycle_grid_distinguishes_duplicates_and_scrolls_without_invoking_commands() {
+    let mut list = List::new(0);
+    list.width = 760.;
+    let tab = &mut list.app.tabs[0];
+    tab.history.visit(fast_explorer::navigation::BIN.into());
+    // 実際のごみ箱を開かず、元の場所も削除日時も一致するデータを渡す。
+    let mut data = Vec::new();
+    data.resize_with(10_000, || {
+        let mut row = fast_explorer::shell::recycle::Row::default();
+        row.name = "同名.txt".into();
+        row.origin = r"C:\資料".into();
+        row.size = Some(1025);
+        row.deleted = 133_800_000_000_000_000;
+        row
+    });
+    tab.bin = Some(Box::new(crate::view::recycle::Dialog::with_rows(data)));
+    list.draw(vec![]);
+    let tree = list.draw(vec![]);
+    let grid = &by_id(&tree, "FastDataGridTrial").1;
+    assert_eq!(grid.role(), Role::Grid);
+    assert_eq!(grid.row_count(), Some(10_000));
+    assert_eq!(grid.column_count(), Some(6));
+    let item = |tree: &TreeUpdate, n: usize| {
+        let (id, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::ListItem && node.row_index() == Some(n))
+            .unwrap();
+        (*id, node.author_id().unwrap().to_owned())
+    };
+    let (first, key) = item(&tree, 0);
+    let (second, other) = item(&tree, 1);
+    assert_ne!(key, other);
+    for (col, field) in ["name", "original", "deleted", "size", "type", "modified"]
+        .into_iter()
+        .enumerate()
+    {
+        let head = by_id(&tree, &format!("column-key/{field}"));
+        let cell = by_id(&tree, &format!("{key}/column-key/{field}"));
+        assert_eq!(head.1.role(), Role::ColumnHeader);
+        assert_eq!(position_and_total(&tree, head), (col + 1, 6));
+        assert_eq!(position_and_total(&tree, cell), (col + 1, 6));
+        assert_eq!(cell.1.bounds().unwrap().x0, head.1.bounds().unwrap().x0);
+    }
+    assert_eq!(
+        by_id(&tree, "column-key/deleted").1.sort_direction(),
+        Some(SortDirection::Descending)
+    );
+    assert_eq!(
+        by_id(&tree, &format!("{key}/column-key/size")).1.value(),
+        Some("2 KB")
+    );
+    assert_eq!(
+        by_id(&tree, &format!("{key}/column-key/original"))
+            .1
+            .value(),
+        Some(r"C:\資料")
+    );
+    list.act(first, Action::Click, None);
+    let both = list.act(second, Action::Click, None);
+    assert_eq!(by_id(&both, &key).1.is_selected(), Some(true));
+    assert_eq!(by_id(&both, &other).1.is_selected(), Some(true));
+    let one = list.act(first, Action::Click, None);
+    assert_eq!(by_id(&one, &key).1.is_selected(), Some(false));
+    assert_eq!(by_id(&one, &other).1.is_selected(), Some(true));
+    for axis in ["horizontal-scroll", "vertical-scroll"] {
+        let (bar, info) = by_id(&one, axis);
+        let max = info.max_numeric_value().unwrap();
+        assert!(max > 0.);
+        list.act(*bar, Action::SetValue, Some(ActionData::NumericValue(max)));
+        let end = list.draw(vec![]);
+        assert_eq!(by_id(&end, axis).1.numeric_value(), Some(max));
+        assert!(end.nodes.len() < 1000);
+        if axis == "vertical-scroll" {
+            let (_, last) = item(&end, 9999);
+            assert_eq!(
+                position_and_total(&end, by_id(&end, &last)),
+                (10_000, 10_000)
+            );
+        }
+    }
+    assert!(!list.app.modal_open() && !list.app.busy);
 }
 
 #[test]
