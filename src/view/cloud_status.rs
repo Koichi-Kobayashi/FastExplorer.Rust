@@ -11,6 +11,7 @@ const STEP: f32 = ICON_STEP as f32 / 2.;
 struct Slots {
     sync: Option<Rect>,
     custom: Option<Rect>,
+    custom_count: usize,
     shared: Option<Rect>,
 }
 
@@ -37,32 +38,56 @@ fn slots<T>(cell: Rect, scale: f32, zoom: f32, state: Status, strip: Option<&Str
     let fits = |count| snap(area(0, count).right()) <= right;
     let has_sync = state.0 & 127 != 0;
     let shared = state.shared();
-    // 狭い列では追加バッジを一括で省略する。同期画像は縮めずに残す。
-    let strip =
-        strip.filter(|s| has_sync && s.count > 0 && fits(1 + s.count + usize::from(shared)));
+    // 同期と Windows の共有を優先し、追加分は元の順で収まる枚数だけ描く。
+    // DIP の端数で最後の1枚が消えないよう、残り幅と間隔は物理ピクセルで割る。
+    let strip = strip.filter(|_| has_sync);
+    let count = strip.map_or(0, |s| {
+        let remaining = ((right - left - size) * scale).round();
+        let capacity = (remaining / (step * scale).round()) as usize;
+        s.count.min(capacity.saturating_sub(usize::from(shared)))
+    });
     let before = strip.is_some_and(|s| s.sync_last);
-    let count = strip.map_or(0, |s| s.count);
     let next = usize::from(has_sync) + count;
     Slots {
         sync: has_sync.then(|| area(if before { count } else { 0 }, 1)),
-        custom: strip.map(|s| area(usize::from(!before), s.count)),
+        custom: (count > 0).then(|| area(usize::from(!before), count)),
+        custom_count: count,
         shared: (shared && fits(next + 1)).then(|| area(next, 1)),
     }
 }
 
-// 元の横長テクスチャには等倍の余白も入っている。拡縮時だけ画像ごとに参照する
-// 領域 (UV) を分け、隣の画像と間隔がずれないようにする。描画命令は1回のまま。
-fn strip_mesh(area: Rect, count: usize, id: egui::TextureId) -> egui::Mesh {
+// 横長の元画像は列幅が変わっても作り直さず、参照する領域 (UV) だけを変える。
+// 同期が末尾にある場合は省略するバッジを飛び越えて、必ず元画像の最後を使う。
+fn strip_mesh<T>(
+    area: Rect,
+    custom_count: usize,
+    strip: &Strip<T>,
+    id: egui::TextureId,
+) -> egui::Mesh {
     let mut mesh = egui::Mesh::with_texture(id);
+    let count = custom_count + usize::from(strip.includes_sync);
+    let total = strip.count + usize::from(strip.includes_sync);
+    let sync_last = strip.includes_sync && strip.sync_last && count < total;
+    let width = (total - 1) as f32 * STEP + SIZE;
+    let visible_width = (count - 1) as f32 * STEP + SIZE;
+    // 等倍かつ画像が連続している場合は余白ごと1枚のまま描画できる。
+    if count == 1 || (!sync_last && area.height() == SIZE && area.width() == visible_width) {
+        mesh.add_rect_with_uv(area, rect(0., 0., visible_width / width, 1.), Color::WHITE);
+        return mesh;
+    }
     mesh.reserve_vertices(count * 4);
     mesh.reserve_triangles(count * 2);
     let gaps = (count - 1) as f32;
-    let width = gaps * STEP + SIZE;
     let size = area.height();
     let step = (area.width() - size) / gaps;
     for i in 0..count {
         let dest = rect(area.left() + i as f32 * step, area.top(), size, size);
-        let uv = rect(i as f32 * STEP / width, 0., SIZE / width, 1.);
+        let src = if sync_last && i + 1 == count {
+            total - 1
+        } else {
+            i
+        };
+        let uv = rect(src as f32 * STEP / width, 0., SIZE / width, 1.);
         mesh.add_rect_with_uv(dest, uv, Color::WHITE);
     }
     mesh
@@ -89,6 +114,24 @@ fn provider_tip(labels: &str) -> String {
     tip
 }
 
+// 列を狭めて追加の印や共有が見えなくても、同期画像にマウスを置けば確認できる。
+// 追加の印が1つでも見えるときは従来どおりその印に全件分の説明を付ける。
+fn sync_tip<T>(tip: &str, state: Status, strip: Option<&Strip<T>>, slots: &Slots) -> String {
+    let mut text = tip.to_owned();
+    if slots.custom.is_none()
+        && let Some(strip) = strip
+        && !strip.labels.trim().is_empty()
+    {
+        text.push('\n');
+        text.push_str(&provider_tip(&strip.labels));
+    }
+    if state.shared() && slots.shared.is_none() {
+        text.push('\n');
+        text.push_str(tr("Windowsで共有中"));
+    }
+    text
+}
+
 pub(super) fn draw(
     ui: &Ui,
     p: Palette,
@@ -107,14 +150,13 @@ pub(super) fn draw(
     // 境界まで1 DIPを残し、WPF既定の56 DIPでも3個を等倍で描画する。
     let cell = cell.expand2(vec2(3., 0.));
     let slots = slots(cell, ui.pixels_per_point(), zoom, state, strip);
-    let image = |area: Rect, id, count: usize| {
-        let painter = ui.painter_at(cell);
-        if count == 1 || (area.height() == SIZE && area.width() == (count - 1) as f32 * STEP + SIZE)
-        {
-            painter.image(id, area, rect(0., 0., 1., 1.), Color::WHITE);
-        } else {
-            painter.add(strip_mesh(area, count, id));
-        }
+    let image = |area: Rect, strip: &Strip<egui::TextureHandle>| {
+        ui.painter_at(cell).add(strip_mesh(
+            area,
+            slots.custom_count,
+            strip,
+            strip.image.id(),
+        ));
     };
     // ファイル行の判定を再利用し、ポインターのない行ではヒットテストも翻訳もしない。
     let tooltip = |area, name, tip: &str| {
@@ -129,7 +171,7 @@ pub(super) fn draw(
     let combined = strip.filter(|s| s.includes_sync && slots.custom.is_some());
     if let (Some(strip), Some(main), Some(extra)) = (combined, slots.sync, slots.custom) {
         let area = main.union(extra);
-        image(area, strip.image.id(), strip.count + 1);
+        image(area, strip);
         if hovered_row.is_some() {
             if let Some((_, tip)) = state.detail() {
                 tooltip(main, "cloud-sync", tip);
@@ -140,7 +182,8 @@ pub(super) fn draw(
         }
     } else if let Some(area) = slots.sync {
         if let Some(id) = sync {
-            image(area, id, 1);
+            ui.painter_at(cell)
+                .image(id, area, rect(0., 0., 1., 1.), Color::WHITE);
         }
         // 待機の種類を区別する記号と、Windows に画像がない場合の代替表示。
         if (sync.is_none() || hovered_row.is_some())
@@ -156,10 +199,12 @@ pub(super) fn draw(
                 };
                 glyph(ui, area, ch, color, 15. * area.height() / SIZE);
             }
-            tooltip(area, "cloud-sync", tip);
+            if hovered_row.is_some() && ui.rect_contains_pointer(area) {
+                tooltip(area, "cloud-sync", &sync_tip(tip, state, strip, &slots));
+            }
         }
         if let (Some(area), Some(strip)) = (slots.custom, strip) {
-            image(area, strip.image.id(), strip.count);
+            image(area, strip);
             if hovered_row.is_some() && ui.rect_contains_pointer(area) {
                 tooltip(area, "cloud-badges", &provider_tip(&strip.labels));
             }
@@ -207,6 +252,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hidden_badges_keep_their_source_in_the_sync_tooltip() {
+        let strip = Strip {
+            image: (),
+            count: 2,
+            labels: "共有中\n組織".into(),
+            sync_last: true,
+            includes_sync: false,
+        };
+        let state = Status(6 | 128);
+        let tip = |width| {
+            let slots = slots(rect(0., 0., width, 22.), 1., 1., state, Some(&strip));
+            sync_tip(state.detail().unwrap().1, state, Some(&strip), &slots)
+        };
+        assert_eq!(
+            tip(18.),
+            "同期中\n同期プロバイダーの追加情報\n共有中\n組織\nWindowsで共有中"
+        );
+        assert_eq!(tip(36.), "同期中\n同期プロバイダーの追加情報\n共有中\n組織");
+        assert_eq!(tip(54.), "同期中");
     }
 
     #[test]
@@ -287,23 +354,103 @@ mod tests {
                         assert!(cell.contains_rect(slot));
                     }
                     // 同じテクスチャの3枚が正方形で描画され、共有マークと重ならない。
-                    let mesh = strip_mesh(sync.union(custom), 3, egui::TextureId::default());
-                    assert_eq!(mesh.vertices.len(), 12);
-                    for (i, quad) in mesh.vertices.as_chunks::<4>().0.iter().enumerate() {
-                        near(quad[0].pos.x, plain.left() + i as f32 * step);
-                        near(quad[3].pos.x - quad[0].pos.x, side);
-                        near(quad[0].uv.x, i as f32 * 18. / 52.);
-                        near(quad[3].uv.x - quad[0].uv.x, 16. / 52.);
+                    let mesh = strip_mesh(
+                        sync.union(custom),
+                        wide.custom_count,
+                        &strip,
+                        egui::TextureId::default(),
+                    );
+                    if mesh.vertices.len() == 4 {
+                        near(side, 16.);
+                        near(gap, 2.);
+                        near(mesh.vertices[3].uv.x, 1.);
+                    } else {
+                        assert_eq!(mesh.vertices.len(), 12);
+                        for (i, quad) in mesh.vertices.as_chunks::<4>().0.iter().enumerate() {
+                            near(quad[0].pos.x, plain.left() + i as f32 * step);
+                            near(quad[3].pos.x - quad[0].pos.x, side);
+                            near(quad[0].uv.x, i as f32 * 18. / 52.);
+                            near(quad[3].uv.x - quad[0].uv.x, 16. / 52.);
+                        }
                     }
-                    near(shared.left() - mesh.vertices[11].pos.x, gap);
-                    // 1物理ピクセル不足すると追加群だけを隠し、共有と同期を残す。
-                    let pair = layout(cell.with_max_x(shared.right() - 1. / scale));
+                    near(shared.left() - mesh.vertices.last().unwrap().pos.x, gap);
+                    // 1物理ピクセル不足するごとに入り切らない追加分だけが消える。
+                    let triple = layout(cell.with_max_x(shared.right() - 1. / scale));
+                    assert_eq!(triple.custom_count, 1);
+                    near(
+                        triple.sync.unwrap().left(),
+                        plain.left() + if sync_last { step } else { 0. },
+                    );
+                    near(triple.custom.unwrap().left(), custom.left());
+                    near(triple.shared.unwrap().left(), plain.left() + 2. * step);
+                    let pair = layout(cell.with_max_x(shared.right() - step - 1. / scale));
                     assert_eq!(pair.sync, Some(plain));
                     assert!(pair.custom.is_none());
                     near(pair.shared.unwrap().left(), plain.left() + step);
                     let single = layout(cell.with_max_x(plain.right() + 1.));
                     assert_eq!(single.sync, Some(plain));
                     assert!(single.custom.is_none() && single.shared.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_column_draws_provider_prefix_and_preserves_trailing_sync_uv() {
+        // 各画像の中央で元テクスチャの何枚目を参照しているかを調べる。
+        // 追加画像をまとめて縮小したり、末尾の同期画像を別の印に置き換えない。
+        for includes_sync in [false, true] {
+            for sync_last in [false, true] {
+                let strip = Strip {
+                    image: (),
+                    count: 32,
+                    labels: String::new(),
+                    sync_last,
+                    includes_sync,
+                };
+                let texture_width = (31 + usize::from(includes_sync)) as f32 * STEP + SIZE;
+                for shared in [false, true] {
+                    for zoom in [1., 1.5] {
+                        for visible in [1, 2, 31, 32] {
+                            let side = SIZE * zoom;
+                            let width =
+                                1. + side + (side + 2.) * (visible + usize::from(shared)) as f32;
+                            let state = Status(if shared { 130 } else { 2 });
+                            let cell = rect(0., 0., width, 35.);
+                            let slots = slots(cell, 1., zoom, state, Some(&strip));
+                            assert_eq!(slots.custom_count, visible);
+                            assert_eq!(slots.shared.is_some(), shared);
+                            let mut area = slots.custom.unwrap();
+                            if includes_sync {
+                                area = area.union(slots.sync.unwrap());
+                            }
+                            let mesh =
+                                strip_mesh(area, visible, &strip, egui::TextureId::default());
+                            let count = visible + usize::from(includes_sync);
+                            for i in 0..count {
+                                let x = area.left() + i as f32 * (side + 2.) + side / 2.;
+                                let quad = mesh
+                                    .vertices
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .find(|q| q[0].pos.x <= x && x <= q[3].pos.x)
+                                    .unwrap();
+                                let t = (x - quad[0].pos.x) / (quad[3].pos.x - quad[0].pos.x);
+                                let u = quad[0].uv.x + t * (quad[3].uv.x - quad[0].uv.x);
+                                let expected = if includes_sync && sync_last && i + 1 == count {
+                                    strip.count
+                                } else {
+                                    i
+                                };
+                                assert!(
+                                    (u * texture_width - (expected as f32 * STEP + SIZE / 2.))
+                                        .abs()
+                                        < 0.001
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }

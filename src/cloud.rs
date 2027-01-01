@@ -60,7 +60,15 @@ impl Status {
         } else {
             None
         };
-        let status = display.checked(facts);
+        display.with_badges(facts, presentation)
+    }
+
+    fn with_badges(
+        self,
+        facts: Option<(bool, bool)>,
+        presentation: Option<(u32, Badges)>,
+    ) -> (Self, Badges) {
+        let status = self.checked(facts);
         // CFAPIと不整合な場合や、2種類の値が違う場合に独自バッジで状態を断定しない。
         let badges = presentation
             .filter(|(value, _)| *value == u32::from(status.0 & 127))
@@ -202,6 +210,38 @@ mod tests {
                 ] {
                     assert_eq!(s.checked(facts).0, expected | shared);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn sync_transitions_hide_stale_provider_badges_but_keep_windows_sharing() {
+        // オンラインのみ → ダウンロード済み → 常に保持 → オンラインのみ。
+        // Shellの状態・追加情報・ローカルの属性が別々に届く場合を再現する。
+        for (shell, provider, facts, expected, show) in [
+            (1_u32, 1, None, 1, true),
+            (2, 1, Some((false, true)), 2, false),
+            (2, 2, Some((false, false)), 126, false),
+            (2, 2, Some((false, true)), 2, true),
+            (3, 3, Some((false, true)), 126, false),
+            (3, 3, Some((true, true)), 3, true),
+            (1, 3, None, 1, false),
+            (1, 1, None, 1, true),
+        ] {
+            for shared in [false, true] {
+                let display = Status::resolve(Ok(shell.into()), Some(provider), shared);
+                let badges = Badges {
+                    items: vec![Badge {
+                        reference: "share.ico".into(),
+                        label: "共有中".into(),
+                    }],
+                    sync_last: true,
+                };
+                let (status, badges) = display.with_badges(facts, Some((provider, badges)));
+                assert_eq!(status.0 & 127, expected);
+                assert_eq!(status.shared(), shared);
+                assert_eq!(badges.items.len(), usize::from(show));
+                assert_eq!(badges.sync_last, show);
             }
         }
     }
