@@ -191,6 +191,47 @@ fn accessible_indices_follow_sort_and_only_count_shown_columns() {
 }
 
 #[test]
+fn detail_columns_keep_wpf_widths_at_1024_and_scroll_to_the_last_cell_in_split_view() {
+    for split in [false, true] {
+        let mut list = List::new(100);
+        // 幅1024、閉じたサイドバー52、均等分割の境界4。縦タブは Screen に描画させる。
+        list.width = if split {
+            (1024. - 52. - 4.) / 2.
+        } else {
+            1024.
+        };
+        list.app.pane = false;
+        list.screen.split = split;
+        list.app.vertical = split;
+        list.draw(vec![]);
+        let tree = list.draw(vec![]);
+        let grid = bounds(list.screen.delete_focus.body.unwrap());
+        let key = row(&tree, 0).1.author_id().unwrap();
+        for (column, width) in [
+            ("name", 350.),
+            ("size", 100.),
+            ("type", 90.),
+            ("modified", 200.),
+            ("tags", 150.),
+        ] {
+            let cell = by_id(&tree, &format!("{key}/column-key/{column}"))
+                .1
+                .bounds()
+                .unwrap();
+            // セル間の 8 DIP は列境界のドラッグ領域。
+            assert_eq!(cell.x1 - cell.x0 + 8., width, "{column}");
+        }
+        let last = format!("{key}/column-key/tags");
+        let (id, tags) = by_id(&tree, &last);
+        assert_eq!(tags.bounds().unwrap().x1 > grid.x1, split);
+        let right = list.act(*id, Action::ScrollIntoView, None);
+        let visible = by_id(&right, &last).1.bounds().unwrap();
+        assert!(visible.x0 >= grid.x0 && visible.x1 <= grid.x1);
+        assert_eq!(list.app.tabs[0].horizontal_offset > 0., split);
+    }
+}
+
+#[test]
 fn cell_scroll_reveals_the_requested_column_without_moving_the_visible_row() {
     let mut list = List::new(10_000);
     list.app.tabs[0].folder_key = 42;

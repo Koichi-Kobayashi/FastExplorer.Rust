@@ -1904,41 +1904,36 @@ struct Columns {
 
 impl Columns {
     fn new(list: Rect, font: f32, layout: Layout, saved: Widths, full_row: bool) -> Self {
-        let narrow = list.width() < 710.0;
         let scale = (font / 13.0).max(1.0);
         let mut width = [0.0_f32; columns::COLUMNS.len()];
-        for c in layout.order {
-            if layout.visible(c) {
-                width[c as usize] = match c {
-                    Column::Name => 0.0,
-                    Column::Cloud => 76.0,
-                    Column::Tags => 134.0,
-                    Column::Size => (82.0 * scale).max(if narrow { 82.0 } else { 100.0 }),
-                    Column::Kind => {
-                        if narrow {
-                            62.0
-                        } else {
-                            90.0
-                        }
-                    }
-                    Column::Modified | Column::Created => {
-                        (137.0 * scale).max(if narrow { 137.0 } else { 180.0 })
-                    }
-                }
-                .round();
-            }
-        }
-        // 自動幅は標準の他列幅から計算する。サイズ列を広げた分だけ名前列が縮むのを防ぐ。
-        width[Column::Name as usize] =
-            (list.width() - 6.0 - scroll::LIST_GUTTER - width.iter().sum::<f32>()).max(160.0);
         let mut left = [0.0; columns::COLUMNS.len()];
         let mut total = 6.0;
         for c in layout.order {
             let i = c as usize;
-            if layout.visible(c) && saved[i] != 0.0 {
-                width[i] = saved[i];
-            }
             left[i] = total;
+            if !layout.visible(c) {
+                continue;
+            }
+            // フォルダー別の幅、共有設定の幅がともにない列だけ WPF の
+            // DetailsColumnSetting.Defaults を使う。分割時は幅を保って横にスクロールする。
+            width[i] = if saved[i] != 0.0 {
+                saved[i]
+            } else {
+                match c {
+                    Column::Name => 350.0,
+                    // 状態列は境界の操作領域を引いても、同期・追加バッジ・共有が並ぶ幅にする。
+                    Column::Cloud => 76.0,
+                    Column::Size => (82.0 * scale).max(100.0),
+                    Column::Kind => 90.0,
+                    Column::Modified => (137.0 * scale).max(200.0),
+                    Column::Tags => 150.0,
+                    // 作成日時は Rust 独自の列。従来の省スペース表示も残す。
+                    Column::Created => {
+                        (137.0 * scale).max(if list.width() < 710.0 { 137.0 } else { 180.0 })
+                    }
+                }
+                .round()
+            };
             total += width[i];
         }
         Self {
@@ -3467,6 +3462,54 @@ mod tests {
             ])
             .is_empty()
         );
+    }
+
+    #[test]
+    fn explicit_and_fitted_widths_override_only_the_intended_detail_column() {
+        let mut app = Explorer::create(None);
+        let tab = &mut app.tabs[0];
+        tab.folder_key = 42;
+        app.columns
+            .apply_shared(&serde_json::json!({"DetailsColumns": [
+                {"Id":"Name","Width":290}, {"Id":"CloudStatus","Width":56},
+                {"Id":"Size","Width":"88.5"}, {"Id":"Extension","Width":0}
+            ]}));
+        // 見出しのダブルクリックで得られる幅を、そのフォルダーだけに反映する。
+        let mut fitted = 0.;
+        let ctx = egui::Context::default();
+        let mut frame = ctx.run_ui(Default::default(), |ui| {
+            fitted = fit_width(
+                ui,
+                tab,
+                Column::Name,
+                0..0,
+                &crate::dates::Clock::new(Default::default()),
+                &app.tags,
+                None,
+            );
+        });
+        frame.textures_delta.clear();
+        assert!((columns::MIN_WIDTH..290.).contains(&fitted));
+        app.columns
+            .edit(Change::Width(42, Column::Name, fitted), None);
+        let layout = app.columns.layout.for_cloud(true);
+        for pane in [972., 310.] {
+            for (key, name) in [(42, fitted), (43, 290.)] {
+                let cols = Columns::new(
+                    rect(0., 0., pane, 400.),
+                    13.,
+                    layout,
+                    app.columns.widths(key),
+                    false,
+                );
+                assert_eq!(cols.width[Column::Name as usize], name);
+                assert_eq!(cols.width[Column::Cloud as usize], 56.);
+                assert_eq!(cols.width[Column::Size as usize], 88.5);
+                assert_eq!(cols.width[Column::Kind as usize], 90.);
+            }
+        }
+        app.columns.edit(Change::ResetWidths(42), None);
+        assert_eq!(app.columns.widths(42)[Column::Name as usize], 290.);
     }
 
     #[test]

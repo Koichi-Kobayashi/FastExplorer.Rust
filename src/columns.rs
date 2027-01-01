@@ -33,7 +33,7 @@ const DEFAULT_ORDER: [Column; COLUMNS.len()] = [
     Column::Created,
     Column::Tags,
 ];
-pub type Widths = [f32; COLUMNS.len()]; // 0 はウィンドウ幅に合わせて自動調整する。
+pub type Widths = [f32; COLUMNS.len()]; // 0 は未指定。フォルダー別、共有設定、列の既定幅の順で決める。
 const LIMIT: usize = 10_000;
 // columns-v1.txt の最上位ビット。未指定の旧設定では状態列を既定で有効にする。
 const CLOUD_CONFIGURED: u8 = 1 << 7;

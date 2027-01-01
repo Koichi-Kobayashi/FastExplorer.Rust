@@ -115,15 +115,8 @@ pub(super) fn tab(
     } else {
         view.interaction.drag_width = None;
     }
-    let reserve = if path_column.visible {
-        columns::PathColumn::default().width
-    } else {
-        0.
-    };
     let mut cols = Columns::new(
-        // 自動幅の名前列から引くのは初期幅だけ。パスの幅変更が名前列の縮小に
-        // 相殺されると、広いウィンドウでつまみがポインターに追従しなくなる。
-        list.with_max_x(list.right() - reserve),
+        list,
         size,
         settings.layout.for_cloud(false),
         settings.editing_widths(view.table.folder_key, rename.is_some()),
