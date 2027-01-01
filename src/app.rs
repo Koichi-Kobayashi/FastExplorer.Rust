@@ -4439,12 +4439,8 @@ impl Explorer {
         self.archive = Some(job.clone());
         self.run_background(
             move || {
-                job.run(paths, owner).map(|name| {
-                    name.map(|first| match job.extracted_names() {
-                        Some(names) => ItemChange::Transferred(names),
-                        None => ItemChange::Published(first),
-                    })
-                })
+                job.run(paths, owner)
+                    .map(|name| name.and_then(|first| job.published_change(first)))
             },
             true,
             context,

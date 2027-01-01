@@ -435,18 +435,26 @@ impl Job {
         }
         // 既存の木に結合した子や置き換えた項目を選ばない。全体が成功した時だけ選択を渡す。
         let mut created = outcome::Batch::default();
+        let mut direct = None;
         for item in &plan.items {
-            if item.replacement.is_none()
-                && item.target.parent() == Some(dest)
+            if item.target.parent() == Some(dest)
                 && let Some(name) = item.target.file_name()
-                && item.staged.is_dir()
             {
-                created.record(dest, name.to_owned(), false, true);
+                // 先頭の書庫が既存フォルダーに結合されても、次の直下ファイルは選択できる。
+                direct.get_or_insert_with(|| name.to_owned());
+                if item.replacement.is_none() && item.staged.is_dir() {
+                    created.record(dest, name.to_owned(), false, true);
+                }
             }
         }
         plan.publish(self)?;
-        created.finish(self, false);
-        Ok(first)
+        if let Some(name) = direct {
+            created.finish(self, false);
+            Ok(name)
+        } else {
+            self.merged_only();
+            Ok(first)
+        }
     }
 }
 

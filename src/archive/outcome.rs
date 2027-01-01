@@ -1,6 +1,7 @@
 //! 展開先へ移動できた名前だけを一覧へ返す。作業用フォルダーの名前は返さない。
 use super::*;
 use crate::{
+    app::ItemChange,
     language::{fill, tr},
     transfer::IssueReport,
 };
@@ -11,8 +12,13 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Published {
-    names: OnceLock<Arc<HashSet<OsString>>>,
+    selection: OnceLock<Selection>,
     report: OnceLock<Arc<IssueReport>>,
+}
+
+enum Selection {
+    NewFolders(Arc<HashSet<OsString>>),
+    MergedOnly,
 }
 
 // 詳細表示は先頭128件まで。大量展開時もUIスレッドでは一覧を複製しない。
@@ -64,14 +70,27 @@ impl Batch {
                 .set(IssueReport::extracted(self.examples, skipped));
         }
         if !failed && !self.names.is_empty() {
-            let _ = job.output.names.set(Arc::new(self.names));
+            let _ = job
+                .output
+                .selection
+                .set(Selection::NewFolders(Arc::new(self.names)));
         }
     }
 }
 
 impl Job {
-    pub(crate) fn extracted_names(&self) -> Option<Arc<HashSet<OsString>>> {
-        self.output.names.get().cloned()
+    pub(super) fn merged_only(&self) {
+        let _ = self.output.selection.set(Selection::MergedOnly);
+    }
+
+    pub(crate) fn published_change(&self, first: OsString) -> Option<ItemChange> {
+        match self.output.selection.get() {
+            Some(Selection::NewFolders(names)) => Some(ItemChange::Transferred(names.clone())),
+            // 既存フォルダー配下だけが変化したときは、通常の再読込で元の選択を維持する。
+            Some(Selection::MergedOnly) => None,
+            // 圧縮した書庫や、直下に展開した単独ファイル。
+            None => Some(ItemChange::Published(first)),
+        }
     }
 
     pub(crate) fn output_report(&self) -> Option<Arc<IssueReport>> {
@@ -137,7 +156,7 @@ mod tests {
             dir.path(),
             extraction::Collision::Number,
         );
-        assert!(result.is_err() && job.extracted_names().is_none());
+        assert!(result.is_err() && job.output.selection.get().is_none());
         assert!(job.output_report().is_some());
         assert_eq!(fs::read(dir.path().join("先頭"))?, b"first");
         assert!(!dir.path().join("次").exists());
