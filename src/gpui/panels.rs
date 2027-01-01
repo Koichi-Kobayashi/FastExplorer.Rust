@@ -1,6 +1,8 @@
 //! ペイン内のメニュー、設定、コマンド、タグとお気に入り。表示のたびにディスクを読まない。
 #[path = "commands.rs"]
 mod commands;
+#[path = "help.rs"]
+mod help;
 #[path = "menu.rs"]
 mod menu;
 use super::{
@@ -51,6 +53,7 @@ impl Panel {
 
 pub struct Panels {
     section: usize,
+    chapter: Option<usize>,
     rename_tag: Option<String>,
     remove_tag: Option<String>,
     slash: commands::State,
@@ -159,6 +162,7 @@ impl Panels {
         .detach();
         Self {
             section: 0,
+            chapter: None,
             rename_tag: None,
             remove_tag: None,
             slash: Default::default(),
@@ -349,6 +353,7 @@ impl Explorer {
     fn show_panel(&mut self, panel: Panel, w: &mut Window, cx: &mut Context<Self>) {
         self.focus_list(w, cx);
         self.panels.current = Some(panel);
+        self.panels.chapter = None;
         self.panels.rename_tag = None;
         self.panels.remove_tag = None;
         self.panels.slash = Default::default();
@@ -944,21 +949,15 @@ impl Explorer {
             }
             Panel::Settings => content = content.child(self.settings_view(p, cx)),
             Panel::Guide | Panel::Changes => {
-                let doc = if current == Panel::Guide {
-                    include_str!("../../docs/guide.md")
-                } else {
-                    include_str!("../../CHANGELOG.md")
-                };
-                for text in doc.lines().filter(|l| !l.is_empty()) {
-                    content =
-                        content.child(div().mb(px(5.)).child(text.trim_start_matches('#').trim()));
-                }
+                panel = self.help(panel, current == Panel::Guide, p, cx);
             }
             Panel::Favorites | Panel::Tags => {
                 content = content.child(self.edit_library(current, p, cx))
             }
         }
-        panel = panel.child(content);
+        if !matches!(current, Panel::Guide | Panel::Changes) {
+            panel = panel.child(content);
+        }
         if let Panel::Menu(position, _) = current {
             return Some(
                 deferred(
