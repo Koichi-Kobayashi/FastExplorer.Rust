@@ -7,7 +7,10 @@ use windows::Win32::{
     Graphics::Gdi::ScreenToClient,
     System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener},
     UI::{
-        Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent},
+        Input::KeyboardAndMouse::{
+            GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+            TrackMouseEvent,
+        },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
@@ -79,8 +82,8 @@ impl Layout {
                 _ => {}
             }
         }
-        // 最大化だけは非クライアント領域として扱い、Windows 11のSnap候補と
-        // クリックをWindowsに任せる。閉じるボタンとの境界は重複させない。
+        // Windows 11のSnap候補を表示するため、最大化だけを非クライアント領域とする。
+        // 閉じるボタンとの境界は重複させない。
         let max = self.button(1);
         if !self.modal && max.contains(pos) && x < max.right() && y < max.bottom() {
             return HTMAXBUTTON;
@@ -106,6 +109,7 @@ thread_local! {
     static OUTSIDE_RELEASE:Cell<Option<egui::Pos2>>=const {Cell::new(None)};
     static LAYOUT:Cell<Option<Layout>>=const {Cell::new(None)};
     static MAX_HOVER:Cell<bool>=const {Cell::new(false)};
+    static MAX_PRESS:Cell<Option<HWND>>=const {Cell::new(None)};
 }
 
 // 終了の問い合わせは取り消されることもある。通常の閉じる操作や
@@ -159,6 +163,7 @@ impl Drop for Caption {
         if let Some(hwnd) = self.window {
             SESSION_END.set(SessionEnd::Running);
             MAX_HOVER.set(false);
+            MAX_PRESS.set(None);
             LAYOUT.set(None);
             unsafe {
                 let _ = RemoveClipboardFormatListener(hwnd);
@@ -178,6 +183,32 @@ unsafe extern "system" fn callback(
     update_busy: usize,
 ) -> LRESULT {
     unsafe {
+        // 枠なし窓では標準枠の最大化クリックが働かない。押下した窓で解放を受け、
+        // 同じボタンの上で離したときだけ実行する。egui側へ二重に通知しない。
+        if MAX_PRESS.get() == Some(hwnd) {
+            if matches!(msg, WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS) {
+                MAX_PRESS.set(None);
+                if msg != WM_CAPTURECHANGED && GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+            } else if msg == WM_LBUTTONUP {
+                MAX_PRESS.set(None);
+                let _ = ReleaseCapture();
+                let zoomed = IsZoomed(hwnd).as_bool();
+                let mut client = Default::default();
+                if let Some(layout) = LAYOUT.get()
+                    && GetClientRect(hwnd, &mut client).is_ok()
+                {
+                    let point = pos2(l.0 as i16 as f32, (l.0 >> 16) as i16 as f32) / layout.dpi;
+                    if layout.hit_test(point, client.bottom as f32 / layout.dpi, zoomed)
+                        == HTMAXBUTTON
+                    {
+                        let _ = ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
+                    }
+                }
+                return LRESULT(0);
+            }
+        }
         // WM_NCMOUSEMOVE は egui に届かない。標準の処理はそのまま通し、
         // 出入りの時だけ独自タイトルバーの背景を更新する。
         if matches!(
@@ -219,6 +250,13 @@ unsafe extern "system" fn callback(
         if matches!(msg, WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN) {
             FRAME_PRESSED.set(true);
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+            if msg == WM_NCLBUTTONDOWN && w.0 == HTMAXBUTTON as usize {
+                SetCapture(hwnd);
+                if GetCapture() == hwnd {
+                    MAX_PRESS.set(Some(hwnd));
+                    return LRESULT(0);
+                }
+            }
         }
         if matches!(msg, WM_QUERYENDSESSION | WM_ENDSESSION) {
             // 終了に同意していない段階では格納・復帰を止めず、終了保存も発行しない。
