@@ -181,6 +181,19 @@ pub struct Section {
     pub folded: bool,
 }
 
+impl Section {
+    // ワーカーが作る見出しは並び順や開閉状態のキーでもある。描画時だけ翻訳する。
+    pub fn title(&self) -> String {
+        let key = self.label.as_str();
+        let label = if DAYS.contains(&key) || matches!(key, "ファイル" | "フォルダー") {
+            crate::language::tr(key)
+        } else {
+            key
+        };
+        format!("{label} ({})", self.count)
+    }
+}
+
 // Windowsの暦変換にローカルの日付だけを渡す。夏時間の切り替わりでも1日は1として扱う。
 fn day(mut d: SYSTEMTIME) -> u64 {
     d.wHour = 0;
@@ -357,6 +370,39 @@ impl ListOrder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn section_titles_follow_the_ui_language_without_changing_fold_keys() {
+        for key in DAYS
+            .into_iter()
+            .chain(["フォルダー", "ファイル", ".今日", "A"])
+        {
+            let section = Section {
+                row: 0,
+                label: key.to_owned(),
+                count: 3,
+                start: 0,
+                folded: true,
+            };
+            for language in crate::language::Language::all() {
+                language.with_active(|| {
+                    let title = section.title();
+                    let label = title.strip_suffix(" (3)").unwrap();
+                    if matches!(key, ".今日" | "A") || language.code() == "ja-JP" {
+                        assert_eq!(label, key);
+                    } else {
+                        assert_eq!(label, crate::language::tr(key));
+                        // 中国語の「未来」は日本語と同じ表記。
+                        if (language.code(), key) != ("zh-Hans", "未来") {
+                            assert_ne!(label, key);
+                        }
+                    }
+                    assert_eq!(section.label, key);
+                });
+            }
+        }
+    }
+
     #[test]
     fn downloads_initial_order_does_not_override_refresh_or_saved_sort() {
         let current = Sort {

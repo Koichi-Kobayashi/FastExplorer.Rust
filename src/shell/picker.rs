@@ -12,7 +12,7 @@ pub struct Owner(isize);
 pub enum Target<'a> {
     Extract(&'a Path, &'a str, &'a str),
     Shortcut(&'a Path),
-    Background,
+    Background(&'a str, &'a str),
 }
 
 impl Owner {
@@ -27,6 +27,8 @@ impl Owner {
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             let mut options =
                 dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT | FOS_NOCHANGEDIR;
+            // フィルター名へのポインターはダイアログを閉じるまで有効にしておく。
+            let image_filter;
             if let Target::Extract(parent, ..) | Target::Shortcut(parent) = target {
                 if let Target::Extract(_, title, accept) = target {
                     options |= FOS_PICKFOLDERS;
@@ -43,10 +45,11 @@ impl Owner {
                 ) {
                     dialog.SetFolder(&item)?;
                 }
-            } else {
-                dialog.SetTitle(w!("背景画像を選択"))?;
+            } else if let Target::Background(title, filter) = target {
+                dialog.SetTitle(&HSTRING::from(title))?;
+                image_filter = HSTRING::from(filter);
                 dialog.SetFileTypes(&[Common::COMDLG_FILTERSPEC {
-                    pszName: w!("画像ファイル"),
+                    pszName: PCWSTR(image_filter.as_ptr()),
                     pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic"),
                 }])?;
             }

@@ -2494,7 +2494,7 @@ impl ListView<'_> {
             .with(("section", tab.id, tab.order_revision, index));
         ui.painter().rect_filled(line, 0, p.header);
         let area = line.with_max_x(line.right() - if item.folded { 0.0 } else { 85.0 });
-        let title = format!("{} ({})", item.label, item.count);
+        let title = item.title();
         let fold = hit(ui, area, id, &title);
         if fold.hovered() {
             ui.painter().rect_filled(area, 2, p.hover);

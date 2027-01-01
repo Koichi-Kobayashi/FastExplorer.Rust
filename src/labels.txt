@@ -881,3 +881,20 @@ Rust版の個別設定|Rust-specific settings|Rust 版专用设置|Configuració
 ターミナルを開けませんでした（{0}）|Could not open the terminal ({0})|无法打开终端（{0}）|No se pudo abrir el terminal ({0})|Das Terminal konnte nicht geöffnet werden ({0})|Impossible d’ouvrir le terminal ({0})|터미널을 열 수 없습니다({0})|टर्मिनल नहीं खोला जा सका ({0})
 メニューを準備できませんでした|Could not prepare the menu.|无法准备菜单。|No se pudo preparar el menú.|Das Menü konnte nicht vorbereitet werden.|Impossible de préparer le menu.|메뉴를 준비할 수 없습니다.|मेनू तैयार नहीं किया जा सका।
 プロパティを表示できませんでした|Could not show properties.|无法显示属性。|No se pudieron mostrar las propiedades.|Die Eigenschaften konnten nicht angezeigt werden.|Impossible d’afficher les propriétés.|속성을 표시할 수 없습니다.|गुण नहीं दिखाए जा सके।
+未来|Future|未来|Futuro|Zukünftig|À venir|미래|भविष्य
+今日|Today|今天|Hoy|Heute|Aujourd'hui|오늘|आज
+昨日|Yesterday|昨天|Ayer|Gestern|Hier|어제|कल
+今週|Earlier this week|本周较早|A principios de esta semana|Früher in dieser Woche|Plus tôt cette semaine|이번 주 초반|इस सप्ताह में पहले
+先週|Last week|上周|La semana pasada|Letzte Woche|La semaine dernière|지난주|पिछले सप्ताह
+今月|Earlier this month|本月较早|Antes en este mes|Früher in diesem Monat|Plus tôt ce mois-ci|이달 초반|इस महीने में पहले
+先月|Last month|上个月|El mes pasado|Letzter Monat|Le mois dernier|지난달|पिछले महीने
+今年|Earlier this year|今年较早|Antes en este año|Früher in diesem Jahr|Plus tôt cette année|올해 초반|इस वर्ष में पहले
+それ以前|A long time ago|很久以前|Hace mucho tiempo|Vor langer Zeit|Il y a longtemps|오래전|बहुत पहले
+共有フォルダー|Shared folders|共享文件夹|Carpetas compartidas|Freigegebene Ordner|Dossiers partagés|공유 폴더|साझा फ़ोल्डर
+背景画像を選択|Select Background Image|选择背景图片|Seleccionar imagen de fondo|Hintergrundbild auswählen|Sélectionner l'image d'arrière-plan|배경 이미지 선택|पृष्ठभूमि छवि चुनें
+画像ファイル|Image files|图像文件|Archivos de imagen|Bilddateien|Fichiers image|이미지 파일|छवि फ़ाइलें
+フォルダーではありません|Not a folder.|不是文件夹。|No es una carpeta.|Dies ist kein Ordner.|Ce n’est pas un dossier.|폴더가 아닙니다.|यह फ़ोल्डर नहीं है।
+指定したパスはフォルダーではありません。{0}|The specified path is not a folder. {0}|指定的路径不是文件夹。{0}|La ruta especificada no es una carpeta. {0}|Der angegebene Pfad ist kein Ordner. {0}|Le chemin indiqué n’est pas un dossier. {0}|지정한 경로가 폴더가 아닙니다. {0}|दिया गया पथ किसी फ़ोल्डर का नहीं है। {0}
+キャンセルされました|Canceled.|已取消。|Cancelado.|Abgebrochen.|Annulé.|취소되었습니다.|रद्द किया गया।
+仕分け先を準備できません（{0}）|Could not prepare the destination folder ({0})|无法准备目标文件夹（{0}）|No se pudo preparar la carpeta de destino ({0})|Der Zielordner konnte nicht vorbereitet werden ({0})|Impossible de préparer le dossier de destination ({0})|대상 폴더를 준비할 수 없습니다({0})|गंतव्य फ़ोल्डर तैयार नहीं किया जा सका ({0})
+外部ファイルのドロップを開始できません。{0}|Could not enable dropping files from other apps. {0}|无法启用从其他应用拖放文件的功能。{0}|No se pudo habilitar la recepción de archivos arrastrados desde otras aplicaciones. {0}|Das Ablegen von Dateien aus anderen Apps konnte nicht aktiviert werden. {0}|Impossible d’activer le dépôt de fichiers depuis d’autres applications. {0}|다른 앱에서 파일을 끌어다 놓을 수 없습니다. {0}|दूसरे ऐप से फ़ाइलें खींचकर छोड़ने की सुविधा चालू नहीं की जा सकी। {0}

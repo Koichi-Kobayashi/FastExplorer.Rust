@@ -74,6 +74,10 @@ pub struct Picker {
 }
 
 impl Picker {
+    fn target() -> fast_explorer::shell::picker::Target<'static> {
+        fast_explorer::shell::picker::Target::Background(tr("背景画像を選択"), tr("画像ファイル"))
+    }
+
     fn button(&mut self, ui: &mut Ui, path: &mut String) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
@@ -82,7 +86,7 @@ impl Picker {
                     match result {
                         Ok(Some(selected)) => *path = selected.to_string_lossy().into_owned(),
                         Ok(None) => {}
-                        Err(e) => self.error = e,
+                        Err(e) => self.error = format!("{} {e}", tr("画像の選択画面を開けません")),
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -98,17 +102,15 @@ impl Picker {
         {
             self.error.clear();
             let owner = fast_explorer::shell::picker::Owner::current();
+            // ダイアログは別のSTAで開くため、操作時の言語で見出しを用意する。
+            let target = Self::target();
             let (tx, rx) = mpsc::channel();
             let ctx = ui.ctx().clone();
             self.pending = Some(rx);
             let _ = std::thread::Builder::new()
                 .name("choose-image".into())
                 .spawn(move || {
-                    let _ = tx.send(
-                        owner
-                            .choose(fast_explorer::shell::picker::Target::Background)
-                            .map_err(|e| e.to_string()),
-                    );
+                    let _ = tx.send(owner.choose(target).map_err(|e| e.to_string()));
                     ctx.request_repaint();
                 });
         }
@@ -405,6 +407,28 @@ impl Background {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn image_picker_keeps_the_ui_language_on_its_own_thread() {
+        use fast_explorer::shell::picker::Target;
+        for language in crate::language::Language::all() {
+            let request = language.with_active(Picker::target);
+            let (title, filter) = std::thread::spawn(move || {
+                let Target::Background(title, filter) = request else {
+                    panic!("背景画像ダイアログではありません");
+                };
+                (title, filter)
+            })
+            .join()
+            .unwrap();
+            assert_eq!(title == "背景画像を選択", language.code() == "ja-JP");
+            assert_eq!(filter == "画像ファイル", language.code() == "ja-JP");
+            language.with_active(|| {
+                assert_eq!(title, tr("背景画像を選択"));
+                assert_eq!(filter, tr("画像ファイル"));
+            });
+        }
+    }
 
     #[test]
     fn wpf_and_legacy_alignments_have_the_same_nine_positions() {

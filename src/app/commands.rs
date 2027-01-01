@@ -252,13 +252,28 @@ fn resolve(base: Option<&Path>, value: &str) -> Option<PathBuf> {
 
 // 通常の移動や更新時のメッセージは保ち、入力からの移動だけ修正方法を先に表示する。
 pub(super) fn load_error(target: Option<&Destination>, error: &io::Error) -> String {
+    // 列挙側で付けた説明だけを表示言語へ変換し、Windows のエラー詳細は残す。
+    let detail = || {
+        let text = error.to_string();
+        if error.raw_os_error().is_none()
+            && matches!(
+                text.as_str(),
+                "フォルダーではありません" | "キャンセルされました"
+            )
+        {
+            tr(&text).to_owned()
+        } else {
+            text
+        }
+    };
     let Some(Destination::Address(path)) = target else {
-        return error.to_string();
+        return detail();
     };
     let hint = match error.kind() {
         io::ErrorKind::NotFound => "パスが見つかりません。入力を確認してください。{0}",
         io::ErrorKind::PermissionDenied => "アクセスが拒否されました。権限を確認してください。{0}",
-        _ => return error.to_string(),
+        io::ErrorKind::NotADirectory => "指定したパスはフォルダーではありません。{0}",
+        _ => return detail(),
     };
     crate::language::fill(hint, path.display())
 }
@@ -907,6 +922,31 @@ mod tests {
         assert_eq!(resolve(Some(Path::new(r"\\server\share")), "C:資料"), None);
         assert_eq!(resolve(Some(Path::new("相対")), "資料"), None);
         assert_eq!(resolve(None, "relative"), None);
+    }
+
+    #[test]
+    fn non_folder_and_cancelled_enumeration_follow_the_display_language() {
+        let path = r"C:\資料\{0}😀.txt";
+        let address = Destination::Address(path.into());
+        let file = io::Error::new(io::ErrorKind::NotADirectory, "フォルダーではありません");
+        let cancelled = io::Error::new(io::ErrorKind::Interrupted, "キャンセルされました");
+        for language in crate::language::Language::all() {
+            language.with_active(|| {
+                let message = load_error(Some(&address), &file);
+                assert!(message.ends_with(path));
+                assert_eq!(message.matches(path).count(), 1);
+                assert_eq!(
+                    message.starts_with("指定したパス"),
+                    language.code() == "ja-JP"
+                );
+                for error in [&file, &cancelled] {
+                    let detail = load_error(Some(&Destination::Refresh), error);
+                    assert_eq!(detail == error.to_string(), language.code() == "ja-JP");
+                }
+                // OS 由来の説明やパスは固定ラベルとして翻訳しない。
+                assert_eq!(load_error(None, &io::Error::other("今日")), "今日");
+            });
+        }
     }
 
     #[test]

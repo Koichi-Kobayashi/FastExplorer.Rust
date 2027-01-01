@@ -804,7 +804,7 @@ impl eframe::App for Desktop {
                 Err(e) => {
                     self.drop_failed = true;
                     self.left.explorer.note =
-                        format!("外部ファイルのドロップを開始できません。{e}");
+                        crate::language::fill("外部ファイルのドロップを開始できません。{0}", e);
                 }
             }
         }

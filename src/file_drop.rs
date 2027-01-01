@@ -242,7 +242,9 @@ impl Transfer {
         {
             failed.result = Err("元の場所や選択したフォルダーの中には移動できません".into());
         } else if create_today && let Err(e) = prepare_today(&paths[0], &destination) {
-            failed.result = Err(format!("仕分け先を準備できません（{e}）"));
+            failed.result = Err(
+                crate::language::current().setting_error("仕分け先を準備できません（{0}）", &e)
+            );
         } else {
             let source = if drag {
                 Source::Drop(skipped)
@@ -386,6 +388,35 @@ fn client_pointer(ui: &Ui, hwnd: HWND) -> Option<Pos2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sort_destination_errors_translate_the_operation_and_reason() -> std::io::Result<()> {
+        // 仕分け先が既存のファイルなら、Shell に転送を渡す前に中止する。
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("入力.txt");
+        let destination = dir.path().join("今日");
+        std::fs::write(&source, "original")?;
+        std::fs::write(&destination, "keep")?;
+        let transfer = Transfer {
+            tab_probe: None,
+            items: Items::Sort(source.clone(), true),
+            destination: destination.clone(),
+            effect: Effect::Move,
+        };
+        for language in crate::language::Language::all() {
+            let Message::DropDone(done) = language.with_active(|| transfer.clone().run(false))
+            else {
+                panic!("仕分け先のエラーが返りません");
+            };
+            let error = done.result.as_ref().unwrap_err();
+            let japanese = language.code() == "ja-JP";
+            assert_eq!(error.contains("仕分け先"), japanese);
+            assert_eq!(error.contains("今日だけの移動先"), japanese);
+        }
+        assert_eq!(std::fs::read_to_string(source)?, "original");
+        assert_eq!(std::fs::read_to_string(destination)?, "keep");
+        Ok(())
+    }
 
     #[test]
     fn drop_effect_respects_drive_and_forced_operation() {
