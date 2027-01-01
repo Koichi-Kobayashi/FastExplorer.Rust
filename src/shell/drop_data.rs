@@ -61,6 +61,20 @@ pub fn preferred(data: &IDataObject) -> Option<DROPEFFECT> {
     })
 }
 
+/// 自分で生成した Shell データに、相手が移動完了を書き込んだか調べる。
+/// 最適化移動では通常の戻り値が NONE になる。未通知なら待たずに戻る。
+pub(super) fn logical_move(data: &IDataObject) -> bool {
+    use windows::Win32::{Foundation::S_OK, System::Ole::DROPEFFECT_MOVE};
+    let id = unsafe { RegisterClipboardFormatW(CFSTR_LOGICALPERFORMEDDROPEFFECT) } as u16;
+    if id == 0 || unsafe { data.QueryGetData(&format(id)) } != S_OK {
+        return false;
+    }
+    read(data, id, |bytes| {
+        Some(bytes.get(..4)? == DROPEFFECT_MOVE.0.to_le_bytes())
+    })
+    .unwrap_or(false)
+}
+
 /// ドラッグ中に使うのは先頭パスだけ。大量の名前の分解は転送ワーカーで行う。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Files(Arc<[u16]>);

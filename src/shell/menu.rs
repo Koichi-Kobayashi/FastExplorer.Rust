@@ -3,12 +3,17 @@
 use super::*;
 pub mod associations;
 pub mod extensions;
+#[cfg(test)]
+mod outbound_tests;
 mod properties;
 mod sharing;
 use windows::{
     Win32::{
         Foundation::{E_INVALIDARG, ERROR_CANCELLED, LPARAM, LRESULT, POINT, WPARAM},
-        System::Ole::{OleInitialize, OleUninitialize},
+        System::Ole::{
+            DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, OleInitialize,
+            OleUninitialize,
+        },
     },
     core::{HRESULT, Interface, PCSTR},
 };
@@ -144,11 +149,8 @@ impl Prepared {
     }
 
     fn drag_with(&self, allow_move: bool) -> Result<bool> {
-        use windows::Win32::{
-            System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE},
-            UI::Input::KeyboardAndMouse::{
-                GetActiveWindow, GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
-            },
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetActiveWindow, GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
         };
         // アプリのドロップ受付がこのUIスレッドでOLEを初期化している。
         unsafe {
@@ -156,26 +158,37 @@ impl Prepared {
             if self.1.is_some() || owner.is_invalid() || owner != GetForegroundWindow() {
                 return Ok(false);
             }
-            let data = self.drag_data()?;
-            let button = if GetSystemMetrics(SM_SWAPBUTTON) == 0 {
-                VK_LBUTTON
-            } else {
-                VK_RBUTTON
-            };
-            if GetAsyncKeyState(i32::from(button.0)) >= 0
-                || GetAsyncKeyState(i32::from(VK_ESCAPE.0)) < 0
-            {
-                return Ok(false);
-            }
-            // 実際の転送はドロップ先に任せる。移動通知から独自に元ファイルを消さない。
-            let allowed = if allow_move {
-                DROPEFFECT_COPY | DROPEFFECT_MOVE
-            } else {
-                DROPEFFECT_COPY
-            };
-            let effect = SHDoDragDrop(Some(owner), &data, None, allowed)?;
-            Ok(effect.contains(DROPEFFECT_MOVE))
+            self.drag_to(allow_move, |data, allowed| {
+                let button = if GetSystemMetrics(SM_SWAPBUTTON) == 0 {
+                    VK_LBUTTON
+                } else {
+                    VK_RBUTTON
+                };
+                if GetAsyncKeyState(i32::from(button.0)) >= 0
+                    || GetAsyncKeyState(i32::from(VK_ESCAPE.0)) < 0
+                {
+                    return Ok(DROPEFFECT_NONE);
+                }
+                SHDoDragDrop(Some(owner), data, None, allowed)
+            })
         }
+    }
+
+    fn drag_to(
+        &self,
+        allow_move: bool,
+        transfer: impl FnOnce(&IDataObject, DROPEFFECT) -> Result<DROPEFFECT>,
+    ) -> Result<bool> {
+        let data = self.drag_data()?;
+        let allowed = if allow_move {
+            DROPEFFECT_COPY | DROPEFFECT_MOVE
+        } else {
+            DROPEFFECT_COPY
+        };
+        let effect = transfer(&data, allowed)?;
+        // 戻り値は一覧を再読込する目安だけに使う。移動が通知されても、
+        // 同じパスが既に別のファイルを指す可能性があるため、送信側で削除しない。
+        Ok(allow_move && (effect.contains(DROPEFFECT_MOVE) || drop_data::logical_move(&data)))
     }
 
     pub fn show(&self, point: POINT) -> Result<bool> {
