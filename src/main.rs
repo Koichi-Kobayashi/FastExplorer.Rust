@@ -181,6 +181,7 @@ fn main() {
                 &cc.egui_ctx,
                 fonts.recv().unwrap_or_else(|_| view::common_fonts()),
             );
+            view::enable_symbol_fallback(&cc.egui_ctx);
             if explorer.probe.path.is_some() {
                 let installed = start.elapsed();
                 if let Some(gl) = cc.gl.as_ref() {

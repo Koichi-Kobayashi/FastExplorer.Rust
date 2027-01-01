@@ -89,6 +89,63 @@ pub fn install_fonts(ctx: &egui::Context) {
     install_prepared_fonts(ctx, common_fonts());
 }
 
+// Segoe UI や日本語書体にない補助平面の文字（例：𐐀）を使う窓だけが対象。
+// 字形の検索中はフォントのロックがあるので、読み込みは描画後に一度だけ依頼する。
+pub fn enable_symbol_fallback(ctx: &egui::Context) {
+    use egui::epaint::text::{FallbackRequest, FontInsert, FontPriority, InsertFontFamily};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    };
+    const IDLE: u8 = 0;
+    const REQUESTED: u8 = 1;
+    const STARTED: u8 = 2;
+
+    let state = Arc::new(AtomicU8::new(IDLE));
+    let missing = state.clone();
+    ctx.add_font_provider(Arc::new(move |request: &FallbackRequest<'_>| {
+        if *request.family == FontFamily::Proportional
+            && matches!(
+                request.cluster.chars().next(),
+                Some('\u{10000}'..='\u{1ffff}')
+            )
+        {
+            let _ = missing.compare_exchange(IDLE, REQUESTED, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        None
+    }));
+    ctx.on_end_pass(
+        "symbol_fallback",
+        Arc::new(move |ui| {
+            if state.load(Ordering::Relaxed) != REQUESTED {
+                return;
+            }
+            state.store(STARTED, Ordering::Relaxed);
+            let ctx = ui.ctx().clone();
+            let _ = std::thread::Builder::new()
+                .name("symbol-font".into())
+                .spawn(move || {
+                    let path = PathBuf::from(
+                        std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into()),
+                    )
+                    .join("Fonts")
+                    .join("seguisym.ttf");
+                    if let Ok(bytes) = std::fs::read(path) {
+                        ctx.add_font(FontInsert::new(
+                            "Segoe UI Symbol",
+                            egui::FontData::from_owned(bytes),
+                            vec![InsertFontFamily {
+                                family: FontFamily::Proportional,
+                                priority: FontPriority::Lowest,
+                            }],
+                        ));
+                        ctx.request_repaint();
+                    }
+                });
+        }),
+    );
+}
+
 pub fn install_prepared_fonts(ctx: &egui::Context, mut fonts: egui::FontDefinitions) {
     let language = crate::language::current();
     if let Some(font) = language.font() {
@@ -3178,6 +3235,34 @@ mod tests {
             0,
         );
         assert_eq!(kind_text(&folder), None);
+    }
+
+    #[test]
+    fn missing_supplementary_letter_loads_symbol_font_only_on_demand() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        enable_symbol_fallback(&ctx);
+        let draw = |text: &str| {
+            let mut valid = false;
+            let mut frame = ctx.run_ui(Default::default(), |ui| {
+                valid = ui.fonts_mut(|fonts| fonts.has_glyphs(&FontId::proportional(13.), text));
+                ui.label(text);
+            });
+            frame.textures_delta.clear();
+            valid
+        };
+        assert!(draw("資料.txt"));
+        assert!(!ctx.fonts(|fonts| {
+            fonts
+                .definitions()
+                .font_data
+                .contains_key("Segoe UI Symbol")
+        }));
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        while !draw("資料𐐀𐐨.txt") {
+            assert!(Instant::now() < until, "補助平面の文字を描画できません");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]
