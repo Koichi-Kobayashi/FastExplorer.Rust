@@ -710,7 +710,9 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let mut frame = ctx.run_ui(input, |ui| review.show(ui, &mut out));
+            let mut frame = ctx.run_ui(input, |ui| {
+                review.show(ui, &mut out, &mut Default::default())
+            });
             frame.textures_delta.clear();
             (frame, out)
         };

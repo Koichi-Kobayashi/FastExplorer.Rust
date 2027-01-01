@@ -726,7 +726,7 @@ impl Screen {
             return out;
         }
         if let Some(review) = &mut app.review {
-            review.show(ui, &mut out);
+            review.show(ui, &mut out, &mut app.icons);
             return out;
         }
         if let Some(bin) = &mut app.tabs[app.active].bin

@@ -651,7 +651,20 @@ pub struct IconCache {
 
 impl IconCache {
     pub fn image(&mut self, entry: &Entry) -> Option<egui::TextureId> {
-        let key = IconKey::for_entry(entry);
+        self.by_key(IconKey::for_entry(entry))
+    }
+
+    /// 競合一覧でも拡張子だけを渡す。共有先や実行ファイル自体は開かない。
+    pub(crate) fn file_image(&mut self, path: &Path) -> Option<egui::TextureId> {
+        let suffix = path
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_uppercase();
+        self.by_key(IconKey::Extension(suffix))
+    }
+
+    fn by_key(&mut self, key: IconKey) -> Option<egui::TextureId> {
         if let Some(image) = self.entries.get(&key) {
             return image.as_ref().map(|tex| tex.id());
         }
@@ -4726,6 +4739,22 @@ mod archive_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflict_file_icons_share_the_list_cache_without_touching_source_files() {
+        let mut icons = IconCache::default();
+        icons.file_image(Path::new(r"\\server\share\比較.txT"));
+        icons.image(&Entry::new("名前.Txt".into(), 0, 1, 0));
+        icons.file_image(Path::new(".env"));
+        icons.file_image(Path::new("README"));
+        assert_eq!(
+            icons.pending,
+            [
+                IconKey::Extension("TXT".into()),
+                IconKey::Extension(String::new())
+            ]
+        );
+    }
 
     #[test]
     fn window_move_waits_for_confirmation_and_preserves_changed_tabs() {

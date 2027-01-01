@@ -538,6 +538,7 @@ impl Plan {
 
 pub struct Review {
     inspecting: Option<usize>,
+    expanded: Option<usize>,
     extended: bool,
     retry: bool,
     plan: Arc<Plan>,
@@ -557,6 +558,7 @@ impl Review {
         let cancel = Arc::new(AtomicBool::new(false));
         let review = Self {
             inspecting: None,
+            expanded: None,
             extended: plan.estimate.extend_history,
             retry: false,
             choices: vec![Choice::Pending; plan.conflicts.len()],
@@ -642,7 +644,7 @@ impl Review {
             Message::DropDone(Arc::new(failed)),
         );
     }
-    pub fn show(&mut self, ui: &Ui, out: &mut Vec<Message>) {
+    pub fn show(&mut self, ui: &Ui, out: &mut Vec<Message>, icons: &mut crate::app::IconCache) {
         if !self.acknowledged && self.plan.has_notice() {
             self.show_notice(ui, out);
             return;
@@ -688,14 +690,27 @@ impl Review {
                 });
                 ui.separator();
                 let clock = crate::dates::Clock::new(crate::dates::Format::Universal);
-                // 比較情報を待つ行も同じ高さにして、読み込み中のスクロール位置を保つ。
+                // 展開は1件だけ。表示行を1つ差し込むことで、全件の高さの計算や再構成を避ける。
+                let expanded = self.expanded;
+                let count = self.choices.len() + usize::from(expanded.is_some());
                 crate::view::ScrollArea::vertical()
                     .id_salt("transfer-list")
                     .max_height((size.y - 254.).clamp(108., 520.))
-                    .show_rows(ui, 110., self.choices.len(), |ui, rows| {
-                        for index in rows {
+                    .show_rows(ui, 110., count, |ui, rows| {
+                        for pos in rows {
+                            let (index, detail) = review::row_at(pos, expanded);
                             let conflict = &self.plan.conflicts[index];
                             let source = &self.plan.paths[conflict.index];
+                            if detail {
+                                ui.push_id(("paths", index), |ui| {
+                                    review::inline_paths(ui, source, conflict);
+                                });
+                                continue;
+                            }
+                            let mut header = review::Header {
+                                expanded: expanded == Some(index),
+                                image: icons.file_image(source),
+                            };
                             let choice = &mut self.choices[index];
                             let pending = *choice == Choice::Pending;
                             ui.push_id(index, |ui| {
@@ -706,11 +721,15 @@ impl Review {
                                         &self.plan.destination,
                                         &clock,
                                         choice,
+                                        &mut header,
                                     ) {
                                         self.inspecting = Some(index);
                                     }
                                 });
                             });
+                            if header.expanded != (expanded == Some(index)) {
+                                self.expanded = header.expanded.then_some(index);
+                            }
                             if pending && *choice != Choice::Pending {
                                 self.pending -= 1;
                             }
@@ -761,6 +780,7 @@ impl Conflict {
         root: &Path,
         clock: &crate::dates::Clock,
         choice: &mut Choice,
+        header: &mut review::Header,
     ) -> bool {
         ui.spacing_mut().item_spacing.y = 3.;
         // 同名ファイルでもサブフォルダーで判別できる。ホバーで省略前のパスを示す。
@@ -773,9 +793,7 @@ impl Conflict {
         let from = tr("元");
         let to = tr("先");
         ui.horizontal(|ui| {
-            // 競合はファイル同士。比較中のファイルをUIスレッドから開かず文書の記号を使う。
-            let (icon, _) = ui.allocate_exact_size(egui::vec2(18., 18.), egui::Sense::hover());
-            crate::view::glyph(ui, icon, '\u{e7c3}', ui.visuals().text_color(), 16.);
+            header.show(ui);
             ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate())
                 .on_hover_text(format!(
                     "{from}　{}\n{to}　{}",
@@ -866,6 +884,7 @@ mod tests {
         conflict.details.set(Ok(Details(a, b, proof))).unwrap();
         let mut review = Review {
             inspecting: None,
+            expanded: None,
             extended: false,
             retry: false,
             plan: Arc::new(plan),
@@ -884,7 +903,7 @@ mod tests {
                 screen_rect: Some(screen),
                 ..Default::default()
             };
-            let mut draw = |ui: &mut Ui| review.show(ui, &mut Vec::new());
+            let mut draw = |ui: &mut Ui| review.show(ui, &mut Vec::new(), &mut Default::default());
             ctx.run_ui(input.clone(), &mut draw).textures_delta.clear();
             let mut frame = ctx.run_ui(input, draw);
             frame.textures_delta.clear();
