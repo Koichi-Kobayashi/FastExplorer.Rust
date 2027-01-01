@@ -4,7 +4,7 @@ use super::{Effect, Question, Result, completed, nested, prepare_move};
 use crate::{
     journal::{
         DropLocation, Guards, ParentCache, Step, TransferSource, Version, copies,
-        publication::transfer::Comparison,
+        publication::transfer::{Comparison, Replacement},
     },
     language::{fill, tr},
 };
@@ -18,6 +18,19 @@ use std::{
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY};
 
 mod dialog;
+mod folder_copy;
+#[expect(dead_code, reason = "移動・追加比較は通常版だけで使用")]
+mod merge;
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Copy,
+}
+impl Mode {
+    fn moves(self, _source: &Path, _target: &Path) -> bool {
+        false
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Origin {
@@ -210,6 +223,7 @@ fn check_moves<T: Eq, P>(
 }
 
 pub(super) struct Paste {
+    merge: Option<Box<folder_copy::Plan>>,
     paths: Vec<PathBuf>,
     folder: PathBuf,
     cut: bool,
@@ -343,7 +357,13 @@ impl Paste {
         } else {
             None
         };
+        let merge = if !cut && paths.len() == 1 && pending == 1 {
+            folder_copy::Plan::inspect(&paths[0], &folder, &conflicts[0]).map(Box::new)
+        } else {
+            None
+        };
         let plan = Self {
+            merge,
             paths,
             folder,
             cut,
@@ -395,7 +415,7 @@ impl Paste {
         if self.pending != 0 {
             return false;
         }
-        if self.choosing() && self.replacements != 0 {
+        if self.choosing() && (self.replacements != 0 || self.merging()) {
             self.phase = Phase::Confirm;
             return false;
         }
@@ -404,6 +424,9 @@ impl Paste {
     }
 
     pub(super) fn question(&self) -> (&'static str, String, &'static str) {
+        if let Some(plan) = self.merge.as_ref().filter(|plan| plan.active) {
+            return plan.question(self);
+        }
         let verb = if self.cut { "移動" } else { "コピー" };
         if self.replacements != 0 {
             (
@@ -437,7 +460,7 @@ impl Paste {
             return Err("競合の確認が完了していません".into());
         }
         if let Some(sequence) = self.sequence
-            && !self.conflicts.is_empty()
+            && (!self.conflicts.is_empty() || self.merging())
             && shell::clipboard_read().map_err(|e| e.to_string())?.2 != sequence
         {
             return Err("クリップボードの内容が変わったため、貼り付けを中止しました".into());
@@ -449,6 +472,9 @@ impl Paste {
             .map(|d| d.guard(&self.folder))
             .transpose()
             .map_err(|e| format!("転送先を再確認できません。{e}"))?;
+        if self.merging() {
+            return self.execute_merge();
+        }
         let mut normal = Vec::new();
         let mut replace = Vec::new();
         let mut replacements = Vec::new();
@@ -684,6 +710,7 @@ mod tests {
             })
             .collect();
         Paste {
+            merge: None,
             paths: (0..access.len())
                 .map(|i| PathBuf::from(format!("{i}.txt")))
                 .collect(),

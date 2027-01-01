@@ -221,7 +221,14 @@ impl Paste {
             .flex()
             .items_center()
             .gap(px(9.))
-            .child(glyph("\u{e7c3}").text_color(rgb(p.accent)))
+            .child(
+                glyph(if self.can_merge() {
+                    "\u{e8b7}"
+                } else {
+                    "\u{e7c3}"
+                })
+                .text_color(rgb(p.accent)),
+            )
             .child(div().truncate().text_size(px(15.)).child(name))
             .child(
                 div().flex_1().truncate().text_color(rgb(p.sub)).child(
@@ -244,10 +251,16 @@ impl Paste {
                 d.child(self.dropdown(Some(i), p, cx))
             });
         let message = match access {
+            _ if self.can_merge() => tr("同名フォルダーの中身を確認して結合できます。"),
             Access::SkipOnly => tr("比較できません。スキップまたはキャンセルしてください。"),
             Access::Both(reason) => tr(reason),
             Access::Replace => "",
         };
+        let destination = self
+            .merge
+            .as_ref()
+            .filter(|plan| plan.active)
+            .and_then(|plan| plan.destination(source).ok());
         div()
             .id(("conflict", i))
             .w_full()
@@ -261,13 +274,16 @@ impl Paste {
             .border_color(rgb(p.line))
             .child(title)
             .child(comparison)
-            .when(!message.is_empty(), |d| {
+            .when(!message.is_empty() || destination.is_some(), |d| {
                 d.child(
                     div()
                         .text_size(px(12.))
                         .truncate()
                         .text_color(rgb(p.sub))
-                        .child(message),
+                        .child(message)
+                        .when_some(destination, |d, path| {
+                            d.child(format!("  → {}", path.display()))
+                        }),
                 )
             })
     }
@@ -320,7 +336,11 @@ impl Paste {
             .child(
                 div()
                     .text_size(px(18.))
-                    .child(fill("同じ名前のファイルが {0} 件あります", n)),
+                    .child(if self.can_merge() {
+                        tr("フォルダーの結合").to_owned()
+                    } else {
+                        fill("同じ名前のファイルが {0} 件あります", n)
+                    }),
             )
             .child(
                 div()
@@ -341,6 +361,17 @@ impl Paste {
                 )
             })
             .child(list)
+            .when(self.can_merge(), |d| {
+                d.child(button("フォルダーを結合…", false, p).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if matches!(this.ops.question.as_ref(), Some(Question::Transfer(plan)) if plan.can_merge())
+                            && let Some(Question::Transfer(plan)) = this.ops.question.take() {
+                            this.run_operation(move || plan.review_merge(), cx);
+                        }
+                    },
+                )))
+            })
             .when(n == 1, |d| {
                 d.child(div().flex().gap(px(8.)).children(ACTIONS[..3].iter().map(
                     |&(action, label, hint)| {

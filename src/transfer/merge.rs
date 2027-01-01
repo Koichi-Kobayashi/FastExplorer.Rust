@@ -1,5 +1,5 @@
-//! 同名フォルダーを結合する部分だけを展開する。未展開部分の安全確認は実行前に行う。
-//! 移動後は元のフォルダーの同一性を確認して空のものだけを子から順に片付ける。
+// 同名フォルダーを結合する部分だけを展開する。未展開部分の安全確認は実行前に行う。
+// 移動後は元のフォルダーの同一性を確認して空のものだけを子から順に片付ける。
 use crate::journal::{Step, Version, inspect_merge_folder};
 use fast_explorer::shell;
 use std::{
@@ -11,9 +11,6 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-#[cfg(test)]
-mod guard_tests;
-mod safety;
 
 // WPF版 TransferConflicts.Discover と同じ初期予算。固定ディスク間なら
 // 既存の履歴の件数を上限に、同じペースで比較を続ける。列挙途中の階層は採用しない。

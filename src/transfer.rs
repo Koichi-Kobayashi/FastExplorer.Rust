@@ -3,7 +3,13 @@
 use crate::language::{fill, tr};
 mod notice;
 pub(crate) use notice::{IssueReport, completion, details, history_note};
-mod merge;
+mod merge {
+    // 通常版の画面と Plan を使うテストは通常版のみに接続する。
+    #[cfg(test)]
+    mod guard_tests;
+    mod safety;
+    include!("transfer/merge.rs");
+}
 mod paste;
 #[cfg(test)]
 mod replacement_tests;
