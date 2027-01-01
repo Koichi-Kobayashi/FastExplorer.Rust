@@ -37,6 +37,7 @@ try {
             journal::merged::tests::merged_parent_checks_two_real_inheritance_sources `
             journal::merged::tests::moved_inherited_acl_survives_merge_and_undo `
             transfer::merge::guard_tests::delegated_merge_keeps_protected_descendants_before_and_after_review `
+            transfer::merge::guard_tests::first_delegated_move_rechecks_changed_child_permissions `
             --nocapture --test-threads=1
         if ($LASTEXITCODE) { throw '異なる継承元での復元テストが失敗しました。' }
     } finally {

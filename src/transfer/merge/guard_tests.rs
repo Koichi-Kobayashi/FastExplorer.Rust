@@ -52,6 +52,57 @@ fn delegated_merge_keeps_protected_descendants_before_and_after_review() -> io::
 }
 
 #[test]
+#[ignore = "scripts/Test-MergedPermissions.ps1 で異なる継承元を用意して実行する"]
+fn first_delegated_move_rechecks_changed_child_permissions() -> io::Result<()> {
+    let special = tempfile::tempdir_in(
+        std::env::var_os("FAST_EXPLORER_TEST_INHERITANCE")
+            .ok_or_else(|| io::Error::other("専用の継承元が必要です"))?,
+    )?;
+    let tmp = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
+    let source = tmp.path().join("元/資料");
+    let target = tmp.path().join("先/資料");
+    fs::create_dir_all(source.join("下位"))?;
+    fs::create_dir_all(target.join("下位/追加"))?;
+    let mut layout = Layout {
+        visited: LOCAL_LIMIT,
+        ..Default::default()
+    };
+    assert!(layout.expand(&source, &target).is_none());
+    layout.validate(Mode::Move).map_err(io::Error::other)?;
+
+    // 事前検査の後に、別の親から権限を引き継いだ子を差し込む。
+    let before = Version::read(&source)?;
+    let child = source.join("下位").join("追加");
+    let original = special.path().join("追加");
+    fs::create_dir(&original)?;
+    fs::write(original.join("残す"), b"data")?;
+    fs::rename(&original, &child)?;
+    assert_eq!(Version::read(&source)?, before);
+    let mut completed = Completed {
+        // 検査が退行した場合でも実際には移動させない。
+        check_source: Some(std::sync::Arc::new(|_| false)),
+        ..Default::default()
+    };
+    let err = layout
+        .transfer(
+            std::slice::from_ref(&source),
+            target.parent().unwrap(),
+            true,
+            false,
+            &mut completed,
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("アクセス権") && err.contains(&child.display().to_string()),
+        "{err}"
+    );
+    assert_eq!(completed.submitted, 0);
+    assert_eq!(fs::read(child.join("残す"))?, b"data");
+    assert!(fs::read_dir(target.join("下位/追加"))?.next().is_none());
+    Ok(())
+}
+
+#[test]
 fn extended_review_reindexes_conflicts_and_never_starts_the_transfer() -> io::Result<()> {
     use crate::transfer::{Choice, Message, ParentCache, Plan, Review};
     let tmp = tempfile::tempdir()?;
@@ -390,7 +441,7 @@ fn a_late_conflict_in_a_previously_clear_merge_stops_before_dispatch() -> io::Re
 }
 
 #[test]
-fn later_delegated_merge_rechecks_descendants_after_earlier_batches() -> io::Result<()> {
+fn delegated_merge_rechecks_descendants_in_first_and_later_batches() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let source = tmp.path().join("元/資料");
     let target = tmp.path().join("先/資料");
@@ -404,22 +455,27 @@ fn later_delegated_merge_rechecks_descendants_after_earlier_batches() -> io::Res
     assert!(layout.expand(&source, &target).is_none());
     layout.validate(Mode::Copy).map_err(io::Error::other)?;
     fs::create_dir(target.join("下位/項目"))?;
-    let mut completed = Completed {
-        submitted: 1,
-        ..Completed::default()
-    };
-    assert!(
-        layout
+    for submitted in [0, 1] {
+        let mut completed = Completed {
+            submitted,
+            check_source: Some(std::sync::Arc::new(|_| false)),
+            ..Completed::default()
+        };
+        let error = layout
             .transfer(
                 std::slice::from_ref(&source),
                 &tmp.path().join("先"),
                 false,
                 false,
-                &mut completed
+                &mut completed,
             )
-            .is_err()
-    );
-    assert_eq!(completed.submitted, 1);
+            .unwrap_err();
+        assert!(
+            error.contains(&target.join("下位").join("項目").display().to_string()),
+            "{error}"
+        );
+        assert_eq!(completed.submitted, submitted);
+    }
     assert_eq!(fs::read(source.join("下位/項目"))?, b"old");
     assert!(target.join("下位/項目").is_dir());
     Ok(())

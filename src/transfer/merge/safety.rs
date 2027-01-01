@@ -176,51 +176,81 @@ fn target_chain(path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+// 未訪問の兄弟をすべてキューに溜めず、現在の枝にある列挙位置とハンドルだけを持つ。
+// 子を検査中に親を置き換えられないよう、元と既存の先を深さ優先で保持する。
+struct Level {
+    from: PathBuf,
+    to: PathBuf,
+    entries: fs::ReadDir,
+    _source: fs::File,
+    target: Option<fs::File>,
+}
+
+impl Level {
+    fn open(from: PathBuf, to: PathBuf, existing: bool, moving: bool) -> Result<Self, String> {
+        let version = Version::read(&from).map_err(|e| failure(&from, e))?;
+        let source = pin_directory(&from, version).map_err(|e| failure(&from, e))?;
+        let target = if existing {
+            let expected = Version::read(&to).map_err(|e| failure(&to, e))?;
+            if version.same_directory(expected) {
+                return Err(fill("{0} を確認できません。", to.display()));
+            }
+            let target = pin_directory(&to, expected).map_err(|e| failure(&to, e))?;
+            if moving {
+                crate::journal::check_shell_merge_source(&from, version)
+                    .map_err(|e| failure(&from, e))?;
+            }
+            Some(target)
+        } else {
+            None
+        };
+        let entries = fs::read_dir(&from).map_err(|e| failure(&from, e))?;
+        Ok(Self {
+            from,
+            to,
+            entries,
+            _source: source,
+            target,
+        })
+    }
+}
+
 // 探索上限は比較画面だけに適用。実行前は転送元と、対応する転送先だけを確認する。
-// ディレクトリを開く直前にも属性を確認し、列挙中は親を移動できないようにする。
 pub(super) fn tree(
     layout: &Layout,
     source: &Path,
     target: &Path,
     moving: bool,
 ) -> Result<(), String> {
-    let mut stack = vec![(source.to_owned(), target.to_owned())];
-    while let Some((from, to)) = stack.pop() {
+    layout.check_cancel()?;
+    ancestors(source)?;
+    let existing = target_chain(target)?;
+    let root = Level::open(source.into(), target.into(), existing, moving)?;
+    let mut stack = vec![root];
+    while let Some(level) = stack.last_mut() {
         layout.check_cancel()?;
-        ancestors(&from)?;
-        let version = Version::read(&from).map_err(|e| failure(&from, e))?;
-        let _source =
-            crate::journal::guard_directory(&from, version).map_err(|e| failure(&from, e))?;
-        let existing = target_chain(&to)?;
-        let _target = if existing {
-            let expected = Version::read(&to).map_err(|e| failure(&to, e))?;
-            if version.same_directory(expected) {
-                return Err(fill("{0} を確認できません。", to.display()));
+        let Some(item) = level.entries.next() else {
+            // 検査中に直下の新規コピー先が既存の木に変わっていたら、未検査の結合はしない。
+            let Some(level) = stack.pop() else { break };
+            if level.target.is_none()
+                && stack.last().is_none_or(|parent| parent.target.is_some())
+                && target_exists(&level.to, true)?
+            {
+                return Err(fill("{0} を確認できません。", level.to.display()));
             }
-            if moving {
-                crate::journal::check_shell_merge_source(&from, version)
-                    .map_err(|e| failure(&from, e))?;
-            }
-            Some(crate::journal::guard_directory(&to, expected).map_err(|e| failure(&to, e))?)
-        } else {
-            None
+            continue;
         };
-        for item in fs::read_dir(&from).map_err(|e| failure(&from, e))? {
-            layout.check_cancel()?;
-            let item = item.map_err(|e| failure(&from, e))?;
-            let path = item.path();
-            let flags = item
-                .metadata()
-                .map_err(|e| failure(&path, e))?
-                .file_attributes();
-            let directory = check(&path, flags)?;
-            let dest = to.join(item.file_name());
-            if existing {
-                target_exists(&dest, directory)?;
-            }
-            if directory {
-                stack.push((path, dest));
-            }
+        let item = item.map_err(|e| failure(&level.from, e))?;
+        let path = item.path();
+        let flags = item
+            .metadata()
+            .map_err(|e| failure(&path, e))?
+            .file_attributes();
+        let directory = check(&path, flags)?;
+        let dest = level.to.join(item.file_name());
+        let existing = level.target.is_some() && target_exists(&dest, directory)?;
+        if directory {
+            stack.push(Level::open(path, dest, existing, moving)?);
         }
     }
     Ok(())
@@ -229,6 +259,32 @@ pub(super) fn tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_scan_holds_parents_until_leaving_their_children() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let from = temp.path().join("元");
+        let to = temp.path().join("先");
+        for base in [&from, &to] {
+            fs::create_dir_all(base.join("親/子"))?;
+        }
+        let parent =
+            Level::open(from.clone(), to.clone(), true, false).map_err(io::Error::other)?;
+        for path in [&from, &to] {
+            assert!(fs::rename(path, temp.path().join("別名")).is_err());
+        }
+        drop(parent);
+        fs::rename(&from, temp.path().join("別名"))?;
+        fs::rename(temp.path().join("別名"), &from)?;
+        let layout = Layout::default();
+        fs::write(from.join("親/子/末尾"), b"a")?;
+        tree(&layout, &from, &to, false).map_err(io::Error::other)?;
+        fs::create_dir(to.join("親/子/末尾"))?;
+        let err = tree(&layout, &from, &to, false).unwrap_err();
+        assert!(err.contains("末尾"), "{err}");
+        fs::rename(&to, temp.path().join("別名"))?;
+        Ok(())
+    }
 
     #[test]
     fn merge_stops_at_the_first_reparse_ancestor_before_probing_children() {

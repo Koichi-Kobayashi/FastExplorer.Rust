@@ -414,8 +414,8 @@ impl Layout {
         Ok(())
     }
 
-    // 別の転送で Windows の確認を待つ間に、下位だけにリンクが追加されても
-    // 最上位の更新日時は変わらない。後続で送る木だけ、送出直前に再検査する。
+    // 全体の事前検査後、他の木や置換先を調べている間に子孫だけが変わっても
+    // 最上位の日時は変わらない。最初のグループも、親を固定してから検査する。
     fn recheck_trees(&self, paths: &[PathBuf], moving: bool) -> Result<(), String> {
         if self.delegated.is_empty() && self.unchecked.is_empty() {
             return Ok(());
@@ -624,9 +624,7 @@ impl Completed {
                     regular.push(path.clone());
                 }
             }
-            if self.submitted > 0 {
-                layout.recheck_trees(&fresh, false)?;
-            }
+            layout.recheck_trees(&fresh, false)?;
             let mut published = shell::Receipt {
                 progress: Some(layout.progress.clone()),
                 check_source: self.check_source.clone(),
@@ -670,9 +668,7 @@ impl Completed {
             check_source: self.check_source.clone(),
             ..Default::default()
         };
-        if self.submitted > 0 {
-            layout.recheck_trees(paths, moving)?;
-        }
+        layout.recheck_trees(paths, moving)?;
         let result = shell::transfer_recorded(paths, folder, moving, keep_both, &mut receipt);
         self.submitted += receipt.submitted;
         self.issues.append(receipt.issues);
