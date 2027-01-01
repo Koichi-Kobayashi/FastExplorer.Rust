@@ -1,6 +1,6 @@
 //! 転送前の確認と、Windows が通知した結果だけに基づく完了案内。
 use super::*;
-use crate::journal::copies::{MAX_BYTES, MAX_ITEMS};
+use crate::journal::copies::{EXTENDED_BYTES, EXTENDED_ITEMS, MAX_BYTES, MAX_ITEMS};
 
 // ファイルごとにハンドルを開く補助調査は先頭の一部に限定する。
 const STREAM_SAMPLE: usize = 512;
@@ -12,7 +12,6 @@ pub(super) struct Estimate {
     first: Option<PathBuf>,
     unchecked: Option<PathBuf>,
     roots: usize,
-    tree_limit: bool,
     pub(super) extend_history: bool,
     folders: Vec<PathBuf>,
     files: Vec<PathBuf>,
@@ -36,6 +35,20 @@ impl Estimate {
         self.first.is_some()
     }
 
+    fn beyond_extension(&self) -> bool {
+        self.items > EXTENDED_ITEMS || self.bytes > EXTENDED_BYTES
+    }
+
+    fn count_child(&mut self, path: impl FnOnce() -> PathBuf, count: usize, bytes: u64) -> bool {
+        if !self.account(count, bytes) {
+            return false;
+        }
+        self.first.get_or_insert_with(path);
+        // 単一の木では、既定値を超えても拡張で収まる可能性がある。同じ制限時間内で
+        // 拡張上限まで確認し、収まらないことが判明したらそこで列挙を終える。
+        self.roots != 1 || self.beyond_extension()
+    }
+
     fn unverified(&mut self, path: &Path) {
         self.unchecked.get_or_insert_with(|| path.to_owned());
     }
@@ -46,8 +59,8 @@ impl Estimate {
     }
 
     pub(super) fn can_extend(&self) -> bool {
-        // 拡張できるのは操作全体の上限。後から追加比較で別の木が増えることもある。
-        self.warning().is_some() && !(self.roots == 1 && self.tree_limit)
+        // 複数の木なら、全体が上限を超えても収まる木は履歴に残せる。
+        self.warning().is_some() && !(self.roots == 1 && self.beyond_extension())
     }
 
     pub(super) fn include(&mut self, path: &Path, size: u64, directory: bool) {
@@ -93,11 +106,10 @@ impl Estimate {
             }
         };
         self.count_children(&mut stop);
-        if self.items > MAX_ITEMS
+        if self.beyond_extension()
             && let Some(tree) = tree
         {
             self.first = Some(tree);
-            self.tree_limit = true;
         }
     }
 
@@ -152,8 +164,7 @@ impl Estimate {
                         self.unverified(&child.path());
                         continue;
                     }
-                    if self.account(1, meta.len()) {
-                        self.first = Some(child.path());
+                    if self.count_child(|| child.path(), 1, meta.len()) {
                         return;
                     }
                     if meta.is_dir() {
@@ -188,8 +199,7 @@ impl Estimate {
                 self.unverified(file);
                 continue;
             };
-            if self.account(count, size) {
-                self.first = Some(file.clone());
+            if self.count_child(|| file.clone(), count, size) {
                 return;
             }
         }
@@ -253,8 +263,8 @@ impl Review {
                     }
                     let estimate = &self.plan.estimate;
                     if let Some(path) = estimate.warning() {
-                        if estimate.tree_limit {
-                            ui.label(tr("このフォルダーは子を含め4,096項目を超えるため、履歴を拡張しても元に戻せません。"));
+                        if !estimate.can_extend() {
+                            ui.label(tr("この項目は16,384項目または1 GiBを超えるため、履歴を拡張しても元に戻せません。"));
                         } else {
                             if !estimate.exceeded() {
                                 ui.label(tr("コピー履歴に収まるか確認できなかった項目があります。"));
@@ -265,7 +275,7 @@ impl Review {
                     }
                     if estimate.can_extend() {
                         ui.checkbox(&mut self.extended, tr("今回だけ履歴を拡張する（合計16,384項目・1 GiBまで）"));
-                        ui.label(tr("記録に時間がかかります。単一のフォルダーは子を含め4,096項目までです。"));
+                        ui.label(tr("記録に時間がかかります。フォルダー内の項目も合計に含みます。"));
                     }
                 });
             ui.separator();
@@ -418,23 +428,45 @@ mod tests {
     }
 
     #[test]
-    fn a_single_oversized_tree_cannot_benefit_from_an_extended_history() -> std::io::Result<()> {
+    fn a_single_tree_can_extend_until_the_full_transfer_limit() -> std::io::Result<()> {
         let temp = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
         if !merge::local_folder(temp.path()) {
             return Ok(());
         }
-        std::fs::write(temp.path().join("末尾"), b"x")?;
-        let mut estimate = Estimate::default();
-        estimate.include(temp.path(), 0, true);
-        // 実際に数千ファイルを作成せず、この木の途中まで集計済みの状態を作る。
-        estimate.items = MAX_ITEMS;
-        estimate.scan_until(&TransferProgress::default(), || false);
+        let path = temp.path().join("末尾");
+        std::fs::write(&path, b"x")?;
+        std::fs::write(temp.path().join("末尾:追記"), b"y")?;
+        let scan = |items, bytes| {
+            let mut estimate = Estimate::default();
+            estimate.include(temp.path(), 0, true);
+            // 集計済みの木の末尾の2件（本文とストリーム）だけ実際に調べる。
+            estimate.items = items;
+            estimate.bytes = bytes;
+            estimate.scan_until(&TransferProgress::default(), || false);
+            estimate
+        };
+        let regular = scan(MAX_ITEMS - 2, MAX_BYTES - 2);
+        assert!(regular.warning().is_none());
+        for estimate in [
+            scan(MAX_ITEMS, 0),
+            scan(EXTENDED_ITEMS - 2, EXTENDED_BYTES - 2),
+        ] {
+            assert_eq!(estimate.warning(), Some(path.as_path()));
+            assert!(estimate.exceeded() && estimate.can_extend());
+        }
+        let mut estimate = scan(EXTENDED_ITEMS - 1, 0);
         assert_eq!(estimate.warning(), Some(temp.path()));
-        assert!(estimate.exceeded() && estimate.tree_limit);
+        assert!(estimate.exceeded() && estimate.beyond_extension());
         assert!(!estimate.can_extend());
         // 追加比較で別の木を個別に処理できるようになれば、その分には拡張を選べる。
         estimate.include(Path::new("別の木"), 0, true);
         assert!(estimate.can_extend());
+        let oversized = scan(0, EXTENDED_BYTES - 1);
+        assert_eq!(oversized.warning(), Some(temp.path()));
+        assert!(!oversized.can_extend());
+        let mut file = Estimate::default();
+        file.include(&path, EXTENDED_BYTES + 1, false);
+        assert!(file.exceeded() && !file.can_extend());
         Ok(())
     }
 

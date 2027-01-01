@@ -11,6 +11,8 @@ use streams::Streams;
 // 取り消し時に同時に開くハンドルの数が増え過ぎないよう、1操作の予算を決める。
 pub(crate) const MAX_ITEMS: usize = 4096;
 pub(crate) const MAX_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const EXTENDED_ITEMS: usize = MAX_ITEMS * 4;
+pub(crate) const EXTENDED_BYTES: u64 = MAX_BYTES * 4;
 
 pub(crate) fn stream_totals(path: &Path) -> io::Result<(usize, u64)> {
     let file = handle(path, false)?;
@@ -24,7 +26,6 @@ pub(crate) fn stream_totals(path: &Path) -> io::Result<(usize, u64)> {
 #[derive(Default)]
 pub(crate) struct Budget {
     extended: bool,
-    tree_start: usize,
     progress: Option<Arc<shell::TransferProgress>>,
     items: usize,
     bytes: u64,
@@ -49,10 +50,14 @@ impl Budget {
     }
 
     fn full(&self, pending: usize) -> bool {
-        // 拡張するのは操作全体の予算だけ。Undo で同時に開く1本の木には
-        // 従来と同じ上限を適用し、途中までしか検証できない木は履歴に含めない。
-        self.items + pending >= MAX_ITEMS * if self.extended { 4 } else { 1 }
-            || self.items + pending - self.tree_start >= MAX_ITEMS
+        // 1操作に含まれるすべての木と名前付きストリームで同じ上限を共有する。
+        // 未検査の子も予約し、上限が分かった時点でその木の記録を打ち切る。
+        let limit = if self.extended {
+            EXTENDED_ITEMS
+        } else {
+            MAX_ITEMS
+        };
+        self.items + pending >= limit
     }
 
     pub(crate) fn omit(&mut self, parent: &Path, name: &std::ffi::OsStr) {
@@ -65,7 +70,12 @@ impl Budget {
     fn charge(&mut self, version: Version) -> io::Result<()> {
         self.check()?;
         let bytes = self.bytes.saturating_add(version.size);
-        if self.full(0) || bytes > MAX_BYTES * if self.extended { 4 } else { 1 } {
+        let limit = if self.extended {
+            EXTENDED_BYTES
+        } else {
+            MAX_BYTES
+        };
+        if self.full(0) || bytes > limit {
             return Err(io::Error::other("コピー履歴の上限を超えています"));
         }
         self.items += 1;
@@ -128,7 +138,6 @@ pub(super) fn open(path: &Path, undo: bool) -> io::Result<File> {
 impl Snapshot {
     // 移動前のルートは空の相対パス。すべての子を親より後に処理する。
     fn capture(root: &Path, budget: &mut Budget) -> io::Result<Self> {
-        budget.tree_start = budget.items;
         let mut entries = BTreeMap::new();
         let mut pending = vec![root.to_owned()];
         while let Some(path) = pending.pop() {
@@ -185,6 +194,9 @@ impl Snapshot {
             };
             let mut file = open(&path, true)?;
             let current = Version::inspect(&file)?;
+            // 記録時と同じ上限で、親・子・ストリームを一緒に検査する。
+            // ハンドルを確保できない場合も、全件の検証を終えるまで削除しない。
+            budget.charge(current)?;
             let mut holds = Vec::new();
             if let Some(hash) = expected.hash {
                 if current != expected.version
@@ -492,29 +504,98 @@ mod tests {
     }
 
     #[test]
-    fn extended_budget_is_local_to_the_transfer_and_preserves_the_tree_limit() -> io::Result<()> {
+    fn extended_budget_is_local_to_the_transfer_and_allows_a_single_large_tree() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let file = temp.path().join("確認");
         fs::write(&file, b"1")?;
         let version = Version::inspect(&open(&file, false)?)?;
-        let mut budget = Budget::new(true);
-        budget.items = MAX_ITEMS - 1;
-        budget.charge(version)?;
-        assert!(budget.charge(version).is_err());
-        budget.tree_start = budget.items;
-        budget.bytes = 4 * MAX_BYTES - 1;
-        budget.charge(version)?;
-        assert!(budget.charge(version).is_err());
-        budget.bytes = 0;
-        budget.items = 4 * MAX_ITEMS - 1;
-        budget.tree_start = budget.items;
-        budget.charge(version)?;
-        assert!(budget.charge(version).is_err());
-        let mut next = Budget {
-            bytes: MAX_BYTES,
-            ..Default::default()
+        // 同じ木を列挙中の見積もりと記録だけを繰り返し、大量の実ファイルは作らない。
+        for (extended, items, bytes) in [
+            (true, EXTENDED_ITEMS, EXTENDED_BYTES),
+            (false, MAX_ITEMS, MAX_BYTES),
+        ] {
+            let mut budget = Budget::new(extended);
+            for remaining in (1..=items).rev() {
+                assert!(!budget.full(remaining - 1));
+                assert!(budget.full(remaining));
+                budget.charge(version)?;
+            }
+            assert!(budget.charge(version).is_err());
+            let mut budget = Budget::new(extended);
+            budget.bytes = bytes - 1;
+            budget.charge(version)?;
+            assert!(budget.charge(version).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "一時フォルダー1個と空ファイル16,383個で拡張履歴の同時照合を検証する"]
+    fn extended_tree_holds_every_handle_before_removal_at_real_limit() -> io::Result<()> {
+        let parent = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
+        let tree = parent.path().join("拡張履歴");
+        fs::create_dir(&tree)?;
+        for n in 1..EXTENDED_ITEMS {
+            fs::File::create_new(tree.join(format!("{n:05}.tmp")))?;
+        }
+        assert!(Snapshot::capture(&tree, &mut Budget::default()).is_err());
+        let saved = Snapshot::capture(&tree, &mut Budget::new(true))?;
+        assert_eq!(saved.0.len(), EXTENDED_ITEMS);
+        // 最後のファイルだけがロックされていても、そこまでの全項目を残す。
+        let last = tree.join(format!("{:05}.tmp", EXTENDED_ITEMS - 1));
+        let held = open(&last, false)?;
+        assert!(saved.verify_and_remove(&tree).is_err());
+        drop(held);
+        assert_eq!(fs::read_dir(&tree)?.count(), EXTENDED_ITEMS - 1);
+        saved.verify_and_remove(&tree)?;
+        assert!(!tree.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn extended_folder_undo_and_redo_validate_the_whole_tree() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("資料");
+        let folder = temp.path().join("先");
+        let dest = folder.join("資料");
+        fs::create_dir_all(source.join("下"))?;
+        fs::create_dir(&folder)?;
+        fs::write(source.join("兄弟"), b"a")?;
+        fs::write(source.join("下/本文"), b"b")?;
+        // 木の最後の4件だけを実データで確認する。1件でも足りない場合は
+        // ツリー全体の記録を断念し、検証済みの子だけを取り消すことはしない。
+        let mut short = Budget {
+            items: EXTENDED_ITEMS - 3,
+            ..Budget::new(true)
         };
-        assert!(next.charge(version).is_err());
+        assert!(Snapshot::capture(&source, &mut short).is_err());
+        let mut budget = Budget {
+            items: EXTENDED_ITEMS - 4,
+            ..Budget::new(true)
+        };
+        let mut steps = Vec::new();
+        copy_new(
+            std::slice::from_ref(&source),
+            &folder,
+            None,
+            &mut budget,
+            &mut steps,
+            &mut shell::Receipt::default(),
+        )
+        .map_err(io::Error::other)?;
+        assert_eq!(budget.items, EXTENDED_ITEMS);
+        assert_eq!((budget.recorded, budget.unrecorded), (1, 0));
+        assert!(matches!(&steps[0].kind, Kind::Copy(saved) if saved.1));
+        let undo = replay(&steps, false);
+        assert_eq!(undo.done.len(), 1, "{}", undo.note());
+        assert!(!dest.try_exists()?);
+        let redo = replay(&undo.done, true);
+        assert_eq!(redo.done.len(), 1, "{}", redo.note());
+        assert!(matches!(&redo.done[0].kind, Kind::Copy(saved) if saved.1));
+        fs::write(dest.join("下/本文:追加"), b"new")?;
+        assert!(replay(&redo.done, false).done.is_empty());
+        assert_eq!(fs::read(dest.join("下/本文:追加"))?, b"new");
+        assert_eq!(fs::read(dest.join("兄弟"))?, b"a");
         Ok(())
     }
 
