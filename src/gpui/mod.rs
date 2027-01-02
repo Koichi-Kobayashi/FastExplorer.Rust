@@ -7,6 +7,7 @@ mod dnd;
 mod general;
 mod grouping;
 mod input;
+mod list_keys;
 mod listing;
 mod model;
 pub(crate) use model::watch;
@@ -481,40 +482,20 @@ impl Explorer {
                 }
             }
             "f5" => self.go(Action::Refresh, cx),
+            "r" if m.control && !m.alt && !m.shift => self.go(Action::Refresh, cx),
+            "k" if m.control && !m.alt && !m.shift => {
+                if !self.tab().loading && self.tab().selection_count() == 1 {
+                    self.sidebar_tags(None, window, cx);
+                }
+            }
             "enter" => {
-                if let Some(i) = self.tab().cursor {
+                if let Some(i) = self.tab().selected_row() {
                     self.open(i, m.control, window, cx);
                 }
             }
             "a" if m.control => self.pages[self.active].tab.select_all(),
             "escape" => self.pages[self.active].tab.clear_selection(),
-            "home" | "end" | "up" | "down" | "left" | "right" | "pageup" | "pagedown"
-                if self.tab().len() > 0 =>
-            {
-                let step = self.columns.items_per_row();
-                let page = &mut self.pages[self.active];
-                let last = page.tab.len() - 1;
-                let cur = page.tab.cursor.unwrap_or(0);
-                let count = (f32::from(page.scroll.0.borrow().base_handle.bounds().size.height)
-                    / self.columns.row_height())
-                .floor() as usize
-                    * self.columns.items_per_row();
-                let row = match key {
-                    "home" => 0,
-                    "end" => last,
-                    "up" => cur.saturating_sub(step),
-                    "left" => cur.saturating_sub(1),
-                    "down" => page.tab.cursor.map_or(0, |i| (i + step).min(last)),
-                    "pageup" => cur.saturating_sub(count),
-                    "pagedown" => (cur + count).min(last),
-                    _ => page.tab.cursor.map_or(0, |i| (i + 1).min(last)),
-                };
-                page.tab.select(row, false, m.shift);
-                page.scroll.scroll_to_item(
-                    page.tab.line(row) / self.columns.items_per_row(),
-                    ScrollStrategy::Nearest,
-                );
-            }
+            _ if self.list_key(event) => {}
             _ => {
                 if self.prefix_search(event, cx) {
                     cx.stop_propagation();

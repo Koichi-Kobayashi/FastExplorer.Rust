@@ -543,6 +543,10 @@ impl Explorer {
         };
         let edit = self.rename_input(i);
         let editing = edit.is_some();
+        if !tile && !editing && tab.row_focus && tab.cursor == Some(i) {
+            // 枠を重ねて描き、フォーカスの移動で文字位置や列幅を変えない。
+            row = row.child(super::list_keys::focus_outline(p));
+        }
         let label = if let Some(input) = edit {
             div()
                 .flex_1()
@@ -951,6 +955,15 @@ impl Explorer {
         self.drop_target(body, None, p, cx)
     }
 
+    pub(super) fn scroll_columns(&self, delta: Pixels) {
+        let handle = &self.columns.horizontal;
+        let x = handle.offset().x + delta;
+        handle.set_offset(gpui::point(
+            x.clamp(-handle.max_offset().x.max(px(0.)), px(0.)),
+            px(0.),
+        ));
+    }
+
     fn list_wheel(&mut self, e: &ScrollEvent, gutter: bool, cx: &mut Context<Self>) {
         if self.swipe_history(e, cx) {
             return;
@@ -961,12 +974,7 @@ impl Explorer {
             cx.stop_propagation();
             cx.notify();
         } else if e.modifiers.shift {
-            let handle = &self.columns.horizontal;
-            let x = handle.offset().x + delta.y + delta.x;
-            handle.set_offset(gpui::point(
-                x.clamp(-handle.max_offset().x.max(px(0.)), px(0.)),
-                px(0.),
-            ));
+            self.scroll_columns(delta.y + delta.x);
             cx.stop_propagation();
             cx.notify();
         } else if gutter {

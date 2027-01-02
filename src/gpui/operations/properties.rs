@@ -388,11 +388,7 @@ impl Explorer {
         let (path, created) = if tab.selection_count() == 0 {
             (tab.path().to_owned(), 0)
         } else {
-            let Some(row) = tab
-                .cursor
-                .filter(|&i| tab.selected(i))
-                .or_else(|| (0..tab.len()).find(|&i| tab.selected(i)))
-            else {
+            let Some(row) = tab.selected_row() else {
                 return;
             };
             let Some(entry) = tab.entry(row) else { return };

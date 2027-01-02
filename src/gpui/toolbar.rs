@@ -232,15 +232,7 @@ impl Explorer {
     // Ctrl+クリックでカーソル位置の選択だけを解除した場合も、他の選択を壊さない。
     fn toolbar_file_menu(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         self.toolbar.popup = None;
-        let tab = self.tab();
-        let row = if tab.selection_count() > 0 {
-            tab.cursor
-                .filter(|&i| tab.selected(i))
-                .or_else(|| (0..tab.len()).find(|&i| tab.selected(i)))
-        } else {
-            None
-        };
-        self.pages[self.active].tab.cursor = row;
+        let row = self.tab().selected_row();
         self.file_menu(row, e.position, w, cx);
     }
 

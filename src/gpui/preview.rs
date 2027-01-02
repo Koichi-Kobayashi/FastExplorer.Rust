@@ -121,12 +121,8 @@ impl Preview {
     }
 
     fn sync(&mut self, tab: &Tab, cx: &mut Context<Explorer>) {
-        let entry = (!tab.loading && tab.selection_count() > 0)
-            .then(|| {
-                tab.cursor
-                    .filter(|&i| tab.selected(i))
-                    .or_else(|| (0..tab.len()).find(|&i| tab.selected(i)))
-            })
+        let entry = (!tab.loading)
+            .then(|| tab.selected_row())
             .flatten()
             .and_then(|i| tab.entry(i))
             .filter(|entry| !entry.directory);

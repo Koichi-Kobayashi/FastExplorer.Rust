@@ -398,11 +398,7 @@ impl Explorer {
 
     fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.tab();
-        let Some(row) = tab
-            .cursor
-            .filter(|&i| tab.selected(i))
-            .or_else(|| (0..tab.len()).find(|&i| tab.selected(i)))
-        else {
+        let Some(row) = tab.selected_row() else {
             return;
         };
         let Some(entry) = tab.entry(row) else { return };
@@ -416,6 +412,7 @@ impl Explorer {
             input.select_name(entry.directory, cx);
             window.focus(&input.focus_handle(cx), cx);
         });
+        let line = tab.line(row);
         self.ops.rename = Some(Rename {
             id: tab.id,
             row,
@@ -425,7 +422,7 @@ impl Explorer {
         self.ops.status = None;
         self.pages[self.active]
             .scroll
-            .scroll_to_item(row / self.columns.items_per_row(), ScrollStrategy::Nearest);
+            .scroll_to_item(line / self.columns.items_per_row(), ScrollStrategy::Nearest);
         cx.notify();
     }
 

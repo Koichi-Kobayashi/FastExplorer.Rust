@@ -113,6 +113,7 @@ pub struct Tab {
     pub sort_ms: f64,
     pub raw_count: usize,
     pub cursor: Option<usize>,
+    pub(super) row_focus: bool,
     anchor: Option<usize>,
     selection: Selection,
     listing: Option<Listing>,
@@ -141,6 +142,7 @@ impl Tab {
             sort_ms: 0.,
             raw_count: 0,
             cursor: None,
+            row_focus: false,
             anchor: None,
             selection: Selection::default(),
             listing: None,
@@ -165,6 +167,7 @@ impl Tab {
         if !self.loading && self.error.is_none() {
             copy.listing = self.listing.clone();
             copy.cursor = self.cursor;
+            copy.row_focus = self.row_focus;
             copy.anchor = self.anchor;
             copy.selection = self.selection.clone();
             copy.enumerate_ms = self.enumerate_ms;
@@ -273,6 +276,7 @@ impl Tab {
             return;
         };
         let rows = group.start..group.start + group.count;
+        self.row_focus = false;
         self.cursor = Some(rows.start);
         self.anchor = self.cursor;
         self.selection = Selection {
@@ -507,6 +511,16 @@ impl Tab {
             .is_some_and(|&i| self.selection.contains(i))
     }
 
+    // Ctrl+矢印では現在行だけが動く。開く・名前変更などは必ず選択中の項目を使う。
+    pub(super) fn selected_row(&self) -> Option<usize> {
+        if self.selection_count() == 0 {
+            return None;
+        }
+        self.cursor
+            .filter(|&i| self.selected(i))
+            .or_else(|| (0..self.len()).find(|&i| self.selected(i)))
+    }
+
     /// 非同期の操作には表示順の添字と共有参照だけを渡し、ファイル情報の複製を避ける。
     pub(super) fn selection_snapshot(&self) -> (Arc<Vec<Entry>>, Vec<usize>) {
         let Some(list) = self.listing.as_ref() else {
@@ -533,12 +547,14 @@ impl Tab {
     }
 
     pub fn clear_selection(&mut self) {
+        self.row_focus = false;
         self.cursor = None;
         self.anchor = None;
         self.selection = Selection::default();
     }
 
     pub fn select_all(&mut self) {
+        self.row_focus = false;
         if self.len() > 0 {
             self.selection = Selection {
                 all: true,
@@ -553,12 +569,12 @@ impl Tab {
         let Some(&index) = list.visible.get(row) else {
             return;
         };
+        self.row_focus = false;
         if !ctrl {
             self.selection = Selection::default();
         }
         let selected = &mut self.selection;
-        if shift {
-            let anchor = *self.anchor.get_or_insert(0);
+        if shift && let Some(anchor) = self.anchor {
             let range = &list.visible[anchor.min(row)..=anchor.max(row)];
             if range.len() == list.visible.len() {
                 *selected = Selection {
@@ -1198,6 +1214,47 @@ mod tests {
             &source.sorted,
             &tab.listing.as_ref().unwrap().sorted
         ));
+    }
+
+    #[test]
+    fn ctrl_move_keeps_selection_and_shift_anchor_until_space_toggles_the_row() {
+        let mut tab = sample();
+        tab.focus_row(2, false);
+        assert_eq!(tab.selected_row(), None);
+        tab.select(0, false, false);
+        tab.select(2, true, false);
+        tab.focus_row(1, false);
+        assert_eq!(tab.anchor, Some(2));
+        assert!(tab.row_focus && tab.selected(0) && tab.selected(2));
+        assert_eq!(tab.selected_row(), Some(0));
+        tab.select(3, false, true);
+        assert!(!tab.row_focus && tab.selected(2) && tab.selected(3));
+        assert_eq!(tab.selection_count(), 2);
+        tab.focus_row(1, true);
+        assert_eq!(tab.selection_count(), 3);
+        assert_eq!(tab.selected_row(), Some(1));
+        tab.focus_row(1, true);
+        assert_eq!(tab.selection_count(), 2);
+        assert_eq!(tab.selected_row(), Some(2));
+        tab.clear_selection();
+        assert!(!tab.row_focus && tab.cursor.is_none());
+    }
+
+    #[test]
+    fn keyboard_focus_is_local_and_ignores_pending_lists_and_invalid_rows() {
+        let mut tab = sample();
+        tab.select_all();
+        tab.focus_row(1, true);
+        let mut copy = tab.duplicate(2);
+        copy.focus_row(1, true);
+        assert!(copy.selected(1) && !tab.selected(1));
+        tab.focus_row(12, false);
+        assert_eq!(tab.cursor, Some(1));
+        let job = tab.request(Action::Filter("file2".into())).unwrap();
+        tab.focus_row(2, true);
+        assert_eq!(tab.cursor, Some(1));
+        assert!(tab.apply(job.run()));
+        assert!(!tab.row_focus && tab.selected_row().is_none());
     }
 
     #[test]

@@ -412,6 +412,9 @@ impl Explorer {
         use Run::*;
         let mut a = Vec::new();
         let n = self.tab().selection_count();
+        let selected = (!blank && n > 0)
+            .then(|| self.tab().selected_row().and_then(|i| self.tab().entry(i)))
+            .flatten();
         if !blank && n > 0 {
             if n == 1 {
                 a.extend([
@@ -433,19 +436,14 @@ impl Explorer {
                 ("ZIPに圧縮", Archive(Mode::Zip(6))),
                 ("7zに圧縮", Archive(Mode::Seven(5))),
             ]);
-            if self
-                .tab()
-                .cursor
-                .and_then(|i| self.tab().entry(i))
-                .is_some_and(|e| {
-                    !e.directory
-                        && crate::archive::archive_path(std::path::Path::new(&e.name))
-                            .extension()
-                            .is_some_and(|v| {
-                                v.eq_ignore_ascii_case("zip") || v.eq_ignore_ascii_case("7z")
-                            })
-                })
-            {
+            if selected.is_some_and(|e| {
+                !e.directory
+                    && crate::archive::archive_path(std::path::Path::new(&e.name))
+                        .extension()
+                        .is_some_and(|v| {
+                            v.eq_ignore_ascii_case("zip") || v.eq_ignore_ascii_case("7z")
+                        })
+            }) {
                 a.extend([
                     ("同名のフォルダーに展開", Archive(Mode::Extract)),
                     ("ここに展開", Archive(Mode::Here)),
@@ -478,11 +476,7 @@ impl Explorer {
         ]);
         a.retain(|(_, cmd)| match cmd {
             File(c) => self.can_operate(*c),
-            OpenTab => self
-                .tab()
-                .cursor
-                .and_then(|i| self.tab().entry(i))
-                .is_some_and(|e| e.directory),
+            OpenTab => selected.is_some_and(|e| e.directory),
             Terminal | NewShortcut | PasteShortcut | Favorite | Pin => {
                 self.tab().history.current().is_some()
             }
@@ -514,7 +508,7 @@ impl Explorer {
             Run::Archive(mode) => self.start_archive(mode, w, cx),
             Run::Terminal => self.run_shell(Operation::Terminal(self.tab().path().to_owned()), cx),
             Run::Open | Run::OpenTab => {
-                if let Some(i) = self.tab().cursor {
+                if let Some(i) = self.tab().selected_row() {
                     self.open(i, matches!(cmd, Run::OpenTab), w, cx)
                 }
             }

@@ -294,10 +294,7 @@ impl Explorer {
             return None;
         }
         let tab = self.tab();
-        let row = tab
-            .cursor
-            .filter(|&i| tab.selected(i))
-            .or_else(|| (0..tab.len()).find(|&i| tab.selected(i)))?;
+        let row = tab.selected_row()?;
         let entry = tab.entry(row)?;
         Some(Press {
             tab: tab.id,

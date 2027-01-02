@@ -94,9 +94,11 @@ struct Selection {
     rows: BTreeSet<usize>,
     anchor: Option<usize>,
     cursor: Option<usize>,
+    row_focus: bool,
 }
 impl Selection {
     fn select(&mut self, row: usize, ctrl: bool, shift: bool) {
+        self.row_focus = false;
         if !ctrl {
             self.rows.clear()
         }
@@ -111,6 +113,7 @@ impl Selection {
         self.cursor = Some(row);
     }
     fn all(&mut self, len: usize) {
+        self.row_focus = false;
         self.rows = (0..len).collect();
         self.anchor = (!self.rows.is_empty()).then_some(0);
         self.cursor = self.anchor;
@@ -593,8 +596,23 @@ impl Explorer {
                 "enter" if !event.is_held => {
                     if kind == Virtual::RecycleBin {
                         self.special.ask(Command::Restore);
-                    } else if let Some(row) = self.special.selection.cursor {
+                    } else if let Some(row) = self
+                        .special
+                        .selection
+                        .cursor
+                        .filter(|row| self.special.selection.rows.contains(row))
+                        .or_else(|| self.special.selection.rows.first().copied())
+                    {
                         self.visit_special_row(row, m.control, window, cx);
+                    }
+                }
+                "space" if kind == Virtual::Tag && m.control && !m.alt && !m.shift => {
+                    let selection = &mut self.special.selection;
+                    if !event.is_held
+                        && let Some(row) = selection.cursor.filter(|&i| i < len)
+                    {
+                        selection.select(row, true, false);
+                        selection.row_focus = true;
                     }
                 }
                 "home" | "end" | "up" | "down" | "pageup" | "pagedown" if len > 0 && !m.alt => {
@@ -603,17 +621,18 @@ impl Explorer {
                         / HEIGHT)
                         .floor() as usize)
                         .max(1);
-                    let cursor = self.special.selection.cursor;
-                    let row = match key {
-                        "home" => 0,
-                        "end" => len - 1,
-                        "up" => cursor.unwrap_or(0).saturating_sub(1),
-                        "pageup" => cursor.unwrap_or(0).saturating_sub(visible),
-                        "pagedown" => cursor.map_or(0, |i| (i + visible).min(len - 1)),
-                        _ => cursor.map_or(0, |i| (i + 1).min(len - 1)),
-                    };
-                    self.special.selection.select(row, false, m.shift);
-                    scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+                    let selection = &mut self.special.selection;
+                    if let Some(row) =
+                        super::list_keys::target(key, selection.cursor, len, 1, visible)
+                    {
+                        if kind == Virtual::Tag && m.control && !m.shift {
+                            selection.cursor = Some(row);
+                            selection.row_focus = true;
+                        } else {
+                            selection.select(row, false, m.shift);
+                        }
+                        scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+                    }
                 }
                 // 仮想フォルダー内の「貼り付け」等を通常のファイル操作に流さない。
                 "delete" | "f2" => {}
@@ -717,6 +736,10 @@ impl Explorer {
         }
         let selected = self.special.selection.rows.contains(&row);
         line.when(selected, |d| d.bg(rgb(p.select)))
+            .when(
+                self.special.selection.row_focus && self.special.selection.cursor == Some(row),
+                |d| d.child(super::list_keys::focus_outline(p)),
+            )
             .when(!selected, |d| d.hover(move |s| s.bg(rgb(p.hover))))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 cx.stop_propagation();
