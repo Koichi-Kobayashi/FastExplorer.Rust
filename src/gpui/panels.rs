@@ -10,7 +10,7 @@ mod settings;
 use super::{
     Explorer,
     input::{InputEvent, TextInput},
-    model::Action,
+    model::{Action, Tab},
     operations::Command,
     view::{Palette, button, glyph},
 };
@@ -26,11 +26,52 @@ use gpui::{
     AnyElement, Context, Div, Entity, Focusable, KeyDownEvent, MouseButton, Pixels, Point,
     Stateful, Window, anchored, deferred, div, prelude::*, px, rgb, rgba,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+// メニューを開いたときの行を記録する。並べ替えや再読み込みで位置が変わっても、
+// 別の項目や表示中の親フォルダーへ操作を振り替えない。
+#[derive(Clone, Copy, PartialEq)]
+struct MenuRow {
+    tab: u64,
+    generation: navigation::Generation,
+    listing: usize,
+    row: usize,
+    index: usize,
+}
+
+impl MenuRow {
+    fn capture(tab: &Tab, row: usize) -> Option<Self> {
+        let (_, visible) = tab.visible_snapshot();
+        Some(Self {
+            tab: tab.id,
+            // 再読み込みで同じアドレスが再利用されるため、取得世代も照合する。
+            generation: tab.listing_generation(),
+            listing: tab.listing_id(),
+            row,
+            index: *visible.get(row)?,
+        })
+    }
+
+    fn directory(self, tab: &Tab) -> Option<&std::ffi::OsStr> {
+        if tab.selection_count() != 1
+            || !tab.selected(self.row)
+            || Self::capture(tab, self.row) != Some(self)
+        {
+            return None;
+        }
+        tab.entry(self.row)
+            .filter(|entry| entry.directory)
+            .map(|entry| entry.name.as_os_str())
+    }
+
+    fn folder_path(self, tab: &Tab) -> Option<PathBuf> {
+        Some(tab.history.current()?.join(self.directory(tab)?))
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Panel {
-    Menu(Point<Pixels>, bool),
+    Menu(Point<Pixels>, Option<MenuRow>),
     Settings,
     Commands,
     Favorites,
@@ -285,14 +326,21 @@ impl Explorer {
         }
     }
     pub fn favorite(&self, pin: bool, cx: &mut Context<Self>) {
-        let path = self.tab().path();
+        self.favorite_path(self.tab().path(), pin, cx);
+    }
+
+    fn favorite_path(&self, path: &Path, pin: bool, cx: &mut Context<Self>) {
         if !path.is_absolute() {
             return;
         }
         let mut lib = self.library.borrow_mut();
-        if let Some(i) = lib.favorites.iter().position(|v| v.0 == path) {
+        if let Some(i) = lib
+            .favorites
+            .iter()
+            .position(|v| crate::file_drop::same_folder(&v.0, path))
+        {
             if pin {
-                lib.favorites[i].2 = !lib.favorites[i].2
+                lib.favorites[i].2 = true
             } else {
                 lib.favorites.remove(i);
             }
@@ -404,13 +452,26 @@ impl Explorer {
         {
             self.pages[self.active].tab.select(i, false, false)
         }
-        self.show_panel(Panel::Menu(position, row.is_none()), window, cx);
+        let target = match row {
+            Some(i) => {
+                let Some(item) = MenuRow::capture(self.tab(), i) else {
+                    return;
+                };
+                Some(item)
+            }
+            None => None,
+        };
+        self.show_panel(Panel::Menu(position, target), window, cx);
         cx.stop_propagation();
     }
     fn actions(&self, blank: bool, palette: Option<Palette>) -> Vec<(&'static str, Run)> {
         use Command::*;
         use Run::*;
         let mut a = Vec::new();
+        let folder_action = match self.panels.current {
+            Some(Panel::Menu(_, Some(row))) => row.directory(self.tab()).is_some(),
+            _ => true,
+        };
         let n = self.tab().selection_count();
         let selected = (!blank && n > 0)
             .then(|| self.tab().selected_row().and_then(|i| self.tab().entry(i)))
@@ -477,9 +538,9 @@ impl Explorer {
         a.retain(|(_, cmd)| match cmd {
             File(c) => self.can_operate(*c),
             OpenTab => selected.is_some_and(|e| e.directory),
-            Terminal | NewShortcut | PasteShortcut | Favorite | Pin => {
-                self.tab().history.current().is_some()
-            }
+            Window => folder_action,
+            Terminal | Favorite | Pin => folder_action && self.tab().history.current().is_some(),
+            NewShortcut | PasteShortcut => self.tab().history.current().is_some(),
             _ => true,
         });
         if matches!(self.panels.current, Some(Panel::Menu(..))) {
@@ -501,7 +562,21 @@ impl Explorer {
         a.into_iter().map(|(name, cmd)| (tr(name), cmd)).collect()
     }
     fn execute(&mut self, cmd: Run, w: &mut Window, cx: &mut Context<Self>) {
+        let menu = self.panels.current;
         self.close_panel(w, cx);
+        if let Some(Panel::Menu(_, Some(row))) = menu
+            && matches!(cmd, Run::Terminal | Run::Window | Run::Favorite | Run::Pin)
+        {
+            let Some(path) = row.folder_path(self.tab()) else {
+                return;
+            };
+            match cmd {
+                Run::Terminal => self.run_shell(Operation::Terminal(path), cx),
+                Run::Window => self.open_folder_window(path, cx),
+                _ => self.favorite_path(&path, matches!(cmd, Run::Pin), cx),
+            }
+            return;
+        }
         match cmd {
             Run::Shell(blank, palette) => self.shell_menu(blank, palette, w, cx),
             Run::File(c) => self.operation(c, w, cx),
@@ -849,7 +924,7 @@ impl Explorer {
             Panel::Commands | Panel::Menu(..) => {
                 let query = self.panels.search.read(cx).text().to_lowercase();
                 for (i, (label, cmd)) in self
-                    .actions(matches!(current, Panel::Menu(_, true)), Some(p))
+                    .actions(matches!(current, Panel::Menu(_, None)), Some(p))
                     .into_iter()
                     .enumerate()
                 {
@@ -914,6 +989,123 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_commands_require_the_original_single_directory() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("子");
+        std::fs::create_dir(&folder)?;
+        std::fs::write(root.path().join("資料.txt"), [])?;
+        let mut tab = Tab::new(1, root.path().to_owned());
+        let load = tab.request(Action::Refresh).unwrap().run();
+        assert!(tab.apply(load));
+        let dir = (0..2).find(|&i| tab.entry(i).unwrap().directory).unwrap();
+        let file = 1 - dir;
+        let row = MenuRow::capture(&tab, dir).unwrap();
+        tab.select(dir, false, false);
+        assert_eq!(row.folder_path(&tab), Some(folder));
+        tab.select(file, true, false);
+        assert_eq!(row.folder_path(&tab), None);
+        tab.select(file, false, false);
+        assert_eq!(
+            MenuRow::capture(&tab, file).unwrap().folder_path(&tab),
+            None
+        );
+        let load = tab.request(Action::Refresh).unwrap().run();
+        assert!(tab.apply(load));
+        tab.select(dir, false, false);
+        assert_eq!(row.folder_path(&tab), None);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "対話デスクトップで GPUI の検証窓を開くため、単独で実行"]
+    fn folder_menu_pins_and_opens_the_child_and_keeps_the_parent_in_place() {
+        use crate::gui::{
+            profile::{Saved, Workspace},
+            window_options, window_test,
+        };
+        use gpui::AppContext;
+        use std::time::{Duration, Instant};
+        window_test::desktop(async |cx| {
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().to_owned();
+            let child = base.join("子フォルダー");
+            std::fs::create_dir(&child).unwrap();
+            std::fs::write(child.join("中身.txt"), b"sample").unwrap();
+            let workspace = cx.new(|_| Workspace::default());
+            let path = base.clone();
+            let parent = cx
+                .open_window(window_options(), move |w, cx| {
+                    cx.new(|cx| {
+                        let mut saved = Saved::new(path);
+                        let tab = &mut saved.pages[0].tab;
+                        let load = tab.request(Action::Refresh).unwrap().run();
+                        assert!(tab.apply(load));
+                        let mut root =
+                            Explorer::new(saved, Instant::now(), false, workspace, w, cx);
+                        root.setup_appearance(&serde_json::Value::Null);
+                        root
+                    })
+                })
+                .await
+                .unwrap();
+            parent
+                .update(cx, |root, w, cx| {
+                    for row in [Some(0), Some(0), None] {
+                        root.file_menu(row, Point::default(), w, cx);
+                        let actions = root.actions(row.is_none(), None);
+                        assert!(actions.iter().any(|(_, cmd)| matches!(cmd, Run::Terminal)));
+                        assert!(actions.iter().any(|(_, cmd)| matches!(cmd, Run::Pin)));
+                        root.execute(Run::Pin, w, cx);
+                    }
+                    let pinned: Vec<_> = root
+                        .library
+                        .borrow()
+                        .favorites
+                        .iter()
+                        .filter(|f| f.2)
+                        .map(|f| f.0.clone())
+                        .collect();
+                    assert_eq!(pinned, [child.clone(), base.clone()]);
+                    root.file_menu(Some(0), Point::default(), w, cx);
+                    assert!(
+                        root.actions(false, None)
+                            .iter()
+                            .any(|(_, cmd)| matches!(cmd, Run::Window))
+                    );
+                    root.execute(Run::Window, w, cx);
+                })
+                .unwrap();
+            for _ in 0..100 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                if let Some(other) = cx.update(|cx| {
+                    cx.windows()
+                        .into_iter()
+                        .find(|w| *w != parent.into())
+                        .and_then(|w| w.downcast::<Explorer>())
+                }) && other
+                    .read_with(cx, |pane, _| {
+                        pane.tab().path() == child
+                            && pane.tab().entry(0).is_some_and(|e| e.name == "中身.txt")
+                    })
+                    .unwrap()
+                {
+                    assert!(
+                        parent
+                            .read_with(cx, |pane, _| pane.tab().path() == base)
+                            .unwrap()
+                    );
+                    other.update(cx, |_, w, _| w.remove_window()).unwrap();
+                    parent.update(cx, |_, w, _| w.remove_window()).unwrap();
+                    return;
+                }
+            }
+            panic!("新しいウィンドウに子フォルダーの内容が表示されません");
+        });
+    }
 
     #[test]
     fn home_recent_sections_have_independent_limits_and_keep_hidden_items() {

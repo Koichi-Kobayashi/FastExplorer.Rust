@@ -2,7 +2,7 @@
 
 ## 監査後の P0 再試験
 
-以下の3件は GPUI ブランチで修正した。後段の比較表は監査時点の記録として残す。正式採用の再判定には、別ペインからの取り消しや設定の保存競合など、ほかの監査項目も残っている。
+以下の3件は GPUI ブランチで修正した。後段の比較表は監査時点の記録として残す。正式採用の再判定には、設定の保存競合など、ほかの監査項目も残っている。
 
 | 対象 | 自動試験で確認したこと |
 | --- | --- |
@@ -16,6 +16,21 @@
 
 ```powershell
 cargo test --locked --no-default-features --features gpui --bin FastExplorerGpui -- mixed_cut_preserves_remote_source --ignored --test-threads=1
+```
+
+## 監査後の P1 再試験　操作履歴とフォルダーの右クリック
+
+- **左右の履歴**　同じウィンドウ内で操作履歴と取り消し実行中の予約を共有する。実際の GPUI 検証窓で左の A、右の B の順に改名し、左から Ctrl+Z で B、右から Ctrl+Z で A が戻った。逆順の Ctrl+Y と、新しい改名で両ペインのやり直しが無効になることも確認した。各段階で左右の一覧と一時フォルダー上の名前を照合した。
+- **右クリックの対象**　単一フォルダーの行と余白を区別した。検証窓のメニュー処理を呼び、子を2回ピン留めしても解除されず、余白からは親をピン留めできることを確認した。新しいウィンドウには子の内容が表示され、元の窓には親が残った。ファイル、複数選択、一覧更新後は古い行からフォルダー操作に進まない。ターミナルは対象パスまでを検証し、外部アプリは起動していない。
+
+検証窓のテストは専用の設定先を使い、Windows の対話セッションで1件ずつ実行する。入力はテスト用の GPUI インスタンスにだけ渡す。
+
+```powershell
+$env:FAST_EXPLORER_SETTINGS_DIR = (New-Item -ItemType Directory -Path ("target/test-" + [guid]::NewGuid())).FullName
+$env:FAST_EXPLORER_GPUI_TEST_TAG_WRITES = '0'
+$env:RUST_MIN_STACK = '12582912'
+cargo test --locked --no-default-features --features gpui --bin FastExplorerGpui -- split_history_replays --ignored --test-threads=1
+cargo test --locked --no-default-features --features gpui --bin FastExplorerGpui -- folder_menu_pins --ignored --test-threads=1
 ```
 
 ## 初回監査の記録

@@ -329,6 +329,10 @@ impl Tab {
         });
     }
 
+    pub(super) fn listing_generation(&self) -> Generation {
+        self.generation
+    }
+
     /// 並べ替えや絞り込みで元の一覧を共有している間は同じ識別子を返す。
     pub fn listing_id(&self) -> usize {
         self.listing

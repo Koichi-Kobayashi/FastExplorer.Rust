@@ -99,19 +99,33 @@ impl Explorer {
         let Some(source) = self.pages.get(i) else {
             return;
         };
+        if source.tab.loading || (moving && !source.can_move()) {
+            return;
+        }
+        let original = moving.then(|| (source.tab.id, source.offset_y()));
+        self.open_pane_window(source.isolated_pane(&self.tab_ui), original, placement, cx);
+    }
+
+    pub(in crate::gui) fn open_folder_window(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        // 行から開いたフォルダーには、親タブのロック・グループ・選択を引き継がない。
+        self.open_pane_window(Saved::new(path), None, window_options(), cx);
+    }
+
+    fn open_pane_window(
+        &mut self,
+        pane: Saved,
+        original: Option<(u64, f32)>,
+        placement: WindowOptions,
+        cx: &mut Context<Self>,
+    ) {
         if self.any_pane_blocked(cx)
             || self.editing
             || self.dialog_open()
             || self.special.applying()
-            || source.tab.loading
-            || (moving && !source.can_move())
         {
             return;
         }
-        let id = source.tab.id;
         let selected = self.tab().id;
-        let offset = source.offset_y();
-        let pane = source.isolated_pane(&self.tab_ui);
         let owner = self.window;
         // 親や途中のウィンドウが先に閉じても、共有データの保存は最後の窓まで待つ。
         let workspace = self.workspace.clone();
@@ -158,7 +172,7 @@ impl Explorer {
                     return;
                 }
             };
-            if moving {
+            if let Some((id, offset)) = original {
                 let _ = owner.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |app, cx| {
                         let Some(i) = index(&app.pages, id) else {
