@@ -72,6 +72,45 @@ const COMMANDS: &[(&str, &str)] = &[
     ("help", "コマンド一覧"),
 ];
 
+// 通常版と同じ別名を補完と実行の両方で使う。mv は同じ場所での改名。
+// ごみ箱への移動は、従来どおり明示的な /del だけで受け付ける。
+const ALIASES: &[(&str, &[&str])] = &[
+    ("cd", &["chdir", "goto"]),
+    ("..", &["up", "parent"]),
+    ("~", &["home"]),
+    ("mkdir", &["md", "newfolder"]),
+    ("touch", &["new", "newfile"]),
+    ("ren", &["rename", "mv"]),
+    ("copy", &["cp"]),
+    ("find", &["search"]),
+    ("filter", &["f"]),
+    ("hidden", &["showhidden"]),
+    ("powershell", &["ps"]),
+    ("terminal", &["wt"]),
+    ("code", &["vscode"]),
+    ("select", &["sel"]),
+    ("newtab", &["nt"]),
+    ("refresh", &["r", "reload"]),
+    ("help", &["?"]),
+    ("settings", &["config", "preferences"]),
+];
+
+fn alias_target(word: &str) -> Option<&'static str> {
+    ALIASES.iter().find_map(|&(name, aliases)| {
+        aliases
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(word))
+            .then_some(name)
+    })
+}
+
+fn aliases(name: &str) -> &'static [&'static str] {
+    ALIASES
+        .iter()
+        .find_map(|&(cmd, list)| (cmd == name.trim_end()).then_some(list))
+        .unwrap_or_default()
+}
+
 const HELP: [&str; 5] = [
     "↑ ↓ で選択、Tab で補完、Enter で実行",
     "/L または /R でペインを指定　例　/R sort date",
@@ -92,17 +131,22 @@ impl State {
 }
 
 fn choices(input: &str) -> Vec<(String, &'static str)> {
-    let text = input
-        .trim_start()
-        .trim_start_matches('/')
-        .to_ascii_lowercase();
-    let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((&text, ""));
-    let (prefix, key) = match word {
-        "l" => ("/L ", rest.trim_start().trim_start_matches('/')),
-        "r" => ("/R ", rest.trim_start().trim_start_matches('/')),
-        _ => ("/", text.as_str()),
+    let text = input.trim_start().to_ascii_lowercase();
+    let text = text.strip_prefix('/').unwrap_or(&text);
+    // /r 単独は更新の別名。空白を続けて /R と入力したときだけ右ペインの候補にする。
+    let (prefix, key) = match text.split_once(char::is_whitespace) {
+        None if text == "l" => ("/L ", ""),
+        Some((side @ ("l" | "r"), rest)) => {
+            let rest = rest.trim_start();
+            (
+                if side == "l" { "/L " } else { "/R " },
+                rest.strip_prefix('/').unwrap_or(rest),
+            )
+        }
+        _ => ("/", text),
     };
     let key = if key.trim() == "help" { "" } else { key };
+    let exact_alias = alias_target(key);
     let mut options = Vec::new();
     for &(name, description) in COMMANDS {
         if let Some(arg) = key.strip_prefix(name)
@@ -117,7 +161,11 @@ fn choices(input: &str) -> Vec<(String, &'static str)> {
             for &v in values.iter().filter(|v| v.starts_with(arg.trim_start())) {
                 options.push((format!("{prefix}{name}{v}"), description));
             }
-        } else if name.starts_with(key) {
+        } else if exact_alias == Some(name.trim_end()) {
+            // /new を Tab 補完したときは、前方一致の /newtab よりも /touch を優先する。
+            options.insert(0, (format!("{prefix}{name}"), description));
+        } else if name.starts_with(key) || aliases(name).iter().any(|alias| alias.starts_with(key))
+        {
             options.push((format!("{prefix}{name}"), description));
         }
     }
@@ -130,11 +178,22 @@ struct Parsed<'a> {
     args: Vec<&'a str>,
 }
 
+impl Parsed<'_> {
+    fn writes_to_right_pane(&self) -> bool {
+        self.right == Some(true)
+            && matches!(
+                self.name.as_str(),
+                "del" | "ren" | "copy" | "move" | "mkdir" | "touch"
+            )
+    }
+}
+
 // 引用符の内側の /L や /R はそのまま検索文字列・パスとして扱う。
 fn parse(mut text: &str) -> Result<Parsed<'_>, &'static str> {
     let mut right = None;
     let mut words = Vec::new();
     text = text.trim();
+    let refresh = text.eq_ignore_ascii_case("/r");
     while !text.is_empty() {
         if let Some(quote) = text.chars().next().filter(|c| matches!(c, '"' | '\'')) {
             let (value, tail) = text[1..]
@@ -142,6 +201,10 @@ fn parse(mut text: &str) -> Result<Parsed<'_>, &'static str> {
                 .ok_or("引用符を閉じてください")?;
             if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
                 return Err("引数の間に空白を入れてください");
+            }
+            if words.is_empty() {
+                // /R "md" のような引用されたパスを操作名と解釈しない。
+                return Err("コマンドと引数を確認してください（/help で一覧）");
             }
             words.push(value);
             text = tail.trim_start();
@@ -151,7 +214,7 @@ fn parse(mut text: &str) -> Result<Parsed<'_>, &'static str> {
             if word.contains('"') {
                 return Err("名前全体を二重引用符で囲んでください");
             }
-            if word.eq_ignore_ascii_case("/L") || word.eq_ignore_ascii_case("/R") {
+            if !refresh && (word.eq_ignore_ascii_case("/L") || word.eq_ignore_ascii_case("/R")) {
                 if right.replace(word.eq_ignore_ascii_case("/R")).is_some() {
                     return Err("操作するペインは1つだけ指定してください");
                 }
@@ -162,11 +225,10 @@ fn parse(mut text: &str) -> Result<Parsed<'_>, &'static str> {
         }
     }
     let mut words = words.into_iter();
-    let name = words
-        .next()
-        .unwrap_or_default()
-        .trim_start_matches('/')
-        .to_ascii_lowercase();
+    let word = words.next().unwrap_or_default();
+    // 先頭の / は一つだけ取り除く。//md などの共有パスを別名に変換しない。
+    let word = word.strip_prefix('/').unwrap_or(word);
+    let name = alias_target(word).unwrap_or(word).to_ascii_lowercase();
     Ok(Parsed {
         right,
         name,
@@ -297,13 +359,9 @@ impl Explorer {
                 self.set_slash("/help".into(), window, cx)
             }
             Ok(cmd)
-                if cmd.right == Some(true)
+                if cmd.writes_to_right_pane()
                     && !self.layout.secondary
-                    && (!self.layout.shown || self.layout.right.is_none())
-                    && matches!(
-                        cmd.name.as_str(),
-                        "del" | "ren" | "copy" | "move" | "mkdir" | "touch"
-                    ) =>
+                    && (!self.layout.shown || self.layout.right.is_none()) =>
             {
                 // 隠れた右ペインの代わりに左側の同名ファイルを書き換えない。
                 self.panels.slash.error = Some("右ペインを開いてください（/split）".into());
@@ -624,6 +682,80 @@ mod tests {
         assert!(parse("/R sort date /L").is_err());
         assert!(parse(r#"/del "missing quote"#).is_err());
         assert!(parse(r#"/del "a.txt"b"#).is_err());
+    }
+
+    #[test]
+    fn aliases_complete_to_existing_commands_without_duplicating_help_rows() {
+        for &(name, aliases) in ALIASES {
+            for alias in aliases {
+                let input = format!("/{}", alias.to_ascii_uppercase());
+                assert_eq!(parse(&input).unwrap().name, name);
+                let (completion, description) = &choices(&input)[0];
+                assert_eq!(completion.trim(), format!("/{name}"));
+                assert!(COMMANDS.contains(&(completion.trim_start_matches('/'), *description)));
+            }
+        }
+        assert_eq!(choices("/help").len(), COMMANDS.len());
+        assert_eq!(choices("/R /GO")[0].0, "/R cd ");
+        assert_eq!(choices("/l pReF")[0].0, "/L settings");
+        assert_eq!(choices("/new")[0].0, "/touch ");
+        assert_eq!(choices("/r")[0].0, "/refresh");
+        assert_eq!(choices("/r ").len(), COMMANDS.len());
+        assert!(
+            choices("/R ")
+                .iter()
+                .all(|(text, _)| text.starts_with("/R "))
+        );
+    }
+
+    #[test]
+    fn aliases_preserve_quoted_values_and_reach_the_same_pane_guards() {
+        let refresh = parse("/R").unwrap();
+        assert_eq!(refresh.name, "refresh");
+        assert_eq!(refresh.right, None);
+        let right = parse("/R reload").unwrap();
+        assert_eq!(right.name, "refresh");
+        assert_eq!(right.right, Some(true));
+        let left = parse(r#"/F "/R" /L"#).unwrap();
+        assert_eq!(left.name, "filter");
+        assert_eq!(left.args, ["/R"]);
+        assert_eq!(left.right, Some(false));
+        let rename = parse(r#"/R MV "New Name.txt" "home.md""#).unwrap();
+        assert_eq!(rename.name, "ren");
+        assert_eq!(rename.args, ["New Name.txt", "home.md"]);
+        assert!(rename.writes_to_right_pane());
+        let copy = parse(r#"/cp /R "md" "C:\資料 /L 絵😀""#).unwrap();
+        assert_eq!(copy.name, "copy");
+        assert_eq!(copy.args, ["md", r"C:\資料 /L 絵😀"]);
+        assert!(copy.writes_to_right_pane());
+        for text in ["/md dir /r", "/R /new sample", "/R newfolder dir"] {
+            assert!(parse(text).unwrap().writes_to_right_pane());
+        }
+        assert!(parse("/R cp file /L").is_err());
+        assert!(parse(r#"/R "md" dir"#).is_err());
+        assert!(parse(r#"/cp "unfinished"#).is_err());
+    }
+
+    #[test]
+    fn partial_matches_unc_paths_and_delete_aliases_cannot_trigger_an_operation() {
+        for text in [
+            "/rm file",
+            "/delete file",
+            "/remove file",
+            "/newf file",
+            "//md dir",
+            "//del file",
+            "/R //new item",
+        ] {
+            let cmd = parse(text).unwrap();
+            assert!(
+                !COMMANDS.iter().any(|(name, _)| name.trim() == cmd.name),
+                "{text}"
+            );
+        }
+        assert!(choices("//md").is_empty());
+        assert!(choices("/rm").is_empty());
+        assert_eq!(parse("/del file").unwrap().name, "del");
     }
 
     #[test]
