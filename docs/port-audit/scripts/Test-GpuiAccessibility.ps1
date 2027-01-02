@@ -74,6 +74,12 @@ try {
     if ($a.Current.ControlType -ne [Windows.Automation.ControlType]::List -or !(Get-Selection $a).Current.CanSelectMultiple) {
         throw '複数選択の一覧として取得できません'
     }
+    if ($rows[2].GetCurrentPropertyValue([Windows.Automation.AutomationElement]::PositionInSetProperty) -ne 3 -or
+        $rows[2].GetCurrentPropertyValue([Windows.Automation.AutomationElement]::SizeOfSetProperty) -ne 160) {
+        throw '表示中の行と全体件数の対応が不正です'
+    }
+    $cells = $rows[0].FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+    if (!($cells | Where-Object { $_.Current.Name -match '^サイズ\s+0 KB' })) { throw 'サイズ列を読み取れません' }
     $one = Get-RowPattern $rows[0]
     $two = Get-RowPattern $rows[1]
     $one.Select()
@@ -86,7 +92,19 @@ try {
     Wait-ForResult { $rows[2].Current.HasKeyboardFocus -and $two.Current.IsSelected } 'フォーカスと選択を区別できません'
     (Get-RowPattern $other).Select()
     Wait-ForResult { $other.Current.HasKeyboardFocus -and (Get-RowPattern $other).Current.IsSelected -and $two.Current.IsSelected } '左右の選択が独立していません'
-    "合格  左 $($rows.Count)/160 行  右 1/1 行  複数選択・解除・フォーカス・ペイン切替"
+    $header = $a.FindFirst([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::AutomationIdProperty, 'Column.Name'))
+    if (!$header -or $header.Current.Name -notmatch '昇順') { throw '名前列の昇順を取得できません' }
+    foreach ($order in @('降順','昇順')) {
+        $first = if ($order -eq '降順') { 'sample000160.txt' } else { 'sample000001.txt' }
+        $header.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+        Wait-ForResult {
+            $items = @(Get-ListItems $a)
+            $header.Current.Name -match $order -and $items.Count -gt 0 -and $items[0].Current.Name -eq $first
+        } "名前列での並べ替え失敗 ($order)"
+        if (!(Get-RowPattern $other).Current.IsSelected) { throw '別ペインの選択が消えました' }
+    }
+    "合格  左 $($rows.Count)/160 行  右 1/1 行  セル・複数選択・解除・フォーカス・ペイン切替・降順と昇順"
 } finally {
     if ($app) {
         try {

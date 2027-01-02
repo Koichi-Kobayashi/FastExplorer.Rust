@@ -475,7 +475,7 @@ impl Explorer {
                 )
         };
         let mut previous = None;
-        for (column, width) in self.columns.columns() {
+        for (index, (column, width)) in self.columns.columns().enumerate() {
             let target = self
                 .columns
                 .drag
@@ -508,7 +508,7 @@ impl Explorer {
                 .child(resize_handle(column, false))
                 .when_some(previous, |cell, prev| cell.child(resize_handle(prev, true)));
             previous = Some(column);
-            header = header.child(item);
+            header = header.child(self.accessible_column(item, column, index, cx));
         }
         header
     }

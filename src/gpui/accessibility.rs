@@ -2,6 +2,7 @@
 //! 行の選択はマウス座標を経由せず、キーボードと同じ一覧モデルに反映する。
 use super::{Explorer, model::Tab, watch};
 use crate::language::tr;
+use fast_explorer::entries::Column;
 use gpui::{
     AccessibleAction, App, Bounds, Context, Div, Element, ElementId, GlobalElementId,
     InspectorElementId, LayoutId, Pixels, Role, ScrollStrategy, SharedString, Stateful, Window,
@@ -9,10 +10,16 @@ use gpui::{
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-/// Div の公開属性にない複数選択フラグだけを補う。描画と入力は元の Div に任せる。
-pub(super) struct FileList(Stateful<Div>);
+/// Div の公開属性にない複数選択フラグとソート方向だけを補う。
+/// 描画、レイアウトと入力は元の Div に任せる。
+pub(super) struct Accessible(Stateful<Div>, Kind);
 
-impl Element for FileList {
+enum Kind {
+    List,
+    Header(Option<accesskit::SortDirection>),
+}
+
+impl Element for Accessible {
     type RequestLayoutState = <Stateful<Div> as Element>::RequestLayoutState;
     type PrepaintState = <Stateful<Div> as Element>::PrepaintState;
 
@@ -23,11 +30,18 @@ impl Element for FileList {
         self.0.source_location()
     }
     fn a11y_role(&self) -> Option<Role> {
-        Some(Role::ListBox)
+        Some(match self.1 {
+            Kind::List => Role::ListBox,
+            Kind::Header(_) => Role::ColumnHeader,
+        })
     }
     fn write_a11y_info(&self, node: &mut accesskit::Node) {
         self.0.write_a11y_info(node);
-        node.set_multiselectable();
+        match self.1 {
+            Kind::List => node.set_multiselectable(),
+            Kind::Header(Some(direction)) => node.set_sort_direction(direction),
+            Kind::Header(None) => {}
+        }
     }
     fn request_layout(
         &mut self,
@@ -71,17 +85,73 @@ pub(super) fn file_key(tab: &Tab, row: usize) -> Option<u64> {
     Some(hash.finish())
 }
 
+// 右ペインへの要求でも、親のダイアログと名前変更を優先する。
+fn blocked(window: &Window, cx: &App) -> bool {
+    let Some(Some(root)) = window.root::<Explorer>() else {
+        return true;
+    };
+    root.read(cx).any_pane_blocked(cx) || cx.has_active_drag()
+}
+
 impl Explorer {
-    pub(super) fn accessible_list(&self, body: Stateful<Div>, count: usize) -> FileList {
+    pub(super) fn accessible_column(
+        &self,
+        header: Stateful<Div>,
+        column: Column,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> Accessible {
+        let direction =
+            (self.tab().sort.column == column).then_some(if self.tab().sort.descending {
+                accesskit::SortDirection::Descending
+            } else {
+                accesskit::SortDirection::Ascending
+            });
+        let tab = self.tab().id;
+        let pane = cx.weak_entity();
+        let title = crate::language::column_title(column);
+        // 方向を AriaProperties で取得しないクライアントにも現在の順序を伝える。
+        let label = match direction {
+            Some(accesskit::SortDirection::Ascending) => format!("{title}  {}", tr("昇順")),
+            Some(accesskit::SortDirection::Descending) => format!("{title}  {}", tr("降順")),
+            _ => title.to_owned(),
+        };
+        let header = header
+            .accessibility_id(format!("Column.{column:?}"))
+            .aria_label(label)
+            .aria_column_index(index)
+            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                if blocked(window, cx) {
+                    return;
+                }
+                let _ = pane.update(cx, |app, cx| {
+                    if app.tab().id == tab
+                        && !app.dialog_open()
+                        && !app.editing
+                        && app.tab().history.current().is_some()
+                        && app.tab().details
+                        && app.columns.shown(column)
+                        && !app.columns.dragging()
+                    {
+                        app.focus_list(window, cx);
+                        app.go(super::model::Action::Sort(column), cx);
+                    }
+                });
+            });
+        Accessible(header, Kind::Header(direction))
+    }
+
+    pub(super) fn accessible_list(&self, body: Stateful<Div>, count: usize) -> Accessible {
         let id = if self.layout.secondary {
             "FileList.Right"
         } else {
             "FileList.Left"
         };
-        FileList(
+        Accessible(
             body.accessibility_id(id)
                 .aria_label(tr("一覧"))
                 .aria_size_of_set(count),
+            Kind::List,
         )
     }
 
@@ -111,11 +181,7 @@ impl Explorer {
         ] {
             let pane = cx.weak_entity();
             item = item.on_a11y_action(action, move |_, window, cx| {
-                // 右ペインへの要求でも、親のダイアログと名前変更を優先する。
-                let Some(Some(root)) = window.root::<Explorer>() else {
-                    return;
-                };
-                if root.read(cx).any_pane_blocked(cx) || cx.has_active_drag() {
+                if blocked(window, cx) {
                     return;
                 }
                 let _ = pane.update(cx, |app, cx| {

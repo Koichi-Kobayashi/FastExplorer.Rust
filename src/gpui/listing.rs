@@ -9,7 +9,7 @@ use crate::{
     cloud::Status,
     dates::Clock,
     icon_worker::{ByState, Process, SIZE, STEP, Strip},
-    language::tr,
+    language::{column_title, tr},
     sections,
 };
 use fast_explorer::{
@@ -355,7 +355,14 @@ impl Explorer {
         })
     }
 
-    fn cloud_status(&self, row: usize, entry: &Entry, width: f32, p: Palette) -> Stateful<Div> {
+    fn cloud_status(
+        &self,
+        row: usize,
+        entry: &Entry,
+        width: f32,
+        p: Palette,
+        accessible: bool,
+    ) -> Stateful<Div> {
         let mut cell = self
             .detail_cell(width, p)
             .id(("cloud-status", row))
@@ -420,8 +427,8 @@ impl Explorer {
             )
         })
         .when(state.0 != 0 || labels.is_some(), |d| {
-            d.tooltip(move |_, cx| {
-                let tip = [
+            let describe = move || {
+                [
                     state.detail().map_or("", |pair| pair.1),
                     labels.as_deref().unwrap_or_default(),
                     if state.shared() {
@@ -429,12 +436,21 @@ impl Explorer {
                     } else {
                         ""
                     },
-                ];
-                let text = tip
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                ]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+            };
+            d.when(accessible, |d| {
+                d.role(gpui::Role::Cell).aria_label(format!(
+                    "{}  {}",
+                    column_title(Column::Cloud),
+                    describe()
+                ))
+            })
+            .tooltip(move |_, cx| {
+                let text = describe();
                 cx.new(|_| StatusHint { palette: p, text }).into()
             })
         })
@@ -618,17 +634,29 @@ impl Explorer {
                     })
                 };
             }
-            for (col, width) in columns {
+            for (offset, (col, width)) in columns.enumerate() {
                 if col == Column::Cloud {
-                    row = row.child(self.cloud_status(i, entry, width, p));
+                    row = row.child(
+                        self.cloud_status(i, entry, width, p, key.is_some())
+                            .aria_column_index(offset + 1),
+                    );
                     continue;
                 }
                 let value = self.detail_text(col, entry, i, dates);
-                row = row.child(
-                    self.detail_cell(width, p)
-                        .when(col == Column::Size, |d| d.justify_end())
-                        .child(div().truncate().child(value)),
-                );
+                let cell = self
+                    .detail_cell(width, p)
+                    .when(col == Column::Size, |d| d.justify_end());
+                row = if key.is_some() {
+                    row.child(
+                        cell.id(("file-cell", col as usize))
+                            .role(gpui::Role::Cell)
+                            .aria_column_index(offset + 1)
+                            .aria_label(format!("{}  {}", column_title(col), value))
+                            .child(div().truncate().child(value)),
+                    )
+                } else {
+                    row.child(cell.child(div().truncate().child(value)))
+                };
             }
         }
         if editing {
