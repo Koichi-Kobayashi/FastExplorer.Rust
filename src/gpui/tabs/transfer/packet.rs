@@ -1,7 +1,10 @@
 //! 別プロセスへ渡すタブ一件。セッションと共通の表示形式に、一時的な操作状態を加える。
 //! ディスク上の設定、一覧の中身、他のタブやライブラリは読み書きしない。
 use super::{Page, TabUi};
-use crate::gui::{model::Scope, profile::Saved};
+use crate::gui::{
+    model::{Scope, SelectionOffer},
+    profile::Saved,
+};
 use fast_explorer::navigation::{History, virtual_place};
 use serde_json::{Value, json};
 use std::{
@@ -15,6 +18,39 @@ const LIMIT: usize = 1024 * 1024;
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
+}
+
+// JSON 本文には生の NUL が出現しない。選択があるときだけ後ろに追加し、
+// UI 側では従来どおり一件分のタブ情報だけを解釈する。
+pub(super) fn with_selection(
+    mut bytes: Vec<u8>,
+    offer: Option<SelectionOffer>,
+) -> io::Result<Vec<u8>> {
+    if let Some(offer) = offer {
+        let limit = LIMIT.checked_sub(bytes.len() + 1).ok_or_else(invalid)?;
+        let selection = offer.encode(limit)?;
+        bytes.push(0);
+        bytes.extend_from_slice(&selection);
+    }
+    if bytes.len() > LIMIT {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+
+pub(super) fn split(mut bytes: Vec<u8>) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    if bytes.len() > LIMIT {
+        return Err(invalid());
+    }
+    let Some(end) = bytes.iter().position(|&b| b == 0) else {
+        return Ok((bytes, Vec::new()));
+    };
+    if end == 0 || end + 1 == bytes.len() {
+        return Err(invalid());
+    }
+    let selection = bytes.split_off(end + 1);
+    bytes.pop();
+    Ok((bytes, selection))
 }
 
 fn location(text: &str) -> io::Result<&str> {
@@ -140,13 +176,75 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<(Page, TabUi, Option<POINT>)> {
 mod tests {
     use super::*;
     use crate::{
-        gui::{columns::TabStyle, tabs::Group},
+        gui::{columns::TabStyle, model::Action, tabs::Group},
         sections::By,
+        tab_transport,
     };
     use fast_explorer::{
         entries::Column,
         navigation::{BIN, Direction, NETWORK},
     };
+    use std::{fs, io::Write};
+
+    #[test]
+    fn pipe_restores_visible_files_cursor_and_shift_anchor_by_identity() -> io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let file = |n| folder.path().join(format!("{n}資料😀.txt"));
+        for n in 1..=4 {
+            fs::write(file(n), b"")?;
+        }
+        fs::write(folder.path().join("5.dat"), b"")?;
+        let mut source = Page::new(7, folder.path().to_owned());
+        let tab = &mut source.tab;
+        tab.sort.descending = true;
+        tab.filter = "*.txt".into();
+        let loaded = tab.request(Action::Refresh).unwrap().run();
+        assert!(tab.apply(loaded));
+        assert_eq!(tab.len(), 4);
+        tab.select(0, false, false);
+        tab.select(1, true, false);
+        tab.select(3, true, false);
+        tab.cursor = Some(2);
+        tab.row_focus = true;
+        let packet = with_selection(
+            encode(&source, &TabUi::new(7), None)?,
+            source.tab.outgoing_selection(),
+        )?;
+
+        // 転送中に 3 が消えて、先頭には別の 2 件が追加された。
+        fs::rename(file(3), file(0))?;
+        fs::write(file(5), b"")?;
+        fs::write(file(6), b"")?;
+        assert!(tab_transport::round_trip(
+            &packet,
+            false,
+            |bytes, mut pipe| {
+                let (bytes, selection) = split(bytes).unwrap();
+                let (mut copy, _, _) = decode(&bytes).unwrap();
+                let result = copy
+                    .tab
+                    .request(Action::Refresh)
+                    .unwrap()
+                    .run_transferred(&selection)
+                    .unwrap();
+                assert!(result.apply(&mut copy.tab));
+                // 実際の受領処理も宛先のタブ ID で複製する。
+                let mut tab = copy.tab.duplicate(19);
+                assert_eq!(tab.len(), 6);
+                assert_eq!(tab.selection_count(), 2);
+                assert!(tab.selected(2) && tab.selected(4));
+                assert_eq!(tab.entry(2).unwrap().name, "4資料😀.txt");
+                assert_eq!(tab.entry(4).unwrap().name, "1資料😀.txt");
+                assert_eq!(tab.cursor, Some(3));
+                assert!(tab.row_focus && !tab.selected(3));
+                tab.select(5, false, true);
+                assert_eq!(tab.selection_count(), 2);
+                assert!(tab.selected(4) && tab.selected(5));
+                pipe.write_all(&[1]).unwrap();
+            }
+        )?);
+        Ok(())
+    }
 
     #[test]
     fn one_tab_preserves_view_history_group_and_folds() -> io::Result<()> {
@@ -273,6 +371,9 @@ mod tests {
         page.tab.filter = "x".repeat(LIMIT);
         assert!(encode(&page, &tabs, None).is_err());
         assert!(decode(&vec![0; LIMIT + 1]).is_err());
+        assert!(split(vec![1; LIMIT + 1]).is_err());
+        assert!(split(b"{}\0".to_vec()).is_err());
+        assert!(split(b"\0[]".to_vec()).is_err());
         for path in ["tag:", "relative", "shell:Unknown", "C:\\bad\0name"] {
             assert!(encode(&Page::new(1, path.into()), &tabs, None).is_err());
         }

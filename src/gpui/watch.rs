@@ -316,15 +316,15 @@ impl Version {
     }
 }
 
-fn identity(entry: &Entry) -> (&OsStr, bool, u64) {
+pub(super) fn identity(entry: &Entry) -> (&OsStr, bool, u64) {
     (entry.name.as_os_str(), entry.directory, entry.created)
 }
 
 #[derive(Default)]
 pub(super) struct Restored {
-    selection: Selection,
-    cursor: Option<usize>,
-    anchor: Option<usize>,
+    pub(super) selection: Selection,
+    pub(super) cursor: Option<usize>,
+    pub(super) anchor: Option<usize>,
 }
 
 impl Restored {

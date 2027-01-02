@@ -1,5 +1,6 @@
 //! タブごとの表示状態。ディスクへのアクセスと一覧の並べ替えは Job::run 内で行う。
 mod pending_paste;
+mod tab_selection;
 mod tag_order;
 #[path = "watch.rs"]
 pub(crate) mod watch;
@@ -20,6 +21,7 @@ use std::{
     },
     time::Instant,
 };
+pub(super) use tab_selection::SelectionOffer;
 
 #[derive(Clone)]
 pub enum Action {
@@ -224,6 +226,7 @@ impl Tab {
             && self.details == copy.details
             && self.folded == copy.folded
             && self.cursor == copy.cursor
+            && self.row_focus == copy.row_focus
             && self.anchor == copy.anchor
             && self.selection == copy.selection
             && self.listing_id() == copy.listing_id()

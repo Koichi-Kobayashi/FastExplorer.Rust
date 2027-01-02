@@ -82,9 +82,13 @@ impl Explorer {
         let task = cx.spawn(async move |this, cx| {
             while let Some((sender, token)) = inbox::next(key).await {
                 let start = Instant::now();
-                let Ok((bytes, pipe)) = cx
+                let Ok((bytes, selection, pipe)) = cx
                     .background_executor()
-                    .spawn(async move { tab_transport::receive(sender, token) })
+                    .spawn(async move {
+                        let (bytes, pipe) = tab_transport::receive(sender, token)?;
+                        let (bytes, selection) = packet::split(bytes)?;
+                        io::Result::Ok((bytes, selection, pipe))
+                    })
                     .await
                 else {
                     continue;
@@ -95,14 +99,19 @@ impl Explorer {
                     continue;
                 };
                 if let Some(job) = job {
-                    let result = cx
+                    let Ok(result) = cx
                         .background_executor()
-                        .spawn(async move { job.run() })
-                        .await;
-                    let tab = &mut incoming.page.tab;
-                    if !tab.apply(result) || tab.error.is_some() {
+                        .spawn(async move { job.run_transferred(&selection) })
+                        .await
+                    else {
+                        continue;
+                    };
+                    if !result.apply(&mut incoming.page.tab) {
                         continue;
                     }
+                } else if !selection.is_empty() {
+                    // ホーム等には通常のファイル一覧の選択を適用できない。
+                    continue;
                 }
                 // 送信側の待機期限を越えた遅い応答で、後からタブを増やさない。
                 if start.elapsed() >= Duration::from_secs(25) {
@@ -241,6 +250,7 @@ impl Explorer {
             Err(error) => return self.show_tab_notice(Some(error), cx),
         };
         let selected = self.tab().id;
+        let selection = source.tab.outgoing_selection();
         let id = source.tab.id;
         let offset = source.offset_y();
         let snapshot = moving.then(|| source.isolated_pane(&self.tab_ui));
@@ -248,7 +258,10 @@ impl Explorer {
         self.remote.sending = true;
         self.remote.notice = None;
         cx.notify();
-        let task = cx.background_spawn(async move { tab_transport::send(peer, &bytes) });
+        let task = cx.background_spawn(async move {
+            let bytes = packet::with_selection(bytes, selection)?;
+            tab_transport::send(peer, &bytes)
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = owner.update(cx, |_, window, cx| {
