@@ -1,4 +1,5 @@
 //! 一覧の選択をコマンド実行時に確定し、Shell と履歴の処理はワーカーで行う。
+mod paste_wait;
 mod properties;
 mod sort_file;
 mod transfer;
@@ -118,6 +119,7 @@ pub(super) struct Operations {
     confirm: bool,
     busy: bool,
     transfer: Option<Arc<shell::TransferProgress>>,
+    pub(super) paste_wait: paste_wait::Wait,
     status: Option<String>,
     sequence: u64,
     select: Option<(u64, PathBuf, bool)>,
@@ -129,6 +131,9 @@ impl Operations {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Explorer>) -> Self {
         let editor = cx.new(TextInput::new);
         cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.ops.paste_wait.clear();
+            }
             // IME の候補ウィンドウに一時的に移った場合は、編集中の内容を維持する。
             if !window.is_window_active() && !this.ops.editor.read(cx).composing() {
                 this.cancel_rename(window, cx);
@@ -180,6 +185,7 @@ impl Operations {
             confirm: false,
             busy: false,
             transfer: None,
+            paste_wait: Default::default(),
             status: None,
             sequence: 0,
             select: None,
@@ -364,11 +370,7 @@ impl Explorer {
                 },
                 cx,
             ),
-            Paste => self.run_transfer(
-                Arc::default(),
-                move |progress| self::Paste::read(folder, progress),
-                cx,
-            ),
+            Paste => self.paste(folder, None, cx),
             _ => {
                 let selected = Selection::capture(self.tab());
                 self.run_operation(
@@ -518,6 +520,7 @@ impl Explorer {
     ) {
         let id = self.tab().id;
         let folder = self.tab().path().to_owned();
+        self.ops.paste_wait.clear();
         self.ops.busy = true;
         self.ops.sequence = self.ops.sequence.wrapping_add(1);
         self.ops.status = Some(tr("処理中…").into());
@@ -626,6 +629,7 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.resume_paste(id, window, cx);
         // ワーカーの完了前に別のタブに移った利用者からフォーカスを奪わない。
         let Some((_, path, edit)) = self.ops.select.take_if(|(pending, ..)| *pending == id) else {
             return;
@@ -708,7 +712,11 @@ impl Explorer {
             let Some(command) = shortcut(&key.key, m.control, m.alt, m.shift) else {
                 return false;
             };
-            if !event.is_held {
+            if command == Command::Paste && self.tab().loading {
+                if !event.is_held && !self.ops.blocks_refresh() && !self.dialog_open() {
+                    self.ops.paste_wait.arm(self.tab());
+                }
+            } else if !event.is_held {
                 self.operation(command, window, cx);
             }
         }

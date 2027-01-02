@@ -736,6 +736,8 @@ impl Render for Explorer {
             .text_size(px(13.))
             .line_height(px(19.))
             .text_color(rgb(p.text))
+            .child(self.ops.paste_wait.watch_input())
+            .capture_key_down(cx.listener(|this, event, _, _| this.ops.paste_wait.key_down(event)))
             .on_key_down(cx.listener(Self::key))
             .on_drag_move(cx.listener(Self::file_drag_move))
             .on_mouse_down(

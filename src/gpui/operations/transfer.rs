@@ -287,9 +287,16 @@ pub(super) struct Paste {
 }
 
 impl Paste {
-    pub(super) fn read(folder: PathBuf, progress: Arc<shell::TransferProgress>) -> Result {
+    pub(super) fn read(
+        folder: PathBuf,
+        progress: Arc<shell::TransferProgress>,
+        expected: Option<u32>,
+    ) -> Result {
         check_cancel(&progress)?;
         let (paths, cut, sequence) = shell::clipboard_read().map_err(|e| e.to_string())?;
+        if let Some(expected) = expected {
+            super::paste_wait::check_sequence(expected, sequence)?;
+        }
         Self::prepare_with_progress(paths, folder, cut, Origin::Clipboard(sequence), progress)
     }
 
@@ -557,9 +564,11 @@ impl Paste {
         }
         if let Some(sequence) = self.sequence
             && (!self.conflicts.is_empty() || self.merging())
-            && shell::clipboard_read().map_err(|e| e.to_string())?.2 != sequence
         {
-            return Err("クリップボードの内容が変わったため、貼り付けを中止しました".into());
+            super::paste_wait::check_sequence(
+                sequence,
+                shell::clipboard_read().map_err(|e| e.to_string())?.2,
+            )?;
         }
         let mut guards = Guards::default();
         let _destination = self

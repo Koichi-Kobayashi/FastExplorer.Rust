@@ -308,6 +308,9 @@ impl Explorer {
         let Some(page) = self.pages.get(i) else {
             return;
         };
+        if self.active != i {
+            self.ops.paste_wait.clear();
+        }
         self.active = i;
         self.tab_ui.external_hover.cancel();
         self.completion.clear();

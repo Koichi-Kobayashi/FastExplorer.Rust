@@ -1,4 +1,5 @@
 //! タブごとの表示状態。ディスクへのアクセスと一覧の並べ替えは Job::run 内で行う。
+mod pending_paste;
 mod tag_order;
 #[path = "watch.rs"]
 pub(crate) mod watch;
@@ -7,6 +8,7 @@ use fast_explorer::{
     entries::{self, Column, Entry, Method, Sort},
     navigation::{Direction, Generation, History},
 };
+pub(super) use pending_paste::PendingPaste;
 use std::{
     collections::{BTreeSet, HashSet},
     io,
@@ -107,6 +109,11 @@ impl Selection {
     }
 }
 
+struct PendingLoad {
+    cancelled: Arc<AtomicBool>,
+    accepts_paste: bool,
+}
+
 pub struct Tab {
     pub id: u64,
     pub group: Option<u64>,
@@ -131,7 +138,7 @@ pub struct Tab {
     selection: Arc<Selection>,
     listing: Option<Listing>,
     generation: Generation,
-    pending: Option<Arc<AtomicBool>>,
+    pending: Option<PendingLoad>,
 }
 
 impl Tab {
@@ -332,7 +339,7 @@ impl Tab {
 
     fn cancel(&mut self) {
         if let Some(old) = self.pending.take() {
-            old.store(true, Ordering::Relaxed);
+            old.cancelled.store(true, Ordering::Relaxed);
         }
     }
 
@@ -387,6 +394,8 @@ impl Tab {
                 | Action::Group(_)
                 | Action::Fold(_)
         );
+        // 表示条件だけの変更や、指定ファイルを選択するための移動には貼り付けを予約しない。
+        let accepts_paste = reload && !matches!(action, Action::Reveal(_));
         let moving = reload && !matches!(action, Action::Refresh);
         let previous_path = matches!(
             action,
@@ -486,7 +495,10 @@ impl Tab {
             })
             .map(|_| watch::Version::capture(self));
         let cancelled = Arc::new(AtomicBool::new(false));
-        self.pending = Some(cancelled.clone());
+        self.pending = Some(PendingLoad {
+            cancelled: cancelled.clone(),
+            accepts_paste,
+        });
         Some(Job {
             reveal,
             id: self.id,

@@ -121,6 +121,8 @@ impl Explorer {
         // 読み込み完了時だけ、残っているすべてのペインにタグを反映する。
         let workspace_subscription = cx.observe(&workspace, |_, _, cx| cx.notify());
         let focus = cx.focus_handle();
+        cx.on_blur(&focus, window, |this, _, _| this.ops.paste_wait.clear())
+            .detach();
         if !secondary {
             window.focus(&focus, cx);
         }
@@ -311,7 +313,9 @@ impl Explorer {
                 if !page.tab.apply(outcome) {
                     return;
                 }
-                if page.tab.error.is_none() {
+                if page.tab.error.is_some() {
+                    app.ops.paste_wait.discard(id);
+                } else {
                     if let Some(row) = reveal {
                         page.scroll.scroll_to_item(
                             page.tab.line(row) / app.columns.items_per_row(),
