@@ -465,7 +465,7 @@ impl Explorer {
             return;
         }
         // Ctrl+A や左右キーは編集中の IME / テキスト欄を優先する。
-        let global = m.control && matches!(key, "t" | "w" | "tab" | "l" | "f");
+        let global = m.control && !m.alt && matches!(key, "l" | "f");
         if !global && !self.focus.is_focused(window) {
             return;
         }
@@ -485,13 +485,6 @@ impl Explorer {
             "p" if m.alt => self.preview.toggle(cx),
             "d" if m.control => self.favorite(false, cx),
             "," if m.control => self.settings(window, cx),
-            "t" if m.control => self.add(PathBuf::new(), window, cx),
-            "w" if m.control => self.close(self.active, window, cx),
-            "tab" if m.control => {
-                let n = self.pages.len();
-                let step = if m.shift { n - 1 } else { 1 };
-                self.activate((self.active + step) % n, window, cx);
-            }
             "l" if m.control => self.edit(true, window, cx),
             "d" if m.alt => self.edit(true, window, cx),
             "f" if m.control && !self.tab().history.is_home() => self.edit(false, window, cx),

@@ -365,7 +365,8 @@ impl Explorer {
     }
 
     pub(super) fn close(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if i >= self.pages.len() {
+        // キー・中クリック・メニューのどれからも、最後のロックタブを閉じさせない。
+        if self.pages.get(i).is_none_or(|page| page.tab.locked) {
             return;
         }
         if self.pages.len() == 1 {
@@ -486,14 +487,31 @@ impl Explorer {
                 self.tab_ui.popup = None;
                 self.focus_list(window, cx);
             }
-        } else if m.control && m.shift && key == "t" {
+        } else if !m.control
+            || m.alt
+            || !matches!(
+                key,
+                "w" | "t" | "tab" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+            )
+        {
+            return false;
+        } else if !self.focus.is_focused(window) || event.is_held {
+            // 入力途中の下書きと IME を維持する。長押しによる連続開閉もここで止める。
+            cx.stop_propagation();
+            return true;
+        } else if m.shift && key == "t" {
             if let Some(entry) = self.tab_ui.closed.first() {
                 self.reopen(entry.page.tab.id, window, cx);
             }
-        } else if m.control
-            && !m.alt
-            && matches!(key, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
-        {
+        } else if key == "t" {
+            self.add(PathBuf::new(), window, cx);
+        } else if key == "w" && !m.shift {
+            self.close(self.active, window, cx);
+        } else if key == "tab" {
+            let n = self.pages.len();
+            let step = if m.shift { n - 1 } else { 1 };
+            self.activate((self.active + step) % n, window, cx);
+        } else if !m.shift {
             let i = if key == "9" {
                 self.pages.len() - 1
             } else {
@@ -623,7 +641,9 @@ impl Explorer {
                 if self.pages.iter().any(|p| p.tab.id != *id && !p.tab.locked) {
                     items.push((tr("他のタブをすべて閉じる").into(), Others));
                 }
-                items.push((tr("タブを閉じる").into(), Close));
+                if !tab.locked {
+                    items.push((tr("タブを閉じる").into(), Close));
+                }
             }
             Popup::Menu(Unit::Group(_)) => {
                 items.push((tr("グループ名と色を編集…").into(), GroupEdit));
@@ -690,11 +710,7 @@ impl Explorer {
                         page.tab.locked = false;
                         self.insert_page(i + 1, page, cx);
                     }
-                    Cmd::Lock => {
-                        self.pages[i].tab.locked = !self.pages[i].tab.locked;
-                        self.tab_ui.redirects.remove(&id);
-                        self.normalize_pages();
-                    }
+                    Cmd::Lock => self.toggle_tab_lock(i, cx),
                     Cmd::Assign(group) => {
                         self.active =
                             self.tab_ui
@@ -1138,6 +1154,15 @@ impl Explorer {
         Self::tab_drop(row, Some(unit), p, cx)
     }
 
+    fn toggle_tab_lock(&mut self, i: usize, cx: &mut Context<Self>) {
+        let tab = &mut self.pages[i].tab;
+        tab.locked = !tab.locked;
+        self.tab_ui.redirects.remove(&tab.id);
+        self.normalize_pages();
+        self.reveal_tab();
+        cx.notify();
+    }
+
     pub(super) fn tabs(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let mut tabs = div()
             .id("tabs")
@@ -1224,12 +1249,10 @@ impl Explorer {
                 .size(px(21.))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    if let Some(i) = index(&this.pages, id) {
-                        this.pages[i].tab.locked = false;
-                        this.tab_ui.redirects.remove(&id);
-                        this.normalize_pages();
-                        this.reveal_tab();
-                        cx.notify();
+                    if let Some(i) = index(&this.pages, id)
+                        && this.pages[i].tab.locked
+                    {
+                        this.toggle_tab_lock(i, cx);
                     }
                 }))
             } else {
@@ -1268,11 +1291,16 @@ impl Explorer {
                         cx.stop_propagation();
                     }),
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if let Some(i) = index(&this.pages, id) {
-                        this.activate(i, window, cx);
-                    }
-                }));
+                .on_click(
+                    cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                        if let Some(i) = index(&this.pages, id) {
+                            this.activate(i, window, cx);
+                            if event.click_count() == 2 {
+                                this.toggle_tab_lock(i, cx);
+                            }
+                        }
+                    }),
+                );
             tabs = tabs.child(self.file_tab_target(row, tab, p, cx));
         }
         let add = div()
@@ -1324,6 +1352,115 @@ pub(super) fn tab_location(path: &std::path::Path) -> String {
 mod tests {
     use super::*;
     use Unit::{Group as Header, Tab};
+
+    #[test]
+    #[ignore = "GPUI 検証窓を単独で実行"]
+    fn locked_tabs_repeat_and_edit_shortcuts_in_a_window() {
+        use crate::gui::{
+            profile::{Saved, Workspace},
+            window_options,
+            window_test::{desktop, key},
+        };
+        use std::time::{Duration, Instant};
+        desktop(async |cx| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut saved = Saved::new(dir.path().into());
+            saved.pages[0].tab.locked = true;
+            let win = cx
+                .open_window(window_options(), move |w, cx| {
+                    let shared = cx.new(|_| Workspace::default());
+                    cx.new(|cx| Explorer::new(saved, Instant::now(), false, shared, w, cx))
+                })
+                .await
+                .unwrap();
+            win.update(cx, |root, w, cx| {
+                w.activate_window();
+                root.focus_list(w, cx);
+            })
+            .unwrap();
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            key(win, "ctrl-w", false, cx);
+            win.update(cx, |root, w, cx| {
+                let popup = Popup::Menu(Unit::Tab(root.tab().id));
+                assert!(
+                    !root
+                        .commands_for(&popup, cx)
+                        .iter()
+                        .any(|(_, cmd)| matches!(cmd, Cmd::Close))
+                );
+                root.close(0, w, cx);
+                assert!(root.tab().locked);
+            })
+            .unwrap();
+            for _ in 0..2 {
+                key(win, "ctrl-t", false, cx);
+                key(win, "ctrl-t", true, cx);
+            }
+            assert_eq!(win.read_with(cx, |root, _| root.pages.len()).unwrap(), 3);
+            for _ in 0..2 {
+                key(win, "ctrl-w", false, cx);
+                key(win, "ctrl-w", true, cx);
+            }
+            assert_eq!(
+                win.read_with(cx, |root, _| root.tab_ui.closed.len())
+                    .unwrap(),
+                2
+            );
+            for name in ["ctrl-l", "ctrl-f"] {
+                key(win, name, false, cx);
+                cx.background_executor()
+                    .timer(Duration::from_millis(70))
+                    .await;
+                win.update(cx, |root, w, cx| {
+                    let field = if name == "ctrl-l" {
+                        &root.address
+                    } else {
+                        &root.filter
+                    };
+                    assert!(field.read(cx).focus_handle(cx).is_focused(w));
+                    field.update(cx, |f, cx| f.set_text("資料😀".into(), cx));
+                })
+                .unwrap();
+                for shortcut in [
+                    "ctrl-w",
+                    "ctrl-shift-t",
+                    "ctrl-t",
+                    "ctrl-tab",
+                    "ctrl-1",
+                    "f5",
+                ] {
+                    key(win, shortcut, false, cx);
+                }
+                win.update(cx, |root, w, cx| {
+                    assert_eq!(root.pages.len(), 1);
+                    assert_eq!(root.tab_ui.closed.len(), 2);
+                    let field = if name == "ctrl-l" {
+                        &root.address
+                    } else {
+                        &root.filter
+                    };
+                    assert_eq!(field.read(cx).text(), "資料😀");
+                    assert!(field.read(cx).focus_handle(cx).is_focused(w));
+                    root.focus_list(w, cx);
+                })
+                .unwrap();
+            }
+            key(win, "ctrl-shift-t", false, cx);
+            key(win, "ctrl-shift-t", true, cx);
+            win.update(cx, |root, w, cx| {
+                assert_eq!(root.pages.len(), 2);
+                root.close(0, w, cx);
+                assert_eq!(root.pages.len(), 2);
+                root.toggle_tab_lock(0, cx);
+                root.close(0, w, cx);
+                assert_eq!(root.pages.len(), 1);
+                w.remove_window();
+            })
+            .unwrap();
+        });
+    }
 
     #[test]
     fn translated_menu_preserves_user_names_and_localizes_virtual_locations() {

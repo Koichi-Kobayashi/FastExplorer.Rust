@@ -2,6 +2,26 @@
 use gpui::{Application, AsyncApp};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
+pub(super) fn key(
+    window: gpui::WindowHandle<super::Explorer>,
+    name: &'static str,
+    is_held: bool,
+    cx: &mut AsyncApp,
+) {
+    gpui::AnyWindowHandle::from(window)
+        .update(cx, |_, w, cx| {
+            w.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse(name).unwrap(),
+                    is_held,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+}
+
 pub(super) fn desktop(run: impl AsyncFnOnce(&mut AsyncApp) + 'static) {
     let finished = Rc::new(Cell::new(false));
     let done = finished.clone();
