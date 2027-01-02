@@ -32,6 +32,8 @@ use std::{
 };
 
 mod menu;
+mod tag_files;
+pub(super) use tag_files::TagSelection;
 mod reconnect;
 
 const HEIGHT: f32 = 28.;
@@ -142,6 +144,7 @@ pub(super) struct Special {
     resort: bool,
     pending: Option<Pending>,
     source: Option<Source>,
+    files: Arc<Vec<tag_files::TagFile>>,
     visible: Arc<Vec<usize>>,
     selection: Selection,
     prompt: Option<Prompt>,
@@ -200,6 +203,7 @@ impl Special {
         self.pending = None;
         match result {
             Ok(update) => {
+                self.files = update.files;
                 self.visible = update.visible;
                 self.source = Some(update.source);
                 self.selection = update.selection;
@@ -295,6 +299,7 @@ impl Special {
 
 struct Update {
     source: Source,
+    files: Arc<Vec<tag_files::TagFile>>,
     visible: Arc<Vec<usize>>,
     selection: Selection,
     message: String,
@@ -340,9 +345,24 @@ impl Update {
     }
 
     fn new(source: Source, query: &str, cancel: &AtomicBool) -> Self {
-        let visible = source.filter(query, cancel);
+        Self::filtered(source, query, cancel, None)
+    }
+
+    fn filtered(
+        source: Source,
+        query: &str,
+        cancel: &AtomicBool,
+        cache: Option<Arc<Vec<tag_files::TagFile>>>,
+    ) -> Self {
+        let mut visible = source.filter(query, cancel);
+        let mut files = Arc::default();
+        if let Source::Tag(paths) = &source {
+            files = cache.unwrap_or_else(|| tag_files::inspect(paths, cancel));
+            tag_files::filtered(&files, &mut visible);
+        }
         Self {
             source,
+            files,
             visible,
             selection: Selection::default(),
             message: String::new(),
@@ -510,6 +530,15 @@ impl Explorer {
         let page = &mut self.pages[self.active];
         page.restore_scroll();
         let source = self.special.source.clone();
+        let cached = match &source {
+            Some(Source::Tag(paths)) if same && self.special.files.len() == paths.len() => {
+                Some(self.special.files.clone())
+            }
+            _ => None,
+        };
+        if !same {
+            self.special.files = Arc::default();
+        }
         let previous = keep.then(|| {
             (
                 self.special.visible.clone(),
@@ -525,6 +554,7 @@ impl Explorer {
             if let Some(source) = source {
                 let result = if let Some((visible, selection, message)) = previous {
                     Update {
+                        files: Arc::default(),
                         source,
                         visible,
                         selection,
@@ -532,7 +562,7 @@ impl Explorer {
                         disconnected: false,
                     }
                 } else {
-                    Update::new(source, &query, &check)
+                    Update::filtered(source, &query, &check, cached)
                 };
                 return Ok(result.sorted(sort, explorer_order));
             }
@@ -807,6 +837,9 @@ impl Explorer {
                     && !m.alt =>
                 {
                     self.copy_tag_selection(menu::TagClipboard::Cut, cx)
+                }
+                "delete" if kind == Virtual::Tag && !event.is_held && !m.alt && !m.control => {
+                    self.delete_tag_files(m.shift, window, cx)
                 }
                 "delete" | "f2" => {}
                 "c" if kind == Virtual::Tag && m.control && !m.alt && !event.is_held => self

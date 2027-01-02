@@ -87,12 +87,34 @@ impl Selection {
 
 const SELECTION_CHANGED: &str = "一覧または選択が変わったため削除を中止しました";
 
+enum DeleteSelection {
+    Folder(Selection),
+    Tagged(Box<super::special::TagSelection>),
+}
+
+impl DeleteSelection {
+    fn describe(&self, mut text: String) -> String {
+        if let Self::Tagged(selected) = self {
+            // 同名でも親が異なるので、仮想一覧からの削除はフルパスを示す。
+            // 大量選択でも描画ごとに全パスを文字列化しない。総数は確認文に表示する。
+            for path in selected.paths().take(20) {
+                text.push('\n');
+                text.push_str(&path.to_string_lossy());
+            }
+            if selected.paths().nth(20).is_some() {
+                text.push_str("\n…");
+            }
+        }
+        text
+    }
+}
+
 // 確認と実行には同じ対象を使う。現在の選択は照合にのみ使用する。
 enum Question {
     Properties(Box<properties::Dialog>),
     Sort(Box<sort_file::Dialog>),
-    Recycle(journal::RecyclePlan, Selection),
-    Permanent(Selection, permanent::Plan),
+    Recycle(journal::RecyclePlan, DeleteSelection),
+    Permanent(DeleteSelection, permanent::Plan),
     Transfer(Box<Paste>),
 }
 
@@ -387,7 +409,10 @@ impl Explorer {
                         if command == DeletePermanently {
                             let plan = permanent::Plan::capture(&folder, rows)
                                 .ok_or("完全削除の対象を確認できませんでした")?;
-                            return Ok(Effect::Ask(Question::Permanent(selected, plan)));
+                            return Ok(Effect::Ask(Question::Permanent(
+                                DeleteSelection::Folder(selected),
+                                plan,
+                            )));
                         }
                         let paths: Vec<_> = rows.map(|e| folder.join(&e.name)).collect();
                         let count = paths.len();
@@ -400,7 +425,10 @@ impl Explorer {
                                 ) {
                                     return Err(SELECTION_CHANGED.into());
                                 }
-                                return Ok(Effect::Ask(Question::Recycle(plan, selected)));
+                                return Ok(Effect::Ask(Question::Recycle(
+                                    plan,
+                                    DeleteSelection::Folder(selected),
+                                )));
                             }
                             Copy | Cut => {
                                 Operation::Clipboard(paths, command == Cut).run()?;
@@ -424,6 +452,33 @@ impl Explorer {
                 );
             }
         }
+    }
+
+    pub(super) fn delete_tag_files(
+        &mut self,
+        permanent: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ops.blocks_refresh() || self.dialog_open() || self.special.applying() {
+            return;
+        }
+        let Some(selected) = self.tag_selection() else {
+            return;
+        };
+        self.focus_list(window, cx);
+        self.run_operation(
+            move || {
+                let plan = selected.deletion()?;
+                let source = DeleteSelection::Tagged(Box::new(selected));
+                Ok(Effect::Ask(if permanent {
+                    Question::Permanent(source, permanent::Plan::tagged(Arc::new(plan)))
+                } else {
+                    Question::Recycle(plan, source)
+                }))
+            },
+            cx,
+        );
     }
 
     fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -577,7 +632,7 @@ impl Explorer {
                     }
                     Ok(Effect::Ask(question)) => {
                         // ネットワーク上での事前確認中に移動した場合、別の一覧で確認を出さない。
-                        if !question.matches_selection(this.tab()) {
+                        if !question.matches_selection(this) {
                             this.ops.status = Some(SELECTION_CHANGED.into());
                         } else if this.tab().id == id && this.tab().path() == folder {
                             this.ops.question = Some(question);
@@ -622,7 +677,13 @@ impl Explorer {
                                 if let Some(After::Item(path, rename)) = other {
                                     this.ops.select = Some((id, path, rename));
                                 }
-                                this.reload_folders(&folders, cx);
+                                if this.tab().history.special()
+                                    == Some(fast_explorer::navigation::Virtual::Tag)
+                                {
+                                    this.refresh_replayed(folders, cx);
+                                } else {
+                                    this.reload_folders(&folders, cx);
+                                }
                             }
                         }
                     }
@@ -666,6 +727,11 @@ impl Explorer {
         mut target: Option<(u64, HashSet<OsString>)>,
         cx: &mut Context<Self>,
     ) {
+        if self.tab().history.special() == Some(fast_explorer::navigation::Virtual::Tag)
+            && !folders.is_empty()
+        {
+            self.special.reset();
+        }
         for page in &mut self.pages {
             if !folders.contains(page.tab.path()) {
                 continue;
@@ -827,7 +893,7 @@ impl Explorer {
             return;
         };
         self.focus_list(window, cx);
-        if accepted && !question.matches_selection(self.tab()) {
+        if accepted && !question.matches_selection(self) {
             self.ops.status = Some(SELECTION_CHANGED.into());
             cx.notify();
         } else if accepted {
@@ -859,7 +925,7 @@ impl Explorer {
                 return Some(dialog.overlay(&self.ops.sort_scroll, p, cx));
             }
             Question::Sort(dialog) => dialog.question(),
-            Question::Recycle(plan, _) => {
+            Question::Recycle(plan, selection) => {
                 let paths = plan.paths();
                 let question = match paths {
                     [path] => fill(
@@ -868,13 +934,13 @@ impl Explorer {
                     ),
                     _ => format!("選択した {} 件の項目をごみ箱に移動しますか？", paths.len()),
                 };
-                ("ごみ箱に移動", question, "移動")
+                ("ごみ箱に移動", selection.describe(question), "移動")
             }
-            Question::Permanent(_, plan) => {
+            Question::Permanent(selection, plan) => {
                 let (title, text) = plan.question();
                 (
                     title,
-                    format!("{text} この操作は元に戻せません。"),
+                    selection.describe(format!("{text} この操作は元に戻せません。")),
                     "完全に削除する",
                 )
             }
@@ -1047,11 +1113,13 @@ fn prepare_move(from: &Path, to: &Path, parents: &mut ParentCache) -> Option<Ste
 }
 
 impl Question {
-    fn matches_selection(&self, tab: &Tab) -> bool {
+    fn matches_selection(&self, app: &Explorer) -> bool {
+        let tab = app.tab();
         match self {
-            Self::Recycle(_, selected) | Self::Permanent(selected, _) => {
-                !tab.loading && selected.unchanged(&Selection::capture(tab))
-            }
+            Self::Recycle(_, selected) | Self::Permanent(selected, _) => match selected {
+                DeleteSelection::Folder(s) => !tab.loading && s.unchanged(&Selection::capture(tab)),
+                DeleteSelection::Tagged(s) => s.current(app),
+            },
             _ => true,
         }
     }
@@ -1093,7 +1161,13 @@ impl Question {
                     ));
                 }
                 Ok(Effect::Changed {
-                    folders: HashSet::from([selected.folder]),
+                    folders: match selected {
+                        DeleteSelection::Folder(s) => HashSet::from([s.folder]),
+                        DeleteSelection::Tagged(s) => s
+                            .paths()
+                            .filter_map(|p| p.parent().map(Path::to_owned))
+                            .collect(),
+                    },
                     record: Group::default(),
                     extra_moves: Vec::new(),
                     note,

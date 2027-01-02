@@ -4,6 +4,8 @@ use crate::gui::{window::Launch, window_options, window_test::desktop};
 use gpui::{AppContext, AsyncApp, WindowHandle};
 use std::time::Instant;
 
+mod tag_actions;
+
 async fn request_close(window: WindowHandle<Explorer>, cx: &mut AsyncApp) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::{

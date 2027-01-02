@@ -9,6 +9,7 @@ enum Choice {
     Cut,
     CopyPaths,
     Unassign,
+    DeleteFile(bool),
     Ask(Command),
     All,
     Refresh,
@@ -19,6 +20,8 @@ impl Choice {
         match self {
             Self::Cut => "切り取り",
             Self::Copy => "コピー",
+            Self::DeleteFile(false) => "ごみ箱に移動",
+            Self::DeleteFile(true) => "完全に削除…",
             Self::Unassign => "タグを外す…",
             Self::CopyPaths => "パスをコピー",
             Self::Ask(Command::Restore) => "復元…",
@@ -53,6 +56,8 @@ impl Special {
                     Choice::Cut,
                     Choice::CopyPaths,
                     Choice::Unassign,
+                    Choice::DeleteFile(false),
+                    Choice::DeleteFile(true),
                 ]),
                 _ => {}
             }
@@ -263,6 +268,7 @@ impl Explorer {
                         Choice::Copy => this.copy_tag_selection(TagClipboard::Copy, cx),
                         Choice::Cut => this.copy_tag_selection(TagClipboard::Cut, cx),
                         Choice::CopyPaths => this.copy_tag_selection(TagClipboard::Paths, cx),
+                        Choice::DeleteFile(permanent) => this.delete_tag_files(permanent, w, cx),
                         Choice::Unassign => this.ask_unassign(cx),
                         Choice::All => this.special.selection.all(this.special.visible.len()),
                         Choice::Refresh => this.go(Action::Refresh, cx),
@@ -327,6 +333,8 @@ mod tests {
                 Choice::Cut,
                 Choice::CopyPaths,
                 Choice::Unassign,
+                Choice::DeleteFile(false),
+                Choice::DeleteFile(true),
                 Choice::All,
                 Choice::Refresh
             ]
