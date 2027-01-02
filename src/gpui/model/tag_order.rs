@@ -20,7 +20,7 @@ impl Stamp {
             && self
                 .0
                 .iter()
-                .zip(&source.tags)
+                .zip(source.ordered_tags())
                 .all(|((text, last), (key, paths))| {
                     text == source.tag_label(key) && last.as_ptr() == Arc::as_ptr(paths)
                 })
@@ -31,8 +31,7 @@ impl Tags {
     pub(super) fn capture(source: &Library) -> Self {
         Self(
             source
-                .tags
-                .iter()
+                .ordered_tags()
                 .map(|(key, paths)| (source.tag_label(key).to_owned(), paths.clone()))
                 .collect(),
         )

@@ -12,6 +12,7 @@ use super::{
     input::{InputEvent, TextInput},
     model::{Action, Tab},
     operations::Command,
+    profile::TagTarget,
     view::{Palette, button, glyph},
 };
 use crate::{
@@ -96,8 +97,8 @@ impl Panel {
 pub struct Panels {
     settings: Option<Box<settings::Dialog>>,
     chapter: Option<usize>,
-    rename_tag: Option<String>,
-    remove_tag: Option<String>,
+    rename_tag: Option<TagTarget>,
+    remove_tag: Option<TagTarget>,
     slash: commands::State,
     current: Option<Panel>,
     search: Entity<TextInput>,
@@ -144,29 +145,36 @@ impl Panels {
                         }
                         Some(Panel::Tags) => {
                             if let Some(old) = this.panels.rename_tag.take() {
-                                if !this.library.borrow_mut().rename_tag(&old, &text) {
-                                    this.panels.note = Some(tr("同じ名前のタグがあります").into());
+                                let result = old.rename(&mut this.library.borrow_mut(), &text);
+                                if result.is_ok() {
+                                    this.panels.tag = Some(old.key);
+                                    field.update(cx, |input, cx| input.set_text(String::new(), cx));
+                                } else if old.check(&this.library.borrow()).is_ok() {
                                     this.panels.rename_tag = Some(old);
                                 } else {
-                                    this.panels.note = None;
-                                    this.panels.tag = Some(old);
-                                    this.workspace.update(cx, |_, cx| cx.notify());
                                     field.update(cx, |input, cx| input.set_text(String::new(), cx));
                                 }
-                                this.sync_appearance(cx);
+                                this.tag_result(result, cx);
                                 return;
                             }
                             let paths = this.selected_paths();
                             let mut library = this.library.borrow_mut();
                             let Some(key) = library.find_or_create_tag(&text) else {
-                                this.panels.note = Some(tr("同じ名前のタグがあります").into());
+                                this.panels.note = Some(
+                                    tr(library
+                                        .can_create()
+                                        .err()
+                                        .unwrap_or("同じ名前のタグがあります"))
+                                    .into(),
+                                );
                                 cx.notify();
                                 return;
                             };
                             this.panels.note = None;
-                            let tagged = std::sync::Arc::make_mut(
-                                library.tags.entry(key.clone()).or_default(),
-                            );
+                            let Some(members) = library.tags.get_mut(&key) else {
+                                return;
+                            };
+                            let tagged = std::sync::Arc::make_mut(members);
                             for path in paths {
                                 if !tagged.contains(&path) {
                                     tagged.push(path)
@@ -175,8 +183,7 @@ impl Panels {
                             this.panels.tag = Some(key);
                             field.update(cx, |input, cx| input.set_text(String::new(), cx));
                             drop(library);
-                            this.workspace.update(cx, |_, cx| cx.notify());
-                            this.sync_appearance(cx);
+                            this.tag_result(Ok(()), cx);
                         }
                         Some(Panel::Favorites) => {
                             let path = this.tab().path();
@@ -291,7 +298,7 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         self.sidebar_tags(Some(key.into()), w, cx);
-        self.panels.rename_tag = Some(key.into());
+        self.panels.rename_tag = self.library.borrow().target(key);
         self.panels.search.update(cx, |field, cx| {
             field.set_text(name.into(), cx);
             cx.emit(InputEvent::Submit);
@@ -308,8 +315,7 @@ impl Explorer {
             return String::new();
         };
         let path = self.tab().path().join(&entry.name);
-        lib.tags
-            .iter()
+        lib.ordered_tags()
             .filter(|(_, paths)| paths.contains(&path))
             .map(|(name, _)| lib.tag_label(name))
             .collect::<Vec<_>>()
@@ -669,6 +675,44 @@ impl Explorer {
         false
     }
 
+    fn tag_result(&mut self, result: Result<(), &'static str>, cx: &mut Context<Self>) {
+        self.panels.remove_tag = None;
+        self.panels.note = result.err().map(|reason| tr(reason).to_owned());
+        if result.is_ok() {
+            // タグは同一プロセス全窓の共有データ。外観設定まで書き換えない。
+            self.workspace.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    fn request_tag_removal(&mut self, target: &TagTarget, cx: &mut Context<Self>) {
+        let result = if let Some(pending) = self
+            .panels
+            .remove_tag
+            .take()
+            .filter(|t| t.key == target.key)
+        {
+            let result = pending.remove(&mut self.library.borrow_mut());
+            if result.is_ok() {
+                self.panels.tag = None;
+            }
+            result
+        } else {
+            let lib = self.library.borrow();
+            let ready = target
+                .check(&lib)
+                .and_then(|()| lib.can_remove(&target.key));
+            if ready.is_ok() {
+                self.panels.remove_tag = Some(target.clone());
+                self.panels.note = None;
+                cx.notify();
+                return;
+            }
+            ready
+        };
+        self.tag_result(result, cx);
+    }
+
     fn edit_library(&self, panel: Panel, p: Palette, cx: &mut Context<Self>) -> Div {
         let lib = self.library.borrow();
         let mut body = div().flex().flex_col().gap(px(4.));
@@ -722,7 +766,7 @@ impl Explorer {
             if let Some(error) = &lib.tag_import_error {
                 body = body.child(div().text_color(rgb(p.sub)).child(error.clone()));
             }
-            for (i, (name, paths)) in lib.tags.iter().enumerate() {
+            for (i, (name, paths)) in lib.ordered_tags().enumerate() {
                 let label = lib.tag_label(name);
                 if self.panels.rename_tag.is_none()
                     && !name.to_lowercase().contains(&text)
@@ -730,29 +774,28 @@ impl Explorer {
                 {
                     continue;
                 }
+                let Some(target) = lib.target(name) else {
+                    continue;
+                };
                 let tag = name.clone();
-                let key = name.clone();
-                let color_key = name.clone();
+                let apply = target.clone();
                 let color = lib.tag_color(name);
+                let editable = lib.can_edit(name);
+                let icon = button(("tag-color", i), "\u{e8ec}", p).text_color(rgb(color));
+                let icon = if editable.is_ok() {
+                    let change = target.clone();
+                    icon.on_click(cx.listener(move |this, _, _, cx| {
+                        let result = change.cycle_color(&mut this.library.borrow_mut());
+                        this.tag_result(result, cx);
+                    }))
+                } else {
+                    icon.cursor_default()
+                };
                 body = body.child(
                     div()
                         .flex()
                         .items_center()
-                        .child(
-                            button(("tag-color", i), "\u{e8ec}", p)
-                                .text_color(rgb(color))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let colors = super::profile::Library::COLORS;
-                                    let next =
-                                        (colors.iter().position(|v| *v == color).unwrap_or(0) + 1)
-                                            % colors.len();
-                                    this.library
-                                        .borrow_mut()
-                                        .tag_colors
-                                        .insert(color_key.clone(), colors[next]);
-                                    this.sync_appearance(cx);
-                                })),
-                        )
+                        .child(icon)
                         .child(
                             line(i, format!("{}  ({})", label, paths.len()), p)
                                 .flex_1()
@@ -761,81 +804,69 @@ impl Explorer {
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.panels.tag = Some(tag.clone());
-                                    cx.notify()
+                                    this.panels.remove_tag = None;
+                                    this.panels.note = None;
+                                    if this.panels.rename_tag.take().is_some() {
+                                        this.panels
+                                            .search
+                                            .update(cx, |f, cx| f.set_text(String::new(), cx));
+                                    }
+                                    cx.notify();
                                 })),
                         )
                         .child(
                             button(("tag-apply", i), "\u{e710}", p).on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     let paths = this.selected_paths();
-                                    let mut lib = this.library.borrow_mut();
-                                    let members = std::sync::Arc::make_mut(
-                                        lib.tags.entry(key.clone()).or_default(),
-                                    );
-                                    let remove = paths.iter().all(|v| members.contains(v));
-                                    for path in paths {
-                                        if remove {
-                                            members.retain(|v| v != &path)
-                                        } else if !members.contains(&path) {
-                                            members.push(path)
-                                        }
-                                    }
-                                    drop(lib);
-                                    this.sync_appearance(cx)
+                                    let result =
+                                        apply.toggle(&mut this.library.borrow_mut(), paths);
+                                    this.tag_result(result, cx);
                                 },
                             )),
                         ),
                 );
                 if self.panels.tag.as_ref() == Some(name) {
-                    let old = name.clone();
-                    let old_label = label.to_owned();
-                    let remove = name.clone();
-                    let confirm = self.panels.remove_tag.as_ref() == Some(name);
-                    body = body.child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .child(line(21000 + i, tr("名前の変更"), p).on_click(cx.listener(
-                                move |this, _, w, cx| {
-                                    this.panels.rename_tag = Some(old.clone());
-                                    this.panels.remove_tag = None;
-                                    this.panels.search.update(cx, |field, cx| {
-                                        field.set_text(old_label.clone(), cx);
-                                        field.select_all(cx);
-                                        w.focus(&field.focus_handle(cx), cx);
-                                    });
-                                    cx.notify();
-                                },
-                            )))
-                            .child(
-                                line(
-                                    25000 + i,
-                                    if confirm {
-                                        tr("タグだけを削除します。もう一度押して確定")
-                                    } else {
-                                        tr("タグを削除")
-                                    },
-                                    p,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        if confirm {
-                                            let mut lib = this.library.borrow_mut();
-                                            lib.tags.remove(&remove);
-                                            lib.tag_colors.remove(&remove);
-                                            lib.tag_labels.remove(&remove);
-                                            drop(lib);
-                                            this.panels.tag = None;
-                                            this.panels.remove_tag = None;
-                                            this.sync_appearance(cx);
-                                        } else {
-                                            this.panels.remove_tag = Some(remove.clone());
-                                            cx.notify();
-                                        }
-                                    },
-                                )),
-                            ),
-                    );
+                    let mut actions = div().flex().items_center().flex_wrap().gap(px(8.));
+                    if editable.is_ok() {
+                        let old = target.clone();
+                        let old_label = label.to_owned();
+                        actions = actions.child(line(21000 + i, tr("名前の変更"), p).on_click(
+                            cx.listener(move |this, _, w, cx| {
+                                let check = old.check(&this.library.borrow());
+                                if check.is_err() {
+                                    this.tag_result(check, cx);
+                                    return;
+                                }
+                                this.panels.rename_tag = Some(old.clone());
+                                this.panels.remove_tag = None;
+                                this.panels.note = None;
+                                this.panels.search.update(cx, |field, cx| {
+                                    field.set_text(old_label.clone(), cx);
+                                    field.select_all(cx);
+                                    w.focus(&field.focus_handle(cx), cx);
+                                });
+                                cx.notify();
+                            }),
+                        ));
+                    }
+                    if let Err(reason) = lib.can_remove(name) {
+                        actions = actions.child(div().text_color(rgb(p.sub)).child(tr(reason)));
+                    } else if self.panels.rename_tag.is_none() {
+                        let confirm = self.panels.remove_tag.as_ref().is_some_and(|pending| {
+                            pending.key == *name && pending.check(&lib).is_ok()
+                        });
+                        let caption = if confirm {
+                            "タグだけを削除します。もう一度押して確定"
+                        } else {
+                            "タグを削除"
+                        };
+                        actions = actions.child(line(25000 + i, tr(caption), p).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.request_tag_removal(&target, cx);
+                            }),
+                        ));
+                    }
+                    body = body.child(actions);
                     for (n, path) in paths.iter().enumerate() {
                         let target = path.clone();
                         body = body.child(
@@ -1031,6 +1062,87 @@ mod tests {
         tab.select(dir, false, false);
         assert_eq!(row.folder_path(&tab), None);
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "対話デスクトップで GPUI の検証窓を開くため、単独で実行"]
+    fn tag_confirmation_rechecks_members_changed_in_another_window() {
+        use crate::gui::{
+            profile::{Saved, Workspace},
+            window_options, window_test,
+        };
+        use gpui::AppContext;
+        use std::time::Instant;
+        window_test::desktop(async |cx| {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("資料.txt");
+            std::fs::write(&file, b"sample").unwrap();
+            let shared = cx.new(|_| Workspace::default());
+            let mut windows = Vec::new();
+            for _ in 0..2 {
+                let workspace = shared.clone();
+                let window = cx
+                    .open_window(window_options(), move |w, cx| {
+                        cx.new(|cx| {
+                            Explorer::new(
+                                Saved::new(PathBuf::new()),
+                                Instant::now(),
+                                false,
+                                workspace,
+                                w,
+                                cx,
+                            )
+                        })
+                    })
+                    .await
+                    .unwrap();
+                windows.push(window);
+            }
+            let pending = windows[0]
+                .update(cx, |app, w, cx| {
+                    let key = app.library.borrow_mut().find_or_create_tag("作業").unwrap();
+                    let target = app.library.borrow().target(&key).unwrap();
+                    app.sidebar_tags(Some(key), w, cx);
+                    app.request_tag_removal(&target, cx);
+                    assert!(app.panels.remove_tag.is_some());
+                    target
+                })
+                .unwrap();
+            windows[1]
+                .update(cx, |app, _, cx| {
+                    let target = app.library.borrow().target("作業").unwrap();
+                    let result = target.toggle(&mut app.library.borrow_mut(), vec![file.clone()]);
+                    app.tag_result(result, cx);
+                })
+                .unwrap();
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(110))
+                .await;
+            windows[0]
+                .update(cx, |app, w, cx| {
+                    app.request_tag_removal(&pending, cx);
+                    assert!(app.panels.remove_tag.is_none());
+                    assert!(app.panels.note.is_some());
+                    assert_eq!(
+                        app.library.borrow().tags["作業"].as_slice(),
+                        std::slice::from_ref(&file)
+                    );
+                    let used = app.library.borrow().target("作業").unwrap();
+                    app.request_tag_removal(&used, cx);
+                    assert!(app.panels.remove_tag.is_none());
+                    used.toggle(&mut app.library.borrow_mut(), vec![file.clone()])
+                        .unwrap();
+                    let empty = app.library.borrow().target("作業").unwrap();
+                    app.request_tag_removal(&empty, cx);
+                    assert!(app.panels.remove_tag.is_some());
+                    app.request_tag_removal(&empty, cx);
+                    assert!(!app.library.borrow().tags.contains_key("作業"));
+                    assert_eq!(std::fs::read(&file).unwrap(), b"sample");
+                    w.remove_window();
+                })
+                .unwrap();
+            windows[1].update(cx, |_, w, _| w.remove_window()).unwrap();
+        });
     }
 
     #[test]

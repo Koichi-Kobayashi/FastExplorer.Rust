@@ -78,6 +78,7 @@ impl Library {
                 self.tags = imported.tags;
                 self.tag_colors = imported.tag_colors;
                 self.tag_labels = imported.tag_labels;
+                self.rules = imported.rules;
                 self.tag_copy = imported.tag_copy;
             }
             Err(e) => {
@@ -143,7 +144,7 @@ pub(super) fn read(path: &Path) -> io::Result<Library> {
     let mut keys = HashMap::new();
     let mut stmt = c
         .prepare(
-            "SELECT k.tag_key_id,k.key,k.display_name,k.color FROM tag_keys k
+            "SELECT k.tag_key_id,k.key,k.display_name,k.color,k.is_system,k.sort_order FROM tag_keys k
          WHERE EXISTS (SELECT 1 FROM tags t WHERE t.tag_key_id = k.tag_key_id AND t.owner IS NULL)",
         )
         .map_err(db)?;
@@ -163,6 +164,10 @@ pub(super) fn read(path: &Path) -> io::Result<Library> {
         let [r, g, b] = color(&raw).unwrap_or([59, 130, 246]);
         lib.tag_colors
             .insert(key.clone(), u32::from_be_bytes([0, r, g, b]));
+        if row.get::<_, bool>(4).map_err(db)? {
+            lib.rules.system.insert(key.clone());
+        }
+        lib.rules.order.insert(key.clone(), row.get(5).map_err(db)?);
         lib.tags.insert(key.clone(), Arc::default());
         *names.entry(label.to_lowercase()).or_insert(0usize) += 1;
         lib.tag_labels.insert(key.clone(), label);
@@ -174,8 +179,12 @@ pub(super) fn read(path: &Path) -> io::Result<Library> {
             *label = format!("{label} ({key})");
         }
     }
+    // 非公開や無効なパスの割り当ても削除を保護する。全体の件数だけと照合し、
+    // 個人用のパスは読み出さない。表記違いの重複を除く前に数える。
+    let mut visible = HashMap::new();
     let mut seen = HashSet::new();
     reading::assignments(&c, |id, path| {
+        *visible.entry(id).or_insert(0_i64) += 1;
         if seen.insert((id, key(&path))) {
             let name = keys.get(&id).ok_or_else(invalid)?;
             let paths = lib.tags.get_mut(name).ok_or_else(invalid)?;
@@ -183,6 +192,17 @@ pub(super) fn read(path: &Path) -> io::Result<Library> {
         }
         Ok(())
     })?;
+    let mut usage=c.prepare("SELECT t.tag_key_id, COUNT(*) FROM tags t JOIN tag_assignments a USING(tag_id) GROUP BY t.tag_key_id").map_err(db)?;
+    let mut rows = usage.query([]).map_err(db)?;
+    while let Some(row) = rows.next().map_err(db)? {
+        let id = u64::try_from(row.get::<_, i64>(0).map_err(db)?).map_err(|_| invalid())?;
+        if let Some(name) = keys.get(&id)
+            && row.get::<_, i64>(1).map_err(db)? > visible.get(&id).copied().unwrap_or_default()
+        {
+            lib.rules.hidden_usage.insert(name.clone());
+        }
+    }
+    lib.sort_tags();
     Ok(lib)
 }
 
@@ -250,6 +270,60 @@ mod tests {
         for name in ["data.db-shm", "data.db-wal", "data.db-journal"] {
             assert!(!root.join(name).exists(), "{name}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn imported_permissions_order_and_hidden_usage_survive_json_without_private_paths()
+    -> io::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("data.db");
+        fixture(&path)?;
+        Connection::open(&path)
+            .map_err(db)?
+            .execute_batch("INSERT INTO tag_assignments VALUES('relative.txt',102,'');")
+            .map_err(db)?;
+        let before = fs::read(&path)?;
+        let mut lib = read(&path)?;
+        assert_eq!(
+            lib.ordered_tags()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "home",
+                "hobby",
+                "work",
+                "photos",
+                "important",
+                "品質/重要",
+                "qa"
+            ]
+        );
+        let system = lib.target("home").unwrap();
+        assert!(system.rename(&mut lib, "変更").is_err());
+        assert!(system.cycle_color(&mut lib).is_err());
+        assert!(system.remove(&mut lib).is_err());
+        system
+            .toggle(&mut lib, vec![r"C:\sample.txt".into()])
+            .unwrap();
+        assert_eq!(lib.tags["home"].len(), 1);
+        let key = "品質/重要";
+        let visible = lib.tags[key].as_ref().clone();
+        lib.target(key).unwrap().toggle(&mut lib, visible).unwrap();
+        assert!(lib.tags[key].is_empty());
+        assert!(lib.can_remove(key).is_err());
+        assert!(lib.can_remove("qa").is_err());
+        let mut doc = json!({});
+        lib.save(&mut doc)?;
+        Library::validate(&doc)?;
+        assert!(!doc.to_string().contains("個人用"));
+        assert!(!doc.to_string().contains("relative.txt"));
+        let after = Library::load(&doc);
+        assert!(after.can_edit("home").is_err());
+        assert!(after.can_remove(key).is_err());
+        assert!(after.can_remove("qa").is_err());
+        assert_eq!(after.ordered_tags().next().unwrap().0, "home");
+        assert_eq!(fs::read(&path)?, before);
         Ok(())
     }
 

@@ -417,7 +417,7 @@ impl Explorer {
                     }
                 }
                 Group::Tags => {
-                    for name in lib.tags.keys() {
+                    for (name, _) in lib.ordered_tags() {
                         rows.push(Row::Tag(name.clone(), lib.tag_color(name)))
                     }
                 }

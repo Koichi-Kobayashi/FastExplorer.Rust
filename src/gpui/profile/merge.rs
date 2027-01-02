@@ -33,7 +33,9 @@ fn group(key: &str) -> &str {
         "ThemeColorName" | "ThemeColorCode" | "ThemeSecondaryColorCode" | "ThemeThirdColorCode" => {
             "ThemeColorName"
         }
-        "Tags" | "TagColors" | "TagLabels" => "Tags",
+        "Tags" | "TagColors" | "TagLabels" | "SystemTags" | "ProtectedTags" | "TagSortOrder" => {
+            "Tags"
+        }
         k if k.starts_with("BackgroundImage") => "BackgroundImagePath",
         k => k,
     }

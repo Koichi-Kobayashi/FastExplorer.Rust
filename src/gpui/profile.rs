@@ -22,6 +22,8 @@ mod close;
 mod merge;
 mod placement;
 pub(super) use close::SaveFailure;
+mod tag_edit;
+pub(super) use tag_edit::TagTarget;
 mod tag_import;
 mod tag_writeback;
 #[cfg(test)]
@@ -220,9 +222,16 @@ impl Profile {
         }
         let original = json_file::read(&path, json!({}))?;
         if testing
-            && ["Tags", "TagLabels", "TagColors"]
-                .into_iter()
-                .any(|key| original.get(key).is_some())
+            && [
+                "Tags",
+                "TagLabels",
+                "TagColors",
+                "SystemTags",
+                "ProtectedTags",
+                "TagSortOrder",
+            ]
+            .into_iter()
+            .any(|key| original.get(key).is_some())
         {
             return Err(json_file::invalid());
         }
@@ -388,6 +397,7 @@ pub struct Library {
     pub tag_colors: BTreeMap<String, u32>,
     // 取り込んだタグは表示名を変えても tag: の固定キーを維持する。
     pub(super) tag_labels: BTreeMap<String, String>,
+    rules: tag_edit::TagRules,
     pub(super) tag_import_pending: bool,
     pub(super) tag_import_error: Option<String>,
     tag_copy: Option<Arc<tag_writeback::Snapshot>>,
@@ -442,7 +452,7 @@ impl Library {
         {
             return Err(invalid("TagLabels"));
         }
-        Ok(())
+        tag_edit::TagRules::validate(d)
     }
     pub fn tag_label<'a>(&'a self, key: &'a str) -> &'a str {
         self.tag_labels.get(key).map(String::as_str).unwrap_or(key)
@@ -456,7 +466,7 @@ impl Library {
     }
 
     pub fn rename_tag(&mut self, key: &str, next: &str) -> bool {
-        if !self.tags.contains_key(key) || next.trim().is_empty() || next.contains(char::is_control)
+        if self.can_edit(key).is_err() || next.trim().is_empty() || next.contains(char::is_control)
         {
             return false;
         }
@@ -474,6 +484,7 @@ impl Library {
         // tag: の後半は履歴・左右のタブ・お気に入りで共有する固定キー。
         // 旧 GPUI の TagLabels がない定義でも、パスや割り当てを移動しない。
         self.tag_labels.insert(key.to_owned(), next.to_owned());
+        self.sort_tags();
         true
     }
 
@@ -490,6 +501,7 @@ impl Library {
         if let Some(key) = matches.next() {
             return matches.next().is_none().then(|| key.clone());
         }
+        self.can_create().ok()?;
         let mut key = text.to_owned();
         let mut n = 1;
         while self.tags.contains_key(&key) {
@@ -498,6 +510,7 @@ impl Library {
         }
         self.tags.insert(key.clone(), Arc::default());
         self.tag_labels.insert(key.clone(), text.to_owned());
+        self.sort_tags();
         Some(key)
     }
 
@@ -603,15 +616,18 @@ impl Library {
             .flatten()
             .map(|(name, v)| (name.clone(), Arc::new(paths(v))))
             .collect();
-        Self {
+        let mut lib = Self {
             favorites,
             recent: paths(&data["QuickAccessRecentFolderPaths"]),
             files: paths(&data["RecentFiles"]),
             tag_colors: serde_json::from_value(data["TagColors"].clone()).unwrap_or_default(),
             tag_labels: serde_json::from_value(data["TagLabels"].clone()).unwrap_or_default(),
+            rules: tag_edit::TagRules::load(data),
             tags,
             ..Default::default()
-        }
+        };
+        lib.sort_tags();
+        lib
     }
     fn save(&self, v: &mut Value) -> io::Result<()> {
         v["Favorites"] = Value::Array(
@@ -640,7 +656,7 @@ impl Library {
         );
         v["TagColors"] = serde_json::to_value(&self.tag_colors)?;
         v["TagLabels"] = serde_json::to_value(&self.tag_labels)?;
-        Ok(())
+        self.rules.save(v)
     }
     pub fn remember(list: &mut Vec<PathBuf>, path: PathBuf) {
         if path.is_absolute() {
