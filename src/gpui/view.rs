@@ -1,4 +1,6 @@
 //! 画面の配置と配色。ファイル列挙や選択処理はモデル側にまとめる。
+mod transfer;
+
 use super::{
     Explorer, model::Action, sidebar::drive_name, split::Divider, tabs::tab_location,
     toolbar::with_hint,
@@ -526,7 +528,22 @@ impl Explorer {
         content.child(self.recent_view(p, cx))
     }
 
-    fn status(&self, p: Palette) -> Div {
+    fn status(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let bar = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .h(px(27.))
+            .bg(rgb(p.bar))
+            .border_t_1()
+            .border_color(rgb(p.line))
+            .px(px(11.))
+            .gap(px(12.))
+            .text_color(rgb(p.sub));
+        // 転送はペイン単位。ホームやごみ箱などに移っても中止できるようにする。
+        if let Some(progress) = self.ops.transfer_progress() {
+            return transfer::status(bar, progress, p, cx);
+        }
         let tab = self.tab();
         let count = tab.selection_count();
         let status = if let Some(err) = &self.profile.warning {
@@ -550,18 +567,7 @@ impl Explorer {
         } else {
             crate::language::item_count(tab.len())
         };
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .h(px(27.))
-            .bg(rgb(p.bar))
-            .border_t_1()
-            .border_color(rgb(p.line))
-            .px(px(11.))
-            .gap(px(12.))
-            .text_color(rgb(p.sub))
-            .child(div().flex_1().truncate().child(status))
+        bar.child(div().flex_1().truncate().child(status))
             .when(tab.filtered(), |d| {
                 let label = if tab.scope == super::model::Scope::All {
                     tr("絞り込み中…")
@@ -718,7 +724,7 @@ impl Render for Explorer {
             let list = self.listing(p, cx);
             right.child(self.with_preview(list, p, cx))
         };
-        body = body.child(right.child(self.status(p)));
+        body = body.child(right.child(self.status(p, cx)));
         let main = self.with_right(main.child(body), p, cx);
         div()
             .track_focus(&self.focus)

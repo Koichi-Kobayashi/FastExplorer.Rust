@@ -15,7 +15,12 @@ const UNSAFE: &str = "結合する項目を確認できないため中止しま�
 const LIMIT: &str = "結合の確認上限を超えました。小分けに転送してください。";
 
 impl Plan {
-    pub(super) fn inspect(source: &Path, folder: &Path, conflict: &Conflict) -> Option<Self> {
+    pub(super) fn inspect(
+        source: &Path,
+        folder: &Path,
+        conflict: &Conflict,
+        progress: Arc<shell::TransferProgress>,
+    ) -> Option<Self> {
         let target = folder.join(source.file_name()?);
         if conflict.from?.attrs & FILE_ATTRIBUTE_DIRECTORY.0 == 0
             || conflict.to?.attrs & FILE_ATTRIBUTE_DIRECTORY.0 == 0
@@ -34,7 +39,7 @@ impl Plan {
             active: false,
             source: source.to_owned(),
             target,
-            layout: Default::default(),
+            layout: merge::Layout::new(progress),
             versions: HashMap::new(),
         })
     }
@@ -84,6 +89,7 @@ impl Plan {
         items: &mut usize,
         bytes: &mut u64,
     ) -> std::result::Result<(), String> {
+        check_cancel(&self.layout.progress)?;
         if depth > 128 || *items >= copies::MAX_ITEMS {
             return Err(LIMIT.into());
         }
@@ -124,6 +130,7 @@ impl Paste {
     }
 
     pub(super) fn review_merge(mut self) -> Result {
+        check_cancel(&self.progress)?;
         if !self.can_merge() {
             return Err(UNSAFE.into());
         }
@@ -137,6 +144,7 @@ impl Paste {
             return Err(UNSAFE.into());
         }
         let Some(files) = plan.layout.expand(&plan.source, &plan.target) else {
+            check_cancel(&self.progress)?;
             return Err(plan.layout.blocked.clone().unwrap_or_else(|| UNSAFE.into()));
         };
         if plan.layout.delegated().len() != 0 {
@@ -156,6 +164,7 @@ impl Paste {
         self.expanded = None;
         self.inspecting = None;
         for file in files {
+            check_cancel(&self.progress)?;
             let source = file.source;
             let target = plan.destination(&source)?;
             if !destinations.insert(upper(target.to_str().ok_or(UNSAFE)?)) {
@@ -202,13 +211,14 @@ impl Paste {
                     && TransferSource::capture(path, &mut ParentCache::default()) == *entry
             })
         });
-        if !check(&plan.source)
-            || plan
-                .versions
-                .iter()
-                .any(|(path, v)| Version::read(path).ok() != Some(*v))
-        {
+        if !check(&plan.source) {
             return Err(UNSAFE.into());
+        }
+        for (path, version) in &plan.versions {
+            check_cancel(&self.progress)?;
+            if Version::read(path).ok() != Some(*version) {
+                return Err(UNSAFE.into());
+            }
         }
         let mut guards = Guards::default();
         let mut rows = self.conflicts.into_iter().peekable();
@@ -221,6 +231,7 @@ impl Paste {
         let (mut fresh, mut both, mut replace) = (Vec::new(), Vec::new(), Vec::new());
         let mut skipped = 0;
         for (index, path) in self.paths.into_iter().enumerate() {
+            check_cancel(&self.progress)?;
             let target = plan.destination(&path)?;
             folders.insert(target.parent().ok_or(UNSAFE)?.to_owned());
             if self.cut {
@@ -267,6 +278,7 @@ impl Paste {
         };
         let outcome = (|| {
             for item in replace {
+                check_cancel(&self.progress)?;
                 done.replace(item, &self.folder, &plan.layout.progress)?;
             }
             plan.layout
@@ -309,6 +321,10 @@ impl Paste {
         }
         append_skipped(&mut note, skipped);
         if let Err(error) = outcome {
+            let error = transfer_error(&self.progress, &error);
+            if done.confirmed == 0 && removed == 0 && self.progress.cancelled() {
+                return Ok(Effect::Notice(error));
+            }
             note.push_str(&format!(" / {error}"));
         }
         Ok(Effect::Changed {
@@ -399,6 +415,25 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_a_merge_also_stops_the_shared_layout_before_changes() -> io::Result<()> {
+        let (_root, from, to) = move_pair()?;
+        fs::write(from.join("月別/元.txt"), b"original")?;
+        fs::write(to.join("既存.txt"), b"keep")?;
+        let plan = paste(&from, &to, true);
+        plan.progress.cancel();
+        assert!(plan.review_merge().is_err());
+        let mut plan = move_plan(&from, &to);
+        assert!(plan.advance());
+        plan.progress.cancel();
+        assert!(plan.merge.as_ref().unwrap().layout.check_cancel().is_err());
+        assert!(plan.execute().is_err());
+        assert_eq!(fs::read(from.join("月別/元.txt"))?, b"original");
+        assert_eq!(fs::read(to.join("既存.txt"))?, b"keep");
+        assert!(!to.join("月別/元.txt").exists());
         Ok(())
     }
 

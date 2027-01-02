@@ -117,6 +117,7 @@ pub(super) struct Operations {
     question: Option<Question>,
     confirm: bool,
     busy: bool,
+    transfer: Option<Arc<shell::TransferProgress>>,
     status: Option<String>,
     sequence: u64,
     select: Option<(u64, PathBuf, bool)>,
@@ -178,6 +179,7 @@ impl Operations {
             question: None,
             confirm: false,
             busy: false,
+            transfer: None,
             status: None,
             sequence: 0,
             select: None,
@@ -188,6 +190,10 @@ impl Operations {
 
     pub(super) fn status(&self) -> Option<&str> {
         self.status.as_deref()
+    }
+
+    pub(super) fn transfer_progress(&self) -> Option<&Arc<shell::TransferProgress>> {
+        self.transfer.as_ref()
     }
 
     pub(super) fn modal(&self) -> bool {
@@ -253,8 +259,17 @@ impl Explorer {
             return;
         }
         self.focus_list(window, cx);
-        self.run_operation(
-            move || Paste::prepare(paths, folder, moving, transfer::Origin::Drop),
+        self.run_transfer(
+            Arc::default(),
+            move |progress| {
+                Paste::prepare_with_progress(
+                    paths,
+                    folder,
+                    moving,
+                    transfer::Origin::Drop,
+                    progress,
+                )
+            },
             cx,
         );
     }
@@ -272,8 +287,9 @@ impl Explorer {
                 return;
             }
             self.focus_list(window, cx);
-            self.run_operation(
-                move || Paste::prepare_external_move(paths, folder, &sources),
+            self.run_transfer(
+                Arc::default(),
+                move |progress| Paste::prepare_external_move(paths, folder, &sources, progress),
                 cx,
             );
         } else {
@@ -348,7 +364,11 @@ impl Explorer {
                 },
                 cx,
             ),
-            Paste => self.run_operation(move || self::Paste::read(folder), cx),
+            Paste => self.run_transfer(
+                Arc::default(),
+                move |progress| self::Paste::read(folder, progress),
+                cx,
+            ),
             _ => {
                 let selected = Selection::capture(self.tab());
                 self.run_operation(
@@ -452,6 +472,45 @@ impl Explorer {
         }
     }
 
+    // Shell の通知は高頻度なので、転送中のペインだけが最新の値を定期的に確認する。
+    // 確認画面を挟んで同じ転送を再開しても、前の監視は引き継がない。
+    fn run_transfer(
+        &mut self,
+        progress: Arc<shell::TransferProgress>,
+        job: impl FnOnce(Arc<shell::TransferProgress>) -> Result + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.ops.transfer = Some(progress.clone());
+        let mut previous = progress.stage();
+        self.run_operation(move || job(progress), cx);
+        let sequence = self.ops.sequence;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let watching = this.update(cx, |this, cx| {
+                    let Some(active) = this.ops.transfer_progress() else {
+                        return false;
+                    };
+                    if sequence != this.ops.sequence || active.cancelled() {
+                        return false;
+                    }
+                    let stage = active.stage();
+                    if stage != previous {
+                        previous = stage;
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(watching, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn run_operation(
         &mut self,
         job: impl FnOnce() -> Result + Send + 'static,
@@ -471,7 +530,13 @@ impl Explorer {
             let _ = this.update(cx, |this, cx| {
                 this.ops.busy = false;
                 this.ops.status = None;
+                let cancelled = this.ops.transfer.take().is_some_and(|p| p.cancelled());
                 match outcome {
+                    // 準備完了と中止が行き違った場合、確認画面を開かない。
+                    // 既に変更があれば下の Changed で必ず履歴とタグを反映する。
+                    Ok(Effect::Ask(_)) if cancelled => {
+                        this.ops.status = Some(tr("転送をキャンセルしました").into());
+                    }
                     Err(note) | Ok(Effect::Notice(note)) => this.ops.status = Some(note),
                     Ok(Effect::Ask(question)) => {
                         // ネットワーク上での事前確認中に移動した場合、別の一覧で確認を出さない。
@@ -683,7 +748,15 @@ impl Explorer {
             self.ops.status = Some(SELECTION_CHANGED.into());
             cx.notify();
         } else if accepted {
-            self.run_operation(move || question.execute(), cx);
+            match &question {
+                Question::Transfer(plan) => {
+                    self.run_transfer(plan.progress.clone(), move |_| question.execute(), cx)
+                }
+                Question::Sort(dialog) => {
+                    self.run_transfer(dialog.progress.clone(), move |_| question.execute(), cx)
+                }
+                _ => self.run_operation(move || question.execute(), cx),
+            }
         }
     }
 

@@ -22,6 +22,25 @@ mod folder_merge;
 #[expect(dead_code, reason = "追加比較やShellへの委譲は通常版だけで使用")]
 mod merge;
 
+pub(super) fn check_cancel(progress: &shell::TransferProgress) -> std::result::Result<(), String> {
+    if progress.cancelled() {
+        Err(tr("転送をキャンセルしました").into())
+    } else {
+        Ok(())
+    }
+}
+
+// Shell の中断理由が単純なキャンセルのときだけ表示を統一する。
+// 未確定のコピーの場所や退避ファイルの整理失敗など、復旧に必要な情報は残す。
+fn transfer_error(progress: &shell::TransferProgress, error: &str) -> String {
+    if progress.cancelled() && error == "ファイル操作が中断されました。一覧を更新しました"
+    {
+        tr("転送をキャンセルしました").into()
+    } else {
+        tr(error).into()
+    }
+}
+
 fn transfer_note(cut: bool, count: usize, unrecorded: usize) -> String {
     let message = if cut {
         "{0} 件を移動しました"
@@ -192,11 +211,13 @@ impl MoveReview {
         folder: &Path,
         conflicts: &[Conflict],
         cache: &mut ParentCache,
+        progress: &shell::TransferProgress,
     ) -> std::result::Result<Self, String> {
         let mut review = Self::default();
         let mut seen = HashSet::new();
         let mut rows = conflicts.iter().peekable();
         for (index, path) in paths.iter().enumerate() {
+            check_cancel(progress)?;
             if rows.next_if(|row| row.index == index).is_some() {
                 continue; // 競合は既に Conflict に記録済み。
             }
@@ -219,6 +240,7 @@ impl MoveReview {
 
 // 全件の照合が成功するまで、置換も含めて Shell に一件も渡さない。
 fn check_moves<T: Eq, P>(
+    progress: &shell::TransferProgress,
     parents: &[P],
     paths: &[PathBuf],
     expected: &[T],
@@ -229,9 +251,11 @@ fn check_moves<T: Eq, P>(
         return Err("移動の確認情報が不足しています".into());
     }
     for parent in parents {
+        check_cancel(progress)?;
         guard(parent).map_err(|e| format!("移動先または移動元を確認できません。{e}"))?;
     }
     for (path, version) in paths.iter().zip(expected) {
+        check_cancel(progress)?;
         if read(path).as_ref().ok() != Some(version) {
             return Err(format!(
                 "確認中に項目が変更されたため移動を中止しました。{}",
@@ -243,6 +267,7 @@ fn check_moves<T: Eq, P>(
 }
 
 pub(super) struct Paste {
+    pub(super) progress: Arc<shell::TransferProgress>,
     merge: Option<Box<folder_merge::Plan>>,
     paths: Vec<PathBuf>,
     folder: PathBuf,
@@ -262,9 +287,10 @@ pub(super) struct Paste {
 }
 
 impl Paste {
-    pub(super) fn read(folder: PathBuf) -> Result {
+    pub(super) fn read(folder: PathBuf, progress: Arc<shell::TransferProgress>) -> Result {
+        check_cancel(&progress)?;
         let (paths, cut, sequence) = shell::clipboard_read().map_err(|e| e.to_string())?;
-        Self::prepare(paths, folder, cut, Origin::Clipboard(sequence))
+        Self::prepare_with_progress(paths, folder, cut, Origin::Clipboard(sequence), progress)
     }
 
     // ドロップ前に取得したファイルと親の ID を、通常の確認処理が保持する ID と照合する。
@@ -273,8 +299,9 @@ impl Paste {
         paths: Vec<PathBuf>,
         folder: PathBuf,
         expected: &[TransferSource],
+        progress: Arc<shell::TransferProgress>,
     ) -> Result {
-        let result = Self::prepare(paths, folder, true, Origin::Drop)?;
+        let result = Self::prepare_with_progress(paths, folder, true, Origin::Drop, progress)?;
         if let Effect::Ask(Question::Transfer(plan)) = &result
             && plan.paths.len() == expected.len()
             && plan.paths.iter().zip(expected).all(|(path, source)| {
@@ -286,12 +313,19 @@ impl Paste {
         Err(tr("ドラッグ中に移動元が変更されたため移動を中止しました。").into())
     }
 
-    pub(super) fn prepare(
+    #[cfg(test)]
+    fn prepare(paths: Vec<PathBuf>, folder: PathBuf, cut: bool, origin: Origin) -> Result {
+        Self::prepare_with_progress(paths, folder, cut, origin, Arc::default())
+    }
+
+    pub(super) fn prepare_with_progress(
         paths: Vec<PathBuf>,
         folder: PathBuf,
         cut: bool,
         origin: Origin,
+        progress: Arc<shell::TransferProgress>,
     ) -> Result {
+        check_cancel(&progress)?;
         if paths.is_empty() {
             return Err(tr("転送できる項目がありません").into());
         }
@@ -300,7 +334,7 @@ impl Paste {
         }
         let location = if origin == Origin::Drop {
             Some(
-                DropLocation::capture(&folder, &paths, || false)
+                DropLocation::capture(&folder, &paths, || progress.cancelled())
                     .map_err(|e| fill("ドロップ先を確認できません。{0}", e))?,
             )
         } else {
@@ -310,6 +344,7 @@ impl Paste {
         let mut names = HashSet::new();
         let mut duplicates = HashSet::new();
         for path in &paths {
+            check_cancel(&progress)?;
             let name = path
                 .file_name()
                 .filter(|n| path.is_absolute() && !n.as_encoded_bytes().contains(&b':'))
@@ -326,6 +361,7 @@ impl Paste {
         let mut targets = HashSet::new();
         let mut repeated = HashSet::new();
         for (index, path) in paths.iter().enumerate() {
+            check_cancel(&progress)?;
             // 同じ項目が二重に通知されたドロップは、最初の一件も転送せずに中止する。
             // ファイル名だけが同じ場合や別フォルダーの項目は従来どおり比較に進める。
             let source = sources.entry(path.clone());
@@ -400,16 +436,19 @@ impl Paste {
                 &folder,
                 &conflicts,
                 &mut parents,
+                &progress,
             )?)
         } else {
             None
         };
         let merge = if paths.len() == 1 && pending == 1 {
-            folder_merge::Plan::inspect(&paths[0], &folder, &conflicts[0]).map(Box::new)
+            folder_merge::Plan::inspect(&paths[0], &folder, &conflicts[0], progress.clone())
+                .map(Box::new)
         } else {
             None
         };
         let plan = Self {
+            progress,
             merge,
             paths,
             folder,
@@ -512,6 +551,7 @@ impl Paste {
     }
 
     pub(super) fn execute(self) -> Result {
+        check_cancel(&self.progress)?;
         if self.phase != Phase::Ready || self.pending > 0 {
             return Err("競合の確認が完了していません".into());
         }
@@ -531,6 +571,7 @@ impl Paste {
         if self.merging() {
             return self.execute_merge();
         }
+        let progress = self.progress;
         let mut normal = Vec::new();
         let mut replace = Vec::new();
         let mut replacements = Vec::new();
@@ -544,6 +585,7 @@ impl Paste {
         let mut versions = Vec::new();
         let mut rows = self.conflicts.into_iter().peekable();
         for (index, path) in self.paths.into_iter().enumerate() {
+            check_cancel(&progress)?;
             if let Some(row) = rows.next_if(|row| row.index == index) {
                 if row.choice == Choice::Replace {
                     // 履歴の準備後にすべての置換先を再確認する。
@@ -584,13 +626,19 @@ impl Paste {
         let mut pending = Vec::new();
         if self.cut {
             let mut cache = ParentCache::default();
-            pending.extend(normal.iter().filter_map(|from| {
-                prepare_move(from, &folder.join(from.file_name()?), &mut cache)
-            }));
+            for from in &normal {
+                check_cancel(&progress)?;
+                if let Some(name) = from.file_name()
+                    && let Some(step) = prepare_move(from, &folder.join(name), &mut cache)
+                {
+                    pending.push(step);
+                }
+            }
         }
         let verify = |guards: &mut Guards| {
             if reviewed {
                 check_moves(
+                    &progress,
                     &parents,
                     &normal,
                     &versions,
@@ -609,6 +657,7 @@ impl Paste {
             })
         });
         for path in all() {
+            check_cancel(&progress)?;
             if !check_source(path) {
                 return Err(format!(
                     "転送元の項目または親フォルダーを再確認できません。{}",
@@ -618,6 +667,7 @@ impl Paste {
         }
         let mut locked = Vec::with_capacity(replacements.len());
         for (row, path) in replacements.into_iter().zip(&replace) {
+            check_cancel(&progress)?;
             let target = folder.join(path.file_name().ok_or("転送先を確認できません")?);
             let proof = row.proof.ok_or("置換できません")?;
             let replacement = proof.lock(path, &target, self.cut).map_err(|e| {
@@ -631,14 +681,16 @@ impl Paste {
         let mut changed = HashSet::new();
         let mut steps = Vec::new();
         let mut extra_moves = Vec::new();
-        let progress = Arc::new(shell::TransferProgress::default());
+        check_cancel(&progress)?;
         let mut receipt = shell::Receipt {
+            progress: Some(progress.clone()),
             check_source: Some(check_source),
             ..Default::default()
         };
         let result = (|| {
             // 全件をロックできた後でだけ公開する。確定後の退避整理に失敗しても結果は残す。
             for (replacement, movement) in locked {
+                check_cancel(&progress)?;
                 let name = replacement
                     .to
                     .file_name()
@@ -652,6 +704,9 @@ impl Paste {
                     extra_moves.push((step.from, step.to));
                 }
                 backup.discard().map_err(|e| e.to_string())?;
+            }
+            if !normal.is_empty() {
+                check_cancel(&progress)?;
             }
             if self.cut {
                 if !replace.is_empty() {
@@ -686,14 +741,19 @@ impl Paste {
             }
             Ok::<(), String>(())
         })();
-        let mut note = match result {
-            Err(error) => format!("{} / {error}", fill("{0} 件完了", changed.len())),
-            Ok(()) => transfer_note(
-                self.cut,
-                changed.len(),
-                changed.len().saturating_sub(steps.len()),
-            ),
-        };
+        let mut note = transfer_note(
+            self.cut,
+            changed.len(),
+            changed.len().saturating_sub(steps.len()),
+        );
+        if let Err(error) = result {
+            let error = transfer_error(&progress, &error);
+            if changed.is_empty() && progress.cancelled() {
+                return Ok(Effect::Notice(error));
+            }
+            note.push_str(" / ");
+            note.push_str(&error);
+        }
         append_skipped(&mut note, skipped);
         let select = if changed.len() == 1 {
             changed
@@ -723,6 +783,7 @@ mod tests {
         let paths = [PathBuf::from("first.txt"), PathBuf::from("last.txt")];
         let verify = |current_parent: u32, last: Option<u32>| {
             check_moves(
+                &shell::TransferProgress::default(),
                 &[7],
                 &paths,
                 &[11, 12],
@@ -764,6 +825,7 @@ mod tests {
             })
             .collect();
         Paste {
+            progress: Arc::default(),
             merge: None,
             paths: (0..access.len())
                 .map(|i| PathBuf::from(format!("{i}.txt")))
@@ -821,6 +883,70 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_a_confirmed_drop_keeps_the_source_and_the_destination_intact() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let dest = root.path().join("転送先");
+        let path = root.path().join("テスト.txt");
+        std::fs::create_dir(&dest)?;
+        std::fs::write(&path, b"original")?;
+        for cut in [false, true] {
+            let progress = Arc::new(shell::TransferProgress::default());
+            let request = || {
+                Paste::prepare_with_progress(
+                    vec![path.clone()],
+                    dest.clone(),
+                    cut,
+                    Origin::Drop,
+                    progress.clone(),
+                )
+            };
+            let Ok(Effect::Ask(Question::Transfer(mut plan))) = request() else {
+                panic!("転送前に確認する")
+            };
+            assert!(plan.advance());
+            progress.cancel();
+            assert!(matches!(plan.execute(), Err(e) if e == tr("転送をキャンセルしました")));
+            assert!(matches!(request(), Err(e) if e == tr("転送をキャンセルしました")));
+            assert_eq!(std::fs::read(&path)?, b"original");
+            assert!(std::fs::read_dir(&dest)?.next().is_none());
+            let detail = "一時フォルダーに未確定の項目があります。テスト.txt";
+            assert_eq!(transfer_error(&progress, detail), detail);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn drop_reports_the_shell_copy_and_history_on_the_same_progress() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let dest = root.path().join("転送先");
+        std::fs::create_dir(&dest)?;
+        let path = root.path().join("テスト.txt");
+        std::fs::write(&path, b"copy")?;
+        let progress = Arc::new(shell::TransferProgress::default());
+        let Ok(Effect::Ask(Question::Transfer(mut plan))) = Paste::prepare_with_progress(
+            vec![path.clone()],
+            dest.clone(),
+            false,
+            Origin::Drop,
+            progress.clone(),
+        ) else {
+            panic!("転送前に確認する")
+        };
+        assert!(plan.advance());
+        let Ok(Effect::Changed { record, .. }) = plan.execute() else {
+            panic!("コピーが必要")
+        };
+        assert_eq!(std::fs::read(dest.join("テスト.txt"))?, b"copy");
+        assert_eq!(std::fs::read(&path)?, b"copy");
+        assert_eq!(record.len(), 1);
+        assert!(matches!(
+            progress.stage(),
+            shell::TransferStage::Recording { total: 1, .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn external_move_requires_a_stable_source_and_always_asks_before_writing() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let dest = root.path().join("移動先");
@@ -828,7 +954,9 @@ mod tests {
         let path = root.path().join("元.txt");
         std::fs::write(&path, b"old")?;
         let sources = [TransferSource::capture(&path, &mut ParentCache::default()).unwrap()];
-        let request = || Paste::prepare_external_move(vec![path.clone()], dest.clone(), &sources);
+        let request = || {
+            Paste::prepare_external_move(vec![path.clone()], dest.clone(), &sources, Arc::default())
+        };
         let Ok(Effect::Ask(Question::Transfer(plan))) = request() else {
             panic!("確認が必要")
         };

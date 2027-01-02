@@ -75,6 +75,7 @@ fn candidates(
 }
 
 pub(super) struct Dialog {
+    pub(super) progress: Arc<fast_explorer::shell::TransferProgress>,
     source: Press,
     token: Arc<()>,
     pending: bool,
@@ -131,6 +132,7 @@ impl Dialog {
     }
 
     pub(super) fn execute(self) -> Result {
+        super::transfer::check_cancel(&self.progress)?;
         let target = self
             .selected()
             .filter(|_| self.confirming)
@@ -160,7 +162,13 @@ impl Dialog {
                 Ok(()) => {}
             }
         }
-        Paste::prepare(vec![source], folder, true, Origin::ConfirmedSort)
+        Paste::prepare_with_progress(
+            vec![source],
+            folder,
+            true,
+            Origin::ConfirmedSort,
+            self.progress,
+        )
     }
 
     pub(super) fn overlay(&self, scroll: &ScrollHandle, p: Palette, cx: &Context<Explorer>) -> Div {
@@ -390,6 +398,7 @@ impl Explorer {
         self.ops.last_space = None;
         self.ops.sort_scroll = ScrollHandle::new();
         self.ops.question = Some(Question::Sort(Box::new(Dialog {
+            progress: Arc::default(),
             source,
             token: token.clone(),
             pending: true,
@@ -480,6 +489,7 @@ mod tests {
         let verified = candidates(&source.path, &all, |p| p != all[0].path);
         assert_eq!(verified.len(), 6);
         let mut dialog = Dialog {
+            progress: Arc::default(),
             source,
             token: token.clone(),
             pending: true,

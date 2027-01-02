@@ -604,7 +604,7 @@ impl Paste {
                 if matches!(this.ops.question.as_ref(), Some(Question::Transfer(plan)) if plan.can_merge())
                     && let Some(Question::Transfer(plan)) = this.ops.question.take()
                 {
-                    this.run_operation(move || plan.review_merge(), cx);
+                    this.run_transfer(plan.progress.clone(), move |_| plan.review_merge(), cx);
                 }
             },
         ))
