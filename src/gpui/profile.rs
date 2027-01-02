@@ -447,30 +447,58 @@ impl Library {
     pub fn tag_label<'a>(&'a self, key: &'a str) -> &'a str {
         self.tag_labels.get(key).map(String::as_str).unwrap_or(key)
     }
-    pub fn rename_tag(&mut self, old: &str, next: &str) -> bool {
-        if self.tag_label(old) == next {
-            return true;
+    pub(super) fn favorite_label<'a>(&'a self, path: &'a Path, name: &'a str) -> &'a str {
+        // 利用者が付けたお気に入りの別名は残す。
+        match navigation::tag_key(path) {
+            Some(key) if key == name => self.tag_label(key),
+            _ => name,
         }
-        if next.trim().is_empty()
-            || self
-                .tags
-                .keys()
-                .any(|key| key != old && (key == next || self.tag_label(key) == next))
+    }
+
+    pub fn rename_tag(&mut self, key: &str, next: &str) -> bool {
+        if !self.tags.contains_key(key) || next.trim().is_empty() || next.contains(char::is_control)
         {
             return false;
         }
-        if let Some(label) = self.tag_labels.get_mut(old) {
-            *label = next.to_owned();
+        if self.tag_label(key) == next {
             return true;
         }
-        let Some(paths) = self.tags.remove(old) else {
+        let folded = next.to_lowercase();
+        if self
+            .tags
+            .keys()
+            .any(|other| other != key && self.tag_label(other).to_lowercase() == folded)
+        {
             return false;
-        };
-        self.tags.insert(next.into(), paths);
-        if let Some(color) = self.tag_colors.remove(old) {
-            self.tag_colors.insert(next.into(), color);
         }
+        // tag: の後半は履歴・左右のタブ・お気に入りで共有する固定キー。
+        // 旧 GPUI の TagLabels がない定義でも、パスや割り当てを移動しない。
+        self.tag_labels.insert(key.to_owned(), next.to_owned());
         true
+    }
+
+    // 入力は表示名。改名前のキーと同じ名前で作り直しても、既存の定義に割り当てない。
+    pub(super) fn find_or_create_tag(&mut self, text: &str) -> Option<String> {
+        if text.trim().is_empty() || text.contains(char::is_control) {
+            return None;
+        }
+        let folded = text.to_lowercase();
+        let mut matches = self
+            .tags
+            .keys()
+            .filter(|k| self.tag_label(k).to_lowercase() == folded);
+        if let Some(key) = matches.next() {
+            return matches.next().is_none().then(|| key.clone());
+        }
+        let mut key = text.to_owned();
+        let mut n = 1;
+        while self.tags.contains_key(&key) {
+            n += 1;
+            key = format!("{text}#{n}");
+        }
+        self.tags.insert(key.clone(), Arc::default());
+        self.tag_labels.insert(key.clone(), text.to_owned());
+        Some(key)
     }
 
     /// ファイル ID の照合に成功した履歴だけを渡す。取り消しでは移動方向が逆になる。
@@ -1133,12 +1161,32 @@ mod tests {
         let mut data = json!({});
         lib.save(&mut data)?;
         let loaded = Library::load(&data);
-        assert_eq!(loaded.tag_color("文書"), 42);
+        assert_eq!(loaded.tag_label("資料"), "文書");
+        assert_eq!(loaded.tag_color("資料"), 42);
+        assert_eq!(loaded.favorite_label(Path::new("tag:資料"), "資料"), "文書");
+        assert_eq!(loaded.favorite_label(Path::new("tag:資料"), "別名"), "別名");
+        assert!(!loaded.tags.contains_key("文書"));
         assert_eq!(
-            loaded.tags["文書"].as_slice(),
+            loaded.tags["資料"].as_slice(),
             [PathBuf::from(r"C:\demo.txt")]
         );
         Ok(())
+    }
+
+    #[test]
+    fn tag_input_never_assigns_by_an_old_key_or_an_ambiguous_label() {
+        let mut lib = Library::default();
+        let old = lib.find_or_create_tag("資料").unwrap();
+        assert!(lib.rename_tag(&old, "文書"));
+        assert_eq!(lib.find_or_create_tag("文書").as_ref(), Some(&old));
+        let new = lib.find_or_create_tag("資料").unwrap();
+        assert_ne!(old, new);
+        assert_eq!(lib.tag_label(&new), "資料");
+        assert!(lib.rename_tag(&new, "Work"));
+        assert!(!lib.rename_tag(&old, "WORK"));
+        lib.tag_labels.insert(old, "work".into());
+        assert!(lib.find_or_create_tag("Work").is_none());
+        assert_eq!(lib.tags.len(), 2);
     }
 
     fn confirmed_move(old: &Path, new: &Path) -> io::Result<Step> {

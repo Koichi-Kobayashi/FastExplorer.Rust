@@ -195,6 +195,70 @@ async fn open(mut profile: Profile, launch: Launch, cx: &mut AsyncApp) -> Window
 
 #[test]
 #[ignore = "対話デスクトップで GPUI の検証窓を開くため、単独で実行"]
+fn renamed_tag_remains_open_in_both_panes_and_after_restart() {
+    use crate::gui::model::Action;
+    desktop(async |cx| {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("報告書.txt");
+        std::fs::write(&file, b"sample").unwrap();
+        let read = || Profile::read(dir.path()).unwrap();
+        read().write(json!({
+            "IsSplitPaneEnabled":true,"LeftPaneTabPaths":["tag:資料"],"RightPaneTabPaths":["tag:資料"],
+            "Tags":{"資料":[file]},"TagColors":{"資料":42},
+            "Favorites":[{"Name":"資料","Path":"tag:資料","IsPinned":true}]
+        })).unwrap();
+        for first in [true, false] {
+            let win = open(read(), Launch::Restore, cx).await;
+            if first {
+                win.update(cx, |root, w, cx| {
+                    root.submit_test_tag_name("資料", "文書", w, cx)
+                })
+                .unwrap();
+                win.update(cx, |root, _, cx| {
+                    root.go(Action::Visit(PathBuf::new()), cx);
+                    assert_eq!(root.tab().history.back(), Some(Path::new("tag:資料")));
+                    root.go(Action::Back, cx);
+                })
+                .unwrap();
+            }
+            for _ in 0..80 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(25))
+                    .await;
+                if win
+                    .read_with(cx, |root, cx| {
+                        let library = root.library.borrow();
+                        let right = root.layout.right.as_ref().unwrap().read(cx);
+                        [root, right]
+                            .iter()
+                            .all(|pane| pane.special.same_members(Some(&library.tags["資料"])))
+                    })
+                    .unwrap()
+                {
+                    break;
+                }
+            }
+            win.update(cx, |root, w, cx| {
+                {
+                    let library = root.library.borrow();
+                    assert_eq!(library.tag_label("資料"), "文書");
+                    assert_eq!(library.tags["資料"].as_slice(), std::slice::from_ref(&file));
+                    assert_eq!(library.favorites[0].0, Path::new("tag:資料"));
+                    for pane in [&*root, root.layout.right.as_ref().unwrap().read(cx)] {
+                        assert_eq!(pane.tab().path(), Path::new("tag:資料"));
+                        assert!(pane.special.same_members(Some(&library.tags["資料"])));
+                    }
+                }
+                assert!(root.prepare_close(w, cx));
+                w.remove_window();
+            })
+            .unwrap();
+        }
+    });
+}
+
+#[test]
+#[ignore = "対話デスクトップで GPUI の検証窓を開くため、単独で実行"]
 fn independent_window_saves_preferences_and_restores_previous_split() {
     desktop(async |cx| {
         let dir = tempfile::tempdir().unwrap();

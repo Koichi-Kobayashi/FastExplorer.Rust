@@ -266,7 +266,7 @@ impl Special {
         }
     }
 
-    fn same_members(&self, members: Option<&Arc<Vec<PathBuf>>>) -> bool {
+    pub(super) fn same_members(&self, members: Option<&Arc<Vec<PathBuf>>>) -> bool {
         match (&self.source, members) {
             (Some(Source::Tag(current)), Some(paths)) => Arc::ptr_eq(current, paths),
             (None, None) => true,
@@ -380,7 +380,7 @@ fn recycle_work(
 
 impl Explorer {
     fn ensure_special(&mut self, kind: Virtual, cx: &mut Context<Self>) {
-        // WPF のキーが GPUI のタグ名と一致したときだけ、そのメンバーを表示する。
+        // 表示名が変わっても、仮想パスの固定キーから同じメンバーを参照する。
         // 未登録のキーでもタブは残す。SQLite の読み取りや仮想パスのファイル列挙は行わない。
         let members = navigation::tag_key(self.tab().path())
             .and_then(|key| self.library.borrow().tags.get(key).cloned());

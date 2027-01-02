@@ -403,7 +403,7 @@ impl Explorer {
                                 "\u{e8b7}"
                             };
                             rows.push(Row::Place(
-                                pin_name(path, name, &self.places),
+                                pin_name(path, lib.favorite_label(path, name), &self.places),
                                 code,
                                 path.clone(),
                             ));

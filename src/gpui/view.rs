@@ -325,7 +325,9 @@ impl Explorer {
         let path = self.tab().path();
         let crumbs = if self.tab().history.special().is_some() {
             vec![navigation::Breadcrumb {
-                label: tab_location(path),
+                label: navigation::tag_key(path)
+                    .map(|key| self.library.borrow().tag_label(key).to_owned())
+                    .unwrap_or_else(|| tab_location(path)),
                 path: path.to_owned(),
             }]
         } else {

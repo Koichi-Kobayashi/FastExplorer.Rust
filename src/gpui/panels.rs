@@ -149,12 +149,8 @@ impl Panels {
                                     this.panels.rename_tag = Some(old);
                                 } else {
                                     this.panels.note = None;
-                                    this.panels.tag =
-                                        Some(if this.library.borrow().tags.contains_key(&old) {
-                                            old
-                                        } else {
-                                            text
-                                        });
+                                    this.panels.tag = Some(old);
+                                    this.workspace.update(cx, |_, cx| cx.notify());
                                     field.update(cx, |input, cx| input.set_text(String::new(), cx));
                                 }
                                 this.sync_appearance(cx);
@@ -162,12 +158,12 @@ impl Panels {
                             }
                             let paths = this.selected_paths();
                             let mut library = this.library.borrow_mut();
-                            let key = library
-                                .tags
-                                .keys()
-                                .find(|s| library.tag_label(s) == text)
-                                .cloned()
-                                .unwrap_or(text);
+                            let Some(key) = library.find_or_create_tag(&text) else {
+                                this.panels.note = Some(tr("同じ名前のタグがあります").into());
+                                cx.notify();
+                                return;
+                            };
+                            this.panels.note = None;
                             let tagged = std::sync::Arc::make_mut(
                                 library.tags.entry(key.clone()).or_default(),
                             );
@@ -179,6 +175,7 @@ impl Panels {
                             this.panels.tag = Some(key);
                             field.update(cx, |input, cx| input.set_text(String::new(), cx));
                             drop(library);
+                            this.workspace.update(cx, |_, cx| cx.notify());
                             this.sync_appearance(cx);
                         }
                         Some(Panel::Favorites) => {
@@ -285,6 +282,23 @@ fn recent_sections<'a>(
 }
 
 impl Explorer {
+    #[cfg(test)]
+    pub(super) fn submit_test_tag_name(
+        &mut self,
+        key: &str,
+        name: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_tags(Some(key.into()), w, cx);
+        self.panels.rename_tag = Some(key.into());
+        self.panels.search.update(cx, |field, cx| {
+            field.set_text(name.into(), cx);
+            cx.emit(InputEvent::Submit);
+            cx.emit(InputEvent::Cancel);
+        });
+    }
+
     pub fn row_tags(&self, i: usize) -> String {
         let lib = self.library.borrow();
         if lib.tags.is_empty() {
@@ -661,6 +675,7 @@ impl Explorer {
         let text = self.panels.search.read(cx).text().to_lowercase();
         if panel == Panel::Favorites {
             for (i, (path, name, pinned)) in lib.favorites.iter().enumerate() {
+                let name = lib.favorite_label(path, name);
                 if !name.to_lowercase().contains(&text)
                     && !path.to_string_lossy().to_lowercase().contains(&text)
                 {
