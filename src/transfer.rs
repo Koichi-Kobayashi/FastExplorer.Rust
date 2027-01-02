@@ -191,7 +191,14 @@ impl Plan {
     ) -> Self {
         let routing = Routing::new(&mut paths, &destination, moving, source);
         // 低速な転送先の照会やフォルダーの結合探索を始める前に、選択項目を固定する。
-        let originals = Originals::selected(&paths, &progress);
+        let mut originals = Originals::selected(&paths, &progress);
+        if routing.mode == Mode::Move
+            && let [path] = paths.as_slice()
+            && !progress.cancelled()
+        {
+            // 競合がない単独移動でも、転送先の照会中に元が差し替わることがある。
+            originals.capture(path, &mut ParentCache::default());
+        }
         Self::discover(paths, destination, routing, originals, progress)
     }
 
@@ -214,6 +221,18 @@ impl Plan {
             empty_move: false,
             estimate: notice::Estimate::default(),
         };
+        if plan.routing.mode == Mode::Move && paths.len() == 1 && !plan.layout.progress.cancelled()
+        {
+            plan.drop_location = crate::journal::DropLocation::for_single_move(
+                &plan.destination,
+                &mut ParentCache::default(),
+            );
+            if plan.drop_location.is_none() {
+                plan.layout.blocked =
+                    Some(fill("{0} を確認できません。", plan.destination.display()));
+                return plan;
+            }
+        }
         for source in paths {
             if plan.layout.progress.cancelled() {
                 break;

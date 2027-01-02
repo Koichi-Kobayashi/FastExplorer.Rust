@@ -145,6 +145,40 @@ fn tab_destination_is_checked_again_after_a_conflict_prompt() -> io::Result<()> 
 }
 
 #[test]
+fn a_single_move_preserves_new_occupants_of_the_source_or_destination() -> io::Result<()> {
+    for swap_source in [true, false] {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("資料.txt");
+        let target = root.path().join("転送先");
+        fs::create_dir(&target)?;
+        fs::write(&source, b"initial")?;
+        let plan = Plan::new(vec![source.clone()], target.clone(), true, Some(17));
+        let original = root.path().join("original");
+        if swap_source {
+            fs::rename(&source, &original)?;
+            fs::write(&source, b"changed")?;
+        } else {
+            fs::rename(&target, &original)?;
+            fs::create_dir(&target)?;
+        }
+        let Message::DropDone(done) = plan.execute(&[]) else {
+            panic!()
+        };
+        assert!(done.result.is_err());
+        assert!(done.history.is_empty() && done.tag_paths.is_empty());
+        assert_eq!(fs::read_dir(&target)?.count(), 0);
+        if swap_source {
+            assert_eq!(fs::read(&original)?, b"initial");
+            assert_eq!(fs::read(&source)?, b"changed");
+        } else {
+            assert_eq!(fs::read(&source)?, b"initial");
+            assert_eq!(fs::read_dir(&original)?.count(), 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn replaced_nonconflicting_source_blocks_paste_and_drop_before_any_transfer() -> io::Result<()> {
     for moving in [false, true] {
         for dropping in [false, true] {

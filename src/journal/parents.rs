@@ -91,6 +91,15 @@ pub(crate) struct DropLocation {
 }
 
 impl DropLocation {
+    // 単独移動ではタブへのドロップと違い、転送先の祖先の照合だけが必要。
+    // 作成権限は既存の Shell 操作が確認する。
+    pub(crate) fn for_single_move(folder: &Path, cache: &mut ParentCache) -> Option<Self> {
+        Some(Self {
+            location: cache.capture(folder)?,
+            access: 0,
+        })
+    }
+
     fn ancestors(folder: &Path, cancelled: impl Fn() -> bool) -> io::Result<Vec<Parent>> {
         if !folder.is_absolute() || cancelled() {
             return Err(changed());
@@ -187,10 +196,12 @@ impl DropLocation {
         let mut leases = Vec::new();
         self.location.guard_folder(folder, &mut leases)?;
         // 実際の作成は行わず、必要な追加権限だけをOSに問い合わせる。
-        OpenOptions::new()
-            .access_mode(self.access)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(folder)?;
+        if self.access != 0 {
+            OpenOptions::new()
+                .access_mode(self.access)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(folder)?;
+        }
         Ok(leases)
     }
 }
