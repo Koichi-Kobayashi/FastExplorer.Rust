@@ -175,6 +175,7 @@ fn competing_windows_merge_or_stay_open_for_recovery_and_retry() {
 }
 
 async fn open(mut profile: Profile, launch: Launch, cx: &mut AsyncApp) -> WindowHandle<Explorer> {
+    profile.activate_language();
     let (saved, split, _) = launch.open(&mut profile);
     cx.open_window(window_options(), move |w, cx| {
         cx.new(|cx| {
@@ -191,6 +192,91 @@ async fn open(mut profile: Profile, launch: Launch, cx: &mut AsyncApp) -> Window
     })
     .await
     .unwrap()
+}
+
+#[test]
+#[ignore = "対話デスクトップで GPUI の検証窓を開くため、単独で実行"]
+fn language_survives_split_recreation_child_window_and_restart() {
+    desktop(async |cx| {
+        let dir = tempfile::tempdir().unwrap();
+        let read = || Profile::read(dir.path()).unwrap();
+        read()
+            .write(json!({"LanguageCode":"ja-JP","TabPaths":["tag:品質"]}))
+            .unwrap();
+        let parent = open(read(), Launch::Restore, cx).await;
+        let check = |expected| assert_eq!(crate::language::current().code(), expected);
+        parent
+            .update(cx, |root, w, cx| {
+                check("ja-JP");
+                root.settings(w, cx);
+                root.choose_language(Language::shared("en-US"), cx);
+                assert!(root.accept_settings(w, cx));
+                root.split(w, cx);
+                assert!(root.layout.shown);
+                check("en-US");
+                root.split(w, cx);
+                assert!(!root.layout.shown);
+                root.split(w, cx);
+                root.layout
+                    .right
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |pane, cx| pane.close_pane(w, cx));
+            })
+            .unwrap();
+        parent
+            .update(cx, |root, w, cx| {
+                assert!(root.layout.right.is_none());
+                root.split(w, cx);
+                assert!(root.layout.shown);
+                check("en-US");
+                root.open_folder_window("tag:子".into(), cx);
+            })
+            .unwrap();
+        for _ in 0..100 {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(20))
+                .await;
+            if cx.update(|cx| cx.windows().len() == 2) {
+                break;
+            }
+        }
+        let child = cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .find(|w| *w != parent.into())
+                .unwrap()
+                .downcast::<Explorer>()
+                .unwrap()
+        });
+        parent
+            .update(cx, |root, w, cx| {
+                root.settings(w, cx);
+                root.choose_language(Language::shared("fr-FR"), cx);
+                assert!(root.accept_settings(w, cx));
+            })
+            .unwrap();
+        child
+            .update(cx, |root, w, cx| {
+                root.split(w, cx);
+                assert!(root.layout.shown);
+                check("fr-FR");
+            })
+            .unwrap();
+        request_close(child, cx).await;
+        request_close(parent, cx).await;
+        assert_eq!(read().data["LanguageCode"], "fr-FR");
+        // 再起動前のスレッドの値が残っただけでは合格しないようにする。
+        Language::shared("ja-JP").activate();
+        let restored = open(read(), Launch::Restore, cx).await;
+        restored
+            .update(cx, |root, w, _| {
+                assert!(root.layout.shown && root.layout.right.is_some());
+                check("fr-FR");
+                w.remove_window();
+            })
+            .unwrap();
+    });
 }
 
 #[test]

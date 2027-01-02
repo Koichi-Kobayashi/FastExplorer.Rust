@@ -613,6 +613,7 @@ pub(super) fn run() {
         }
     };
     Application::with_platform(Rc::new(platform)).run(move |cx: &mut App| {
+        profile.activate_language();
         input::bind(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

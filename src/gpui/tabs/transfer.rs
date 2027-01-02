@@ -11,7 +11,7 @@ pub(super) mod slot;
 use super::{Explorer, Group, Page, TabUi, index};
 use crate::{
     gui::{columns::Columns, model::Action, profile::Saved, startup_error, window_options},
-    language::{current, fill},
+    language::fill,
 };
 use gpui::{Context, Window, WindowOptions, prelude::*};
 use std::{path::PathBuf, time::Instant};
@@ -155,7 +155,6 @@ impl Explorer {
                 child.columns = Columns::from_json(&columns);
                 child.columns.options = options;
                 child.profile.data = serde_json::json!({
-                    "LanguageCode": current().code(),
                     "RightSideTabWidth": tab_width,
                     "RightPaneGPUIColumns": columns,
                 });

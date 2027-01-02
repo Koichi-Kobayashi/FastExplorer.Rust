@@ -350,6 +350,12 @@ impl Explorer {
         true
     }
 
+    pub(in crate::gui) fn choose_language(&mut self, lang: Language, cx: &mut Context<Self>) {
+        lang.activate();
+        self.edit_dialog(cx, |d| d.languages = false);
+        cx.refresh_windows();
+    }
+
     fn edit_dialog(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Dialog)) {
         if let Some(dialog) = &mut self.panels.settings {
             f(dialog);
@@ -445,9 +451,7 @@ impl Explorer {
                     line(100 + i, lang.name(), p)
                         .when(lang == crate::language::current(), |d| d.bg(rgb(p.select)))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            lang.activate();
-                            this.edit_dialog(cx, |d| d.languages = false);
-                            cx.refresh_windows();
+                            this.choose_language(lang, cx);
                         })),
                 );
             }

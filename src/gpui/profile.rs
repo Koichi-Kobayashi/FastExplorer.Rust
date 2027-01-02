@@ -157,6 +157,16 @@ fn session_warning(data: &Value, filename: &str) -> Option<String> {
 }
 
 impl Profile {
+    /// 言語は UI スレッド全体で共有する。保存時点の値を読むのは起動時の一度だけ。
+    pub(super) fn activate_language(&self) {
+        self.data["LanguageCode"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(Language::shared)
+            .unwrap_or_else(Language::system)
+            .activate();
+    }
+
     // 同一プロセスの子ウィンドウでは保存先がない。既定パスを推測して表示しない。
     pub(super) fn session_path(&self) -> Option<&Path> {
         self.path.as_deref()
@@ -841,14 +851,6 @@ impl Explorer {
             _ => None,
         };
         self.scheme = Self::scheme(d);
-        if !self.layout.secondary {
-            d["LanguageCode"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(Language::shared)
-                .unwrap_or_else(Language::system)
-                .activate();
-        }
         self.layout.sidebar_width = num(&d["SidebarWidth"], 200., 160., 480.);
         self.layout.tab_width = num(
             &d[if self.layout.secondary {
