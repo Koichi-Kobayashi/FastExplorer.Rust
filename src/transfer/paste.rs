@@ -19,6 +19,7 @@ impl Mode {
 
 pub(super) struct Routing {
     pub mode: Mode,
+    pub by_root: bool,
     pub skipped: usize,
     pub sources: Vec<PathBuf>,
     // 結合で展開した子ではなく、クリップボードに載っていた最上位の移動項目。
@@ -54,6 +55,7 @@ impl Routing {
         });
         Self {
             mode,
+            by_root: request == Request::ByRoot,
             skipped: count - paths.len()
                 + match source {
                     Source::Drop(skipped) => skipped,

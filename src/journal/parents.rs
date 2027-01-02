@@ -91,6 +91,30 @@ pub(crate) struct DropLocation {
 }
 
 impl DropLocation {
+    // 貼り付け・仕分けでは同じ親への複製も許す。ドロップ固有のアクセス検査を
+    // 要求せず、実行までの祖先の差し替えを防ぐための情報だけを記録する。
+    pub(crate) fn for_transfer(folder: &Path, cache: &mut ParentCache) -> Option<Self> {
+        Some(Self {
+            location: cache.capture(folder)?,
+            access: 0,
+        })
+    }
+
+    // 同じドライブ文字の配下でも、ジャンクションやマウント先が別ボリュームなら
+    // 自動判定した移動を実行しない。実行直前に勝手にコピーへ変更することもしない。
+    pub(crate) fn accepts(&self, item: &TransferSource, move_by_root: bool) -> bool {
+        let resolved = |parent: &Parent| parent.target.unwrap_or(parent.entry);
+        if item.kind & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+            && self.location.0.iter().any(|p| p.entry == item.entry || resolved(p) == item.entry)
+        {
+            return false;
+        }
+        !move_by_root || self.location.0.last().is_some_and(|parent| {
+            let dest = resolved(parent);
+            dest.volume == item.entry.volume && item.parent.0.last().map(resolved) != Some(dest)
+        })
+    }
+
     fn ancestors(folder: &Path, cancelled: impl Fn() -> bool) -> io::Result<Vec<Parent>> {
         if !folder.is_absolute() || cancelled() {
             return Err(changed());
@@ -187,10 +211,12 @@ impl DropLocation {
         let mut leases = Vec::new();
         self.location.guard_folder(folder, &mut leases)?;
         // 実際の作成は行わず、必要な追加権限だけをOSに問い合わせる。
-        OpenOptions::new()
-            .access_mode(self.access)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(folder)?;
+        if self.access != 0 {
+            OpenOptions::new()
+                .access_mode(self.access)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(folder)?;
+        }
         Ok(leases)
     }
 }
@@ -413,6 +439,34 @@ impl Guards {
         }
         self.files = files;
         self.locations = Some((step.source.clone(), step.destination.clone()));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[test]
+    fn physical_target_cannot_turn_an_implicit_move_into_cross_volume_deletion() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("移動先");
+        std::fs::create_dir(&folder)?;
+        let file = temp.path().join("元");
+        std::fs::write(&file, b"keep")?;
+        let mut parents = ParentCache::default();
+        let mut item = TransferSource::capture(&file, &mut parents).unwrap();
+        let target = DropLocation::for_transfer(&folder, &mut parents).unwrap();
+        let same = DropLocation::for_transfer(temp.path(), &mut parents).unwrap();
+        assert!(target.accepts(&item,true));
+        assert!(!same.accepts(&item,true));
+        assert!(same.accepts(&item,false));
+        item.entry.volume ^= 1;
+        assert!(!target.accepts(&item,true));
+        assert!(target.accepts(&item,false));
+        let parent = TransferSource::capture(temp.path(),&mut parents).unwrap();
+        assert!(!target.accepts(&parent,false));
+        assert!(!target.accepts(&parent,true));
         Ok(())
     }
 }

@@ -201,7 +201,11 @@ impl Plan {
     ) -> Self {
         let routing = Routing::new(&mut paths, &destination, moving, source);
         // 低速な転送先の照会やフォルダーの結合探索を始める前に、選択項目を固定する。
-        let originals = Originals::selected(&paths, &progress);
+        let mut originals = Originals::selected(&paths, &progress);
+        if routing.mode != Mode::Copy && let [path] = paths.as_slice() {
+            // 単独の移動も転送先への問い合わせ中に同名の別物に変わり得る。
+            originals.capture(path, &mut ParentCache::default());
+        }
         Self::discover(paths, destination, routing, originals, progress)
     }
 
@@ -213,7 +217,7 @@ impl Plan {
         progress: Arc<TransferProgress>,
     ) -> Self {
         let mut plan = Self {
-            drop_location: None,
+            drop_location: crate::journal::DropLocation::for_transfer(&destination, &mut ParentCache::default()),
             routing,
             originals: None,
             paths: Vec::with_capacity(paths.len()),
@@ -223,6 +227,10 @@ impl Plan {
             layout: merge::Layout::new(progress),
             empty_move: false,
             estimate: notice::Estimate::default(),
+        };
+        let Some(destination) = plan.drop_location.clone() else {
+            plan.layout.blocked = Some(fill("{0} を確認できません。",plan.destination.display()));
+            return plan;
         };
         for source in paths {
             if plan.layout.progress.cancelled() {
@@ -234,6 +242,12 @@ impl Plan {
             };
             let target = plan.destination.join(name);
             let moving = plan.routing.mode.moves(&source, &target);
+            if originals.entries.get(&source).and_then(Option::as_ref)
+                .is_some_and(|item| !destination.accepts(item, plan.routing.by_root && moving))
+            {
+                plan.layout.blocked = Some(fill("{0} を確認できません。", plan.destination.display()));
+                break;
+            }
             let existing = if crate::file_drop::same_folder(&source, &target) {
                 None
             } else {

@@ -387,13 +387,13 @@ impl Paste {
         if paths.is_empty() {
             return Ok(Effect::Notice(fill("{0} 件をスキップしました", excluded)));
         }
+        let mut parents = ParentCache::default();
         let location = if origin == Origin::Drop {
-            Some(
-                DropLocation::capture(&folder, &paths, || progress.cancelled())
-                    .map_err(|e| fill("ドロップ先を確認できません。{0}", e))?,
-            )
+            DropLocation::capture(&folder, &paths, || progress.cancelled())
+                    .map_err(|e| fill("ドロップ先を確認できません。{0}", e))?
         } else {
-            None
+            DropLocation::for_transfer(&folder, &mut parents)
+                .ok_or_else(|| fill("{0} を確認できません。", folder.display()))?
         };
         let destination = folder.canonicalize().map_err(|e| e.to_string())?;
         let mut names = HashSet::new();
@@ -408,7 +408,6 @@ impl Paste {
                 duplicates.insert(key);
             }
         }
-        let mut parents = ParentCache::default();
         let mut sources = HashMap::with_capacity(paths.len());
         let mut checked = HashSet::new();
         let mut conflicts = Vec::new();
@@ -424,7 +423,13 @@ impl Paste {
             {
                 return Err(tr("同じ項目が複数回指定されたため、ドロップを中止しました。").into());
             }
-            source.or_insert_with(|| TransferSource::capture(path, &mut parents));
+            let identity = source.or_insert_with(|| TransferSource::capture(path, &mut parents));
+            let moving = mode.moves(path, &folder);
+            if let Some(item) = identity
+                && !location.accepts(item, moving && origin != Origin::ConfirmedSort)
+            {
+                return Err(fill("{0} を確認できません。", folder.display()));
+            }
             let name = path.file_name().ok_or("項目名を取得できません")?;
             let info = path.metadata().map_err(|e| e.to_string())?;
             if info.is_dir()
@@ -435,7 +440,6 @@ impl Paste {
             {
                 return Err(tr("元のフォルダーやその配下には転送できません").into());
             }
-            let moving = mode.moves(path, &folder);
             if moving
                 && let Some(parent) = path.parent()
                 && checked.insert(parent)
@@ -516,7 +520,7 @@ impl Paste {
             },
             conflicts,
             review,
-            location,
+            location: Some(location),
             sources,
             pending,
             replacements: 0,
@@ -890,6 +894,38 @@ impl Paste {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_copy_rejects_recreated_destination_after_conflict_skip() -> io::Result<()> {
+        use std::fs;
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("転送先");
+        let previous = temp.path().join("変更前");
+        let a = temp.path().join("A.txt");
+        let b = temp.path().join("B.txt");
+        fs::create_dir(&folder)?;
+        fs::write(&a, b"first")?;
+        fs::write(&b, b"second")?;
+        fs::write(folder.join("B.txt"), b"existing")?;
+        clipboard::DATA.with_borrow_mut(|d| *d = (vec![a.clone(), b.clone()], false, 117));
+        let Ok(Effect::Ask(Question::Transfer(mut plan))) = Paste::read(folder.clone(), Arc::default(), Some(117)) else {
+            panic!("競合確認")
+        };
+        plan.choose(None, Choice::Skip);
+        assert!(plan.advance());
+        // 比較された B はスキップするため、B の再照合だけでは A の誤配送を防げない。
+        fs::rename(&folder, &previous)?;
+        fs::create_dir(&folder)?;
+        let result = plan.execute();
+        clipboard::DATA.with_borrow_mut(|d| *d = Default::default());
+        assert!(result.is_err());
+        assert_eq!(fs::read(&a)?,b"first");
+        assert_eq!(fs::read(&b)?,b"second");
+        assert_eq!(fs::read(previous.join("B.txt"))?,b"existing");
+        assert_eq!(fs::read_dir(previous)?.count(),1);
+        assert_eq!(fs::read_dir(folder)?.count(),0);
+        Ok(())
+    }
 
     #[test]
     fn cut_retry_moves_only_pending_files_even_if_the_original_name_is_reused() -> io::Result<()> {
