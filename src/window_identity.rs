@@ -21,6 +21,12 @@ fn mark() -> PCWSTR {
     PCWSTR(name.as_ptr())
 }
 
+// ポインターの移動中は、毎回全ウィンドウを列挙せずに直下の窓だけを調べる。
+pub(crate) fn number(hwnd: HWND) -> Option<usize> {
+    let id = unsafe { GetPropW(hwnd, mark()) }.0 as usize;
+    (id != 0).then_some(id)
+}
+
 pub(crate) fn windows() -> Vec<(HWND, usize)> {
     let mut result = Vec::new();
     let data = LPARAM(std::ptr::from_mut(&mut result) as isize);
@@ -52,8 +58,7 @@ impl Drop for Identity {
 unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
     unsafe {
         // EnumWindowsは呼び出し元スレッドで列挙し、戻るまでVecが存在する。
-        let id = GetPropW(hwnd, mark()).0 as usize;
-        if id != 0 {
+        if let Some(id) = number(hwnd) {
             let windows = &mut *(data.0 as *mut Vec<(HWND, usize)>);
             windows.push((hwnd, id));
         }

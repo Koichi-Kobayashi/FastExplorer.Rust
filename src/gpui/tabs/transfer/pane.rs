@@ -5,7 +5,7 @@ use gpui::{Context, Pixels, Point, Window};
 impl Explorer {
     // 右から左へ移す間、右の Entity は既に更新中。左から右を再び借りる
     // any_pane_blocked は使わず、それぞれのペインを一度ずつ確認する。
-    fn pane_allows_tab_drop(&self) -> bool {
+    pub(super) fn pane_allows_tab_drop(&self) -> bool {
         !self.editing
             && !self.tab_ui.popup_open()
             && !self.dialog_open()

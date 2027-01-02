@@ -1,6 +1,7 @@
 //! 同一プロセスではページを複製する。別プロセスには一つのタブだけを渡し、
 //! どちらの方法でも相手が受け取ったことを確認してから元タブを閉じる。
 mod drag;
+pub(super) mod guide;
 mod packet;
 mod pane;
 pub(super) mod peer;

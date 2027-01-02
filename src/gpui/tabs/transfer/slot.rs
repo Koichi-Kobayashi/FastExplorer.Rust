@@ -2,7 +2,7 @@
 //! 縦横とも、表示行の番号と、折りたたんだタブを含む挿入位置は別物。
 use super::{Explorer, Page, TabUi, index};
 use crate::gui::tabs::{Unit, group_range};
-use gpui::{Bounds, Pixels, Point};
+use gpui::{Bounds, Pixels, Point, px};
 
 // 隣接タブの ID・所属・ロック状態。別プロセスからの読み込み中にも
 // タブは閉じたり並べ替えたりできるので、添字の一致だけでは受け取らない。
@@ -48,8 +48,26 @@ impl Slot {
     }
 }
 
+// 表示上の挿入線と実際のドロップ先を同じ判定から求める。
+struct Landing {
+    slot: Slot,
+    marker: Option<Bounds<Pixels>>,
+}
+
 impl Explorer {
     pub(super) fn tab_slot(&self, position: Point<Pixels>) -> Option<Slot> {
+        Some(self.tab_landing(position)?.slot)
+    }
+
+    pub(super) fn tab_marker(&self, position: Point<Pixels>) -> Option<Bounds<Pixels>> {
+        self.tab_landing(position)?.marker
+    }
+
+    pub(super) fn marker_at(&self, bounds: Bounds<Pixels>, after: bool) -> Option<Bounds<Pixels>> {
+        marker(self.vertical, self.tab_strip(), bounds, after)
+    }
+
+    fn tab_landing(&self, position: Point<Pixels>) -> Option<Landing> {
         let scroll = &self.tab_ui.scroll;
         let offset = scroll.offset();
         locate(
@@ -63,6 +81,33 @@ impl Explorer {
     }
 }
 
+fn marker(
+    vertical: bool,
+    strip: Bounds<Pixels>,
+    bounds: Bounds<Pixels>,
+    after: bool,
+) -> Option<Bounds<Pixels>> {
+    if bounds.is_empty() || strip.is_empty() {
+        return None;
+    }
+    // タブ欄の端でも線が欠けないよう、中心を境界から最大 1 DIP 内側に寄せる。
+    // 展開したグループの末尾が画面外の場合は、欄の端に線を残す。
+    let mut line = bounds;
+    if vertical {
+        let edge = if after { bounds.bottom() } else { bounds.top() };
+        line.size.height = px(2.).min(strip.size.height);
+        let last = strip.top() + (strip.size.height - line.size.height);
+        line.origin.y = (edge - px(1.)).clamp(strip.top(), last);
+    } else {
+        let edge = if after { bounds.right() } else { bounds.left() };
+        line.size.width = px(2.).min(strip.size.width);
+        let last = strip.left() + (strip.size.width - line.size.width);
+        line.origin.x = (edge - px(1.)).clamp(strip.left(), last);
+    }
+    let line = line.intersect(&strip);
+    (!line.is_empty()).then_some(line)
+}
+
 fn locate(
     pages: &[Page],
     tabs: &TabUi,
@@ -70,15 +115,30 @@ fn locate(
     strip: Bounds<Pixels>,
     position: Point<Pixels>,
     child: impl Fn(usize) -> Option<Bounds<Pixels>>,
-) -> Option<Slot> {
+) -> Option<Landing> {
     if !strip.contains(&position) {
         return None;
     }
     let axis = |p: Point<Pixels>| if vertical { p.y } else { p.x };
     let at = axis(position);
+    let landing = |slot: Slot, row: usize, after: bool| {
+        // 移動元は未ロック。normalize が同じグループのロックタブを先頭に
+        // 固定するため、そこに重ねたときは最後のロックタブの後ろを示す。
+        let locked = pages[slot.index..]
+            .iter()
+            .take_while(|p| p.tab.locked && p.tab.group == slot.group)
+            .count();
+        let (row, after) = if locked > 0 {
+            (row + usize::from(after) + locked - 1, true)
+        } else {
+            (row, after)
+        };
+        let marker = child(row).and_then(|b| marker(vertical, strip, b, after));
+        Some(Landing { slot, marker })
+    };
     // 縦タブだけ先頭に「タブ」の見出しがある。＋とその先の余白はグループ外。
     if vertical && at < child(0)?.bottom() {
-        return Some(Slot::new(pages, 0, None, true));
+        return landing(Slot::new(pages, 0, None, true), 1, false);
     }
     let items = tabs.items(pages);
     let start = usize::from(vertical);
@@ -87,7 +147,11 @@ fn locate(
         return None;
     }
     if at >= axis(add.origin) {
-        return Some(Slot::new(pages, pages.len(), None, true));
+        return landing(
+            Slot::new(pages, pages.len(), None, true),
+            start + items.len(),
+            false,
+        );
     }
     // 画面外の行は除き、部分的に見えている行は見える範囲を二分する。
     // 行間の余白も、通常版と同様に最寄りの見出しを基準とする。
@@ -100,24 +164,24 @@ fn locate(
         let center = axis(visible.center());
         // 端に数 px だけ見える行の中心が隣の行を奪わないよう、直下の行を優先する。
         if at >= axis(visible.origin) && at < axis(visible.bottom_right()) {
-            nearest = Some((unit, center));
+            nearest = Some((unit, center, start + i));
             break;
         }
-        if nearest.is_none_or(|(_, old)| (at - center).abs() < (at - old).abs()) {
-            nearest = Some((unit, center));
+        if nearest.is_none_or(|(_, old, _)| (at - center).abs() < (at - old).abs()) {
+            nearest = Some((unit, center, start + i));
         }
     }
-    let (unit, center) = nearest?;
+    let (unit, center, row) = nearest?;
     match unit {
-        Unit::Tab(id) => Slot::at_tab(pages, index(pages, id)?, at > center),
+        Unit::Tab(id) => {
+            let after = at > center;
+            landing(Slot::at_tab(pages, index(pages, id)?, after)?, row, after)
+        }
         Unit::Group(id) => {
-            let end = group_range(pages, id)?.end;
-            Some(Slot::new(
-                pages,
-                end,
-                Some(id),
-                tabs.groups.get(&id)?.expanded,
-            ))
+            let range = group_range(pages, id)?;
+            let expanded = tabs.groups.get(&id)?.expanded;
+            let last = if expanded { row + range.len() } else { row };
+            landing(Slot::new(pages, range.end, Some(id), expanded), last, true)
         }
     }
 }
@@ -126,7 +190,7 @@ fn locate(
 mod tests {
     use super::*;
     use crate::gui::tabs::Group;
-    use gpui::{point, px, size};
+    use gpui::{point, size};
 
     fn pages() -> Vec<Page> {
         (1..=3)
@@ -152,11 +216,17 @@ mod tests {
         };
         assert!(hit(199., 100.).is_none());
         assert!(hit(201., 79.).is_none());
-        assert_eq!(hit(203., 100.).unwrap().index, 1);
-        assert_eq!(hit(218., 100.).unwrap().index, 2);
-        assert_eq!(hit(229., 100.).unwrap().index, 2);
-        assert_eq!(hit(301., 100.).unwrap().index, 3);
-        assert_eq!(hit(499., 100.).unwrap().index, 3);
+        for (x, index, line) in [
+            (203., 1, 200.),
+            (218., 2, 219.),
+            (229., 2, 219.),
+            (301., 3, 319.),
+            (499., 3, 319.),
+        ] {
+            let landing = hit(x, 100.).unwrap();
+            assert_eq!(landing.slot.index, index);
+            assert_eq!(landing.marker, Some(rect(line, 2.)));
+        }
         assert!(hit(500., 100.).is_none());
     }
 
@@ -188,18 +258,26 @@ mod tests {
                 },
             )
         };
-        assert_eq!(hit(&tabs, 10.).unwrap().index, 0);
-        let header = hit(&tabs, 72.).unwrap();
+        let line = |y| Some(Bounds::new(point(px(0.), px(y)), size(px(150.), px(2.))));
+        let caption = hit(&tabs, 10.).unwrap();
+        assert_eq!(caption.slot.index, 0);
+        assert_eq!(caption.marker, line(33.));
+        let collapsed = hit(&tabs, 72.).unwrap();
+        assert_eq!(collapsed.marker, line(98.));
+        let header = collapsed.slot;
         assert_eq!((header.index, header.group), (3, Some(8)));
         assert!(header.valid(&pages, &tabs));
-        assert_eq!(hit(&tabs, 110.).unwrap().group, None);
+        assert_eq!(hit(&tabs, 110.).unwrap().slot.group, None);
         tabs.groups.get_mut(&8).unwrap().expanded = true;
         assert!(!header.valid(&pages, &tabs));
-        assert_eq!(hit(&tabs, 110.), Slot::at_tab(&pages, 1, false));
-        assert_eq!(hit(&tabs, 130.), Slot::at_tab(&pages, 1, true));
-        assert_eq!(hit(&tabs, 158.).unwrap().group, Some(8));
-        assert_eq!(hit(&tabs, 178.).unwrap().group, None);
-        assert_eq!(hit(&tabs, 290.).unwrap().index, 3);
+        assert_eq!(hit(&tabs, 72.).unwrap().marker, line(166.));
+        let slot = |y| hit(&tabs, y).map(|landing| landing.slot);
+        assert_eq!(slot(110.), Slot::at_tab(&pages, 1, false));
+        assert_eq!(slot(130.), Slot::at_tab(&pages, 1, true));
+        assert_eq!(slot(158.).unwrap().group, Some(8));
+        assert_eq!(slot(178.).unwrap().group, None);
+        assert_eq!(slot(290.).unwrap().index, 3);
+        assert_eq!(hit(&tabs, 290.).unwrap().marker, line(169.));
     }
 
     #[test]
@@ -227,7 +305,70 @@ mod tests {
                 ))
             },
         );
-        assert_eq!(hit, Slot::at_tab(&pages, 0, false));
+        assert_eq!(
+            hit.map(|landing| landing.slot),
+            Slot::at_tab(&pages, 0, false)
+        );
+    }
+
+    #[test]
+    fn marker_follows_the_fixed_tabs_and_stays_inside_the_strip() {
+        let mut pages = pages();
+        pages[0].tab.locked = true;
+        pages[1].tab.locked = true;
+        let tabs = TabUi::new(1);
+        let hit = |width, x| {
+            locate(
+                &pages,
+                &tabs,
+                false,
+                Bounds::new(point(px(40.), px(12.)), size(px(width), px(30.))),
+                point(px(x), px(20.)),
+                |i| {
+                    Some(Bounds::new(
+                        point(px(40. + i as f32 * 100.), px(10.)),
+                        size(px(100.), px(35.)),
+                    ))
+                },
+            )
+            .and_then(|landing| landing.marker)
+        };
+        let line = |x| Some(Bounds::new(point(px(x), px(12.)), size(px(2.), px(30.))));
+        assert_eq!(hit(400., 45.), line(239.));
+        assert_eq!(hit(400., 115.), line(239.));
+        assert_eq!(hit(180., 45.), line(218.));
+        assert_eq!(hit(180., 205.), line(218.));
+    }
+
+    #[test]
+    fn scrolled_group_header_points_to_the_clipped_group_end() {
+        let mut pages = pages();
+        let mut tabs = TabUi::new(1);
+        pages[1].tab.group = Some(8);
+        pages[2].tab.group = Some(8);
+        tabs.groups.insert(
+            8,
+            Group {
+                expanded: true,
+                ..Group::default()
+            },
+        );
+        let strip = Bounds::new(point(px(440.), px(130.)), size(px(180.), px(50.)));
+        let landing = locate(&pages, &tabs, true, strip, point(px(530.), px(135.)), |i| {
+            Some(Bounds::new(
+                point(px(445.), px(50. + i as f32 * 34.)),
+                size(px(170.), px(31.)),
+            ))
+        })
+        .unwrap();
+        assert_eq!((landing.slot.index, landing.slot.group), (3, Some(8)));
+        assert_eq!(
+            landing.marker,
+            Some(Bounds::new(
+                point(px(445.), px(178.)),
+                size(px(170.), px(2.))
+            ))
+        );
     }
 
     #[test]

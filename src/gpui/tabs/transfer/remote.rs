@@ -139,7 +139,7 @@ impl Explorer {
                 });
             }
         });
-        self.remote.inbox = inbox::Inbox::install(hwnd, key, task);
+        self.remote.inbox = inbox::Inbox::install(hwnd, key, task, cx);
     }
 
     fn prepare_incoming(&self, bytes: &[u8], cx: &App) -> Option<(Incoming, Option<Job>)> {

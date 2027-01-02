@@ -37,7 +37,19 @@ fn logical(position: POINT, dpi: u32) -> Option<Point<Pixels>> {
     ))
 }
 
-fn top_window(at: POINT) -> Option<HWND> {
+pub(super) fn screen_point(window: &Window, position: Point<Pixels>) -> Option<(HWND, POINT)> {
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
+    else {
+        return None;
+    };
+    let source = HWND(handle.hwnd.get() as *mut _);
+    let mut at = physical(position, window.scale_factor());
+    unsafe { ClientToScreen(source, &mut at) }
+        .as_bool()
+        .then_some((source, at))
+}
+
+pub(super) fn top_window(at: POINT) -> Option<HWND> {
     let child = unsafe { WindowFromPoint(at) };
     if child.is_invalid() {
         return None;
@@ -85,17 +97,10 @@ impl Explorer {
             self.drop_in_window(i, event.position, window, cx);
             return;
         }
-        let Ok(RawWindowHandle::Win32(handle)) =
-            HasWindowHandle::window_handle(window).map(|h| h.as_raw())
-        else {
+        // 現在のカーソル位置ではなく、ボタンを離した瞬間の位置を固定する。
+        let Some((source, at)) = screen_point(window, event.position) else {
             return;
         };
-        let source = HWND(handle.hwnd.get() as *mut _);
-        // 現在のカーソル位置ではなく、ボタンを離した瞬間の位置を固定する。
-        let mut at = physical(event.position, window.scale_factor());
-        if !unsafe { ClientToScreen(source, &mut at) }.as_bool() {
-            return;
-        }
         if let Some(target) = top_window(at) {
             if target == source {
                 return;
@@ -110,10 +115,7 @@ impl Explorer {
                 return self.send_remote(i, peer, true, Some(at), cx);
             }
             // 別の窓が受け取りを拒否した場合に、予期しない新規窓を開かない。
-            if crate::window_identity::windows()
-                .iter()
-                .any(|(h, _)| *h == target)
-            {
+            if crate::window_identity::number(target).is_some() {
                 return;
             }
         }

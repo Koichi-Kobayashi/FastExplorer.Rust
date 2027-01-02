@@ -372,8 +372,8 @@ mod tests {
         assert!(encode(&page, &tabs, None).is_err());
         assert!(decode(&vec![0; LIMIT + 1]).is_err());
         assert!(split(vec![1; LIMIT + 1]).is_err());
-        assert!(split(b"{}\0".to_vec()).is_err());
-        assert!(split(b"\0[]".to_vec()).is_err());
+        assert!(split(Vec::from(b"{}\0")).is_err());
+        assert!(split(Vec::from(b"\0[]")).is_err());
         for path in ["tag:", "relative", "shell:Unknown", "C:\\bad\0name"] {
             assert!(encode(&Page::new(1, path.into()), &tabs, None).is_err());
         }

@@ -1,5 +1,6 @@
 //! ウィンドウごとに一つの受け口を登録する。Win32 のコールバックでは
-//! 通知の番号だけを保管し、GPUI やパイプには直接触れない。
+//! 通知の番号とプレビュー座標だけを保管し、GPUI やパイプには直接触れない。
+use super::super::{Explorer, guide};
 use crate::tab_transport::REQUEST;
 use std::{
     cell::RefCell,
@@ -8,7 +9,7 @@ use std::{
     task::{Poll, Waker},
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::IsWindowVisible,
@@ -19,9 +20,21 @@ use windows::Win32::{
 struct Queue {
     request: Option<(u32, u64)>,
     waiting: Option<Waker>,
+    preview: Option<(usize, Option<POINT>)>,
+    preview_waiting: Option<Waker>,
 }
 
 impl Queue {
+    // 移動中は最新の座標だけを描画する。受け渡し要求とは独立に処理し、
+    // ほかの窓から遅れて届いた解除通知では新しいプレビューを消さない。
+    fn preview(&mut self, sender: usize, at: Option<POINT>) -> Option<Waker> {
+        if sender == 0 || (at.is_none() && self.preview.is_some_and(|(owner, _)| owner != sender)) {
+            return None;
+        }
+        self.preview = Some((sender, at));
+        self.preview_waiting.take()
+    }
+
     fn offer(&mut self, sender: u32, token: u64) -> Option<Waker> {
         // 並行要求で先着の通知を上書きしない。応答のない送り側は元タブを残す。
         if self.request.is_some() || sender == 0 || sender == std::process::id() {
@@ -44,8 +57,17 @@ unsafe extern "system" fn callback(
     key: usize,
     _: usize,
 ) -> LRESULT {
-    if msg == REQUEST && unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        let wake = QUEUES.with_borrow_mut(|map| map.get_mut(&key)?.offer(w.0 as u32, l.0 as u64));
+    if matches!(msg, REQUEST | guide::SHOW | guide::CLEAR)
+        && (msg == guide::CLEAR || unsafe { IsWindowVisible(hwnd) }.as_bool())
+    {
+        let wake = QUEUES.with_borrow_mut(|map| {
+            let queue = map.get_mut(&key)?;
+            if msg == REQUEST {
+                queue.offer(w.0 as u32, l.0 as u64)
+            } else {
+                queue.preview(w.0, (msg == guide::SHOW).then(|| guide::unpack(l)))
+            }
+        });
         if let Some(waker) = wake {
             waker.wake();
         }
@@ -58,6 +80,7 @@ pub(super) struct Inbox {
     hwnd: HWND,
     key: usize,
     _task: gpui::Task<()>,
+    _preview: gpui::Task<()>,
 }
 
 impl Inbox {
@@ -65,17 +88,50 @@ impl Inbox {
         self.hwnd
     }
 
-    pub(super) fn install(hwnd: HWND, key: usize, task: gpui::Task<()>) -> Option<Self> {
+    pub(super) fn install(
+        hwnd: HWND,
+        key: usize,
+        task: gpui::Task<()>,
+        cx: &mut gpui::Context<Explorer>,
+    ) -> Option<Self> {
         if !unsafe { SetWindowSubclass(hwnd, Some(callback), key, 0) }.as_bool() {
             return None;
         }
         QUEUES.with_borrow_mut(|map| map.insert(key, Queue::default()));
+        let preview = cx.spawn(async move |this, cx| {
+            while let Some((sender, at)) = next_preview(key).await {
+                if this
+                    .update(cx, |root, cx| root.show_tab_guide(sender, at, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         Some(Self {
             hwnd,
             key,
             _task: task,
+            _preview: preview,
         })
     }
+}
+
+async fn next_preview(key: usize) -> Option<(usize, Option<POINT>)> {
+    poll_fn(|cx| {
+        QUEUES.with_borrow_mut(|map| {
+            let Some(queue) = map.get_mut(&key) else {
+                return Poll::Ready(None);
+            };
+            if let Some(preview) = queue.preview.take() {
+                Poll::Ready(Some(preview))
+            } else {
+                queue.preview_waiting = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+    })
+    .await
 }
 
 pub(super) async fn next(key: usize) -> Option<(u32, u64)> {
@@ -107,6 +163,21 @@ impl Drop for Inbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_hover_is_independent_of_pending_tab_transfers() {
+        let mut queue = Queue::default();
+        let sender = std::process::id().wrapping_add(1);
+        queue.offer(sender, 44);
+        queue.preview(1, Some(POINT { x: 5, y: 12 }));
+        let at = POINT { x: -10, y: 25 };
+        queue.preview(2, Some(at));
+        queue.preview(1, None);
+        assert_eq!(queue.preview, Some((2, Some(at))));
+        queue.preview(2, None);
+        assert_eq!(queue.preview, Some((2, None)));
+        assert_eq!(queue.request, Some((sender, 44)));
+    }
 
     #[test]
     fn pending_requests_are_not_overwritten_or_shared_between_windows() {

@@ -2,6 +2,7 @@
 //! 入力はテスト用 GPUI インスタンスにだけ渡す。OS のマウスや利用者の設定は操作しない。
 use super::*;
 use crate::gui::{
+    model::Action,
     profile::{Saved, Workspace},
     window_options,
 };
@@ -17,6 +18,7 @@ use std::{
 };
 
 const CHILD: &str = "FAST_EXPLORER_GPUI_TEST_DROP_POINT";
+const FILES: &str = "FAST_EXPLORER_GPUI_TEST_TAB_DIR";
 
 async fn open(
     cx: &mut AsyncApp,
@@ -33,9 +35,17 @@ async fn open(
     let window = cx
         .open_window(options, move |window, cx| {
             cx.new(|cx| {
-                let mut saved = Saved::new(Default::default());
-                // ホーム同士でも移動したタブを識別できるようにする。
+                let folder = std::env::var_os(FILES).filter(|_| std::env::var_os(CHILD).is_some());
+                let mut saved = Saved::new(folder.clone().unwrap_or_default().into());
                 saved.pages[0].tab.show_hidden = !target;
+                if folder.is_some() {
+                    let tab = &mut saved.pages[0].tab;
+                    let result = tab.request(Action::Refresh).unwrap().run();
+                    assert!(tab.apply(result));
+                    assert_eq!(tab.len(), 3);
+                    tab.select(0, false, false);
+                    tab.select(2, true, false);
+                }
                 let mut app = Explorer::new(saved, Instant::now(), false, workspace, window, cx);
                 app.setup_appearance(&serde_json::Value::Null);
                 app.vertical = target;
@@ -78,11 +88,12 @@ fn destination(target: WindowHandle<Explorer>, right: bool, cx: &mut AsyncApp) -
         .unwrap()
 }
 
-fn gesture(
+async fn gesture(
     source: WindowHandle<Explorer>,
     right: bool,
     mut at: POINT,
     cancel: bool,
+    preview: Option<(WindowHandle<Explorer>, bool)>,
     cx: &mut AsyncApp,
 ) {
     let (start, hwnd) = source
@@ -97,11 +108,11 @@ fn gesture(
         .unwrap();
     assert!(unsafe { ScreenToClient(hwnd, &mut at) }.as_bool());
     // 借用中の Explorer にイベントが再入しないよう、窓だけを借りて入力する。
+    let end = logical(at, unsafe { GetDpiForWindow(hwnd) }).unwrap();
+    let button = MouseButton::Left;
+    let modifiers = Default::default();
     AnyWindowHandle::from(source)
         .update(cx, |_, window, cx| {
-            let end = logical(at, unsafe { GetDpiForWindow(hwnd) }).unwrap();
-            let button = MouseButton::Left;
-            let modifiers = Default::default();
             window.dispatch_event(
                 PlatformInput::MouseDown(MouseDownEvent {
                     position: start,
@@ -123,6 +134,37 @@ fn gesture(
                 );
             }
             assert!(cx.has_active_drag());
+        })
+        .unwrap();
+    // 受け取り側のメッセージループに挿入線の描画機会を与える。
+    cx.background_executor()
+        .timer(Duration::from_millis(160))
+        .await;
+    if let Some((target, to_right)) = preview {
+        target
+            .read_with(cx, |root, cx| {
+                let right = root.layout.right.as_ref().unwrap().read(cx);
+                let (pane, other) = if to_right {
+                    (right, root)
+                } else {
+                    (root, right)
+                };
+                let (_, line) = pane.tab_ui.guide.expect("挿入線が表示されませんでした");
+                assert!(other.tab_ui.guide.is_none());
+                if pane.vertical {
+                    assert_eq!(line.size.height, px(2.));
+                    assert!(line.bottom() < tab_center(pane).y);
+                } else {
+                    let scroll = &pane.tab_ui.scroll;
+                    let second = scroll.bounds_for_item(1).unwrap() + scroll.offset();
+                    assert_eq!(line.size.width, px(2.));
+                    assert!(line.left() > second.center().x);
+                }
+            })
+            .unwrap();
+    }
+    AnyWindowHandle::from(source)
+        .update(cx, |_, window, cx| {
             if cancel {
                 window.dispatch_event(
                     PlatformInput::KeyDown(gpui::KeyDownEvent {
@@ -146,10 +188,36 @@ fn gesture(
             assert!(!cx.has_active_drag());
         })
         .unwrap();
+    if let Some((target, _)) = preview {
+        cx.background_executor()
+            .timer(Duration::from_millis(100))
+            .await;
+        target
+            .read_with(cx, |root, cx| {
+                assert!(root.tab_ui.guide.is_none());
+                assert!(
+                    root.layout
+                        .right
+                        .as_ref()
+                        .unwrap()
+                        .read(cx)
+                        .tab_ui
+                        .guide
+                        .is_none()
+                );
+            })
+            .unwrap();
+    }
 }
 
-async fn send(source: WindowHandle<Explorer>, at: POINT, cx: &mut AsyncApp) {
-    gesture(source, false, at, true, cx);
+async fn send(
+    source: WindowHandle<Explorer>,
+    at: POINT,
+    target: Option<WindowHandle<Explorer>>,
+    cx: &mut AsyncApp,
+) {
+    let preview = target.map(|t| (t, true));
+    gesture(source, false, at, true, preview, cx).await;
     cx.background_executor()
         .timer(Duration::from_millis(120))
         .await;
@@ -159,7 +227,7 @@ async fn send(source: WindowHandle<Explorer>, at: POINT, cx: &mut AsyncApp) {
             assert!(!pane.remote.sending());
         })
         .unwrap();
-    gesture(source, false, at, false, cx);
+    gesture(source, false, at, false, preview, cx).await;
     for _ in 0..100 {
         if !source
             .read_with(cx, |root, _| root.remote.sending())
@@ -196,7 +264,15 @@ async fn move_between_panes(target: WindowHandle<Explorer>, cx: &mut AsyncApp) {
     // 同じ番号のタブが左右にある状態から往復する。
     for from_right in [false, true] {
         let at = destination(target, !from_right, cx);
-        gesture(target, from_right, at, false, cx);
+        gesture(
+            target,
+            from_right,
+            at,
+            false,
+            Some((target, !from_right)),
+            cx,
+        )
+        .await;
         cx.background_executor()
             .timer(Duration::from_millis(150))
             .await;
@@ -209,6 +285,39 @@ async fn move_between_panes(target: WindowHandle<Explorer>, cx: &mut AsyncApp) {
                 let dest = if from_right { root } else { right };
                 assert_eq!(dest.active, 0);
                 assert!(dest.tab().show_hidden);
+                assert_eq!(dest.tab().selection_count(), 2);
+            })
+            .unwrap();
+    }
+}
+
+async fn horizontal_reorder(target: WindowHandle<Explorer>, cx: &mut AsyncApp) {
+    target
+        .update(cx, |root, _, cx| {
+            root.vertical = false;
+            cx.notify();
+        })
+        .unwrap();
+    cx.background_executor()
+        .timer(Duration::from_millis(180))
+        .await;
+    // 同じペインの 1 枚目を 2 枚目の後ろへ。繰り返すと元の順序に戻る。
+    for expected in [1, 0] {
+        let at = target
+            .update(cx, |root, window, _| {
+                let scroll = &root.tab_ui.scroll;
+                let second = scroll.bounds_for_item(1).unwrap() + scroll.offset();
+                screen_point(window, second.intersect(&root.tab_strip()).center())
+                    .unwrap()
+                    .1
+            })
+            .unwrap();
+        gesture(target, false, at, false, Some((target, false)), cx).await;
+        target
+            .read_with(cx, |root, _| {
+                assert_eq!(root.pages.len(), 2);
+                assert_eq!(root.active, expected);
+                assert_eq!(root.tab().selection_count(), 2);
             })
             .unwrap();
     }
@@ -225,12 +334,12 @@ async fn detach(target: WindowHandle<Explorer>, cx: &mut AsyncApp) {
             at
         })
         .unwrap();
-    gesture(target, false, at, true, cx);
+    gesture(target, false, at, true, None, cx).await;
     cx.background_executor()
         .timer(Duration::from_millis(150))
         .await;
     assert_eq!(cx.update(|cx| cx.windows().len()), 1);
-    gesture(target, false, at, false, cx);
+    gesture(target, false, at, false, None, cx).await;
     for _ in 0..60 {
         cx.background_executor()
             .timer(Duration::from_millis(50))
@@ -259,6 +368,7 @@ async fn detach(target: WindowHandle<Explorer>, cx: &mut AsyncApp) {
             let detached = child.read(cx).unwrap();
             assert_eq!(detached.pages.len(), 1);
             assert!(detached.tab().show_hidden);
+            assert!(detached.tab().selected(0) && detached.tab().selected(2));
             assert_eq!(detached.workspace.entity_id(), root.workspace.entity_id());
         })
         .unwrap();
@@ -270,36 +380,52 @@ async fn run(cx: &mut AsyncApp) {
     if let Ok(value) = std::env::var(CHILD) {
         let [x, y]: [i32; 2] = serde_json::from_str(&value).unwrap();
         let source = open(cx, workspace, false).await;
-        send(source, POINT { x, y }, cx).await;
+        send(source, POINT { x, y }, None, cx).await;
         return;
     }
     let target = open(cx, workspace.clone(), true).await;
+    let files = tempfile::tempdir().unwrap();
+    for i in 1..=3 {
+        std::fs::write(files.path().join(format!("{i}資料😀.txt")), []).unwrap();
+    }
     for right in [true, false] {
         let at = destination(target, right, cx);
         if right {
             let source = open(cx, workspace.clone(), false).await;
-            send(source, at, cx).await;
+            send(source, at, Some(target), cx).await;
         } else {
             // 同じテストバイナリの独立した GPUI から、非アクティブな左側へ送る。
-            let status = cx
-                .background_executor()
-                .spawn(async move {
-                    Command::new(std::env::current_exe().unwrap())
-                        .args([
-                            "--ignored",
-                            "--exact",
-                            concat!(module_path!(), "::drag_between_windows")
-                                .split_once("::")
-                                .unwrap()
-                                .1,
-                            "--nocapture",
-                        ])
-                        .env(CHILD, format!("[{},{}]", at.x, at.y))
-                        .status()
-                })
-                .await
-                .unwrap();
-            assert!(status.success());
+            let folder = files.path().to_owned();
+            let status = cx.background_executor().spawn(async move {
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        concat!(module_path!(), "::drag_between_windows")
+                            .split_once("::")
+                            .unwrap()
+                            .1,
+                        "--nocapture",
+                    ])
+                    .env(CHILD, format!("[{},{}]", at.x, at.y))
+                    .env(FILES, folder)
+                    .status()
+            });
+            let mut previewed = false;
+            for _ in 0..150 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                if target
+                    .read_with(cx, |root, _| root.tab_ui.guide.is_some())
+                    .unwrap()
+                {
+                    previewed = true;
+                    break;
+                }
+            }
+            assert!(status.await.unwrap().success());
+            assert!(previewed, "別プロセスからの挿入線を確認できませんでした");
         }
         target
             .read_with(cx, |root, cx| {
@@ -313,10 +439,17 @@ async fn run(cx: &mut AsyncApp) {
                 assert_eq!(pane.active, 0);
                 assert!(pane.tab().show_hidden);
                 assert!(!pane.pages[1].tab.show_hidden);
+                assert!(pane.tab_ui.guide.is_none());
+                if !right {
+                    assert_eq!(pane.tab().selection_count(), 2);
+                    assert!(pane.tab().selected(0) && pane.tab().selected(2));
+                    assert_eq!(pane.tab().entry(2).unwrap().name, "3資料😀.txt");
+                }
             })
             .unwrap();
     }
     move_between_panes(target, cx).await;
+    horizontal_reorder(target, cx).await;
     detach(target, cx).await;
     target.update(cx, |_, w, _| w.remove_window()).unwrap();
 }

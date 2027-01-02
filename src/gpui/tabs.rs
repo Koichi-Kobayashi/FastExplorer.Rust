@@ -75,6 +75,7 @@ pub(super) struct TabUi {
     remote_peers: Vec<crate::tab_transport::Peer>,
     // ドラッグ表示の寿命を越えて、前の操作を次のファイルドロップに持ち越さない。
     tab_drag: Option<gpui::WeakEntity<Drag>>,
+    guide: Option<(usize, gpui::Bounds<Pixels>)>,
     scroll: ScrollHandle,
 }
 
@@ -89,6 +90,7 @@ impl TabUi {
             popup: None,
             remote_peers: Vec::new(),
             tab_drag: None,
+            guide: None,
             scroll: ScrollHandle::new(),
         }
     }
@@ -973,6 +975,7 @@ fn dot(c: [u8; 3]) -> Div {
 
 #[derive(Clone)]
 struct Drag {
+    route: transfer::guide::Route,
     owner: EntityId,
     unit: Unit,
     label: String,
@@ -1086,6 +1089,7 @@ impl Explorer {
             Unit::Group(id) => ("tab-group", id),
         };
         let drag = Drag {
+            route: Default::default(),
             owner: cx.entity_id(),
             unit,
             label,
@@ -1144,6 +1148,7 @@ impl Explorer {
             .p(px(6.))
             .border_color(rgb(p.line))
             .track_scroll(&self.tab_ui.scroll)
+            .on_drag_move(cx.listener(Self::preview_tab))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_tab))
             .when(self.vertical, |d| {
                 d.flex_col()
@@ -1287,6 +1292,19 @@ impl Explorer {
             .on_click(cx.listener(|this, _, window, cx| this.add(PathBuf::new(), window, cx)));
         tabs.child(Self::tab_drop(add, None, p, cx))
             .child(self.tab_ui.external_hover.watch_end())
+            .when_some(self.tab_ui.guide, |tabs, (_, line)| {
+                // 絶対座標で最後に重ね、タブの幅やスクロールの添字を変えない。
+                tabs.child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            window.paint_quad(gpui::fill(line, rgb(p.accent)).corner_radii(px(1.)));
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+            })
     }
 }
 
