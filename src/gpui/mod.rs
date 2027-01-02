@@ -171,7 +171,8 @@ impl Explorer {
                 }
                 InputEvent::Submit => {
                     let value = field.read(cx).text().to_owned();
-                    this.submit_path(&value, cx);
+                    this.submit_path(&value, window, cx);
+                    return;
                 }
                 InputEvent::Cancel => this.completion.clear(),
             }

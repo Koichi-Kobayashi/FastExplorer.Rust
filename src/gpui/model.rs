@@ -211,6 +211,29 @@ impl Tab {
         copy
     }
 
+    /// アドレス入力の列挙が失敗しても、元のタブの履歴・選択・処理中の読み込みを残す。
+    pub(super) fn prepare_address(
+        &self,
+        action: Action,
+        next_id: u64,
+        cancel: Arc<AtomicBool>,
+    ) -> Option<(Self, Job)> {
+        let mut draft = if let Some(path) = self.locked_target(&action) {
+            let mut tab = Self::new(next_id, path);
+            tab.group = self.group;
+            tab
+        } else {
+            let mut tab = self.duplicate(self.id);
+            // 同じタブ ID で旧フォルダーの遅延応答を受け取らないよう世代も引き継ぐ。
+            tab.generation = self.generation;
+            tab
+        };
+        let mut job = draft.request(action)?;
+        draft.pending.as_mut()?.cancelled = cancel.clone();
+        job.cancelled = cancel;
+        Some((draft, job))
+    }
+
     pub(super) fn matches_copy(&self, copy: &Self) -> bool {
         !self.loading
             && !copy.loading

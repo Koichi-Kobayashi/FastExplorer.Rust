@@ -111,6 +111,88 @@ fn keyboard_refresh_preserves_scroll_selection_and_filter_enter() {
     });
 }
 
+#[test]
+#[ignore = "GPUI 検証窓を単独で実行"]
+fn invalid_address_preserves_the_current_selection_and_forward_history() {
+    desktop(async |cx| {
+        let dir = tempfile::tempdir().unwrap();
+        let b = dir.path().join("B");
+        let c = dir.path().join("C");
+        let file = c.join("資料.txt");
+        std::fs::create_dir(&b).unwrap();
+        std::fs::create_dir(&c).unwrap();
+        std::fs::write(b.join("残す.txt"), b"").unwrap();
+        std::fs::write(&file, b"").unwrap();
+        let win = folder(dir.path().into(), cx).await;
+        for action in [
+            Action::Visit(b.clone()),
+            Action::Visit(c.clone()),
+            Action::Back,
+        ] {
+            win.update(cx, |app, _, cx| app.go(action, cx)).unwrap();
+            wait_for_list(win, cx).await;
+        }
+        win.update(cx, |app, _, _| app.pages[0].tab.select(0, false, false))
+            .unwrap();
+        key(win, "ctrl-l", false, cx);
+        let missing = dir.path().join("存在しない");
+        for path in [&missing, &file] {
+            let value = path.to_string_lossy();
+            win.update(cx, |app, _, cx| {
+                assert!(app.editing);
+                app.address.update(cx, |field, cx| {
+                    field.set_text(value.to_string(), cx);
+                    cx.emit(super::InputEvent::Changed);
+                });
+            })
+            .unwrap();
+            cx.background_executor()
+                .timer(Duration::from_millis(65))
+                .await;
+            key(win, "enter", false, cx);
+            for _ in 0..100 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+                if win
+                    .read_with(cx, |app, _| {
+                        !app.editing
+                            || app
+                                .completion
+                                .status
+                                .as_deref()
+                                .is_some_and(|s| s != crate::language::tr("読み込み中…"))
+                    })
+                    .unwrap()
+                {
+                    break;
+                }
+            }
+            win.read_with(cx, |app, cx| {
+                let tab = app.tab();
+                assert!(tab.error.is_none());
+                assert!(tab.selected(0));
+                if path == &missing {
+                    assert!(app.editing);
+                    assert_eq!(app.address.read(cx).text(), value);
+                    assert_ne!(
+                        app.completion.status.as_deref().unwrap(),
+                        crate::language::tr("読み込み中…")
+                    );
+                    assert_eq!(tab.path(), b);
+                    assert_eq!(tab.history.forward(), Some(c.as_path()));
+                } else {
+                    assert!(!app.editing);
+                    assert_eq!(tab.path(), c);
+                    assert_eq!(tab.history.back(), Some(b.as_path()));
+                }
+            })
+            .unwrap();
+        }
+        win.update(cx, |_, w, _| w.remove_window()).unwrap();
+    });
+}
+
 pub(super) fn key(
     window: gpui::WindowHandle<super::Explorer>,
     name: &'static str,

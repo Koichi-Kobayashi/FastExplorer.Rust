@@ -20,6 +20,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct Completion {
     cancelled: Arc<AtomicBool>,
+    pub(super) status: Option<String>,
     rows: Vec<Suggestion>,
     index: Option<usize>,
 }
@@ -81,33 +82,39 @@ impl Explorer {
         .detach();
     }
 
-    pub(super) fn submit_path(&mut self, value: &str, cx: &mut Context<Self>) {
+    pub(super) fn submit_path(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
         let value = self
             .completion
             .index
             .and_then(|i| self.completion.rows.get(i))
             .map_or(value, |s| s.text.as_str());
-        if completion::unquote(value).is_empty() {
-            self.go(Action::Visit(PathBuf::new()), cx);
-            return;
-        }
-        let Some(path) = completion::resolve(self.tab().history.current(), value) else {
-            self.pages[self.active].tab.error =
+        let value = completion::unquote(value);
+        let path = if value.is_empty() {
+            Some(PathBuf::new())
+        } else {
+            completion::resolve(self.tab().history.current(), value)
+        };
+        let directory = value.ends_with(['\\', '/']);
+        self.completion.clear();
+        let Some(path) = path else {
+            self.completion.status =
                 Some(crate::language::tr("有効なパスを入力してください").into());
             cx.notify();
             return;
         };
-        if fast_explorer::navigation::virtual_place(&path).is_some()
-            || value.trim_matches('"').ends_with(['\\', '/'])
+        if path.as_os_str().is_empty() || fast_explorer::navigation::virtual_place(&path).is_some()
         {
             self.go(Action::Visit(path), cx);
+            self.focus_list(window, cx);
             return;
         }
-        // ファイルへのパスを貼り付けても実行せず、その親で項目を選択する。
+        // 入力し直すかフォーカスを移した場合は、列挙中でも古い応答を破棄する。
+        self.completion.status = Some(crate::language::tr("読み込み中…").into());
+        cx.notify();
         let id = self.tab().id;
         let token = self.completion.cancelled.clone();
         let task = cx.background_spawn(async move {
-            if path.is_file() {
+            if !directory && path.is_file() {
                 Action::Reveal(path)
             } else {
                 Action::Visit(path)
@@ -115,14 +122,71 @@ impl Explorer {
         });
         cx.spawn(async move |this, cx| {
             let action = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if id == this.tab().id && Arc::ptr_eq(&token, &this.completion.cancelled) {
-                    this.go(action, cx);
+            let Ok(Some((mut draft, work))) = this.update(cx, |app, cx| {
+                if token.load(Ordering::Relaxed) || !app.editing || id != app.tab().id {
+                    return None;
                 }
+                let (draft, job) = app
+                    .tab()
+                    .prepare_address(action, app.next_id, token.clone())?;
+                if draft.id != id {
+                    app.next_id += 1;
+                }
+                let job = job
+                    .with_folder_order(app.general.explorer_order)
+                    .with_tags(&app.library.borrow());
+                Some((draft, cx.background_spawn(async move { job.run() })))
+            }) else {
+                return;
+            };
+            let outcome = work.await;
+            let reveal = outcome.reveal;
+            if !draft.apply(outcome) {
+                return;
+            }
+            let _ = this.update_in(cx, |app, window, cx| {
+                if token.load(Ordering::Relaxed)
+                    || !app.editing
+                    || id != app.tab().id
+                    || !app.address.read(cx).focus_handle(cx).is_focused(window)
+                    || app.dialog_open()
+                {
+                    return;
+                }
+                if let Some(error) = draft.error.take() {
+                    app.completion.status = Some(error);
+                    cx.notify();
+                    return;
+                }
+                app.panels.clear_transient();
+                draft.group = app.tab().group;
+                if draft.id != id {
+                    let mut page = super::Page::new(draft.id, PathBuf::new());
+                    page.tab = draft;
+                    app.insert_page(app.active + 1, page, cx);
+                    app.focus_list(window, cx);
+                } else {
+                    let page = &mut app.pages[app.active];
+                    page.tab = draft;
+                    page.scroll = gpui::UniformListScrollHandle::new();
+                    page.restore_y = 0.;
+                    app.activate(app.active, window, cx);
+                }
+                if let Some(row) = reveal {
+                    app.pages[app.active].scroll.scroll_to_item(
+                        app.tab().line(row) / app.columns.items_per_row(),
+                        gpui::ScrollStrategy::Nearest,
+                    );
+                }
+                super::profile::Library::remember(
+                    &mut app.library.borrow_mut().recent,
+                    app.tab().path().to_owned(),
+                );
             });
         })
         .detach();
     }
+
     fn complete_address(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = self.completion.rows.get(i) else {
             return;

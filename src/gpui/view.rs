@@ -548,7 +548,11 @@ impl Explorer {
         }
         let tab = self.tab();
         let count = tab.selection_count();
-        let status = if let Some(err) = &self.profile.warning {
+        let status = if self.editing
+            && let Some(message) = &self.completion.status
+        {
+            message.clone()
+        } else if let Some(err) = &self.profile.warning {
             err.clone()
         } else if let Some(s) = self.remote.status() {
             s.to_owned()
