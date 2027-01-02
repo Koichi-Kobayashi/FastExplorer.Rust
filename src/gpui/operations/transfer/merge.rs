@@ -3,6 +3,10 @@
 mod safety;
 
 impl Layout {
+    pub(super) fn child_target(&self, source: &Path) -> Option<PathBuf> {
+        Some(self.targets.get(source)?.join(source.file_name()?))
+    }
+
     // 比較画面の準備中にも、両方の親が列挙時と同じ実体であることを保証する。
     pub(super) fn hold_parents(
         &self,

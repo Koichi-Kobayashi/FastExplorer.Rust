@@ -1,12 +1,11 @@
-//! 固定ディスク上の同名フォルダー1対をコピー・移動する。通常の「両方保持」は従来どおり。
+//! 固定ディスク上の同名フォルダーの組をコピー・移動する。通常の「両方保持」は従来どおり。
 //! 結合を選んでから子を確認し、認識できない木を Shell の暗黙の結合へ渡さない。
 use super::*;
 use crate::{interop::file::upper, journal::guard_directory};
 
 pub(super) struct Plan {
     pub(super) active: bool,
-    pub(super) source: PathBuf,
-    pub(super) target: PathBuf,
+    pub(super) roots: Vec<(PathBuf, PathBuf)>,
     layout: merge::Layout,
     versions: HashMap<PathBuf, Version>,
 }
@@ -16,37 +15,53 @@ const LIMIT: &str = "結合の確認上限を超えました。小分けに転�
 
 impl Plan {
     pub(super) fn inspect(
-        source: &Path,
+        paths: &[PathBuf],
         folder: &Path,
-        conflict: &Conflict,
+        conflicts: &[Conflict],
         progress: Arc<shell::TransferProgress>,
     ) -> Option<Self> {
-        let target = folder.join(source.file_name()?);
-        if conflict.from?.attrs & FILE_ATTRIBUTE_DIRECTORY.0 == 0
-            || conflict.to?.attrs & FILE_ATTRIBUTE_DIRECTORY.0 == 0
-            || conflict.from?.same_directory(conflict.to?)
-            || !merge::local_folder(source)
-            || !merge::local_folder(&target)
-        {
+        if paths.is_empty() || paths.len() != conflicts.len() || paths.len() > copies::MAX_ITEMS {
             return None;
         }
-        let a = source.canonicalize().ok()?;
-        let b = target.canonicalize().ok()?;
-        if nested(&a, &b) || nested(&b, &a) {
+        let mut roots = Vec::with_capacity(paths.len());
+        let mut unique = HashSet::new();
+        for (index, (source, conflict)) in paths.iter().zip(conflicts).enumerate() {
+            let target = folder.join(source.file_name()?);
+            if progress.cancelled()
+                || conflict.index != index
+                || conflict.from?.attrs & FILE_ATTRIBUTE_DIRECTORY.0 == 0
+                || conflict.to?.attrs & FILE_ATTRIBUTE_DIRECTORY.0 == 0
+                || conflict.from?.same_directory(conflict.to?)
+                || !merge::local_folder(source)
+                || !merge::local_folder(&target)
+            {
+                return None;
+            }
+            for path in [source, &target] {
+                if !unique.insert(PathBuf::from(upper(path.canonicalize().ok()?.to_str()?))) {
+                    return None;
+                }
+            }
+            roots.push((source.clone(), target));
+        }
+        // 別の組の転送先も含めて親子関係を排除し、同じ木を二度操作しない。
+        if unique
+            .iter()
+            .any(|p| p.ancestors().skip(1).any(|parent| unique.contains(parent)))
+        {
             return None;
         }
         Some(Self {
             active: false,
-            source: source.to_owned(),
-            target,
+            roots,
             layout: merge::Layout::new(progress),
             versions: HashMap::new(),
         })
     }
     pub(super) fn destination(&self, source: &Path) -> std::result::Result<PathBuf, String> {
-        Ok(self
-            .target
-            .join(source.strip_prefix(&self.source).map_err(|_| UNSAFE)?))
+        self.layout
+            .child_target(source)
+            .ok_or_else(|| UNSAFE.into())
     }
     pub(super) fn question(&self, paste: &Paste) -> (&'static str, String, &'static str) {
         let skipped = paste
@@ -126,7 +141,9 @@ impl Plan {
 
 impl Paste {
     pub(super) fn can_merge(&self) -> bool {
-        self.choosing() && self.merge.as_ref().is_some_and(|m| !m.active)
+        self.choosing()
+            && self.pending == self.conflicts.len()
+            && self.merge.as_ref().is_some_and(|m| !m.active)
     }
 
     pub(super) fn merging(&self) -> bool {
@@ -139,20 +156,27 @@ impl Paste {
             return Err(UNSAFE.into());
         }
         let plan = self.merge.as_mut().ok_or(UNSAFE)?;
-        let [initial] = self.conflicts.as_slice() else {
-            return Err(UNSAFE.into());
-        };
-        if Version::read(&plan.source).ok() != initial.from
-            || Version::read(&plan.target).ok() != initial.to
-        {
-            return Err(UNSAFE.into());
-        }
-        let Some(files) = plan.layout.expand(&plan.source, &plan.target) else {
+        let mut files = Vec::new();
+        let mut parents = ParentCache::default();
+        for ((source, target), initial) in plan.roots.iter().zip(&self.conflicts) {
             check_cancel(&self.progress)?;
-            return Err(plan.layout.blocked.clone().unwrap_or_else(|| UNSAFE.into()));
-        };
-        if plan.layout.delegated().len() != 0 {
-            return Err(LIMIT.into());
+            let identity = TransferSource::capture(source, &mut parents).ok_or(UNSAFE)?;
+            if self.sources.get(source).and_then(Option::as_ref) != Some(&identity)
+                || Version::read(source).ok() != initial.from
+                || Version::read(target).ok() != initial.to
+            {
+                return Err(UNSAFE.into());
+            }
+            let Some(children) = plan.layout.expand(source, target) else {
+                check_cancel(&self.progress)?;
+                return Err(plan.layout.blocked.clone().unwrap_or_else(|| UNSAFE.into()));
+            };
+            if plan.layout.delegated().len() != 0
+                || files.len().saturating_add(children.len()) > copies::MAX_ITEMS
+            {
+                return Err(LIMIT.into());
+            }
+            files.extend(children);
         }
         if files.is_empty() && self.mode == Mode::Copy {
             return Ok(Effect::Notice("コピーする項目はありません".into()));
@@ -218,7 +242,7 @@ impl Paste {
                     && TransferSource::capture(path, &mut ParentCache::default()) == *entry
             })
         });
-        if !check(&plan.source) {
+        if plan.roots.iter().any(|(source, _)| !check(source)) {
             return Err(UNSAFE.into());
         }
         for (path, version) in &plan.versions {
@@ -229,10 +253,13 @@ impl Paste {
         }
         let mut guards = Guards::default();
         let mut rows = self.conflicts.into_iter().peekable();
-        let mut folders = HashSet::from([self.folder.clone(), plan.target.clone()]);
-        if moving {
-            folders.insert(plan.source.clone());
-            folders.insert(plan.source.parent().ok_or(UNSAFE)?.to_owned());
+        let mut folders = HashSet::from([self.folder.clone()]);
+        for (source, target) in &plan.roots {
+            folders.insert(target.clone());
+            if moving {
+                folders.insert(source.clone());
+                folders.insert(source.parent().ok_or(UNSAFE)?.to_owned());
+            }
         }
         let empty_tree = moving && self.paths.is_empty();
         let (mut fresh, mut both, mut replace) = (Vec::new(), Vec::new(), Vec::new());
@@ -299,17 +326,25 @@ impl Paste {
             }
             Ok::<(), String>(())
         })();
-        // 子の一部だけが移動できたときは、元の親を次の貼り付け対象に残す。
-        if moving
-            && let Some(sequence) = self.sequence
-            && done.removed.iter().any(|step| step.from == plan.source)
+        // 完了した最上位フォルダーだけを再貼り付けから除外する。
+        let mut completed_roots = Vec::new();
+        if moving {
+            let removed: HashSet<_> = done.removed.iter().map(|step| &step.from).collect();
+            for (source, target) in &plan.roots {
+                if removed.contains(source) {
+                    completed_roots.push(source.clone());
+                    done.created
+                        .insert(target.file_name().ok_or(UNSAFE)?.to_owned());
+                }
+            }
+        }
+        let remaining = moving && completed_roots.len() < plan.roots.len();
+        if let Some(sequence) = self.sequence
+            && !completed_roots.is_empty()
         {
-            crate::cut::COMPLETED.mark(
-                sequence,
-                vec![plan.source.clone()],
-                clipboard::clipboard_sequence,
-            );
-            if outcome.is_ok()
+            crate::cut::COMPLETED.mark(sequence, completed_roots, clipboard::clipboard_sequence);
+            if !remaining
+                && outcome.is_ok()
                 && self.excluded == 0
                 && skipped == 0
                 && done.confirmed == fresh.len() + both.len() + self.replacements
@@ -330,9 +365,7 @@ impl Paste {
             note.push_str(" / ");
             note.push_str(&fill("空の移動元フォルダーを {0} 件整理しました", removed));
         }
-        if moving
-            && !matches!(plan.source.symlink_metadata(),Err(e) if e.kind()==ErrorKind::NotFound)
-        {
+        if remaining {
             note.push_str(" / ");
             note.push_str(tr("移動元のフォルダーが残っています"));
         }
@@ -349,15 +382,7 @@ impl Paste {
             record: Arc::new(done.history),
             extra_moves: done.tag_paths,
             note,
-            select: Some(After::Transferred(
-                self.folder,
-                plan.target
-                    .file_name()
-                    .filter(|_| done.confirmed > 0 || removed > 0)
-                    .map(ToOwned::to_owned)
-                    .into_iter()
-                    .collect(),
-            )),
+            select: Some(After::Transferred(self.folder, done.created)),
         })
     }
 }
@@ -384,6 +409,182 @@ mod tests {
             fs::create_dir_all(dir.join("月別"))?;
         }
         Ok((root, from, to))
+    }
+
+    fn batch(paths: &[PathBuf], dest: &Path, moving: bool) -> Box<Paste> {
+        let Effect::Ask(Question::Transfer(plan)) =
+            Paste::prepare(paths.to_vec(), dest.to_owned(), moving, Origin::Drop).unwrap()
+        else {
+            panic!("フォルダーの確認が必要です")
+        };
+        assert!(plan.can_merge());
+        let Effect::Ask(Question::Transfer(plan)) = plan.review_merge().unwrap() else {
+            panic!("結合前の確認が必要です")
+        };
+        plan
+    }
+
+    fn two_pairs() -> io::Result<(tempfile::TempDir, [PathBuf; 2], PathBuf)> {
+        let (root, a, to) = move_pair()?;
+        let b = root.path().join("元/画像");
+        let dest = to.parent().unwrap().to_owned();
+        fs::create_dir_all(b.join("月別"))?;
+        fs::create_dir_all(dest.join("画像/月別"))?;
+        for source in [&a, &b] {
+            fs::write(
+                source.join("月別/同名.txt"),
+                source.file_name().unwrap().to_string_lossy().as_bytes(),
+            )?;
+        }
+        Ok((root, [a, b], dest))
+    }
+
+    #[test]
+    fn two_roots_share_one_undo_and_redo_including_empty_parents() -> io::Result<()> {
+        let (_root, paths, dest) = two_pairs()?;
+        let mut plan = batch(&paths, &dest, true);
+        assert!(plan.advance());
+        let Effect::Changed {
+            record,
+            select: Some(After::Transferred(_, names)),
+            note,
+            ..
+        } = plan.execute().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(names.len(), 2, "{note}");
+        assert_eq!(record.len(), 6, "{note}");
+        let mut history = crate::journal::History::default();
+        history.record(record);
+        for redo in [false, true] {
+            let report = history.job(redo).unwrap()();
+            assert_eq!(report.done.len(), 6, "{}", report.note());
+            history.finish(redo, &report);
+            for path in &paths {
+                let name = path.file_name().unwrap();
+                let target = dest.join(name).join("月別/同名.txt");
+                assert_eq!(path.exists(), !redo);
+                assert_eq!(target.exists(), redo);
+                assert_eq!(
+                    fs::read_to_string(if redo {
+                        target
+                    } else {
+                        path.join("月別/同名.txt")
+                    })?,
+                    name.to_string_lossy()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn two_roots_keep_independent_choices_and_retry_only_the_skipped_move() -> io::Result<()> {
+        for moving in [false, true] {
+            let (_root, paths, dest) = two_pairs()?;
+            for name in ["資料", "画像"] {
+                fs::write(dest.join(name).join("月別/同名.txt"), b"old")?;
+            }
+            let mut plan = batch(&paths, &dest, moving);
+            assert_eq!(plan.pending, 2);
+            plan.choose(Some(0), Choice::Replace);
+            plan.choose(Some(1), Choice::Skip);
+            assert!(!plan.advance());
+            assert!(plan.advance());
+            let Effect::Changed {
+                select: Some(After::Transferred(_, names)),
+                note,
+                ..
+            } = plan.execute().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(names, HashSet::from(["資料".into()]), "{note}");
+            assert_eq!(paths[0].exists(), !moving, "{note}");
+            assert!(paths[1].exists());
+            let first = dest.join("資料/月別/同名.txt");
+            let second = dest.join("画像/月別/同名.txt");
+            assert_eq!(fs::read_to_string(&first)?, "資料");
+            assert_eq!(fs::read(&second)?, b"old");
+            if moving {
+                let mut retry = batch(&paths[1..], &dest, true);
+                retry.choose(None, Choice::Replace);
+                assert!(!retry.advance());
+                assert!(retry.advance());
+                retry.execute().unwrap();
+                assert_eq!(fs::read_to_string(&second)?, "画像");
+                assert_eq!(fs::read_to_string(&first)?, "資料");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cut_resumes_after_partial_cleanup_without_touching_recreated_source() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let _serial = clipboard::CUT_TEST.lock().unwrap();
+        let (_root, paths, dest) = two_pairs()?;
+        let seq = 243;
+        clipboard::DATA.with_borrow_mut(|d| *d = (paths.to_vec(), true, seq));
+        let prepare = || {
+            let Ok(Effect::Ask(Question::Transfer(plan))) =
+                Paste::read(dest.clone(), Arc::default(), Some(seq))
+            else {
+                panic!("結合先の比較")
+            };
+            let Ok(Effect::Ask(Question::Transfer(mut plan))) = plan.review_merge() else {
+                panic!("結合の確認")
+            };
+            assert!(plan.advance());
+            plan
+        };
+        let first = prepare();
+        // 逆順の整理で2組目の処理後に、1組目の親だけ共有違反になる。
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&paths[0])?;
+        let Effect::Changed { record, note, .. } = first.execute().unwrap() else {
+            panic!()
+        };
+        drop(held);
+        assert_eq!(record.len(), 5, "{note}");
+        assert!(paths[0].exists() && !paths[1].exists(), "{note}");
+        assert_eq!(clipboard::clipboard_sequence(), seq);
+        fs::create_dir(&paths[1])?;
+        fs::write(paths[1].join("別件.txt"), b"keep")?;
+        let retry = prepare();
+        assert_eq!(retry.merge.as_ref().unwrap().roots.len(), 1);
+        retry.execute().unwrap();
+        assert!(!paths[0].exists());
+        assert_eq!(fs::read(paths[1].join("別件.txt"))?, b"keep");
+        assert!(clipboard::clipboard_read()?.0.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn changed_second_root_aborts_before_first_write() -> io::Result<()> {
+        for source in [false, true] {
+            let (root, paths, dest) = two_pairs()?;
+            let mut plan = batch(&paths, &dest, true);
+            assert!(plan.advance());
+            let path = if source {
+                paths[1].clone()
+            } else {
+                dest.join("画像")
+            };
+            fs::rename(&path, root.path().join("退避"))?;
+            fs::create_dir_all(path.join("月別"))?;
+            assert!(plan.execute().is_err());
+            assert!(paths[0].join("月別/同名.txt").exists());
+            assert!(!dest.join("資料/月別/同名.txt").exists());
+        }
+        Ok(())
     }
 
     fn move_plan(from: &Path, to: &Path) -> Box<Paste> {

@@ -629,29 +629,31 @@ impl Paste {
         let mut body = div().flex().flex_col().gap(px(GAP)).min_w_0();
         if let Some(plan) = self.merge.as_ref().filter(|plan| plan.active) {
             // パスは要約から切り離す。長い名前でも左右が入れ替わらず、末尾まで確認できる。
-            for (label, path) in [
-                ("転送元", &plan.source),
-                (
-                    if self.mode == Mode::Move {
-                        "移動先"
-                    } else {
-                        "コピー先"
-                    },
-                    &plan.target,
-                ),
-            ] {
-                body = body.child(
-                    div()
-                        .flex_none()
-                        .min_w_0()
-                        .p(px(10.))
-                        .bg(rgb(p.bar))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(rgb(p.line))
-                        .child(div().text_color(rgb(p.accent)).child(tr(label)))
-                        .child(div().child(path.to_string_lossy().into_owned())),
-                );
+            for (source, target) in &plan.roots {
+                for (label, path) in [
+                    ("転送元", source),
+                    (
+                        if self.mode == Mode::Move {
+                            "移動先"
+                        } else {
+                            "コピー先"
+                        },
+                        target,
+                    ),
+                ] {
+                    body = body.child(
+                        div()
+                            .flex_none()
+                            .min_w_0()
+                            .p(px(10.))
+                            .bg(rgb(p.bar))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(p.line))
+                            .child(div().text_color(rgb(p.accent)).child(tr(label)))
+                            .child(div().child(path.to_string_lossy().into_owned())),
+                    );
+                }
             }
         }
         (
@@ -707,7 +709,8 @@ impl Paste {
                         div().flex_1().min_w_0().truncate().child(
                             self.merge
                                 .as_ref()
-                                .and_then(|plan| plan.active.then_some(plan.target.as_path()))
+                                .filter(|plan| plan.active && plan.roots.len() == 1)
+                                .map(|plan| plan.roots[0].1.as_path())
                                 .unwrap_or(&self.folder)
                                 .to_string_lossy()
                                 .into_owned(),

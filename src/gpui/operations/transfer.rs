@@ -32,6 +32,8 @@ mod clipboard {
 #[cfg(test)]
 mod clipboard {
     use super::*;
+    // クリップボード本体はスレッド別だが、移動済みの記録だけはプロセスで共有する。
+    pub(super) static CUT_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
     thread_local! {
         pub(super) static DATA: std::cell::RefCell<(Vec<PathBuf>, bool, u32)> = Default::default();
     }
@@ -504,9 +506,8 @@ impl Paste {
         } else {
             None
         };
-        let merge = if paths.len() == 1 && pending == 1 {
-            folder_merge::Plan::inspect(&paths[0], &folder, &conflicts[0], progress.clone())
-                .map(Box::new)
+        let merge = if paths.len() == pending && !matches!(mode, Mode::Mixed { .. }) {
+            folder_merge::Plan::inspect(&paths, &folder, &conflicts, progress.clone()).map(Box::new)
         } else {
             None
         };
@@ -934,6 +935,7 @@ mod tests {
 
     #[test]
     fn cut_retry_moves_only_pending_files_even_if_the_original_name_is_reused() -> io::Result<()> {
+        let _serial = clipboard::CUT_TEST.lock().unwrap();
         use std::fs;
         for (i, choice) in [Choice::Skip, Choice::Replace].into_iter().enumerate() {
             let root = tempfile::tempdir()?;
@@ -1419,8 +1421,8 @@ mod tests {
             else {
                 panic!("複数の同名フォルダーの確認が必要です");
             };
-            // 1対用の結合やファイル用の一括置換には委譲できない。
-            assert!(plan.merge.is_none());
+            // 明示的な結合だけを許し、ファイル用の一括置換には委譲しない。
+            assert!(plan.can_merge());
             plan.choose(None, Choice::Replace);
             assert_eq!((plan.pending, plan.replacements), (2, 0));
             assert!(!plan.advance());
