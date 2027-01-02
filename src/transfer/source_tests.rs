@@ -33,7 +33,13 @@ fn mixed_volume_cancel_keeps_only_the_published_copy_and_first_move() -> io::Res
         true,
         0,
     );
-    assert_eq!(plan.routing.mode, Mode::Mixed { moves: 2, copies: 1 });
+    assert_eq!(
+        plan.routing.mode,
+        Mode::Mixed {
+            moves: 2,
+            copies: 1
+        }
+    );
     plan.track_moves = true;
     let mut receipts = plan.receipts(false);
     let check = receipts.check_source.take().unwrap();
@@ -146,31 +152,33 @@ fn tab_destination_is_checked_again_after_a_conflict_prompt() -> io::Result<()> 
 
 #[test]
 fn a_single_move_preserves_new_occupants_of_the_source_or_destination() -> io::Result<()> {
-    for swap_source in [true,false] {
+    for swap_source in [true, false] {
         let root = tempfile::tempdir()?;
         let source = root.path().join("資料.txt");
         let target = root.path().join("転送先");
         fs::create_dir(&target)?;
-        fs::write(&source,b"initial")?;
-        let plan = Plan::new(vec![source.clone()],target.clone(),true,Some(17));
+        fs::write(&source, b"initial")?;
+        let plan = Plan::new(vec![source.clone()], target.clone(), true, Some(17));
         let original = root.path().join("original");
         if swap_source {
-            fs::rename(&source,&original)?;
-            fs::write(&source,b"changed")?;
+            fs::rename(&source, &original)?;
+            fs::write(&source, b"changed")?;
         } else {
-            fs::rename(&target,&original)?;
+            fs::rename(&target, &original)?;
             fs::create_dir(&target)?;
         }
-        let Message::DropDone(done) = plan.execute(&[]) else { panic!() };
+        let Message::DropDone(done) = plan.execute(&[]) else {
+            panic!()
+        };
         assert!(done.result.is_err());
         assert!(done.history.is_empty() && done.tag_paths.is_empty());
-        assert_eq!(fs::read_dir(&target)?.count(),0);
+        assert_eq!(fs::read_dir(&target)?.count(), 0);
         if swap_source {
-            assert_eq!(fs::read(&original)?,b"initial");
-            assert_eq!(fs::read(&source)?,b"changed");
+            assert_eq!(fs::read(&original)?, b"initial");
+            assert_eq!(fs::read(&source)?, b"changed");
         } else {
-            assert_eq!(fs::read(&source)?,b"initial");
-            assert_eq!(fs::read_dir(&original)?.count(),0);
+            assert_eq!(fs::read(&source)?, b"initial");
+            assert_eq!(fs::read_dir(&original)?.count(), 0);
         }
     }
     Ok(())

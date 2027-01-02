@@ -108,7 +108,13 @@ mod tests {
         let route = Routing::new(&mut paths, target, true, Source::Cut(7));
         assert_eq!(route.skipped, 1);
         assert_eq!(route.sources.len(), 2);
-        assert_eq!(route.mode, Mode::Mixed { moves: 2, copies: 1 });
+        assert_eq!(
+            route.mode,
+            Mode::Mixed {
+                moves: 2,
+                copies: 1
+            }
+        );
         let [(false, copies), (true, moves)] = route.mode.split(paths, target) else {
             panic!()
         };
@@ -164,7 +170,13 @@ mod tests {
             vec![remote.clone(), local.clone()],
         ] {
             let route = Routing::new(&mut paths, target, true, Source::Drop(0));
-            assert_eq!(route.mode, Mode::Mixed { moves: 1, copies: 1 });
+            assert_eq!(
+                route.mode,
+                Mode::Mixed {
+                    moves: 1,
+                    copies: 1
+                }
+            );
             assert_eq!(route.sources, [PathBuf::from(r"C:\元")]);
             assert!(!route.needs_receipts());
             assert!(!route.mode.moves(&remote.join("子"), target));

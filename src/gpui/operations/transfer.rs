@@ -378,7 +378,10 @@ impl Paste {
         if !crate::file_drop::file_path(&folder) || !folder.is_dir() {
             return Err(tr("転送先のフォルダーが見つかりません").into());
         }
-        if paths.iter().any(|path| !crate::file_drop::file_path(path) || path.file_name().is_none()) {
+        if paths
+            .iter()
+            .any(|path| !crate::file_drop::file_path(path) || path.file_name().is_none())
+        {
             return Err(tr("転送元のパスを確認できません").into());
         }
         let count = paths.len();
@@ -390,7 +393,7 @@ impl Paste {
         let mut parents = ParentCache::default();
         let location = if origin == Origin::Drop {
             DropLocation::capture(&folder, &paths, || progress.cancelled())
-                    .map_err(|e| fill("ドロップ先を確認できません。{0}", e))?
+                .map_err(|e| fill("ドロップ先を確認できません。{0}", e))?
         } else {
             DropLocation::for_transfer(&folder, &mut parents)
                 .ok_or_else(|| fill("{0} を確認できません。", folder.display()))?
@@ -908,7 +911,9 @@ mod tests {
         fs::write(&b, b"second")?;
         fs::write(folder.join("B.txt"), b"existing")?;
         clipboard::DATA.with_borrow_mut(|d| *d = (vec![a.clone(), b.clone()], false, 117));
-        let Ok(Effect::Ask(Question::Transfer(mut plan))) = Paste::read(folder.clone(), Arc::default(), Some(117)) else {
+        let Ok(Effect::Ask(Question::Transfer(mut plan))) =
+            Paste::read(folder.clone(), Arc::default(), Some(117))
+        else {
             panic!("競合確認")
         };
         plan.choose(None, Choice::Skip);
@@ -919,11 +924,11 @@ mod tests {
         let result = plan.execute();
         clipboard::DATA.with_borrow_mut(|d| *d = Default::default());
         assert!(result.is_err());
-        assert_eq!(fs::read(&a)?,b"first");
-        assert_eq!(fs::read(&b)?,b"second");
-        assert_eq!(fs::read(previous.join("B.txt"))?,b"existing");
-        assert_eq!(fs::read_dir(previous)?.count(),1);
-        assert_eq!(fs::read_dir(folder)?.count(),0);
+        assert_eq!(fs::read(&a)?, b"first");
+        assert_eq!(fs::read(&b)?, b"second");
+        assert_eq!(fs::read(previous.join("B.txt"))?, b"existing");
+        assert_eq!(fs::read_dir(previous)?.count(), 1);
+        assert_eq!(fs::read_dir(folder)?.count(), 0);
         Ok(())
     }
 

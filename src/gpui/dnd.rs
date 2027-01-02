@@ -2,8 +2,8 @@
 //! Windows Shell に引き渡す。どちらもクリップボードには触れない。
 use super::{Explorer, model::Tab, operations::Command, view::Palette};
 pub(super) mod inbound;
-use crate::language::{item_count, tr};
 use crate::file_drop::{blocked, file_path};
+use crate::language::{item_count, tr};
 #[path = "../file_drop/policy.rs"]
 mod policy;
 use fast_explorer::shell::menu::Prepared;
@@ -274,9 +274,9 @@ fn snapshot(tab: &Tab, row: usize) -> Vec<PathBuf> {
 fn allowed(paths: &[PathBuf], folder: &Path) -> bool {
     !paths.is_empty()
         && file_path(folder)
-        && paths.iter().all(|path| {
-            path.file_name().is_some() && file_path(path) && !blocked(path, folder)
-        })
+        && paths
+            .iter()
+            .all(|path| path.file_name().is_some() && file_path(path) && !blocked(path, folder))
 }
 
 fn exportable(paths: &[PathBuf]) -> bool {

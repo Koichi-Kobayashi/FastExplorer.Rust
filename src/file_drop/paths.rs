@@ -76,10 +76,21 @@ mod tests {
 
     #[test]
     fn both_frontends_reject_unsafe_drop_paths_and_ancestor_aliases() {
-        for invalid in [r"C:A", r"C:\a\..\b", r"C:\a:stream", r"\\.\PhysicalDrive0", "C:\\a\0b"] {
+        for invalid in [
+            r"C:A",
+            r"C:\a\..\b",
+            r"C:\a:stream",
+            r"\\.\PhysicalDrive0",
+            "C:\\a\0b",
+        ] {
             assert!(!file_path(Path::new(invalid)), "{invalid}");
         }
-        for valid in [r"C:\A", r"\\?\C:\A", r"\\host\share\a", r"\\?\UNC\host\share\A"] {
+        for valid in [
+            r"C:\A",
+            r"\\?\C:\A",
+            r"\\host\share\a",
+            r"\\?\UNC\host\share\A",
+        ] {
             assert!(file_path(Path::new(valid)), "{valid}");
         }
         let src = Path::new(r"C:\Été\資料");

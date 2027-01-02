@@ -75,26 +75,62 @@ mod tests {
         for (destination, here, local, remote) in [
             (r"C:\out", r"c:\OUT\keep", r"c:\src\a", r"D:\src\b"),
             (r"C:\out", r"C:\out\keep", r"C:\src\a", r"\\host\data\b"),
-            (r"\\srv\資料\out", r"\\srv\資料\OUT\keep", r"\\SRV\資料\src\a", r"\\srv\別\b"),
-            (r"\\srv\data\out", r"\\srv\data\out\keep", r"\\SRV\DATA\src\a", r"\\other\data\b"),
-            (r"\\srv\data\out", r"\\srv\data\out\keep", r"\\srv\data\src\a", r"C:\src\b"),
+            (
+                r"\\srv\資料\out",
+                r"\\srv\資料\OUT\keep",
+                r"\\SRV\資料\src\a",
+                r"\\srv\別\b",
+            ),
+            (
+                r"\\srv\data\out",
+                r"\\srv\data\out\keep",
+                r"\\SRV\DATA\src\a",
+                r"\\other\data\b",
+            ),
+            (
+                r"\\srv\data\out",
+                r"\\srv\data\out\keep",
+                r"\\srv\data\src\a",
+                r"C:\src\b",
+            ),
         ] {
             for order in [[here, local, remote], [remote, local, here]] {
                 let to = Path::new(destination);
                 let mut paths = order.map(PathBuf::from).to_vec();
                 let mut moved = Vec::new();
-                let mode = Mode::plan(&mut paths, to, Request::ByRoot, |path, _| moved.push(path.to_owned()));
-                assert_eq!(mode, Mode::Mixed { moves: 1, copies: 1 });
+                let mode = Mode::plan(&mut paths, to, Request::ByRoot, |path, _| {
+                    moved.push(path.to_owned())
+                });
+                assert_eq!(
+                    mode,
+                    Mode::Mixed {
+                        moves: 1,
+                        copies: 1
+                    }
+                );
                 assert_eq!(moved, [PathBuf::from(local)]);
-                assert_eq!(paths, order.into_iter().filter(|&p| p != here).map(PathBuf::from).collect::<Vec<_>>());
+                assert_eq!(
+                    paths,
+                    order
+                        .into_iter()
+                        .filter(|&p| p != here)
+                        .map(PathBuf::from)
+                        .collect::<Vec<_>>()
+                );
                 for path in paths {
                     assert_eq!(mode.moves(&path, to), path == Path::new(local));
                 }
                 let mut paths = order.map(PathBuf::from).to_vec();
-                assert_eq!(Mode::plan(&mut paths, to, Request::Copy, |_, _| panic!()), Mode::Copy);
+                assert_eq!(
+                    Mode::plan(&mut paths, to, Request::Copy, |_, _| panic!()),
+                    Mode::Copy
+                );
                 assert_eq!(paths, order.map(PathBuf::from));
                 let mut explicit = vec![PathBuf::from(remote)];
-                assert_eq!(Mode::plan(&mut explicit, to, Request::ExplicitMove, |_, _| {}), Mode::Move);
+                assert_eq!(
+                    Mode::plan(&mut explicit, to, Request::ExplicitMove, |_, _| {}),
+                    Mode::Move
+                );
             }
         }
     }

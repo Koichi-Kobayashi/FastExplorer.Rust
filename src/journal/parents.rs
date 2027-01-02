@@ -105,14 +105,19 @@ impl DropLocation {
     pub(crate) fn accepts(&self, item: &TransferSource, move_by_root: bool) -> bool {
         let resolved = |parent: &Parent| parent.target.unwrap_or(parent.entry);
         if item.kind & FILE_ATTRIBUTE_DIRECTORY.0 != 0
-            && self.location.0.iter().any(|p| p.entry == item.entry || resolved(p) == item.entry)
+            && self
+                .location
+                .0
+                .iter()
+                .any(|p| p.entry == item.entry || resolved(p) == item.entry)
         {
             return false;
         }
-        !move_by_root || self.location.0.last().is_some_and(|parent| {
-            let dest = resolved(parent);
-            dest.volume == item.entry.volume && item.parent.0.last().map(resolved) != Some(dest)
-        })
+        !move_by_root
+            || self.location.0.last().is_some_and(|parent| {
+                let dest = resolved(parent);
+                dest.volume == item.entry.volume && item.parent.0.last().map(resolved) != Some(dest)
+            })
     }
 
     fn ancestors(folder: &Path, cancelled: impl Fn() -> bool) -> io::Result<Vec<Parent>> {
@@ -458,15 +463,15 @@ mod transfer_tests {
         let mut item = TransferSource::capture(&file, &mut parents).unwrap();
         let target = DropLocation::for_transfer(&folder, &mut parents).unwrap();
         let same = DropLocation::for_transfer(temp.path(), &mut parents).unwrap();
-        assert!(target.accepts(&item,true));
-        assert!(!same.accepts(&item,true));
-        assert!(same.accepts(&item,false));
+        assert!(target.accepts(&item, true));
+        assert!(!same.accepts(&item, true));
+        assert!(same.accepts(&item, false));
         item.entry.volume ^= 1;
-        assert!(!target.accepts(&item,true));
-        assert!(target.accepts(&item,false));
-        let parent = TransferSource::capture(temp.path(),&mut parents).unwrap();
-        assert!(!target.accepts(&parent,false));
-        assert!(!target.accepts(&parent,true));
+        assert!(!target.accepts(&item, true));
+        assert!(target.accepts(&item, false));
+        let parent = TransferSource::capture(temp.path(), &mut parents).unwrap();
+        assert!(!target.accepts(&parent, false));
+        assert!(!target.accepts(&parent, true));
         Ok(())
     }
 }
