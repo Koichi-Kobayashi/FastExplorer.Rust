@@ -543,10 +543,6 @@ impl Explorer {
         };
         let edit = self.rename_input(i);
         let editing = edit.is_some();
-        if !tile && !editing && tab.row_focus && tab.cursor == Some(i) {
-            // 枠を重ねて描き、フォーカスの移動で文字位置や列幅を変えない。
-            row = row.child(super::list_keys::focus_outline(p));
-        }
         let label = if let Some(input) = edit {
             div()
                 .flex_1()
@@ -633,6 +629,10 @@ impl Explorer {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_click(|_, _, cx| cx.stop_propagation());
+        }
+        if !tile && tab.row_focus && tab.cursor == Some(i) {
+            // 名前列の選択背景よりも手前に枠を重ね、列や文字の配置を変えない。
+            row = row.child(super::list_keys::focus_outline(p));
         }
         if tile && entry.directory {
             row = self.drop_target(row, Some(i), p, cx);
