@@ -47,6 +47,7 @@ pub(super) enum Command {
 }
 
 struct Rename {
+    tag: Option<Box<super::special::TagSelection>>,
     id: u64,
     row: usize,
     path: PathBuf,
@@ -192,13 +193,8 @@ impl Operations {
                         return;
                     }
                     if let Some(edit) = this.ops.rename.take()
-                        && edit.id == this.tab().id
-                        && edit.path.parent() == Some(this.tab().path())
                         && edit.path.file_name() != Some(name.as_ref())
-                        && this
-                            .tab()
-                            .entry(edit.row)
-                            .is_some_and(|e| edit.path.file_name() == Some(e.name.as_os_str()))
+                        && this.edit_current(&edit)
                     {
                         this.run_operation(move || rename(edit.path, name, edit.hint), cx);
                     }
@@ -454,6 +450,29 @@ impl Explorer {
         }
     }
 
+    pub(super) fn paste_tag_folder(&mut self, cx: &mut Context<Self>) {
+        if self.ops.blocks_refresh() || self.dialog_open() {
+            return;
+        }
+        let Some(selected) = self.tag_selection() else {
+            return;
+        };
+        let Some((folder, _)) = selected.paste_target() else {
+            self.ops.status = Some(tr("選択内容を確認してください").into());
+            cx.notify();
+            return;
+        };
+        let folder = folder.clone();
+        let sequence = paste_wait::clipboard_sequence();
+        self.run_transfer(
+            Arc::default(),
+            move |progress| {
+                Paste::read_for(folder, progress, Some(sequence), Some(Box::new(selected)))
+            },
+            cx,
+        );
+    }
+
     pub(super) fn delete_tag_files(
         &mut self,
         permanent: bool,
@@ -493,6 +512,7 @@ impl Explorer {
             return;
         };
         let edit = Rename {
+            tag: None,
             id: tab.id,
             row,
             path: tab.path().join(&entry.name),
@@ -517,13 +537,56 @@ impl Explorer {
         cx.notify();
     }
 
+    fn edit_current(&self, edit: &Rename) -> bool {
+        edit.id == self.tab().id
+            && match &edit.tag {
+                Some(tag) => tag.current(self),
+                None => {
+                    edit.path.parent() == Some(self.tab().path())
+                        && self.tab().entry(edit.row).is_some_and(|entry| {
+                            edit.path.file_name() == Some(entry.name.as_os_str())
+                        })
+                }
+            }
+    }
+
     pub(super) fn rename_input(&self, row: usize) -> Option<Entity<TextInput>> {
         let edit = self.ops.rename.as_ref()?;
-        (edit.id == self.tab().id
-            && edit.row == row
-            && edit.path.parent() == Some(self.tab().path())
-            && edit.path.file_name() == Some(self.tab().entry(row)?.name.as_os_str()))
-        .then(|| self.ops.editor.clone())
+        (edit.row == row && self.edit_current(edit)).then(|| self.ops.editor.clone())
+    }
+
+    pub(super) fn rename_tag_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ops.blocks_refresh() || self.dialog_open() {
+            return;
+        }
+        let Some(selected) = self.tag_selection() else {
+            return;
+        };
+        let Some((row, path, entry, hint)) = selected.rename_info() else {
+            self.ops.status = Some(tr("選択内容を確認してください").into());
+            cx.notify();
+            return;
+        };
+        let Some(name) = entry.name.to_str() else {
+            return;
+        };
+        self.ops.rename = Some(Rename {
+            tag: Some(Box::new(selected)),
+            id: self.tab().id,
+            row,
+            path,
+            hint,
+        });
+        self.ops.editor.update(cx, |input, cx| {
+            input.set_text(name.into(), cx);
+            input.select_name(entry.directory, cx);
+            window.focus(&input.focus_handle(cx), cx);
+        });
+        self.ops.status = None;
+        self.pages[self.active]
+            .scroll
+            .scroll_to_item(row, ScrollStrategy::Nearest);
+        cx.notify();
     }
 
     // キャプチャ時に編集中の状態だけを解除する。押された列・タブ等のイベントはそのまま通す。
@@ -633,7 +696,7 @@ impl Explorer {
                     Ok(Effect::Ask(question)) => {
                         // ネットワーク上での事前確認中に移動した場合、別の一覧で確認を出さない。
                         if !question.matches_selection(this) {
-                            this.ops.status = Some(SELECTION_CHANGED.into());
+                            this.ops.status = Some(question.selection_error().into());
                         } else if this.tab().id == id && this.tab().path() == folder {
                             this.ops.question = Some(question);
                             this.ops.confirm = false;
@@ -674,7 +737,9 @@ impl Explorer {
                                 this.refresh_transfer(&folders, target, cx);
                             }
                             other => {
-                                if let Some(After::Item(path, rename)) = other {
+                                if let Some(After::Item(path, rename)) = other
+                                    && fast_explorer::navigation::tag_key(&folder).is_none()
+                                {
                                     this.ops.select = Some((id, path, rename));
                                 }
                                 if this.tab().history.special()
@@ -894,7 +959,7 @@ impl Explorer {
         };
         self.focus_list(window, cx);
         if accepted && !question.matches_selection(self) {
-            self.ops.status = Some(SELECTION_CHANGED.into());
+            self.ops.status = Some(question.selection_error().into());
             cx.notify();
         } else if accepted {
             match &question {
@@ -1113,6 +1178,14 @@ fn prepare_move(from: &Path, to: &Path, parents: &mut ParentCache) -> Option<Ste
 }
 
 impl Question {
+    fn selection_error(&self) -> &'static str {
+        if matches!(self, Self::Transfer(_)) {
+            tr("表示先が変わったため操作を中止しました")
+        } else {
+            SELECTION_CHANGED
+        }
+    }
+
     fn matches_selection(&self, app: &Explorer) -> bool {
         let tab = app.tab();
         match self {
@@ -1120,6 +1193,7 @@ impl Question {
                 DeleteSelection::Folder(s) => !tab.loading && s.unchanged(&Selection::capture(tab)),
                 DeleteSelection::Tagged(s) => s.current(app),
             },
+            Self::Transfer(plan) => plan.tag.as_ref().is_none_or(|s| s.current(app)),
             _ => true,
         }
     }

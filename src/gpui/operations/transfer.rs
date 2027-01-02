@@ -303,6 +303,7 @@ fn check_moves<T: Eq, P>(
 }
 
 pub(super) struct Paste {
+    pub(super) tag: Option<Box<crate::gui::special::TagSelection>>,
     pub(super) progress: Arc<shell::TransferProgress>,
     merge: Option<Box<folder_merge::Plan>>,
     paths: Vec<PathBuf>,
@@ -329,6 +330,15 @@ impl Paste {
         progress: Arc<shell::TransferProgress>,
         expected: Option<u32>,
     ) -> Result {
+        Self::read_for(folder, progress, expected, None)
+    }
+
+    pub(super) fn read_for(
+        folder: PathBuf,
+        progress: Arc<shell::TransferProgress>,
+        expected: Option<u32>,
+        tag: Option<Box<crate::gui::special::TagSelection>>,
+    ) -> Result {
         check_cancel(&progress)?;
         let (mut paths, cut, sequence) = clipboard::clipboard_read().map_err(|e| e.to_string())?;
         if let Some(expected) = expected {
@@ -338,7 +348,14 @@ impl Paste {
             // 元の名前に別ファイルが作成された場合も、属性を取得する前に除外する。
             crate::cut::COMPLETED.retain_pending(sequence, &mut paths);
         }
-        Self::prepare_with_progress(paths, folder, cut, Origin::Clipboard(sequence), progress)
+        Self::prepare_for(
+            paths,
+            folder,
+            cut,
+            Origin::Clipboard(sequence),
+            progress,
+            tag,
+        )
     }
 
     // ドロップ前に取得したファイルと親の ID を、通常の確認処理が保持する ID と照合する。
@@ -367,11 +384,22 @@ impl Paste {
     }
 
     pub(super) fn prepare_with_progress(
+        paths: Vec<PathBuf>,
+        folder: PathBuf,
+        cut: bool,
+        origin: Origin,
+        progress: Arc<shell::TransferProgress>,
+    ) -> Result {
+        Self::prepare_for(paths, folder, cut, origin, progress, None)
+    }
+
+    fn prepare_for(
         mut paths: Vec<PathBuf>,
         folder: PathBuf,
         cut: bool,
         origin: Origin,
         progress: Arc<shell::TransferProgress>,
+        tag: Option<Box<crate::gui::special::TagSelection>>,
     ) -> Result {
         check_cancel(&progress)?;
         if paths.is_empty() {
@@ -400,6 +428,13 @@ impl Paste {
             DropLocation::for_transfer(&folder, &mut parents)
                 .ok_or_else(|| fill("{0} を確認できません。", folder.display()))?
         };
+        if let Some(selection) = &tag
+            && !selection.paste_target().is_some_and(|(path, source)| {
+                path == &folder && source.matches_destination(&location)
+            })
+        {
+            return Err(tr("表示先が変わったため操作を中止しました").into());
+        }
         let destination = folder.canonicalize().map_err(|e| e.to_string())?;
         let mut names = HashSet::new();
         let mut duplicates = HashSet::new();
@@ -489,7 +524,7 @@ impl Paste {
         let pending = conflicts.len();
         let phase = if pending > 0 {
             Phase::Choose
-        } else if origin == Origin::Drop {
+        } else if origin == Origin::Drop || tag.is_some() {
             Phase::Confirm
         } else {
             Phase::Ready
@@ -512,6 +547,7 @@ impl Paste {
             None
         };
         let plan = Self {
+            tag,
             progress,
             merge,
             paths,
@@ -646,7 +682,7 @@ impl Paste {
             return Err("競合の確認が完了していません".into());
         }
         if let Some(sequence) = self.sequence
-            && (!self.conflicts.is_empty() || self.merging())
+            && (self.tag.is_some() || !self.conflicts.is_empty() || self.merging())
         {
             super::paste_wait::check_sequence(
                 sequence,
@@ -898,6 +934,56 @@ impl Paste {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tagged_paste_checks_folder_identity_and_clipboard_before_writing() -> io::Result<()> {
+        use crate::gui::special::TagSelection;
+        use std::fs;
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("資料😀.txt");
+        fs::write(&file, b"new")?;
+        let dest = dir.path().join("転送先");
+        fs::create_dir(&dest)?;
+        let seq = 241;
+        clipboard::DATA.with_borrow_mut(|data| *data = (vec![file.clone()], false, seq));
+        let read = |tag| Paste::read_for(dest.clone(), Arc::default(), Some(seq), Some(tag));
+        let ready = || {
+            let Ok(Effect::Ask(Question::Transfer(mut plan))) =
+                read(TagSelection::test_folder(&dest))
+            else {
+                panic!("貼り付け先の確認")
+            };
+            assert!(plan.advance());
+            plan
+        };
+        let target = dest.join("資料😀.txt");
+        let before = TagSelection::test_folder(&dest);
+        let after = ready();
+        assert!(!target.exists());
+        fs::rename(&dest, dir.path().join("退避"))?;
+        fs::create_dir(&dest)?;
+        assert!(read(before).is_err());
+        assert!(after.execute().is_err());
+        let changed = ready();
+        clipboard::DATA.with_borrow_mut(|data| data.2 += 1);
+        assert!(changed.execute().is_err());
+        assert!(!target.exists());
+        clipboard::DATA.with_borrow_mut(|data| data.2 = seq);
+        ready().execute().unwrap();
+        assert_eq!(fs::read(&target)?, b"new");
+        assert_eq!(fs::read(&file)?, b"new");
+        let Ok(Effect::Ask(Question::Transfer(mut conflict))) =
+            read(TagSelection::test_folder(&dest))
+        else {
+            panic!()
+        };
+        assert_eq!(conflict.pending, 1);
+        conflict.choose(None, Choice::Skip);
+        assert!(conflict.advance());
+        conflict.execute().unwrap();
+        clipboard::DATA.with_borrow_mut(|data| *data = Default::default());
+        Ok(())
+    }
 
     #[test]
     fn clipboard_copy_rejects_recreated_destination_after_conflict_skip() -> io::Result<()> {
@@ -1158,6 +1244,7 @@ mod tests {
             })
             .collect();
         Paste {
+            tag: None,
             progress: Arc::default(),
             merge: None,
             paths: (0..access.len())

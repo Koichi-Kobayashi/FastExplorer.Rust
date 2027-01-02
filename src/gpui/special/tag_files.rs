@@ -2,11 +2,37 @@
 use super::*;
 use crate::gui::profile::TagTarget;
 use crate::journal::{self, ParentCache, TransferSource};
+use std::os::windows::fs::MetadataExt;
 
 #[derive(Default)]
 pub(super) struct TagFile {
     identity: Option<TransferSource>,
     missing: bool,
+    info: Option<Info>,
+}
+
+// 名前変更用の判定値だけを保持する。名前は元の一覧と共有する。
+struct Info {
+    attrs: u32,
+    size: u64,
+    created: u64,
+    modified: u64,
+}
+
+impl TagFile {
+    pub(super) fn can_rename(&self) -> bool {
+        self.identity.is_some() && self.info.is_some()
+    }
+    pub(super) fn plain_folder(&self) -> bool {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        self.identity.is_some()
+            && self.info.as_ref().is_some_and(|v| {
+                v.attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT).0
+                    == FILE_ATTRIBUTE_DIRECTORY.0
+            })
+    }
 }
 
 pub(super) fn inspect(paths: &[PathBuf], cancel: &AtomicBool) -> Arc<Vec<TagFile>> {
@@ -20,11 +46,21 @@ pub(super) fn inspect(paths: &[PathBuf], cancel: &AtomicBool) -> Arc<Vec<TagFile
                     return TagFile::default();
                 }
                 let identity = TransferSource::capture(path, &mut parents);
-                let missing = identity.is_none()
-                    && path
-                        .symlink_metadata()
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-                TagFile { identity, missing }
+                let meta = path.symlink_metadata();
+                let missing = meta
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                let info = meta.ok().map(|m| Info {
+                    attrs: m.file_attributes(),
+                    size: m.file_size(),
+                    created: m.creation_time(),
+                    modified: m.last_write_time(),
+                });
+                TagFile {
+                    identity,
+                    missing,
+                    info,
+                }
             })
             .collect(),
     )
@@ -69,6 +105,19 @@ impl Explorer {
 }
 
 impl TagSelection {
+    #[cfg(test)]
+    pub(in crate::gui) fn test_folder(path: &Path) -> Box<Self> {
+        let lib = crate::gui::profile::Library::load(&serde_json::json!({"Tags":{"確認":[path]}}));
+        let members = lib.tags["確認"].clone();
+        Box::new(Self {
+            tab: 1,
+            target: lib.target("確認").unwrap(),
+            files: inspect(&members, &AtomicBool::new(false)),
+            members,
+            visible: Arc::new(vec![0]),
+            rows: vec![0],
+        })
+    }
     pub(in crate::gui) fn current(&self, app: &Explorer) -> bool {
         self.tab == app.tab().id
             && app.current_special()
@@ -81,6 +130,38 @@ impl TagSelection {
         self.rows
             .iter()
             .filter_map(|&row| self.visible.get(row).and_then(|&i| self.members.get(i)))
+    }
+
+    fn single(&self) -> Option<(usize, &PathBuf, &TagFile)> {
+        let [row] = self.rows.as_slice() else {
+            return None;
+        };
+        let i = *self.visible.get(*row)?;
+        Some((*row, self.members.get(i)?, self.files.get(i)?))
+    }
+
+    pub(in crate::gui) fn rename_info(
+        &self,
+    ) -> Option<(usize, PathBuf, Entry, journal::rename::Hint)> {
+        let (row, path, file) = self.single()?;
+        let info = file.info.as_ref()?;
+        let mut entry = Entry::new(
+            path.file_name()?.to_owned(),
+            info.attrs,
+            info.size,
+            info.modified,
+        );
+        entry.created = info.created;
+        let hint = journal::rename::Hint::tagged(&entry, file.identity.as_ref()?);
+        Some((row, path.clone(), entry, hint))
+    }
+
+    pub(in crate::gui) fn paste_target(&self) -> Option<(&PathBuf, &TransferSource)> {
+        let (_, path, file) = self.single()?;
+        if !file.plain_folder() {
+            return None;
+        }
+        Some((path, file.identity.as_ref()?))
     }
 
     pub(in crate::gui) fn deletion(&self) -> Result<journal::RecyclePlan, String> {

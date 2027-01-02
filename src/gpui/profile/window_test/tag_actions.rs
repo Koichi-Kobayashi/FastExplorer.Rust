@@ -46,6 +46,50 @@ async fn tagged(dir: &Path, paths: &[PathBuf], cx: &mut AsyncApp) -> WindowHandl
     win
 }
 
+#[test]
+#[ignore = "タグ一覧の F2 と Esc・確定・Undo・Redo を専用窓で確認"]
+fn tagged_rename_uses_leaf_and_replays_tag_assignment() {
+    desktop(async |cx| {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap().join("target")).unwrap();
+        let path = dir.path().join("初期😀.txt");
+        let next = dir.path().join("変更🌸.txt");
+        fs::write(&path, b"original").unwrap();
+        let win = tagged(dir.path(), std::slice::from_ref(&path), cx).await;
+        for accept in [false, true] {
+            key(win, "f2", false, cx);
+            wait(win, cx, "行内編集", |app| app.rename_input(0).is_some()).await;
+            win.update(cx, |app, _, cx| {
+                app.rename_input(0).unwrap().update(cx, |input, cx| {
+                    assert_eq!(input.text(), "初期😀.txt");
+                    input.set_text("変更🌸.txt".into(), cx);
+                });
+            })
+            .unwrap();
+            key(win, if accept { "enter" } else { "escape" }, false, cx);
+            if !accept {
+                assert!(path.exists() && !next.exists());
+            }
+        }
+        for (chord, expected) in [
+            (None, &next),
+            (Some("ctrl-z"), &path),
+            (Some("ctrl-y"), &next),
+        ] {
+            if let Some(k) = chord {
+                key(win, k, false, cx);
+            }
+            wait(win, cx, "タグの追従", |app| {
+                !app.ops.blocks_refresh()
+                    && app.library.borrow().tags["確認"][0] == *expected
+                    && app.virtual_item_key(0).is_some()
+            })
+            .await;
+            assert_eq!(fs::read(expected).unwrap(), b"original");
+        }
+        win.update(cx, |_, w, _| w.remove_window()).unwrap();
+    });
+}
+
 async fn confirm(win: WindowHandle<Explorer>, cx: &mut AsyncApp) {
     key(win, "tab", false, cx);
     key(win, "enter", false, cx);

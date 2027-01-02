@@ -10,6 +10,8 @@ enum Choice {
     CopyPaths,
     Unassign,
     DeleteFile(bool),
+    Rename,
+    Paste,
     Ask(Command),
     All,
     Refresh,
@@ -22,6 +24,8 @@ impl Choice {
             Self::Copy => "コピー",
             Self::DeleteFile(false) => "ごみ箱に移動",
             Self::DeleteFile(true) => "完全に削除…",
+            Self::Rename => "名前の変更",
+            Self::Paste => "貼り付け",
             Self::Unassign => "タグを外す…",
             Self::CopyPaths => "パスをコピー",
             Self::Ask(Command::Restore) => "復元…",
@@ -51,14 +55,31 @@ impl Special {
                     Choice::Ask(Command::Restore),
                     Choice::Ask(Command::PermanentDelete),
                 ]),
-                Some(Source::Tag(_)) => actions.extend([
-                    Choice::Copy,
-                    Choice::Cut,
-                    Choice::CopyPaths,
-                    Choice::Unassign,
-                    Choice::DeleteFile(false),
-                    Choice::DeleteFile(true),
-                ]),
+                Some(Source::Tag(_)) => {
+                    if self.selection.rows.len() == 1
+                        && let Some(file) = self
+                            .selection
+                            .rows
+                            .first()
+                            .and_then(|&r| self.visible.get(r))
+                            .and_then(|&i| self.files.get(i))
+                    {
+                        if file.can_rename() {
+                            actions.push(Choice::Rename);
+                        }
+                        if file.plain_folder() {
+                            actions.push(Choice::Paste);
+                        }
+                    }
+                    actions.extend([
+                        Choice::Copy,
+                        Choice::Cut,
+                        Choice::CopyPaths,
+                        Choice::Unassign,
+                        Choice::DeleteFile(false),
+                        Choice::DeleteFile(true),
+                    ]);
+                }
                 _ => {}
             }
         }
@@ -269,6 +290,8 @@ impl Explorer {
                         Choice::Cut => this.copy_tag_selection(TagClipboard::Cut, cx),
                         Choice::CopyPaths => this.copy_tag_selection(TagClipboard::Paths, cx),
                         Choice::DeleteFile(permanent) => this.delete_tag_files(permanent, w, cx),
+                        Choice::Rename => this.rename_tag_file(w, cx),
+                        Choice::Paste => this.paste_tag_folder(cx),
                         Choice::Unassign => this.ask_unassign(cx),
                         Choice::All => this.special.selection.all(this.special.visible.len()),
                         Choice::Refresh => this.go(Action::Refresh, cx),

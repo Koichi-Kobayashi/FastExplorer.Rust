@@ -841,6 +841,22 @@ impl Explorer {
                 "delete" if kind == Virtual::Tag && !event.is_held && !m.alt && !m.control => {
                     self.delete_tag_files(m.shift, window, cx)
                 }
+                "f2" if kind == Virtual::Tag
+                    && !m.control
+                    && !m.shift
+                    && !m.alt
+                    && !event.is_held =>
+                {
+                    self.rename_tag_file(window, cx)
+                }
+                "v" if kind == Virtual::Tag
+                    && m.control
+                    && !m.alt
+                    && !m.shift
+                    && !event.is_held =>
+                {
+                    self.paste_tag_folder(cx)
+                }
                 "delete" | "f2" => {}
                 "c" if kind == Virtual::Tag && m.control && !m.alt && !event.is_held => self
                     .copy_tag_selection(
@@ -996,6 +1012,15 @@ impl Explorer {
                 let Some(path) = paths.get(i) else {
                     return line;
                 };
+                if let Some(editor) = self.rename_input(row) {
+                    return line.bg(rgb(p.select)).child(glyph("\u{e8ec}")).child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .on_mouse_down_out(cx.listener(Self::dismiss_rename))
+                            .child(editor),
+                    );
+                }
                 let color = navigation::tag_key(self.tab().path())
                     .map_or(p.accent, |key| self.library.borrow().tag_color(key));
                 line = line
