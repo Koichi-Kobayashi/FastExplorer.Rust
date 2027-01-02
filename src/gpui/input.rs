@@ -444,6 +444,13 @@ impl Render for TextInput {
             .key_context("ExplorerInput")
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::edit))
+            .on_key_down(cx.listener(|this, _: &gpui::KeyDownEvent, _, cx| {
+                // 変換中の Ctrl+L、Ctrl+F 等が親へ届いて別の欄にフォーカスを移さないようにする。
+                // IME 自身の文字入力は EntityInputHandler が引き続き受け取る。
+                if this.composing() {
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, w, cx| {
@@ -659,6 +666,65 @@ mod tests {
         assert_eq!(&name[..name_end(name, false)], "写真🌸.2026");
         assert_eq!(name_end(name, true), name.len());
         assert_eq!(name_end(".gitignore", false), ".gitignore".len());
+    }
+
+    #[test]
+    #[ignore = "GPUIの専用検証窓で入力イベントを送る"]
+    fn composing_rename_keeps_focus_selection_and_original_file() {
+        use crate::gui::window_test::{desktop, folder, key};
+        use std::time::Duration;
+        desktop(async |cx| {
+            let temp = tempfile::tempdir().unwrap();
+            let source = temp.path().join("資料😀.txt");
+            std::fs::write(&source, b"original").unwrap();
+            let win = folder(temp.path().to_owned(), cx).await;
+            win.update(cx, |root, w, cx| {
+                root.pages[0].tab.select(0, false, false);
+                root.focus_list(w, cx);
+            })
+            .unwrap();
+            key(win, "f2", false, cx);
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let field = win
+                .read_with(cx, |root, _| root.rename_input(0).unwrap())
+                .unwrap();
+            assert_eq!(field.read_with(cx, |v, _| v.utf16(v.selection())), 0..4);
+            key(win, "shift-end", false, cx);
+            assert_eq!(field.read_with(cx, |v, _| v.utf16(v.selection())), 0..8);
+            win.update(cx, |_, w, cx| {
+                field.update(cx, |v, cx| {
+                    v.select_name(false, cx);
+                    v.replace_and_mark_text_in_range(None, "変更😀", Some(2..4), w, cx);
+                    assert_eq!(&v.text[v.selection()], "😀");
+                });
+            })
+            .unwrap();
+            for chord in ["enter", "escape", "ctrl-w", "ctrl-l", "ctrl-f", "backspace"] {
+                key(win, chord, false, cx);
+                win.update(cx, |root, w, cx| {
+                    assert_eq!(root.pages.len(), 1);
+                    assert!(root.rename_input(0).is_some(), "{chord}");
+                    let input = field.read(cx);
+                    assert!(input.focus.is_focused(w), "{chord}");
+                    assert_eq!(input.text(), "変更😀.txt");
+                    assert!(input.composing());
+                })
+                .unwrap();
+            }
+            win.update(cx, |_, w, cx| {
+                field.update(cx, |v, cx| v.unmark_text(w, cx))
+            })
+            .unwrap();
+            key(win, "escape", false, cx);
+            win.update(cx, |root, w, _| {
+                assert!(root.rename_input(0).is_none());
+                w.remove_window();
+            })
+            .unwrap();
+            assert_eq!(std::fs::read(source).unwrap(), b"original");
+        });
     }
 
     #[test]
