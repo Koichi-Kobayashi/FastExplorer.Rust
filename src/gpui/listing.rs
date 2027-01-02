@@ -1045,7 +1045,7 @@ impl Explorer {
                 tr("読み込み中…")
             } else if let Some(error) = &tab.error {
                 error
-            } else if !tab.filter.is_empty() {
+            } else if tab.filtered() {
                 tr("一致する項目はありません")
             } else {
                 tr("このフォルダーは空です")

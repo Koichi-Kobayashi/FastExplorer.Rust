@@ -33,7 +33,17 @@ pub enum Action {
     Group(By),
     Fold(String),
     Filter(String),
+    Scope(Scope),
+    ClearFilter,
     ToggleHidden,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Scope {
+    #[default]
+    All,
+    Files,
+    Folders,
 }
 
 // 表示順とファイル本体は別々に保持する。フィルター変更時には Arc だけを複製する。
@@ -53,6 +63,7 @@ struct Listing {
     files_first: bool,
     show_hidden: bool,
     filter: String,
+    scope: Scope,
 }
 
 // 選択は表示行番号ではなく Entry の添字で保持する。全選択時は除外した項目だけを記録する。
@@ -103,6 +114,7 @@ pub struct Tab {
     pub history: History,
     pub sort: Sort,
     pub filter: String,
+    pub scope: Scope,
     pub show_hidden: bool,
     pub by: Option<By>,
     pub details: bool,
@@ -116,7 +128,7 @@ pub struct Tab {
     pub(super) row_focus: bool,
     pub(super) header: Option<super::grouping::HeaderFocus>,
     anchor: Option<usize>,
-    selection: Selection,
+    selection: Arc<Selection>,
     listing: Option<Listing>,
     generation: Generation,
     pending: Option<Arc<AtomicBool>>,
@@ -133,6 +145,7 @@ impl Tab {
             history,
             sort: Sort::default(),
             filter: String::new(),
+            scope: Scope::All,
             show_hidden: false,
             by: None,
             details: true,
@@ -146,7 +159,7 @@ impl Tab {
             row_focus: false,
             header: None,
             anchor: None,
-            selection: Selection::default(),
+            selection: Arc::default(),
             listing: None,
             generation: Generation::default(),
             pending: None,
@@ -162,6 +175,7 @@ impl Tab {
         copy.group = self.group;
         copy.sort = self.sort;
         copy.filter = self.filter.clone();
+        copy.scope = self.scope;
         copy.show_hidden = self.show_hidden;
         copy.by = self.by;
         copy.details = self.details;
@@ -189,6 +203,7 @@ impl Tab {
             && self.group == copy.group
             && self.sort == copy.sort
             && self.filter == copy.filter
+            && self.scope == copy.scope
             && self.show_hidden == copy.show_hidden
             && self.by == copy.by
             && self.details == copy.details
@@ -247,6 +262,10 @@ impl Tab {
         self.listing.as_ref().map_or(0, |l| l.visible.len())
     }
 
+    pub fn filtered(&self) -> bool {
+        self.scope != Scope::All || !self.filter.trim().is_empty()
+    }
+
     pub fn grouped_by(&self) -> By {
         self.by
             .unwrap_or_else(|| self.listing.as_ref().map_or(By::None, |l| l.by))
@@ -282,14 +301,14 @@ impl Tab {
         self.header = None;
         self.cursor = Some(rows.start);
         self.anchor = self.cursor;
-        self.selection = Selection {
+        self.selection = Arc::new(Selection {
             group_count: rows.len(),
             group: Some(Arc::new(GroupRange {
                 positions: list.positions.clone(),
                 rows,
             })),
             ..Default::default()
-        };
+        });
     }
 
     /// 並べ替えや絞り込みで元の一覧を共有している間は同じ識別子を返す。
@@ -362,6 +381,8 @@ impl Tab {
             Action::Sort(_)
                 | Action::UpdateOrder
                 | Action::Filter(_)
+                | Action::Scope(_)
+                | Action::ClearFilter
                 | Action::ToggleHidden
                 | Action::Group(_)
                 | Action::Fold(_)
@@ -378,6 +399,9 @@ impl Tab {
             Action::Reveal(path) => {
                 reveal = path.file_name().map(|n| n.to_owned());
                 self.history.visit(path.parent()?.to_owned());
+                // 明示したファイルを、以前のフォルダーの条件で隠さない。
+                self.scope = Scope::All;
+                self.filter.clear();
             }
             Action::Up => self.history.visit(self.history.parent()?),
             Action::BackToParent(path) => self.history.back_to_parent(path),
@@ -410,6 +434,19 @@ impl Tab {
                 }
                 self.filter = query;
             }
+            Action::Scope(scope) => {
+                if self.scope == scope || self.history.current().is_none() {
+                    return None;
+                }
+                self.scope = scope;
+            }
+            Action::ClearFilter => {
+                if self.scope == Scope::All && self.filter.is_empty() {
+                    return None;
+                }
+                self.scope = Scope::All;
+                self.filter.clear();
+            }
             Action::ToggleHidden => self.show_hidden = !self.show_hidden,
         }
         if moving {
@@ -437,8 +474,17 @@ impl Tab {
         // 仮想パスを通常の列挙やファイル操作に渡さない。
         self.loading = self.history.current().is_some();
         if !self.loading {
+            self.scope = Scope::All;
             return None;
         }
+        let before_filter = previous
+            .as_ref()
+            .filter(|list| {
+                !reload
+                    && (list.filter != self.filter || list.scope != self.scope)
+                    && (self.cursor.is_some() || self.selection_count() > 0)
+            })
+            .map(|_| watch::Version::capture(self));
         let cancelled = Arc::new(AtomicBool::new(false));
         self.pending = Some(cancelled.clone());
         Some(Job {
@@ -461,6 +507,8 @@ impl Tab {
             },
             folded: self.folded.clone(),
             filter: self.filter.clone(),
+            scope: self.scope,
+            before_filter,
         })
     }
 
@@ -477,6 +525,7 @@ impl Tab {
                 if let Some(old) = &self.listing
                     && old.show_hidden == list.show_hidden
                     && old.filter == list.filter
+                    && old.scope == list.scope
                     && old.by == list.by
                     && Arc::ptr_eq(&old.folded, &list.folded)
                 {
@@ -494,6 +543,10 @@ impl Tab {
                     };
                     self.cursor = self.cursor.and_then(remap);
                     self.anchor = self.anchor.and_then(remap);
+                } else if let Some((before, restored)) = outcome.filtered
+                    && before.matches(self)
+                {
+                    restored.apply(self);
                 } else {
                     self.clear_selection();
                 }
@@ -560,17 +613,17 @@ impl Tab {
         self.header = None;
         self.cursor = None;
         self.anchor = None;
-        self.selection = Selection::default();
+        self.selection = Arc::default();
     }
 
     pub fn select_all(&mut self) {
         self.row_focus = false;
         self.header = None;
         if self.len() > 0 {
-            self.selection = Selection {
+            self.selection = Arc::new(Selection {
                 all: true,
                 ..Default::default()
-            };
+            });
             self.anchor = Some(*self.cursor.get_or_insert(0));
         }
     }
@@ -583,9 +636,9 @@ impl Tab {
         self.row_focus = false;
         self.header = None;
         if !ctrl {
-            self.selection = Selection::default();
+            self.selection = Arc::default();
         }
-        let selected = &mut self.selection;
+        let selected = Arc::make_mut(&mut self.selection);
         if shift && let Some(anchor) = self.anchor {
             let range = &list.visible[anchor.min(row)..=anchor.max(row)];
             if range.len() == list.visible.len() {
@@ -636,9 +689,12 @@ pub struct Job {
     folded: Arc<BTreeSet<String>>,
     show_hidden: bool,
     filter: String,
+    scope: Scope,
+    before_filter: Option<watch::Version>,
 }
 
 pub struct Outcome {
+    filtered: Option<(watch::Version, watch::Restored)>,
     pub reveal: Option<usize>,
     pub id: u64,
     ticket: u64,
@@ -666,6 +722,7 @@ impl Job {
 
     pub fn failure(&self) -> Outcome {
         Outcome {
+            filtered: None,
             reveal: None,
             id: self.id,
             ticket: self.ticket,
@@ -679,6 +736,9 @@ impl Job {
         let mut enumerate_ms = 0.;
         let mut sort_ms = 0.;
         let cancelled = || self.cancelled.load(Ordering::Relaxed);
+        let before = self
+            .before_filter
+            .and_then(|version| Some((version, self.previous.as_ref()?.visible.clone())));
         let result = (|| {
             // 移動前の大量の Entry は、可能な限りワーカー側で解放する。
             let previous = self.previous.filter(|_| !self.reload);
@@ -737,8 +797,13 @@ impl Job {
             list.files_first = self.files_first;
             list.show_hidden = self.show_hidden;
             list.filter = self.filter;
+            list.scope = self.scope;
             list.visible =
                 entries::filter_indices(&list.entries, &list.sorted, &list.filter, cancelled);
+            if self.scope != Scope::All && !cancelled() {
+                let folders = self.scope == Scope::Folders;
+                Arc::make_mut(&mut list.visible).retain(|&i| list.entries[i].directory == folders);
+            }
             if cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
@@ -792,7 +857,13 @@ impl Job {
                 .iter()
                 .position(|&i| list.entries[i].name.eq_ignore_ascii_case(&name))
         });
+        let filtered = before.and_then(|(version, visible)| {
+            let list = result.as_ref().ok()?;
+            let restored = version.filter(&visible, list, &self.cancelled)?;
+            Some((version, restored))
+        });
         Outcome {
+            filtered,
             reveal,
             id: self.id,
             ticket: self.ticket,
@@ -1104,7 +1175,11 @@ mod tests {
         assert_eq!(tab.selection_count(), 4);
         assert!(tab.selected(2));
         run(&mut tab, Action::Filter("file2".into()));
-        assert_eq!((tab.lines(), tab.selection_count()), (2, 0));
+        assert_eq!((tab.lines(), tab.selection_count()), (2, 1));
+        assert_eq!(
+            tab.entry(tab.selected_row().unwrap()).unwrap().name,
+            "file2"
+        );
         run(&mut tab, Action::Group(By::Date));
         assert_eq!(tab.sections().len(), 1);
         tab.select_all();
@@ -1234,6 +1309,77 @@ mod tests {
     }
 
     #[test]
+    fn scope_combines_with_wildcards_and_preserves_only_visible_selection() {
+        let mut tab = sample();
+        let id = tab.listing_id();
+        let sorted = tab.listing.as_ref().unwrap().sorted.clone();
+        run(&mut tab, Action::Scope(Scope::Files));
+        assert!(tab.filtered());
+        assert_eq!(tab.len(), 3);
+        tab.select_all();
+        run(&mut tab, Action::Filter("file?".into()));
+        assert_eq!(tab.selection_count(), 2);
+        let mut copy = tab.duplicate(9);
+        run(&mut copy, Action::Scope(Scope::Folders));
+        assert_eq!(copy.len(), 0);
+        assert_eq!(tab.scope, Scope::Files);
+        run(&mut tab, Action::ClearFilter);
+        assert!(!tab.filtered());
+        assert_eq!(tab.len(), 4);
+        assert_eq!(tab.selection_count(), 2);
+        assert!(tab.selected(1) && tab.selected(2));
+        assert!(!tab.selected(0) && !tab.selected(3));
+        assert_eq!(tab.cursor, Some(1));
+        assert_eq!(tab.listing_id(), id);
+        assert!(Arc::ptr_eq(&sorted, &tab.listing.as_ref().unwrap().sorted));
+        run(&mut tab, Action::Scope(Scope::Folders));
+        assert_eq!(tab.len(), 1);
+        assert!(tab.entry(0).unwrap().directory);
+        assert_eq!(tab.selection_count(), 0);
+    }
+
+    #[test]
+    fn rapid_filters_and_escape_do_not_reselect_canceled_rows() {
+        let mut tab = sample();
+        tab.select(1, false, false);
+        let first = tab.request(Action::Scope(Scope::Folders)).unwrap();
+        let next = tab.request(Action::Scope(Scope::Files)).unwrap();
+        assert!(!tab.apply(first.run()));
+        tab.clear_selection();
+        assert!(tab.apply(next.run()));
+        assert_eq!(tab.len(), 3);
+        assert_eq!(tab.selection_count(), 0);
+        tab.select_all();
+        let next = tab.request(Action::Filter("file2".into())).unwrap();
+        tab.select(1, true, false);
+        assert!(tab.apply(next.run()));
+        assert_eq!(tab.selection_count(), 0);
+    }
+
+    #[test]
+    fn scope_follows_folder_navigation_but_cannot_hide_a_requested_file() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let sub = root.path().join("資料");
+        std::fs::create_dir(&sub)?;
+        let file = sub.join("新着.txt");
+        std::fs::write(&file, "")?;
+        let mut tab = Tab::new(1, root.path().into());
+        run(&mut tab, Action::Scope(Scope::Folders));
+        assert_eq!(tab.len(), 1);
+        run(&mut tab, Action::Visit(sub));
+        assert_eq!(tab.scope, Scope::Folders);
+        assert_eq!(tab.len(), 0);
+        run(&mut tab, Action::Filter("*.png".into()));
+        run(&mut tab, Action::Reveal(file));
+        assert!(!tab.filtered());
+        assert_eq!(tab.selected_row(), Some(0));
+        assert!(tab.request(Action::Visit("tag:品質".into())).is_none());
+        assert!(tab.request(Action::Scope(Scope::Files)).is_none());
+        assert!(!tab.filtered());
+        Ok(())
+    }
+
+    #[test]
     fn natural_order_reverse_and_filter_share_the_original_entries() {
         let mut tab = sample();
         assert_eq!((tab.raw_count, tab.len()), (5, 4));
@@ -1249,7 +1395,8 @@ mod tests {
         let filtered = tab.listing.as_ref().unwrap();
         assert!(Arc::ptr_eq(&filtered.entries, &original.entries));
         assert!(Arc::ptr_eq(&filtered.sorted, &original.sorted));
-        assert_eq!((tab.len(), tab.selection_count()), (2, 0));
+        assert_eq!((tab.len(), tab.selection_count()), (2, 1));
+        assert_eq!((tab.cursor, tab.anchor), (Some(1), Some(1)));
         assert_eq!(tab.entry(0).unwrap().name, "file2");
         run(&mut tab, Action::Filter(String::new()));
         run(&mut tab, Action::Sort(Column::Size));
@@ -1322,7 +1469,10 @@ mod tests {
         tab.focus_row(2, true);
         assert_eq!(tab.cursor, Some(1));
         assert!(tab.apply(job.run()));
-        assert!(!tab.row_focus && tab.selected_row().is_none());
+        // 現在行の file1 は対象外。もともと選択されていた file2 は残る。
+        assert_eq!((tab.cursor, tab.anchor), (Some(0), Some(0)));
+        assert_eq!(tab.selected_row(), Some(0));
+        assert_eq!(tab.entry(0).unwrap().name, "file2");
     }
 
     #[test]

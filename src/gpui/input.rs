@@ -496,9 +496,23 @@ impl Render for TextInput {
                         if hint {
                             run.color = run.color.opacity(0.6);
                         }
-                        let line = w.text_system().shape_line(display, px(13.), &[run], None);
-                        // 横スクロールした後も描画・マウス選択・変換候補で同じ原点を使う。
                         let width = (bounds.size.width - px(2.)).max(px(0.));
+                        // 分割時など、幅に収まらないヒントだけを省略する。
+                        // 入力文字列には省略を適用せず、選択・IME と横スクロールの位置を保つ。
+                        let line = if hint && !display.is_empty() {
+                            let runs = [run];
+                            let mut wrapper = cx.text_system().line_wrapper(style.font(), px(13.));
+                            let (label, runs) = wrapper.truncate_line(
+                                display,
+                                width,
+                                "…",
+                                &runs,
+                                gpui::TruncateFrom::End,
+                            );
+                            w.text_system().shape_line(label, px(13.), &runs, None)
+                        } else {
+                            w.text_system().shape_line(display, px(13.), &[run], None)
+                        };
                         // 長い名前は F2 直後だけ先頭を見せ、選択の向きは変えない。
                         let caret = if input.show_name_start {
                             px(0.)

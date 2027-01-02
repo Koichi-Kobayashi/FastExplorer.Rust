@@ -2,7 +2,7 @@
 //! ペインの実幅に収まらない項目だけを「…」へ送り、ユーザー設定は書き換えない。
 use super::{
     Explorer,
-    model::Action,
+    model::{Action, Scope},
     operations::Command,
     view::{Palette, bar, button, glyph},
 };
@@ -20,6 +20,17 @@ use gpui::{
 pub(super) struct State {
     slots: usize,
     popup: Option<Point<Pixels>>,
+    scope_menu: Option<(u64, Point<Pixels>)>,
+}
+
+impl Scope {
+    pub(super) fn label(self) -> &'static str {
+        tr(match self {
+            Self::All => "ファイルとフォルダー",
+            Self::Files => "ファイルのみ",
+            Self::Folders => "フォルダーのみ",
+        })
+    }
 }
 
 // 非表示ファイルと縦タブは GPUI 版の既存ショートカット。従来版の保存形式には追加しない。
@@ -219,7 +230,7 @@ impl Explorer {
     }
 
     pub(super) fn toolbar_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        if self.toolbar.popup.take().is_some() {
+        if self.toolbar.popup.take().is_some() || self.toolbar.scope_menu.take().is_some() {
             cx.notify();
             if event.keystroke.key == "escape" {
                 cx.stop_propagation();
@@ -234,6 +245,65 @@ impl Explorer {
         self.toolbar.popup = None;
         let row = self.tab().selected_row();
         self.file_menu(row, e.position, w, cx);
+    }
+
+    fn choose_scope(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.focus_list(w, cx);
+        self.toolbar.popup = None;
+        self.toolbar.scope_menu = Some((self.tab().id, e.position));
+    }
+
+    fn scope_menu(&self, id: u64, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut menu = div()
+            .id("scope-menu")
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.toolbar.scope_menu = None;
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .flex()
+            .flex_col()
+            .p(px(5.))
+            .min_w(px(192.))
+            .bg(rgb(p.surface))
+            .border_1()
+            .border_color(rgb(p.line))
+            .rounded_md()
+            .shadow_md();
+        for scope in [Scope::All, Scope::Files, Scope::Folders] {
+            let active = self.tab().scope == scope;
+            menu = menu.child(
+                div()
+                    .id(("filter-scope", scope as usize))
+                    .flex()
+                    .items_center()
+                    .h(px(32.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(rgb(p.select)))
+                    .when(!active, |d| d.hover(|s| s.bg(rgb(p.hover))))
+                    .child(
+                        glyph(if active { "\u{e73e}" } else { "" })
+                            .w(px(16.))
+                            .text_color(rgb(p.accent)),
+                    )
+                    .child(scope.label())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.toolbar.scope_menu = None;
+                        if this.tab().id == id {
+                            this.focus_list(window, cx);
+                            this.go(Action::Scope(scope), cx);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        menu
     }
 
     pub(super) fn commands(&self, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -289,6 +359,8 @@ impl Explorer {
             }
         }
         if !self.tab().history.is_home() {
+            let scope = self.tab().scope;
+            let active = self.tab().filtered();
             row = row.child(
                 div()
                     .ml(px(5.))
@@ -302,10 +374,62 @@ impl Explorer {
                     .bg(rgb(p.surface))
                     .rounded(px(5.))
                     .border_1()
-                    .border_color(rgb(p.line))
+                    .border_color(rgb(if active { p.accent } else { p.line }))
                     .overflow_hidden()
+                    .when(folder, |d| {
+                        d.on_mouse_down(MouseButton::Right, cx.listener(Self::choose_scope))
+                    })
+                    .when(scope != Scope::All, |d| {
+                        d.child(
+                            with_hint(div().id("scope-label"), scope.label(), p)
+                                .flex_none()
+                                .text_color(rgb(p.accent))
+                                .cursor_pointer()
+                                .child(
+                                    glyph(if scope == Scope::Files {
+                                        "\u{e7c3}"
+                                    } else {
+                                        "\u{e8b7}"
+                                    })
+                                    .text_size(px(14.)),
+                                )
+                                .on_mouse_down(MouseButton::Left, cx.listener(Self::choose_scope)),
+                        )
+                    })
                     .child(div().flex_1().min_w_0().child(self.filter.clone()))
-                    .child(glyph("\u{e721}").text_size(px(12.)).text_color(rgb(p.sub))),
+                    .when(active, |d| {
+                        d.child(
+                            with_hint(div().id("clear-filter"), tr("絞り込みを解除"), p)
+                                .cursor_pointer()
+                                .rounded_sm()
+                                .p(px(3.))
+                                .hover(|s| s.bg(rgb(p.hover)))
+                                .child(glyph("\u{e711}").text_size(px(12.)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.go(Action::ClearFilter, cx);
+                                    this.focus_list(window, cx);
+                                })),
+                        )
+                    })
+                    .when(!active, |d| {
+                        d.child(
+                            div()
+                                .id("scope-icon")
+                                .when(folder, |icon| {
+                                    with_hint(
+                                        icon,
+                                        tr("右クリックでファイルとフォルダーを絞り込み"),
+                                        p,
+                                    )
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::choose_scope),
+                                    )
+                                })
+                                .child(glyph("\u{e721}").text_size(px(12.)).text_color(rgb(p.sub))),
+                        )
+                    }),
             );
         }
         let more = with_hint(button("toolbar-more", "\u{e712}", p), tr("その他の操作"), p)
@@ -314,6 +438,7 @@ impl Explorer {
             })
             .on_click(cx.listener(|this, e: &gpui::ClickEvent, w, cx| {
                 this.focus_list(w, cx);
+                this.toolbar.scope_menu = None;
                 this.toolbar.popup = Some(e.position());
             }));
         row = row.child(div().flex_1().min_w_0()).child(more);
@@ -334,7 +459,11 @@ impl Explorer {
                 },
             ))
             .child(row);
-        if let (Some(at), Some(menu)) = (self.toolbar.popup, popup) {
+        let anchored_menu = self.toolbar.popup.zip(popup).or_else(|| {
+            let (id, at) = self.toolbar.scope_menu?;
+            (folder && id == self.tab().id).then(|| (at, self.scope_menu(id, p, cx)))
+        });
+        if let Some((at, menu)) = anchored_menu {
             root = root.child(
                 deferred(
                     anchored()

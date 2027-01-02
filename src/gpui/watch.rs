@@ -242,15 +242,15 @@ impl Watch {
     }
 }
 
-struct Version {
+pub(super) struct Version {
     generation: Generation,
-    selected: Selection,
+    selected: Arc<Selection>,
     cursor: Option<usize>,
     anchor: Option<usize>,
 }
 
 impl Version {
-    fn capture(tab: &Tab) -> Self {
+    pub(super) fn capture(tab: &Tab) -> Self {
         Self {
             generation: tab.generation,
             selected: tab.selection.clone(),
@@ -259,17 +259,60 @@ impl Version {
         }
     }
 
-    fn matches(&self, tab: &Tab) -> bool {
+    pub(super) fn matches(&self, tab: &Tab) -> bool {
         self.generation == tab.generation
             && self.cursor == tab.cursor
             && self.anchor == tab.anchor
-            && self.selected.all == tab.selection.all
-            && match (&self.selected.group, &tab.selection.group) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
+            && Arc::ptr_eq(&self.selected, &tab.selection)
+    }
+
+    // 絞り込みは同じ Entry を並べ直すだけ。ディスクの再列挙時と違い、
+    // ファイル名や時刻を調べず元の添字で照合できる。
+    pub(super) fn filter(
+        &self,
+        old: &[usize],
+        new: &Listing,
+        cancel: &AtomicBool,
+    ) -> Option<Restored> {
+        let cursor = self.cursor.and_then(|row| old.get(row));
+        let anchor = self.anchor.and_then(|row| old.get(row));
+        let mut result = Restored::default();
+        // 全選択を解除せずに条件を緩めた場合も、以前見えていない項目は選択しない。
+        let mut was_visible = Vec::new();
+        if self.selected.all && old.len() < new.entries.len() {
+            was_visible.resize(new.entries.len(), false);
+            for &i in old {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                was_visible[i] = true;
             }
-            && self.selected.exceptions == tab.selection.exceptions
+        }
+        result.selection.all = self.selected.all && old.len() >= new.visible.len() / 2;
+        let mut first = None;
+        for (row, index) in new.visible.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let selected =
+                (was_visible.is_empty() || was_visible[*index]) && self.selected.contains(*index);
+            if selected {
+                first.get_or_insert(row);
+            }
+            if selected != result.selection.all {
+                result.selection.exceptions.insert(*index);
+            }
+            if Some(index) == cursor {
+                result.cursor = Some(row);
+            }
+            if Some(index) == anchor {
+                result.anchor = Some(row);
+            }
+        }
+        // 元の現在行が消えた場合、次の Shift 選択は残った項目から始める。
+        result.cursor = result.cursor.or(first);
+        result.anchor = result.anchor.or(result.cursor);
+        Some(result)
     }
 }
 
@@ -278,13 +321,20 @@ fn identity(entry: &Entry) -> (&OsStr, bool, u64) {
 }
 
 #[derive(Default)]
-struct Restored {
+pub(super) struct Restored {
     selection: Selection,
     cursor: Option<usize>,
     anchor: Option<usize>,
 }
 
 impl Restored {
+    pub(super) fn apply(self, tab: &mut Tab) {
+        tab.selection = Arc::new(self.selection);
+        tab.cursor = self.cursor;
+        tab.anchor = self.anchor;
+        tab.row_focus &= tab.cursor.is_some();
+    }
+
     fn build(old: &Listing, before: &Version, new: &Listing, cancel: &AtomicBool) -> Option<Self> {
         let selected = &before.selected;
         let mut result = Self::default();
@@ -369,6 +419,8 @@ impl Refresh {
             },
             folded: tab.folded.clone(),
             filter: tab.filter.clone(),
+            scope: tab.scope,
+            before_filter: None,
         }
         .with_tags(library);
         Some(Self {
@@ -452,9 +504,7 @@ impl Explorer {
         tab.enumerate_ms = change.enumerate_ms;
         tab.sort_ms = change.sort_ms;
         tab.raw_count = change.next.entries.len();
-        tab.selection = change.restored.selection;
-        tab.cursor = change.restored.cursor;
-        tab.anchor = change.restored.anchor;
+        change.restored.apply(tab);
         if tab.error.as_deref() == Some(RETRY) {
             tab.error = None
         }
@@ -600,7 +650,7 @@ mod tests {
         let version = Version::capture(&tab);
         let result = Restored::build(&old, &version, &next, &AtomicBool::new(false)).unwrap();
         tab.listing = Some(next);
-        tab.selection = result.selection;
+        tab.selection = Arc::new(result.selection);
         assert!(tab.selected(0));
         assert_eq!(tab.selection_count(), 1);
         assert_eq!(result.cursor, Some(1));

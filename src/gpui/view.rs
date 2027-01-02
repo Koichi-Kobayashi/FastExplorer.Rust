@@ -562,7 +562,14 @@ impl Explorer {
             .gap(px(12.))
             .text_color(rgb(p.sub))
             .child(div().flex_1().truncate().child(status))
-            .when(!tab.filter.is_empty(), |d| d.child(tr("絞り込み中…")))
+            .when(tab.filtered(), |d| {
+                let label = if tab.scope == super::model::Scope::All {
+                    tr("絞り込み中…")
+                } else {
+                    tab.scope.label()
+                };
+                d.child(div().truncate().child(label))
+            })
     }
 
     pub fn scrollbar(&self, p: Palette, cx: &mut Context<Self>) -> Div {

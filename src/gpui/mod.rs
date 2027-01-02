@@ -180,8 +180,7 @@ impl Explorer {
                     this.go(Action::Filter(field.read(cx).text().to_owned()), cx)
                 }
                 InputEvent::Cancel => {
-                    field.update(cx, |field, cx| field.set_text(String::new(), cx));
-                    this.go(Action::Filter(String::new()), cx);
+                    this.go(Action::ClearFilter, cx);
                     this.focus_list(window, cx);
                 }
                 InputEvent::Submit => this.focus_list(window, cx),
@@ -360,7 +359,12 @@ impl Explorer {
         let page = &mut self.pages[self.active];
         let keep_position = matches!(action, Action::Refresh | Action::Fold(_));
         let home = page.tab.history.is_home();
+        let reset_filter = matches!(action, Action::Reveal(_) | Action::ClearFilter);
         let job = page.tab.request(action);
+        if reset_filter {
+            self.filter
+                .update(cx, |field, cx| field.set_text(page.tab.filter.clone(), cx));
+        }
         if !keep_position
             && (job.is_some()
                 || home != page.tab.history.is_home()
