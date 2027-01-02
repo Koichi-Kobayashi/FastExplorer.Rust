@@ -26,6 +26,7 @@ pub struct Palette {
     pub select: u32,
     pub accent: u32,
     pub dark: bool,
+    pub contrast: bool,
 }
 
 pub(super) fn mix(base: u32, tint: u32, percent: u32) -> u32 {
@@ -39,6 +40,7 @@ pub(super) fn palette(dark: bool, scheme: Scheme) -> Palette {
     if dark {
         return Palette {
             dark,
+            contrast: false,
             text: 0xf4f4f4,
             sub: 0xbebebe,
             surface: 0x2e2e2f,
@@ -66,6 +68,7 @@ pub(super) fn palette(dark: bool, scheme: Scheme) -> Palette {
     };
     Palette {
         dark,
+        contrast: false,
         text: 0x1d1d1d,
         sub: 0x5a5a5a,
         rail: scheme.main.0,
@@ -79,6 +82,16 @@ pub(super) fn palette(dark: bool, scheme: Scheme) -> Palette {
 }
 
 impl Palette {
+    pub(super) fn ink(self) -> u32 {
+        if self.contrast {
+            self.surface
+        } else if self.dark {
+            0
+        } else {
+            0xffffff
+        }
+    }
+
     fn for_main(dark: bool, scheme: Scheme) -> Self {
         let mut p = palette(dark, scheme);
         if dark {
@@ -690,7 +703,10 @@ impl Render for Explorer {
         self.refresh_identity(window, false);
         self.columns.use_tab(&self.pages[self.active].list_style);
         self.watch_folder(cx);
-        self.sync_background(cx);
+        let system = super::contrast::system();
+        if system.is_none() {
+            self.sync_background(cx);
+        }
         if self.tab().history.special().is_none() {
             self.special.reset()
         }
@@ -699,7 +715,7 @@ impl Render for Explorer {
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         ));
-        let p = Palette::for_main(dark, self.scheme);
+        let p = system.unwrap_or_else(|| Palette::for_main(dark, self.scheme));
         if self.save_failure.is_some() {
             return self.save_failure_view(p, cx).into_any_element();
         }
@@ -726,7 +742,7 @@ impl Render for Explorer {
             .bg(rgb(p.surface))
             .relative()
             .overflow_hidden()
-            .child(self.background.layer());
+            .when(!p.contrast, |d| d.child(self.background.layer()));
         right = if self.tab().history.is_home() {
             right.child(self.home(p, cx))
         } else if self.tab().history.special().is_some() {
@@ -816,7 +832,7 @@ impl Render for Explorer {
             .when_some(
                 self.identity
                     .visible_number()
-                    .filter(|_| self.background.show_border()),
+                    .filter(|_| !p.contrast && self.background.show_border()),
                 |d, id| {
                     let hue = ((id.saturating_sub(1) as f64 * 137.507764) % 360.) as f32 / 360.;
                     // 枠を上に重ねて描き、複数ウィンドウになっても一覧の位置をずらさない。

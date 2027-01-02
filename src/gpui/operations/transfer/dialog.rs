@@ -585,7 +585,7 @@ impl Paste {
                             .when(ready, |d| {
                                 d.bg(rgb(p.accent))
                                     .border_color(rgb(p.accent))
-                                    .text_color(rgb(if p.dark { 0 } else { 0xffffff }))
+                                    .text_color(rgb(p.ink()))
                                     .hover(|s| s.bg(rgb(p.accent)).opacity(0.9))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         cx.stop_propagation();

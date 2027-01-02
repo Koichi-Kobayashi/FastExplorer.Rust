@@ -1,5 +1,5 @@
 //! ウィンドウごとに一つの受け口を登録する。Win32 のコールバックでは
-//! 通知の番号とプレビュー座標だけを保管し、GPUI やパイプには直接触れない。
+//! 通知の番号、プレビュー座標、配色の変更だけを保管し、GPUI やパイプには直接触れない。
 use super::super::{Explorer, guide};
 use crate::tab_transport::REQUEST;
 use std::{
@@ -21,10 +21,26 @@ struct Queue {
     request: Option<(u32, u64)>,
     waiting: Option<Waker>,
     preview: Option<(usize, Option<POINT>)>,
-    preview_waiting: Option<Waker>,
+    colors_changed: bool,
+    redraw_waiting: Option<Waker>,
+}
+
+enum Redraw {
+    Preview(usize, Option<POINT>),
+    Colors,
 }
 
 impl Queue {
+    fn redraw(&mut self) -> Option<Redraw> {
+        if std::mem::take(&mut self.colors_changed) {
+            Some(Redraw::Colors)
+        } else {
+            self.preview
+                .take()
+                .map(|(sender, at)| Redraw::Preview(sender, at))
+        }
+    }
+
     // 移動中は最新の座標だけを描画する。受け渡し要求とは独立に処理し、
     // ほかの窓から遅れて届いた解除通知では新しいプレビューを消さない。
     fn preview(&mut self, sender: usize, at: Option<POINT>) -> Option<Waker> {
@@ -32,7 +48,7 @@ impl Queue {
             return None;
         }
         self.preview = Some((sender, at));
-        self.preview_waiting.take()
+        self.redraw_waiting.take()
     }
 
     fn offer(&mut self, sender: u32, token: u64) -> Option<Waker> {
@@ -57,6 +73,17 @@ unsafe extern "system" fn callback(
     key: usize,
     _: usize,
 ) -> LRESULT {
+    // 明暗が変わらない配色変更も受け取る。システム通知は必ず GPUI にも渡す。
+    if crate::gui::contrast::changed(msg) {
+        let wake = QUEUES.with_borrow_mut(|map| {
+            let queue = map.get_mut(&key)?;
+            queue.colors_changed = true;
+            queue.redraw_waiting.take()
+        });
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+    }
     if matches!(msg, REQUEST | guide::SHOW | guide::CLEAR)
         && (msg == guide::CLEAR || unsafe { IsWindowVisible(hwnd) }.as_bool())
     {
@@ -80,7 +107,7 @@ pub(super) struct Inbox {
     hwnd: HWND,
     key: usize,
     _task: gpui::Task<()>,
-    _preview: gpui::Task<()>,
+    _redraw: gpui::Task<()>,
 }
 
 impl Inbox {
@@ -98,10 +125,13 @@ impl Inbox {
             return None;
         }
         QUEUES.with_borrow_mut(|map| map.insert(key, Queue::default()));
-        let preview = cx.spawn(async move |this, cx| {
-            while let Some((sender, at)) = next_preview(key).await {
+        let redraw = cx.spawn(async move |this, cx| {
+            while let Some(event) = next_redraw(key).await {
                 if this
-                    .update(cx, |root, cx| root.show_tab_guide(sender, at, cx))
+                    .update(cx, |root, cx| match event {
+                        Redraw::Preview(sender, at) => root.show_tab_guide(sender, at, cx),
+                        Redraw::Colors => root.workspace.update(cx, |_, cx| cx.notify()),
+                    })
                     .is_err()
                 {
                     break;
@@ -112,21 +142,21 @@ impl Inbox {
             hwnd,
             key,
             _task: task,
-            _preview: preview,
+            _redraw: redraw,
         })
     }
 }
 
-async fn next_preview(key: usize) -> Option<(usize, Option<POINT>)> {
+async fn next_redraw(key: usize) -> Option<Redraw> {
     poll_fn(|cx| {
         QUEUES.with_borrow_mut(|map| {
             let Some(queue) = map.get_mut(&key) else {
                 return Poll::Ready(None);
             };
-            if let Some(preview) = queue.preview.take() {
-                Poll::Ready(Some(preview))
+            if let Some(event) = queue.redraw() {
+                Poll::Ready(Some(event))
             } else {
-                queue.preview_waiting = Some(cx.waker().clone());
+                queue.redraw_waiting = Some(cx.waker().clone());
                 Poll::Pending
             }
         })
@@ -163,6 +193,19 @@ impl Drop for Inbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_colors_do_not_discard_pending_drag_coordinates() {
+        let mut queue = Queue::default();
+        queue.preview(7, Some(POINT { x: 12, y: 24 }));
+        queue.colors_changed = true;
+        assert!(matches!(queue.redraw(), Some(Redraw::Colors)));
+        assert!(matches!(
+            queue.redraw(),
+            Some(Redraw::Preview(7, Some(POINT { x: 12, y: 24 })))
+        ));
+        assert!(queue.redraw().is_none());
+    }
 
     #[test]
     fn latest_hover_is_independent_of_pending_tab_transfers() {

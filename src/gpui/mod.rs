@@ -4,6 +4,7 @@ mod accessibility;
 mod address;
 mod background;
 mod columns;
+mod contrast;
 mod dnd;
 mod general;
 mod grouping;

@@ -110,10 +110,6 @@ impl Dialog {
     }
 }
 
-fn ink(p: Palette) -> u32 {
-    if p.dark { 0 } else { 0xffffff }
-}
-
 fn group() -> Div {
     div().flex().flex_none().flex_col().gap(px(9.))
 }
@@ -171,12 +167,11 @@ fn toggle(id: &'static str, on: bool, p: Palette) -> Stateful<Div> {
                 .border_color(rgb(if on { p.accent } else { p.sub }))
                 .bg(rgb(if on { p.accent } else { p.bar }))
                 .when(on, |d| d.justify_end())
-                .child(
-                    div()
-                        .size(px(12.))
-                        .rounded_full()
-                        .bg(rgb(if on { ink(p) } else { p.sub })),
-                ),
+                .child(div().size(px(12.)).rounded_full().bg(rgb(if on {
+                    p.ink()
+                } else {
+                    p.sub
+                }))),
         )
         .child(div().flex_1().min_w_0().child(tr(id)))
 }
@@ -192,7 +187,7 @@ fn field_button(id: &'static str, label: &'static str, p: Palette, primary: bool
         .rounded(px(5.))
         .border_1()
         .border_color(rgb(if primary { p.accent } else { p.line }))
-        .text_color(rgb(if primary { ink(p) } else { p.text }))
+        .text_color(rgb(if primary { p.ink() } else { p.text }))
         .bg(rgb(if primary { p.accent } else { p.bar }))
         .hover(move |d| {
             d.bg(rgb(if primary {
@@ -531,7 +526,7 @@ impl Explorer {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.edit_dialog(cx, |d| {
                             d.draft.scheme = scheme;
-                            if p.dark {
+                            if p.dark && !p.contrast {
                                 d.draft.dark = Some(false);
                             }
                         })
@@ -861,7 +856,8 @@ impl Explorer {
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         ));
-        let p = palette(dark, dialog.draft.scheme);
+        let p =
+            crate::gui::contrast::system().unwrap_or_else(|| palette(dark, dialog.draft.scheme));
         let head = div()
             .flex()
             .flex_none()
