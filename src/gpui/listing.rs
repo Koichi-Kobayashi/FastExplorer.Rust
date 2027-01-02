@@ -506,6 +506,7 @@ impl Explorer {
         i: usize,
         p: Palette,
         dates: &mut VisibleDates,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let tab = self.tab();
@@ -517,8 +518,13 @@ impl Explorer {
         let mode = self.columns.mode();
         let tile = mode != Mode::Details;
         let highlight_name = !tile && self.general.name_only;
+        let key = if window.is_a11y_active() {
+            super::accessibility::file_key(tab, i)
+        } else {
+            None
+        };
         let mut row = div()
-            .id(("file", i))
+            .id(("file", key.unwrap_or(i as u64)))
             .h(px(self.columns.row_height()))
             .text_size(px(self.columns.font_size()))
             .line_height(px(self.columns.font_size() * 1.4))
@@ -543,6 +549,10 @@ impl Explorer {
         };
         let edit = self.rename_input(i);
         let editing = edit.is_some();
+        let name = gpui::SharedString::from(entry.name.to_string_lossy().into_owned());
+        if let Some(key) = key {
+            row = self.accessible_row(row, name.clone(), (i, key), selected, window, cx);
+        }
         let label = if let Some(input) = edit {
             div()
                 .flex_1()
@@ -555,10 +565,7 @@ impl Explorer {
                 .on_mouse_down_out(cx.listener(Self::dismiss_rename))
                 .child(input)
         } else {
-            div()
-                .truncate()
-                .when(tile, |d| d.max_w_full())
-                .child(entry.name.to_string_lossy().into_owned())
+            div().truncate().when(tile, |d| d.max_w_full()).child(name)
         };
         let picture = self.picture(entry, p);
         if tile {
@@ -685,6 +692,7 @@ impl Explorer {
         &mut self,
         range: Range<usize>,
         p: Palette,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> Vec<Stateful<Div>> {
         let count = self.tab().len();
@@ -716,7 +724,7 @@ impl Explorer {
                         self.section_header(index, p, cx)
                     } else {
                         let item = self
-                            .build_row(row, p, &mut dates, cx)
+                            .build_row(row, p, &mut dates, window, cx)
                             .when_some(fixed, |d, width| d.w(width));
                         row += 1;
                         item
@@ -734,7 +742,7 @@ impl Explorer {
                         .h(px(self.columns.row_height()))
                         .children(
                             (start..(start + columns).min(count))
-                                .map(|i| self.build_row(i, p, &mut dates, cx)),
+                                .map(|i| self.build_row(i, p, &mut dates, window, cx)),
                         )
                 })
                 .collect()
@@ -742,7 +750,7 @@ impl Explorer {
             entries
                 .clone()
                 .map(|i| {
-                    self.build_row(i, p, &mut dates, cx)
+                    self.build_row(i, p, &mut dates, window, cx)
                         .when_some(fixed, |d, width| d.w(width))
                 })
                 .collect()
@@ -1064,7 +1072,7 @@ impl Explorer {
             let scroller = uniform_list(
                 ("files", tab.id),
                 tab.lines().div_ceil(self.columns.items_per_row()),
-                cx.processor(move |this, range, _, cx| this.rows(range, p, cx)),
+                cx.processor(move |this, range, window, cx| this.rows(range, p, window, cx)),
             )
             .track_scroll(&page.scroll)
             .size_full();
@@ -1112,7 +1120,7 @@ impl Explorer {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.end_selection(false, cx)),
             )
-            .child(scrolled);
+            .child(self.accessible_list(scrolled, self.tab().len()));
         if let Some(width) = gutter {
             let blank = self
                 .list_background(true, p, cx)

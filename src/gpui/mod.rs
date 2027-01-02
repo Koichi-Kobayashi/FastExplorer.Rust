@@ -1,5 +1,6 @@
 //! GPUI 内の 1 ペインを表す。左右の履歴、選択、非同期ジョブを独立して管理する。
 
+mod accessibility;
 mod address;
 mod background;
 mod columns;
@@ -569,6 +570,8 @@ fn startup_error(message: String) {
 
 fn window_options() -> WindowOptions {
     WindowOptions {
+        // UI Automation の準備が整った install_window で初めて前面化する。
+        focus: false,
         window_min_size: Some(size(px(770.), px(440.))),
         titlebar: Some(TitlebarOptions {
             title: Some("Fast Explorer (GPUI)".into()),

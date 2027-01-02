@@ -701,7 +701,7 @@ impl Render for Explorer {
         ));
         let p = Palette::for_main(dark, self.scheme);
         if self.save_failure.is_some() {
-            return self.save_failure_view(p, cx);
+            return self.save_failure_view(p, cx).into_any_element();
         }
         let mut main = div()
             .flex()
@@ -739,6 +739,8 @@ impl Render for Explorer {
         self.confirm_tab_frame(window, cx);
         let main = self.with_right(main.child(body), p, cx);
         div()
+            .id("explorer-pane")
+            .role(gpui::Role::Group)
             .track_focus(&self.focus)
             .size_full()
             .flex()
@@ -827,6 +829,7 @@ impl Render for Explorer {
                     )
                 },
             )
+            .into_any_element()
     }
 }
 

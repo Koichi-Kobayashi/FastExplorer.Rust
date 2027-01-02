@@ -132,11 +132,19 @@ impl Explorer {
     pub(super) fn install_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.register_profile(cx);
         self.refresh_identity(window, true);
-        if self.probe.is_none()
-            && let Ok(handle) = HasWindowHandle::window_handle(window)
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
             && let RawWindowHandle::Win32(handle) = handle.as_raw()
         {
-            self.listen_for_tabs(HWND(handle.hwnd.get() as *mut _), cx);
+            let hwnd = HWND(handle.hwnd.get() as *mut _);
+            // GPUI の UIA 初期化より前にアクティブになると、再アクティブ化まで
+            // Windows から現在行を取得できない。前面化の可否は OS に任せる。
+            // SAFETY: 作成中のこのウィンドウから得た HWND を UI スレッドでのみ使用する。
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+            }
+            if self.probe.is_none() {
+                self.listen_for_tabs(hwnd, cx);
+            }
         }
         if let Err(e) = super::dnd::inbound::install(window, cx) {
             self.pages[self.active].tab.error = Some(format!(

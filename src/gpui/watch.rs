@@ -316,7 +316,7 @@ impl Version {
     }
 }
 
-pub(super) fn identity(entry: &Entry) -> (&OsStr, bool, u64) {
+pub(in crate::gui) fn identity(entry: &Entry) -> (&OsStr, bool, u64) {
     (entry.name.as_os_str(), entry.directory, entry.created)
 }
 
