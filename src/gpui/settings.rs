@@ -179,6 +179,9 @@ fn toggle(id: &'static str, on: bool, p: Palette) -> Stateful<Div> {
 fn field_button(id: &'static str, label: &'static str, p: Palette, primary: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .accessibility_id(id)
+        .aria_label(tr(label))
         .min_h(px(34.))
         .flex()
         .items_center()
@@ -870,6 +873,8 @@ impl Explorer {
             .child(div().flex_1().child(tr("設定")))
             .child(
                 button("settings-x", "\u{e8bb}", p)
+                    .role(gpui::Role::Button)
+                    .aria_label(tr("閉じる"))
                     .w(px(42.))
                     .h(px(34.))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -878,6 +883,9 @@ impl Explorer {
             );
         let mut nav = div()
             .id("settings-nav")
+            .role(gpui::Role::TabList)
+            .aria_label(tr("設定"))
+            .aria_orientation(gpui::Orientation::Vertical)
             .flex()
             .flex_col()
             .p(px(4.))
@@ -885,9 +893,17 @@ impl Explorer {
         for section in Section::ALL {
             let (icon, title) = section.info();
             let active = section == dialog.page;
+            let pane = cx.weak_entity();
             nav = nav.child(
                 div()
                     .id(("settings-page", section as usize))
+                    .role(gpui::Role::Tab)
+                    .accessibility_id(format!("Settings.Page.{}", section as usize))
+                    .aria_label(title)
+                    .aria_selected(active)
+                    .on_a11y_action(gpui::AccessibleAction::Click, move |_, w, cx| {
+                        let _ = pane.update(cx, |this, cx| this.choose_page(section, w, cx));
+                    })
                     .flex()
                     .flex_none()
                     .min_h(px(38.))
@@ -987,6 +1003,9 @@ impl Explorer {
             .child(footer);
         let panel = div()
             .id("settings-panel")
+            .role(gpui::Role::Dialog)
+            .accessibility_id("Settings")
+            .aria_label(tr("設定"))
             .flex()
             .flex_col()
             .w(px(width))

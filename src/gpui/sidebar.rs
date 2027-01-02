@@ -241,6 +241,8 @@ impl Render for Hint {
 fn line(i: usize, selected: bool, label: String, p: Palette) -> Stateful<Div> {
     div()
         .id(("sidebar-row", i))
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
         .flex()
         .flex_1()
         .min_w_0()
@@ -810,10 +812,15 @@ impl Explorer {
                     .px(px(4.))
                     .py(px(5.))
                     .child(
-                        line(usize::MAX, false, tr("設定と操作ガイド").into(), p)
-                            .child(symbol("\u{e713}", 0.))
-                            .when(self.sidebar, |d| d.child(label(tr("設定").into())))
-                            .on_click(cx.listener(|this, _, window, cx| this.settings(window, cx))),
+                        Self::accessible_navigation(
+                            line(usize::MAX, false, tr("設定と操作ガイド").into(), p)
+                                .accessibility_id("OpenSettings"),
+                            cx,
+                            Self::settings,
+                        )
+                        .child(symbol("\u{e713}", 0.))
+                        .when(self.sidebar, |d| d.child(label(tr("設定").into())))
+                        .on_click(cx.listener(|this, _, window, cx| this.settings(window, cx))),
                     ),
             );
         if let Some((group, position)) = self.tree.popup {

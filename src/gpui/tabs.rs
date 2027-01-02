@@ -1166,6 +1166,18 @@ impl Explorer {
     pub(super) fn tabs(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let mut tabs = div()
             .id("tabs")
+            .role(gpui::Role::TabList)
+            .accessibility_id(if self.layout.secondary {
+                "Tabs.Right"
+            } else {
+                "Tabs.Left"
+            })
+            .aria_label(tr("タブ"))
+            .aria_orientation(if self.vertical {
+                gpui::Orientation::Vertical
+            } else {
+                gpui::Orientation::Horizontal
+            })
             .flex()
             .flex_none()
             .gap(px(3.))
@@ -1207,17 +1219,43 @@ impl Explorer {
                     } else {
                         "\u{e76c}"
                     };
+                    let mut header = self
+                        .tab_row(Unit::Group(id), group.name.clone(), active, p, cx)
+                        .role(gpui::Role::Button)
+                        .accessibility_id(format!("TabGroup.{id}"))
+                        .aria_label(group.name.clone())
+                        .aria_expanded(group.expanded);
+                    let change = move |this: &mut Self,
+                                       window: &mut Window,
+                                       cx: &mut Context<Self>,
+                                       value: Option<bool>| {
+                        if let Some(group) = this.tab_ui.groups.get_mut(&id) {
+                            group.expanded = value.unwrap_or(!group.expanded);
+                            this.focus_list(window, cx);
+                            cx.notify();
+                        }
+                    };
+                    for (request, expanded) in [
+                        (gpui::AccessibleAction::Expand, true),
+                        (gpui::AccessibleAction::Collapse, false),
+                    ] {
+                        header = Self::navigation_action(
+                            header,
+                            cx,
+                            request,
+                            move |this, window, cx| change(this, window, cx, Some(expanded)),
+                        );
+                    }
                     tabs = tabs.child(
-                        self.tab_row(Unit::Group(id), group.name.clone(), active, p, cx)
-                            .child(glyph(code).text_size(px(10.)).text_color(rgb(p.sub)))
-                            .child(dot(group.color))
-                            .child(div().flex_1().truncate().child(group.name.clone()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(group) = this.tab_ui.groups.get_mut(&id) {
-                                    group.expanded = !group.expanded;
-                                    this.focus_list(window, cx);
-                                }
-                            })),
+                        Self::accessible_navigation(header, cx, move |this, w, cx| {
+                            change(this, w, cx, None)
+                        })
+                        .child(glyph(code).text_size(px(10.)).text_color(rgb(p.sub)))
+                        .child(dot(group.color))
+                        .child(div().flex_1().truncate().child(group.name.clone()))
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| change(this, window, cx, None)),
+                        ),
                     );
                 }
                 if !group.expanded {
@@ -1271,6 +1309,11 @@ impl Explorer {
             };
             let row = self
                 .tab_row(Unit::Tab(id), text.clone(), active, p, cx)
+                .role(gpui::Role::Tab)
+                .accessibility_id(format!("Tab.{id}"))
+                .aria_label(text.clone())
+                .aria_selected(active)
+                .when(tab.locked, |d| d.aria_description(tr("ロック中のタブ")))
                 .when_some(group, |d, g| {
                     let d = d.border_color(rgb(color(g.color)));
                     if self.vertical {
@@ -1301,10 +1344,17 @@ impl Explorer {
                         }
                     }),
                 );
+            let row = Self::accessible_navigation(row, cx, move |this, w, cx| {
+                if let Some(i) = index(&this.pages, id) {
+                    this.activate(i, w, cx);
+                }
+            });
             tabs = tabs.child(self.file_tab_target(row, tab, p, cx));
         }
         let add = div()
             .id("add")
+            .role(gpui::Role::Button)
+            .aria_label(tr("新しいタブ"))
             .flex()
             .items_center()
             .flex_none()
@@ -1318,6 +1368,8 @@ impl Explorer {
             .child(glyph("\u{e710}"))
             .when(self.vertical, |d| d.child(tr("新しいタブ")))
             .on_click(cx.listener(|this, _, window, cx| this.add(PathBuf::new(), window, cx)));
+        let add =
+            Self::accessible_navigation(add, cx, |this, w, cx| this.add(PathBuf::new(), w, cx));
         tabs.child(Self::tab_drop(add, None, p, cx))
             .child(self.tab_ui.external_hover.watch_end())
             .when_some(self.tab_ui.guide, |tabs, (_, line)| {

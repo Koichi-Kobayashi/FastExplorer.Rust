@@ -125,7 +125,15 @@ fn blocked(window: &Window, cx: &App) -> bool {
     let Some(Some(root)) = window.root::<Explorer>() else {
         return true;
     };
-    root.read(cx).any_pane_blocked(cx) || cx.has_active_drag()
+    let root = root.read(cx);
+    root.any_pane_blocked(cx)
+        || root.dialog_open()
+        || root
+            .layout
+            .right
+            .as_ref()
+            .is_some_and(|p| p.read(cx).dialog_open())
+        || cx.has_active_drag()
 }
 
 pub(super) struct Row {
@@ -136,6 +144,35 @@ pub(super) struct Row {
 }
 
 impl Explorer {
+    // GPUI 標準の中央座標クリックでは、スクロールで隠れたタブや背面を押し得る。
+    // 窓とペインの状態を再確認してから、ID に対応するコマンドだけを実行する。
+    pub(super) fn accessible_navigation(
+        item: Stateful<Div>,
+        cx: &Context<Self>,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        Self::navigation_action(item, cx, AccessibleAction::Click, action)
+    }
+
+    pub(super) fn navigation_action(
+        item: Stateful<Div>,
+        cx: &Context<Self>,
+        request: AccessibleAction,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let pane = cx.weak_entity();
+        item.on_a11y_action(request, move |_, window, cx| {
+            if blocked(window, cx) {
+                return;
+            }
+            let _ = pane.update(cx, |app, cx| {
+                if !app.editing && !app.dialog_open() {
+                    action(app, window, cx);
+                }
+            });
+        })
+    }
+
     pub(super) fn accessible_column(
         &self,
         header: Stateful<Div>,

@@ -119,6 +119,7 @@ WPF版のタグ編集はCtrl+Tです。Rust版ではCtrl+Tで新しいタブを�
 ウィンドウを開く|Open window|打开窗口|Abrir ventana|Fenster öffnen|Ouvrir la fenêtre|창 열기|विंडो खोलें
 タブ {0} 件|{0} tabs|{0} 个标签页|{0} pestañas|{0} Registerkarten|{0} onglets|탭 {0}개|{0} टैब
 左右分割|Split panes|分栏视图|Paneles divididos|Geteilte Ansicht|Volets divisés|분할 창|विभाजित फलक
+ロック中のタブ|Locked tab|已锁定的标签页|Pestaña bloqueada|Gesperrter Tab|Onglet verrouillé|잠긴 탭|लॉक किया गया टैब
 タブのロックを解除|Unlock tab|解锁标签页|Desbloquear pestaña|Tab entsperren|Déverrouiller l'onglet|탭 잠금 해제|टैब अनलॉक करें
 タブの合計が|Pause at|达到|Pausar a partir de|Pausieren ab|Suspendre à partir de|탭|रोकें जब
 タブをロック|Lock tab|锁定标签页|Bloquear pestaña|Tab sperren|Verrouiller l'onglet|탭 잠금|टैब लॉक करें

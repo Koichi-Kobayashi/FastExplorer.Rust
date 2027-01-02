@@ -1069,8 +1069,9 @@ impl Explorer {
             }))
     }
 
-    fn special_actions(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn special_actions(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let mut actions = div()
+            .id("special-actions")
             .flex()
             .flex_wrap()
             .gap(px(7.))
@@ -1093,6 +1094,8 @@ impl Explorer {
                 ),
             };
             actions = actions
+                .role(gpui::Role::AlertDialog)
+                .aria_label(tr(question))
                 .child(div().w_full().child(tr(question)))
                 .child(fill("対象 {0} 件", prompt.targets.len()));
             for (label, accept) in [("キャンセル", false), (action, true)] {
@@ -1286,6 +1289,8 @@ fn flex_text(text: impl Into<gpui::SharedString>) -> Div {
 fn button(label: &'static str, p: Palette) -> Stateful<Div> {
     div()
         .id(label)
+        .role(gpui::Role::Button)
+        .aria_label(tr(label))
         .rounded(px(5.))
         .px(px(10.))
         .py(px(5.))

@@ -886,6 +886,8 @@ impl Explorer {
         let button = |name: &'static str, accepted| {
             div()
                 .id(name)
+                .role(gpui::Role::Button)
+                .aria_label(tr(name))
                 .px(px(18.))
                 .py(px(7.))
                 .rounded_md()
@@ -924,6 +926,9 @@ impl Explorer {
             .justify_center()
             .child(
                 div()
+                    .id("operation-confirmation")
+                    .role(gpui::Role::AlertDialog)
+                    .aria_label(tr(title))
                     .w(width)
                     .max_w_full()
                     .max_h_full()

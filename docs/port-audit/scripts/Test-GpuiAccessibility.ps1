@@ -28,6 +28,20 @@ function Get-RowPattern($Row) {
     $Row.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern)
 }
 
+function Find-Control($Parent, [string]$Id) {
+    $Parent.FindFirst([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::AutomationIdProperty, $Id))
+}
+
+function Get-Tabs($Strip) {
+    $Strip.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::TabItem))
+}
+
+function Invoke-Control($Control) {
+    $Control.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
 $exe = (Resolve-Path -LiteralPath $GpuiExe).Path
 $root = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "FastExplorer-UIA-$([guid]::NewGuid())")).FullName
 $app = $null
@@ -45,12 +59,15 @@ try {
     @{
         LanguageCode = 'ja-JP'
         IsSplitPaneEnabled = $true
-        LeftPaneTabPaths = @($left)
+        LeftPaneTabPaths = @($left, $right)
+        LeftPaneTabGroups = @(@{Id='set';Header='検証グループ';IsExpanded=$true})
+        LeftPaneTabGroupIds = @($null,'set')
+        SelectedLeftPaneTabIndex = 0
         RightPaneTabPaths = @($location)
         Tags = @{ '品質' = @($target) }
         Width = 1280
         Height = 720
-    } | ConvertTo-Json | Set-Content -LiteralPath "$cfg/gpui-session-v1.json" -Encoding utf8NoBOM
+    } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$cfg/gpui-session-v1.json" -Encoding utf8NoBOM
     $info = [Diagnostics.ProcessStartInfo]::new($exe)
     $info.UseShellExecute = $false
     $info.Environment['FAST_EXPLORER_SETTINGS_DIR'] = $cfg
@@ -109,6 +126,38 @@ try {
         if (!(Get-RowPattern $other).Current.IsSelected) { throw '別ペインの選択が消えました' }
     }
     "合格  左 $($rows.Count)/160 行  右 1/1 行  セル・複数選択・解除・フォーカス・ペイン切替・降順と昇順"
+    $strip = Find-Control $window 'Tabs.Left'
+    $rightStrip = Find-Control $window 'Tabs.Right'
+    if (!$strip -or !$rightStrip -or @(Get-Tabs $rightStrip).Count -ne 1) { throw 'タブ列の識別に失敗' }
+    $tabs = @(Get-Tabs $strip)
+    if ($tabs.Count -ne 2 -or $tabs[0].Current.Name -ne 'left' -or $tabs[1].Current.Name -ne 'right') {
+        throw "タブの名前が不正です $($tabs.Current.Name)"
+    }
+    $group = $strip.FindFirst([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::NameProperty, '検証グループ'))
+    if (!$group) { throw 'グループを取得できません' }
+    $expander = $group.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern)
+    $expander.Collapse()
+    Wait-ForResult { @(Get-Tabs $strip).Count -eq 1 } 'グループを折りたためません'
+    $expander.Expand()
+    Wait-ForResult { @(Get-Tabs $strip).Count -eq 2 } 'グループを展開できません'
+    $tabs = @(Get-Tabs $strip)
+    (Get-RowPattern $tabs[1]).Select()
+    Wait-ForResult { (Get-RowPattern $tabs[1]).Current.IsSelected -and @(Get-ListItems (& $findList Left)).Count -eq 1 } '左のタブを切り替えられません'
+    if (!(Get-RowPattern $other).Current.IsSelected) { throw 'タブ切り替えで別ペインの選択が消えました' }
+    Invoke-Control (Find-Control $window 'OpenSettings')
+    Wait-ForResult { Find-Control $window 'Settings' } '設定を開けません'
+    $dialog = Find-Control $window 'Settings'
+    $page = Find-Control $dialog 'Settings.Page.1'
+    if ($dialog.Current.Name -ne '設定' -or $page.Current.Name -ne '外観') { throw '設定画面の名前が不正です' }
+    (Get-RowPattern $page).Select()
+    Wait-ForResult { (Get-RowPattern $page).Current.IsSelected } '外観に切り替えられません'
+    # 設定を開いたまま背面のタブへの選択要求を送っても、閉じた後に選択が変わらない。
+    (Get-RowPattern $tabs[0]).Select()
+    Invoke-Control (Find-Control $dialog 'settings-close')
+    Wait-ForResult { !(Find-Control $window 'Settings') } '設定を閉じられません'
+    if (!(Get-RowPattern $tabs[1]).Current.IsSelected) { throw '設定の背面でタブが切り替わりました' }
+    '合格  タブ・グループ開閉・設定のページ選択・背面の操作抑止'
 } finally {
     if ($app) {
         try {
