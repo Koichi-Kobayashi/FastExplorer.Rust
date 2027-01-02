@@ -7,13 +7,11 @@ use crate::gui::{
     window_options,
 };
 use gpui::{
-    AnyWindowHandle, Application, AsyncApp, Bounds, Entity, MouseButton, MouseDownEvent,
-    MouseMoveEvent, PlatformInput, WindowBounds, WindowHandle, WindowOptions, prelude::*, size,
+    AnyWindowHandle, AsyncApp, Bounds, Entity, MouseButton, MouseDownEvent, MouseMoveEvent,
+    PlatformInput, WindowBounds, WindowHandle, WindowOptions, prelude::*, size,
 };
 use std::{
-    cell::Cell,
     process::Command,
-    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -457,33 +455,5 @@ async fn run(cx: &mut AsyncApp) {
 #[test]
 #[ignore = "対話デスクトップで GPUI の検証窓を開くため、単独で実行"]
 fn drag_between_windows() {
-    let finished = Rc::new(Cell::new(false));
-    let done = finished.clone();
-    let platform = gpui_platform_windows::WindowsPlatform::new(false).unwrap();
-    // 最後の窓を閉じた時点でループが終わると、終了確認を実行できない。
-    Application::with_platform(Rc::new(platform))
-        .with_quit_mode(gpui::QuitMode::Explicit)
-        .run(move |cx| {
-            // 受領通知が欠けた場合もテスト用ウィンドウを残さない。
-            cx.spawn(async move |cx| {
-                cx.background_executor()
-                    .timer(Duration::from_secs(20))
-                    .await;
-                cx.update(|cx| cx.quit());
-            })
-            .detach();
-            cx.spawn(async move |cx| {
-                run(cx).await;
-                // Windows 版は remove_window のあと、次のメッセージ処理で HWND を破棄する。
-                // その前にテストスレッドを終了するとアクセシビリティの終了通知が遅れる。
-                cx.background_executor()
-                    .timer(Duration::from_millis(200))
-                    .await;
-                assert!(cx.update(|cx| cx.windows().is_empty()));
-                done.set(true);
-                cx.update(|cx| cx.quit());
-            })
-            .detach();
-        });
-    assert!(finished.get());
+    crate::gui::window_test::desktop(run);
 }

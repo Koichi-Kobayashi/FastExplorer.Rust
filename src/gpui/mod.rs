@@ -28,6 +28,8 @@ mod tabs;
 mod toolbar;
 mod view;
 mod window;
+#[cfg(test)]
+mod window_test;
 
 use fast_explorer::shell::{self, Operation, Place};
 use gpui::{

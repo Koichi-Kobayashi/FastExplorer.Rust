@@ -121,7 +121,7 @@ type Result = std::result::Result<Effect, String>;
 pub(super) struct Operations {
     editor: Entity<TextInput>,
     rename: Option<Rename>,
-    history: History,
+    pub(super) history: History,
     question: Option<Question>,
     confirm: bool,
     busy: bool,
@@ -616,7 +616,7 @@ impl Explorer {
                         }
                         this.ops.history.finish(redo, &report);
                         this.ops.status = Some(report.note());
-                        this.reload_folders(&report.affected.keys().cloned().collect(), cx);
+                        this.refresh_replayed(report.affected.keys().cloned().collect(), cx);
                     }
                 }
                 // 処理通知が常時選択件数を隠さないようにする。新しい処理の表示は消さない。
@@ -639,7 +639,7 @@ impl Explorer {
         .detach();
     }
 
-    fn refresh_transfer(
+    pub(super) fn refresh_transfer(
         &mut self,
         folders: &HashSet<PathBuf>,
         mut target: Option<(u64, HashSet<OsString>)>,

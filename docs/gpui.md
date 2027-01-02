@@ -79,6 +79,7 @@ Start-Process -FilePath .\target\release\FastExplorerGpui.exe -Environment @{ FA
 | 表示とグループ化 | 列見出しを右クリック。名前、種類、更新日時のグループごとに開閉・選択 |
 | プレビューとプロパティ | Alt+P、Alt+Enter |
 | ファイル操作 | Ctrl+C、Ctrl+X、Ctrl+V、F2、Ctrl+Z、Ctrl+Y。Ctrl+N はフォルダー、Ctrl+Shift+N はテキスト |
+| 左右分割での取り消し | Ctrl+Z は同じウィンドウの左右で最後に記録した操作を戻します。Ctrl+Y または Ctrl+Shift+Z でやり直せます。別の操作を記録すると、左右どちらからも以前の操作はやり直せません |
 | ファイル仕分け | 1 件を選択し、Space を 500 ms 以内に 2 回押す。移動先を確認して実行 |
 | ごみ箱と完全削除 | Delete、Shift+Delete。完全削除は元に戻せません |
 | ドロップ | アプリ内では同じドライブ・共有なら移動、別ならコピー。Ctrl でコピー。タブに 700 ms 重ねると切り替わります。転送前に内容を確認します。リンク作成は未対応 |

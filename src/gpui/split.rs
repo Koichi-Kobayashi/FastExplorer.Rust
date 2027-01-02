@@ -4,7 +4,10 @@ use gpui::{
     Context, Div, Entity, EventEmitter, MouseButton, MouseDownEvent, MouseMoveEvent, Window,
     WindowBounds, div, prelude::*, px, relative, rgb,
 };
-use std::{path::PathBuf, time::Instant};
+use std::{collections::HashSet, path::PathBuf, time::Instant};
+
+#[cfg(test)]
+mod history_test;
 
 pub(super) enum Event {
     Command(String),
@@ -14,6 +17,7 @@ pub(super) enum Event {
     Hide,
     Close,
     Send(u64, bool),
+    Replayed(HashSet<PathBuf>),
     Sync,
 }
 impl EventEmitter<Event> for Explorer {}
@@ -52,6 +56,9 @@ impl Explorer {
                 window,
                 cx,
             );
+            // History の clone は同じ履歴と実行中の予約を共有する。
+            // 別窓も使う Workspace には入れず、右を閉じても左に履歴を残す。
+            pane.ops.history = self.ops.history.clone();
             pane.setup_appearance(data);
             pane.background = self.background.clone();
             pane.general = self.general;
@@ -99,6 +106,7 @@ impl Explorer {
                         this.layout.right_active = false;
                     }
                 }
+                Event::Replayed(ref folders) => this.refresh_peer(folders, cx),
                 Event::Sync => {
                     let other = right.read(cx);
                     this.vertical = other.vertical;
@@ -120,6 +128,24 @@ impl Explorer {
         .detach();
         self.layout.right = Some(right.clone());
         right
+    }
+
+    pub(super) fn refresh_replayed(&mut self, folders: HashSet<PathBuf>, cx: &mut Context<Self>) {
+        self.refresh_transfer(&folders, None, cx);
+        // 取り消しを指示した側とは反対の一覧だけが変わる場合もある。
+        if self.layout.secondary {
+            cx.emit(Event::Replayed(folders));
+        } else if let Some(right) = &self.layout.right {
+            right.update(cx, |pane, cx| pane.refresh_peer(&folders, cx));
+        }
+    }
+
+    fn refresh_peer(&mut self, folders: &HashSet<PathBuf>, cx: &mut Context<Self>) {
+        // 編集や転送中の一覧に割り込まず、その場合は既存の変更監視に任せる。
+        if !self.ops.blocks_refresh() && !self.packing.modal() && !self.panels.blocks_refresh() {
+            self.refresh_transfer(folders, None, cx);
+        }
+        cx.notify();
     }
 
     pub fn sync_appearance(&self, cx: &mut Context<Self>) {
