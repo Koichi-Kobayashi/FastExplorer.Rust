@@ -296,18 +296,27 @@ impl Paste {
             // 中身が残った階層は維持し、復元できるものだけを履歴へ追加する。
             if moving {
                 plan.layout.finish_move(mode, &mut done)?;
-                if self.excluded == 0
-                    && skipped == 0
-                    && done.confirmed == fresh.len() + both.len() + self.replacements
-                    && let Some(sequence) = self.sequence
-                    && done.removed.iter().any(|step| step.from == plan.source)
-                    && matches!(plan.source.symlink_metadata(), Err(e) if e.kind()==ErrorKind::NotFound)
-                {
-                    shell::complete_cut(sequence);
-                }
             }
             Ok::<(), String>(())
         })();
+        // 子の一部だけが移動できたときは、元の親を次の貼り付け対象に残す。
+        if moving
+            && let Some(sequence) = self.sequence
+            && done.removed.iter().any(|step| step.from == plan.source)
+        {
+            crate::cut::COMPLETED.mark(
+                sequence,
+                vec![plan.source.clone()],
+                clipboard::clipboard_sequence,
+            );
+            if outcome.is_ok()
+                && self.excluded == 0
+                && skipped == 0
+                && done.confirmed == fresh.len() + both.len() + self.replacements
+            {
+                clipboard::complete_cut(sequence);
+            }
+        }
         // 途中まで成功した場合も履歴を確定する。空の親はファイルの件数に含めない。
         let removed = done.removed.len();
         done.finish_history();

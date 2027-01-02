@@ -22,6 +22,32 @@ mod folder_merge;
 #[expect(dead_code, reason = "追加比較やShellへの委譲は通常版だけで使用")]
 mod merge;
 
+#[cfg(not(test))]
+mod clipboard {
+    pub(super) use super::super::paste_wait::clipboard_sequence;
+    pub(super) use fast_explorer::shell::{clipboard_read, complete_cut};
+}
+
+// テストでは実際のクリップボードを読み書きせず、再切り取りも再現する。
+#[cfg(test)]
+mod clipboard {
+    use super::*;
+    thread_local! {
+        pub(super) static DATA: std::cell::RefCell<(Vec<PathBuf>, bool, u32)> = Default::default();
+    }
+    pub(super) fn clipboard_read() -> io::Result<(Vec<PathBuf>, bool, u32)> {
+        Ok(DATA.with_borrow(Clone::clone))
+    }
+    pub(super) fn clipboard_sequence() -> u32 {
+        DATA.with_borrow(|data| data.2)
+    }
+    pub(super) fn complete_cut(sequence: u32) {
+        if sequence == clipboard_sequence() {
+            DATA.with_borrow_mut(|data| *data = (vec![], false, sequence + 1));
+        }
+    }
+}
+
 pub(super) fn check_cancel(progress: &shell::TransferProgress) -> std::result::Result<(), String> {
     if progress.cancelled() {
         Err(tr("転送をキャンセルしました").into())
@@ -330,9 +356,13 @@ impl Paste {
         expected: Option<u32>,
     ) -> Result {
         check_cancel(&progress)?;
-        let (paths, cut, sequence) = shell::clipboard_read().map_err(|e| e.to_string())?;
+        let (mut paths, cut, sequence) = clipboard::clipboard_read().map_err(|e| e.to_string())?;
         if let Some(expected) = expected {
             super::paste_wait::check_sequence(expected, sequence)?;
+        }
+        if cut {
+            // 元の名前に別ファイルが作成された場合も、属性を取得する前に除外する。
+            crate::cut::COMPLETED.retain_pending(sequence, &mut paths);
         }
         Self::prepare_with_progress(paths, folder, cut, Origin::Clipboard(sequence), progress)
     }
@@ -638,7 +668,7 @@ impl Paste {
         {
             super::paste_wait::check_sequence(
                 sequence,
-                shell::clipboard_read().map_err(|e| e.to_string())?.2,
+                clipboard::clipboard_read().map_err(|e| e.to_string())?.2,
             )?;
         }
         let mut guards = Guards::default();
@@ -777,6 +807,7 @@ impl Paste {
         let mut receipt = shell::Receipt {
             progress: Some(progress.clone()),
             check_source: Some(check_source),
+            track_moves: self.sequence.is_some() && !normal.is_empty(),
             ..Default::default()
         };
         let result = (|| {
@@ -820,21 +851,31 @@ impl Paste {
                 }
                 let result = shell::transfer_recorded(&normal, &folder, true, true, &mut receipt);
                 steps.extend(Step::renamed_moves(pending, &folder, &receipt.names));
-                changed.extend(receipt.names);
+                changed.extend(receipt.names.drain());
                 result?;
-            }
-            if self.mode == Mode::Move
-                && skipped == 0
-                && let Some(sequence) = self.sequence
-                && changed.len() == normal.len() + replace.len()
-                && all().all(
-                    |p| matches!(p.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound),
-                )
-            {
-                shell::complete_cut(sequence);
             }
             Ok::<(), String>(())
         })();
+        // キャンセルや後続項目の失敗でも、確定した移動（置換を含む）は再実行しない。
+        // 履歴を作れなかった移動も Shell の完了通知で判別できる。
+        if let Some(sequence) = self.sequence
+            && self.mode != Mode::Copy
+        {
+            let moved: Vec<_> = receipt
+                .moves
+                .into_iter()
+                .map(|(from, _)| from)
+                .chain(extra_moves.iter().map(|(from, _)| from.clone()))
+                .collect();
+            let complete = self.mode == Mode::Move
+                && result.is_ok()
+                && skipped == 0
+                && moved.len() == normal.len() + replace.len();
+            crate::cut::COMPLETED.mark(sequence, moved, clipboard::clipboard_sequence);
+            if complete {
+                clipboard::complete_cut(sequence);
+            }
+        }
         let moved = changed.len().saturating_sub(copied);
         let mut note = Vec::new();
         if copied != 0 || self.mode == Mode::Copy {
@@ -875,6 +916,59 @@ impl Paste {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_retry_moves_only_pending_files_even_if_the_original_name_is_reused() -> io::Result<()> {
+        use std::fs;
+        for (i, choice) in [Choice::Skip, Choice::Replace].into_iter().enumerate() {
+            let root = tempfile::tempdir()?;
+            let a = root.path().join("A.txt");
+            let b = root.path().join("B.txt");
+            let first = root.path().join("最初");
+            let second = root.path().join("再試行");
+            fs::create_dir(&first)?;
+            fs::create_dir(&second)?;
+            fs::write(&a, b"original")?;
+            fs::write(&b, b"pending")?;
+            fs::write(first.join("B.txt"), b"existing")?;
+            let sequence = 40 + i as u32 * 10;
+            let mut paths = vec![a.clone(), b.clone()];
+            if choice == Choice::Replace {
+                // 置換済みの A とスキップした B も同じ再試行規則を使う。
+                fs::write(first.join("A.txt"), b"old")?;
+            }
+            clipboard::DATA.with_borrow_mut(|d| *d = (paths.clone(), true, sequence));
+            let Ok(Effect::Ask(Question::Transfer(mut plan))) =
+                Paste::read(first.clone(), Arc::default(), Some(sequence))
+            else {
+                panic!("競合確認")
+            };
+            plan.choose(None, Choice::Skip);
+            if choice == Choice::Replace {
+                plan.choose(Some(0), Choice::Replace);
+                assert!(!plan.advance());
+            }
+            assert!(plan.advance());
+            plan.execute().unwrap();
+            assert_eq!(fs::read(first.join("A.txt"))?, b"original");
+            assert!(!a.exists());
+            assert_eq!(fs::read(first.join("B.txt"))?, b"existing");
+            assert_eq!(clipboard::clipboard_sequence(), sequence);
+            crate::cut::COMPLETED.retain_pending(sequence, &mut paths);
+            assert_eq!(paths, std::slice::from_ref(&b));
+            fs::write(&a, b"unrelated")?;
+            Paste::read(second.clone(), Arc::default(), Some(sequence)).unwrap();
+            assert_eq!(fs::read(&a)?, b"unrelated");
+            assert!(!second.join("A.txt").exists());
+            assert_eq!(fs::read(second.join("B.txt"))?, b"pending");
+            assert!(!b.exists());
+            assert!(clipboard::clipboard_read()?.0.is_empty());
+            clipboard::DATA.with_borrow_mut(|d| *d = (vec![a.clone()], true, sequence + 2));
+            Paste::read(second.clone(), Arc::default(), None).unwrap();
+            assert_eq!(fs::read(second.join("A.txt"))?, b"unrelated");
+        }
+        Ok(())
+    }
 
     #[test]
     fn cut_routes_each_drive_and_share_without_changing_explicit_moves() {

@@ -5,6 +5,8 @@ pub mod archive;
 mod background_design;
 pub mod cloud;
 mod completion;
+#[path = "app/cut/completed.rs"]
+mod cut;
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "地域変更通知とプロパティの日付は通常版だけが使用")

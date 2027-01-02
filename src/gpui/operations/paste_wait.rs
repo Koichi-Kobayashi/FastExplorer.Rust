@@ -8,7 +8,7 @@ use gpui::{Context, DispatchPhase, KeyDownEvent, Window, prelude::*};
 use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
-fn clipboard_sequence() -> u32 {
+pub(super) fn clipboard_sequence() -> u32 {
     // クリップボードを開いたり、遅延レンダリングを要求したりせず更新番号だけを得る。
     unsafe { GetClipboardSequenceNumber() }
 }
