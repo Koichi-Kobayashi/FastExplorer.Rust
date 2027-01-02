@@ -160,7 +160,7 @@ pub(super) struct Operations {
 
 impl Operations {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Explorer>) -> Self {
-        let editor = cx.new(TextInput::new);
+        let editor = cx.new(|cx| TextInput::named("名前の変更", cx));
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.ops.paste_wait.clear();
@@ -1018,6 +1018,11 @@ impl Explorer {
             div()
                 .id(name)
                 .role(gpui::Role::Button)
+                .accessibility_id(if accepted {
+                    "Operation.Accept"
+                } else {
+                    "Operation.Cancel"
+                })
                 .aria_label(tr(name))
                 .px(px(18.))
                 .py(px(7.))
@@ -1059,6 +1064,7 @@ impl Explorer {
                 div()
                     .id("operation-confirmation")
                     .role(gpui::Role::AlertDialog)
+                    .accessibility_id("Operation.Confirm")
                     .aria_label(tr(title))
                     .w(width)
                     .max_w_full()

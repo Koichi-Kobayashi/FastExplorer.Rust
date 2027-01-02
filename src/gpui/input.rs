@@ -97,6 +97,7 @@ pub struct TextInput {
     focus: FocusHandle,
     text: String,
     password: bool,
+    label: &'static str,
     placeholder: &'static str,
     // 選択方向を保つために、始点と現在のカーソルを別々に記録する。
     anchor: usize,
@@ -152,6 +153,7 @@ impl TextInput {
             focus: cx.focus_handle(),
             text: String::new(),
             password: false,
+            label: "パスを入力",
             placeholder: "",
             anchor: 0,
             caret: 0,
@@ -163,13 +165,19 @@ impl TextInput {
         }
     }
     pub fn with_placeholder(placeholder: &'static str, cx: &mut Context<Self>) -> Self {
-        let mut input = Self::new(cx);
+        let mut input = Self::named(placeholder, cx);
         input.placeholder = placeholder;
+        input
+    }
+    pub fn named(label: &'static str, cx: &mut Context<Self>) -> Self {
+        let mut input = Self::new(cx);
+        input.label = label;
         input
     }
     pub fn password(cx: &mut Context<Self>) -> Self {
         let mut input = Self::new(cx);
         input.password = true;
+        input.label = "パスワード";
         input
     }
     // IME に渡す UTF-16 単位数を保ったまま、描画とキャッシュには伏字だけを渡す。
@@ -433,9 +441,20 @@ impl EntityInputHandler for TextInput {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let field = cx.entity();
         div()
+            .id("text-input")
+            .role(if self.password {
+                gpui::Role::PasswordInput
+            } else {
+                gpui::Role::TextInput
+            })
+            .aria_label(crate::language::tr(self.label))
+            // パスワードは長さも公開しない。支援機能が無効なときは全文を複製しない。
+            .when(!self.password && window.is_a11y_active(), |d| {
+                d.aria_value(self.text.clone())
+            })
             .w_full()
             .min_w_0()
             .h(px(22.))

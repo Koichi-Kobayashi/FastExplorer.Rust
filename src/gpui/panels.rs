@@ -127,7 +127,7 @@ impl Panels {
         self.current.is_some()
     }
     pub fn new(window: &mut Window, cx: &mut Context<Explorer>) -> Self {
-        let search = cx.new(TextInput::new);
+        let search = cx.new(|cx| TextInput::named("検索", cx));
         cx.subscribe_in(
             &search,
             window,

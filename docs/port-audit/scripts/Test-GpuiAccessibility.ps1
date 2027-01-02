@@ -42,6 +42,11 @@ function Invoke-Control($Control) {
     $Control.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
+function Find-Named($Parent, [string]$Name) {
+    $Parent.FindFirst([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::NameProperty, $Name))
+}
+
 $exe = (Resolve-Path -LiteralPath $GpuiExe).Path
 $root = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "FastExplorer-UIA-$([guid]::NewGuid())")).FullName
 $app = $null
@@ -127,6 +132,10 @@ try {
     }
     "合格  左 $($rows.Count)/160 行  右 1/1 行  セル・複数選択・解除・フォーカス・ペイン切替・降順と昇順"
     $strip = Find-Control $window 'Tabs.Left'
+    $filter = Find-Named $window 'この一覧を絞り込む'
+    if (!$filter -or $filter.Current.ControlType -ne [Windows.Automation.ControlType]::Edit) {
+        throw '一覧の絞り込みを入力欄として識別できません'
+    }
     $rightStrip = Find-Control $window 'Tabs.Right'
     if (!$strip -or !$rightStrip -or @(Get-Tabs $rightStrip).Count -ne 1) { throw 'タブ列の識別に失敗' }
     $tabs = @(Get-Tabs $strip)
@@ -148,10 +157,28 @@ try {
     Invoke-Control (Find-Control $window 'OpenSettings')
     Wait-ForResult { Find-Control $window 'Settings' } '設定を開けません'
     $dialog = Find-Control $window 'Settings'
+    # 実際に操作するのはこのプロセス専用の設定。元の状態に戻してから閉じる。
+    $switch = Find-Named $dialog '余白をクリックしてサイドバーを開閉する'
+    $pattern = $switch.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+    $before = $pattern.Current.ToggleState
+    $pattern.Toggle()
+    Wait-ForResult { $pattern.Current.ToggleState -ne $before } '設定スイッチの切り替えに失敗'
+    $pattern.Toggle()
+    Wait-ForResult { $pattern.Current.ToggleState -eq $before } '設定スイッチを戻せません'
     $page = Find-Control $dialog 'Settings.Page.1'
     if ($dialog.Current.Name -ne '設定' -or $page.Current.Name -ne '外観') { throw '設定画面の名前が不正です' }
     (Get-RowPattern $page).Select()
     Wait-ForResult { (Get-RowPattern $page).Current.IsSelected } '外観に切り替えられません'
+    $options = @('システムに合わせる','ライト','ダーク') | ForEach-Object { Find-Named $dialog $_ }
+    if (@($options).Count -ne 3) { throw 'テーマの選択肢が不足しています' }
+    $original = @($options | Where-Object { (Get-RowPattern $_).Current.IsSelected })
+    if ($original.Count -ne 1) { throw '選択中のテーマが一つに定まりません' }
+    $alternative = $options | Where-Object { !(Get-RowPattern $_).Current.IsSelected } | Select-Object -First 1
+    (Get-RowPattern $alternative).Select()
+    Wait-ForResult { (Get-RowPattern $alternative).Current.IsSelected -and !(Get-RowPattern $original[0]).Current.IsSelected } 'テーマ切り替え失敗'
+    (Get-RowPattern $original[0]).Select()
+    Wait-ForResult { (Get-RowPattern $original[0]).Current.IsSelected } 'テーマを戻せません'
+    '合格  絞り込み欄・設定スイッチ・テーマの選択と復帰'
     # 設定を開いたまま背面のタブへの選択要求を送っても、閉じた後に選択が変わらない。
     (Get-RowPattern $tabs[0]).Select()
     Invoke-Control (Find-Control $dialog 'settings-close')
@@ -162,6 +189,7 @@ try {
     if ($app) {
         try {
             if (!$app.HasExited -and (!$app.CloseMainWindow() -or !$app.WaitForExit(15000))) { throw '検証窓の終了失敗' }
+            if ($app.ExitCode -ne 0) { throw "検証窓の異常終了 ($($app.ExitCode))" }
         } finally { $app.Dispose() }
     }
     # この実行で新規作成した一時ディレクトリに限る。

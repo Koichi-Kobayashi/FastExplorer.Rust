@@ -781,7 +781,7 @@ impl Explorer {
                 (group.name.clone(), group.color)
             }
         };
-        let name = cx.new(TextInput::new);
+        let name = cx.new(|cx| TextInput::named("グループ名", cx));
         name.update(cx, |field, cx| {
             field.set_text(value, cx);
             field.select_all(cx);

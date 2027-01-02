@@ -120,9 +120,33 @@ fn hint(label: &'static str, p: Palette) -> Div {
     div().text_color(rgb(p.sub)).child(tr(label))
 }
 
+// スクロール外の選択肢も座標を経由せず、表示中の設定の下書きだけに反映する。
+fn setting(
+    item: Stateful<Div>,
+    cx: &Context<Explorer>,
+    edit: impl Fn(&mut Draft) + Copy + 'static,
+) -> Stateful<Div> {
+    let app = cx.weak_entity();
+    item.on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
+        let _ = app.update(cx, |this, cx| this.edit_dialog(cx, |d| edit(&mut d.draft)));
+    })
+    .on_click(cx.listener(move |this, _, _, cx| this.edit_dialog(cx, |d| edit(&mut d.draft))))
+}
+
+fn checked(on: bool) -> gpui::Toggled {
+    if on {
+        gpui::Toggled::True
+    } else {
+        gpui::Toggled::False
+    }
+}
+
 fn radio(id: &'static str, selected: bool, p: Palette) -> Stateful<Div> {
     div()
         .id(id)
+        .role(gpui::Role::RadioButton)
+        .aria_label(tr(id))
+        .aria_toggled(checked(selected))
         .cursor_pointer()
         .flex()
         .items_center()
@@ -149,6 +173,9 @@ fn radio(id: &'static str, selected: bool, p: Palette) -> Stateful<Div> {
 fn toggle(id: &'static str, on: bool, p: Palette) -> Stateful<Div> {
     div()
         .id(id)
+        .role(gpui::Role::Switch)
+        .aria_label(tr(id))
+        .aria_toggled(checked(on))
         .cursor_pointer()
         .flex()
         .items_center()
@@ -398,9 +425,9 @@ impl Explorer {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let mut snapshot = general;
-        toggle(label, *field(&mut snapshot), p).on_click(
-            cx.listener(move |this, _, _, cx| this.edit_general(cx, |g| *field(g) ^= true)),
-        )
+        setting(toggle(label, *field(&mut snapshot), p), cx, move |draft| {
+            *field(&mut draft.general) ^= true
+        })
     }
 
     fn general_page(&self, dialog: &Dialog, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -408,6 +435,12 @@ impl Explorer {
         let mut body = group().child(tr("言語")).child(
             div()
                 .id("settings-language")
+                .role(gpui::Role::Button)
+                .aria_label(format!(
+                    "{}  {}",
+                    tr("言語"),
+                    crate::language::current().name()
+                ))
                 .cursor_pointer()
                 .flex()
                 .items_center()
@@ -447,6 +480,9 @@ impl Explorer {
             for (i, lang) in Language::all().enumerate() {
                 choices = choices.child(
                     line(100 + i, lang.name(), p)
+                        .role(gpui::Role::RadioButton)
+                        .aria_label(lang.name())
+                        .aria_toggled(checked(lang == crate::language::current()))
                         .when(lang == crate::language::current(), |d| d.bg(rgb(p.select)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.choose_language(lang, cx);
@@ -496,45 +532,44 @@ impl Explorer {
             ("ライト", Some(false)),
             ("ダーク", Some(true)),
         ] {
-            body = body.child(radio(label, draft.dark == dark, p).on_click(
-                cx.listener(move |this, _, _, cx| this.edit_dialog(cx, |d| d.draft.dark = dark)),
-            ));
+            body = body.child(setting(radio(label, draft.dark == dark, p), cx, move |d| {
+                d.dark = dark
+            }));
         }
         let mut colors = div().flex().flex_none().flex_wrap().gap(px(8.));
         for (i, scheme) in COLORS.iter().copied().enumerate() {
-            colors = colors.child(
-                div()
-                    .id(("theme-color", i))
-                    .size(px(40.))
-                    .flex_none()
-                    .rounded(px(5.))
-                    .bg(rgb(scheme.main.0))
-                    .border_1()
-                    .border_color(rgba(0x00000078))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|d| d.border_2())
-                    .when(draft.scheme == scheme, |d| {
-                        d.child(
-                            glyph("\u{e73e}")
-                                .size(px(24.))
-                                .text_size(px(14.))
-                                .rounded_full()
-                                .bg(rgba(0x00000090))
-                                .text_color(rgb(0xffffff)),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.edit_dialog(cx, |d| {
-                            d.draft.scheme = scheme;
-                            if p.dark && !p.contrast {
-                                d.draft.dark = Some(false);
-                            }
-                        })
-                    })),
-            );
+            let swatch = div()
+                .id(("theme-color", i))
+                .role(gpui::Role::RadioButton)
+                .aria_label(scheme.display_name().to_owned())
+                .aria_toggled(checked(draft.scheme == scheme))
+                .size(px(40.))
+                .flex_none()
+                .rounded(px(5.))
+                .bg(rgb(scheme.main.0))
+                .border_1()
+                .border_color(rgba(0x00000078))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|d| d.border_2())
+                .when(draft.scheme == scheme, |d| {
+                    d.child(
+                        glyph("\u{e73e}")
+                            .size(px(24.))
+                            .text_size(px(14.))
+                            .rounded_full()
+                            .bg(rgba(0x00000090))
+                            .text_color(rgb(0xffffff)),
+                    )
+                });
+            colors = colors.child(setting(swatch, cx, move |draft| {
+                draft.scheme = scheme;
+                if p.dark && !p.contrast {
+                    draft.dark = Some(false);
+                }
+            }));
         }
         body.child(rule(p))
             .child(tr("テーマカラー"))
@@ -552,16 +587,15 @@ impl Explorer {
                 p,
                 cx,
             ))
-            .child(
+            .child(setting(
                 toggle(
                     "複数のウィンドウを開いたときに識別枠を表示",
                     draft.background.show_border(),
                     p,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.edit_dialog(cx, |d| d.draft.background.toggle_border())
-                })),
-            )
+                ),
+                cx,
+                |draft| draft.background.toggle_border(),
+            ))
             .child(rule(p))
             .child(self.background_options(&draft.background, p, cx))
     }
@@ -600,9 +634,11 @@ impl Explorer {
             ("標準", Density::Standard),
             ("ゆったり", Density::Comfortable),
         ] {
-            density = density.child(radio(label, mode == opts.density, p).on_click(cx.listener(
-                move |this, _, _, cx| this.edit_dialog(cx, |d| d.draft.options.density = mode),
-            )));
+            density = density.child(setting(
+                radio(label, mode == opts.density, p),
+                cx,
+                move |d| d.options.density = mode,
+            ));
         }
         let mut dates = choices();
         for (label, mode) in [
@@ -610,49 +646,45 @@ impl Explorer {
             ("システム", Format::System),
             ("汎用（秒付き）", Format::Universal),
         ] {
-            dates = dates.child(radio(label, mode == opts.dates, p).on_click(cx.listener(
-                move |this, _, _, cx| this.edit_dialog(cx, |d| d.draft.options.dates = mode),
-            )));
+            dates = dates.child(setting(radio(label, mode == opts.dates, p), cx, move |d| {
+                d.options.dates = mode
+            }));
         }
         let mut order = group().child(tr("フォルダーの並び順"));
         for (label, explorer) in [
             ("常にフォルダーを先頭に表示（既定）", false),
             ("エクスプローラーと同じ順序にする", true),
         ] {
-            order = order.child(
-                radio(label, draft.general.explorer_order == explorer, p).on_click(cx.listener(
-                    move |this, _, _, cx| this.edit_general(cx, |g| g.explorer_order = explorer),
-                )),
-            );
+            order = order.child(setting(
+                radio(label, draft.general.explorer_order == explorer, p),
+                cx,
+                move |d| d.general.explorer_order = explorer,
+            ));
         }
         let mut select = choices();
         for (label, name_only) in [("先頭列のみ", true), ("行全体", false)] {
-            select = select.child(
-                radio(label, draft.general.name_only == name_only, p).on_click(cx.listener(
-                    move |this, _, _, cx| this.edit_general(cx, |g| g.name_only = name_only),
-                )),
-            );
+            select = select.child(setting(
+                radio(label, draft.general.name_only == name_only, p),
+                cx,
+                move |d| d.general.name_only = name_only,
+            ));
         }
         let mut tabs = choices();
         for (label, vertical) in [("横タブ", false), ("縦タブ", true)] {
-            tabs = tabs.child(
-                radio(label, draft.vertical == vertical, p).on_click(cx.listener(
-                    move |this, _, _, cx| this.edit_dialog(cx, |d| d.draft.vertical = vertical),
-                )),
-            );
+            tabs = tabs.child(setting(
+                radio(label, draft.vertical == vertical, p),
+                cx,
+                move |d| d.vertical = vertical,
+            ));
         }
         body.child(tr("詳細一覧"))
             .child(density)
-            .child(
-                toggle("横罫線を表示", opts.horizontal, p).on_click(cx.listener(
-                    |this, _, _, cx| this.edit_dialog(cx, |d| d.draft.options.horizontal ^= true),
-                )),
-            )
-            .child(
-                toggle("縦罫線を表示", opts.vertical, p).on_click(cx.listener(|this, _, _, cx| {
-                    this.edit_dialog(cx, |d| d.draft.options.vertical ^= true)
-                })),
-            )
+            .child(setting(toggle("横罫線を表示", opts.horizontal, p), cx, |draft| {
+                draft.options.horizontal ^= true
+            }))
+            .child(setting(toggle("縦罫線を表示", opts.vertical, p), cx, |draft| {
+                draft.options.vertical ^= true
+            }))
             .child(rule(p))
             .child(order)
             .child(hint(

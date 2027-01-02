@@ -62,6 +62,8 @@ pub(super) struct Picker {
 fn button(label: &'static str, selected: bool, p: Palette) -> Stateful<Div> {
     div()
         .id(label)
+        .role(gpui::Role::Button)
+        .aria_label(tr(label))
         .flex()
         .items_center()
         .justify_center()
@@ -226,6 +228,19 @@ impl Paste {
             .map_or("操作を選択…", |(_, label, _)| *label);
         div()
             .id("choose-operation")
+            .role(gpui::Role::Button)
+            .aria_label(tr(label))
+            .aria_description(index.map_or_else(
+                || tr("すべてに適用").to_owned(),
+                |i| {
+                    let target = self.target_path(&self.paths[self.conflicts[i].index]);
+                    target
+                        .strip_prefix(&self.folder)
+                        .unwrap_or(&target)
+                        .to_string_lossy()
+                        .into_owned()
+                },
+            ))
             .w(px(width))
             .h(px(32.))
             .flex_none()
@@ -662,7 +677,12 @@ impl Paste {
         )
     }
 
-    fn review_body(&self, viewport: Size<Pixels>, p: Palette, cx: &Context<Explorer>) -> Div {
+    fn review_body(
+        &self,
+        viewport: Size<Pixels>,
+        p: Palette,
+        cx: &Context<Explorer>,
+    ) -> Stateful<Div> {
         let n = self.conflicts.len();
         let single = n == 1;
         let width = content_width(viewport.width.into(), single);
@@ -673,6 +693,13 @@ impl Paste {
             Mode::Mixed { .. } => "転送先",
         });
         div()
+            .id("transfer-review")
+            .role(gpui::Role::Dialog)
+            .aria_label(if self.can_merge() {
+                tr("フォルダーの結合").to_owned()
+            } else {
+                fill("同じ名前のファイルが {0} 件あります", n)
+            })
             .w(outer_width(viewport.width.into(), single))
             .max_w_full()
             .max_h_full()
