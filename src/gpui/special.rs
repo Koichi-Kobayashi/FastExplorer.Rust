@@ -8,6 +8,7 @@ use super::{
 use crate::{
     language::{self, Language, fill, item_count, selected_count, tr},
     network::Browser,
+    recycle_order::{Field, Order, Sort},
 };
 use fast_explorer::shell::NetworkItem;
 use fast_explorer::{
@@ -30,6 +31,7 @@ use std::{
     time::Duration,
 };
 
+mod menu;
 mod reconnect;
 
 const HEIGHT: f32 = 28.;
@@ -85,7 +87,7 @@ impl Drop for Pending {
 struct Prompt {
     command: Command,
     // 確認時に対象を確定する。確認中の再取得・タブ切り替えでこの情報は破棄される。
-    targets: Vec<usize>,
+    targets: Arc<[usize]>,
     accept: bool,
 }
 
@@ -130,6 +132,10 @@ impl Selection {
 pub(super) struct Special {
     location: Option<(u64, PathBuf)>,
     filter: String,
+    menu: Option<gpui::Point<gpui::Pixels>>,
+    sort: Sort,
+    explorer_order: bool,
+    resort: bool,
     pending: Option<Pending>,
     source: Option<Source>,
     visible: Arc<Vec<usize>>,
@@ -153,6 +159,7 @@ impl Special {
         if self.location.is_some() {
             *self = Self {
                 applying: self.applying,
+                sort: self.sort,
                 refresh: true,
                 ..Self::default()
             };
@@ -173,6 +180,7 @@ impl Special {
         self.selection = Selection::default();
         self.visible = Default::default();
         self.prompt = None;
+        self.menu = None;
         self.message.clear();
         token
     }
@@ -227,6 +235,12 @@ impl Special {
         status
     }
 
+    // 行・見出しのクリックが届いた時点で別の一覧に差し替わっていたら無効。
+    // 選択後から確認までの間も、表示行と元の Shell 項目の対応を固定する。
+    fn matches_view(&self, visible: &Arc<Vec<usize>>) -> bool {
+        self.pending.is_none() && self.prompt.is_none() && Arc::ptr_eq(visible, &self.visible)
+    }
+
     fn ask(&mut self, command: Command) {
         if self.prompt.is_some() || self.pending.is_some() || self.applying {
             return;
@@ -240,7 +254,7 @@ impl Special {
         if targets.iter().all(|&i| i < snapshot.rows.len()) {
             self.prompt = Some(Prompt {
                 command,
-                targets,
+                targets: targets.into(),
                 accept: false,
             });
         }
@@ -284,6 +298,43 @@ struct Update {
 }
 
 impl Update {
+    // ワーカー上で通常版と同じ比較順を使う。Snapshot 内の行番号は一切書き換えない。
+    // 選択・アンカー・現在行も名前でなく元の行番号に従って移す。
+    fn sorted(mut self, sort: Sort, explorer_order: bool) -> Self {
+        let Source::Bin(snapshot) = &self.source else {
+            return self;
+        };
+        let order = Order::new(snapshot, Some(sort));
+        let old = &self.visible;
+        let visible = if old.len() == snapshot.rows.len() {
+            (0..old.len())
+                .map(|i| order.row(i, explorer_order))
+                .collect::<Vec<_>>()
+        } else {
+            let mut filtered = old.as_ref().clone();
+            filtered.sort_unstable_by_key(|&i| order.position(i, explorer_order));
+            filtered
+        };
+        let selection = &mut self.selection;
+        if !selection.rows.is_empty() || selection.cursor.is_some() || selection.anchor.is_some() {
+            // 絞り込み中は表示されていない元行があるため、逆引き表を作る。
+            let mut positions = vec![usize::MAX; snapshot.rows.len()];
+            for (position, &index) in visible.iter().enumerate() {
+                positions[index] = position;
+            }
+            let remap = |row: usize| {
+                old.get(row)
+                    .map(|&index| positions[index])
+                    .filter(|&i| i != usize::MAX)
+            };
+            selection.rows = selection.rows.iter().copied().filter_map(remap).collect();
+            selection.cursor = selection.cursor.and_then(remap);
+            selection.anchor = selection.anchor.and_then(remap);
+        }
+        self.visible = Arc::new(visible);
+        self
+    }
+
     fn new(source: Source, query: &str, cancel: &AtomicBool) -> Self {
         let visible = source.filter(query, cancel);
         Self {
@@ -302,6 +353,8 @@ fn recycle_work(
     prompt: Option<(Prompt, Arc<Snapshot>)>,
     query: &str,
     cancel: Arc<AtomicBool>,
+    sort: Sort,
+    explorer_order: bool,
 ) -> Result<Update, String> {
     let query = query.to_owned();
     std::thread::Builder::new()
@@ -367,7 +420,7 @@ fn recycle_work(
                     )
                 }
             }
-            Ok(result)
+            Ok(result.sorted(sort, explorer_order))
         })
         .map_err(|e| e.to_string())?
         .join()
@@ -379,6 +432,28 @@ fn recycle_work(
 }
 
 impl Explorer {
+    fn current_special(&self) -> bool {
+        if !self.special.at(self.tab().id, self.tab().path())
+            || self.special.filter != self.tab().filter
+            || self.special.pending.is_some()
+            || self.special.resort
+        {
+            return false;
+        }
+        match (&self.special.source, self.tab().history.special()) {
+            (Some(Source::Tag(_)), Some(Virtual::Tag)) => {
+                let lib = self.library.borrow();
+                !lib.tag_import_pending
+                    && self.special.same_members(
+                        navigation::tag_key(self.tab().path()).and_then(|key| lib.tags.get(key)),
+                    )
+            }
+            (Some(Source::Bin(_)), Some(Virtual::RecycleBin)) => !self.special.applying,
+            (Some(Source::Network(_)), Some(Virtual::Network | Virtual::Server)) => true,
+            _ => false,
+        }
+    }
+
     fn ensure_special(&mut self, kind: Virtual, cx: &mut Context<Self>) {
         // 表示名が変わっても、仮想パスの固定キーから同じメンバーを参照する。
         // 未登録のキーでもタブは残す。SQLite の読み取りや仮想パスのファイル列挙は行わない。
@@ -386,7 +461,16 @@ impl Explorer {
             .and_then(|key| self.library.borrow().tags.get(key).cloned());
         let same = self.special.at(self.tab().id, self.tab().path())
             && (kind != Virtual::Tag || self.special.same_members(members.as_ref()));
-        if same && (self.special.filter == self.tab().filter || self.special.reconnect.is_some()) {
+        let sort = self.special.sort;
+        let explorer_order = self.general.explorer_order;
+        let resort = kind == Virtual::RecycleBin
+            && self.special.prompt.is_none()
+            && self.special.pending.is_none()
+            && (self.special.resort || self.special.explorer_order != explorer_order);
+        if same
+            && !resort
+            && (self.special.filter == self.tab().filter || self.special.reconnect.is_some())
+        {
             return;
         }
         if self.special.applying && kind == Virtual::RecycleBin {
@@ -399,24 +483,47 @@ impl Explorer {
             self.special.source = members.map(Source::Tag);
             self.special.location = Some((self.tab().id, path.clone()));
         }
+        let keep = same && resort && self.special.filter == query;
         self.special.filter = query.clone();
+        self.special.resort = false;
+        self.special.explorer_order = explorer_order;
         // タブ切り替えや更新時には、タブごとに保持しているスクロール位置を引き継ぐ。
         let page = &mut self.pages[self.active];
         page.restore_scroll();
         let source = self.special.source.clone();
+        let previous = keep.then(|| {
+            (
+                self.special.visible.clone(),
+                std::mem::take(&mut self.special.selection),
+                std::mem::take(&mut self.special.message),
+            )
+        });
         let token = self.special.begin();
         let check = token.clone();
         let executor = cx.background_executor().clone();
         let language = language::current();
         let work = cx.background_spawn(async move {
             if let Some(source) = source {
-                return Ok(Update::new(source, &query, &check));
+                let result = if let Some((visible, selection, message)) = previous {
+                    Update {
+                        source,
+                        visible,
+                        selection,
+                        message,
+                        disconnected: false,
+                    }
+                } else {
+                    Update::new(source, &query, &check)
+                };
+                return Ok(result.sorted(sort, explorer_order));
             }
             match kind {
                 Virtual::Tag => Err(language.with_active(|| {
                     tr("このタグは GPUI 版に登録されていません。タブは保持されます。").into()
                 })),
-                Virtual::RecycleBin => recycle_work(language, None, &query, check),
+                Virtual::RecycleBin => {
+                    recycle_work(language, None, &query, check, sort, explorer_order)
+                }
                 Virtual::Network | Virtual::Server => {
                     // Browser は shell::network_items を専用プロセスで実行する。
                     // 検索中の別タブとは要求を共用し、応答のないサーバーは期限切れにする。
@@ -478,10 +585,19 @@ impl Explorer {
         let token = self.special.begin();
         let check = token.clone();
         let query = self.special.filter.clone();
+        let sort = self.special.sort;
+        let explorer_order = self.special.explorer_order;
         self.special.applying = true;
         let language = language::current();
         let work = cx.background_spawn(async move {
-            recycle_work(language, Some((prompt, snapshot)), &query, check)
+            recycle_work(
+                language,
+                Some((prompt, snapshot)),
+                &query,
+                check,
+                sort,
+                explorer_order,
+            )
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -501,7 +617,7 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.special.at(self.tab().id, self.tab().path()) {
+        if !self.current_special() || self.special.prompt.is_some() {
             return;
         }
         if let Some(Source::Network(items)) = &self.special.source
@@ -574,6 +690,11 @@ impl Explorer {
         let key = event.keystroke.key.as_str();
         let m = event.keystroke.modifiers;
         let len = self.special.visible.len();
+        if self.special.menu.take().is_some() {
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
         if let Some(prompt) = &mut self.special.prompt {
             if !event.is_held {
                 match key {
@@ -587,6 +708,26 @@ impl Explorer {
                 }
             }
         } else {
+            // 古いタブに残っている選択から別の一覧のコマンドを起動しない。
+            if !self.current_special()
+                && matches!(
+                    key,
+                    "a" | "c"
+                        | "enter"
+                        | "delete"
+                        | "space"
+                        | "home"
+                        | "end"
+                        | "up"
+                        | "down"
+                        | "pageup"
+                        | "pagedown"
+                )
+                && !m.alt
+            {
+                cx.stop_propagation();
+                return true;
+            }
             match key {
                 "escape" => self.special.selection = Selection::default(),
                 "a" if m.control => self.special.selection.all(len),
@@ -606,7 +747,7 @@ impl Explorer {
                         self.visit_special_row(row, m.control, window, cx);
                     }
                 }
-                "space" if kind == Virtual::Tag && m.control && !m.alt && !m.shift => {
+                "space" if m.control && !m.alt && !m.shift => {
                     let selection = &mut self.special.selection;
                     if !event.is_held
                         && let Some(row) = selection.cursor.filter(|&i| i < len)
@@ -625,7 +766,7 @@ impl Explorer {
                     if let Some(row) =
                         super::list_keys::target(key, selection.cursor, len, 1, visible)
                     {
-                        if kind == Virtual::Tag && m.control && !m.shift {
+                        if m.control && !m.shift {
                             selection.cursor = Some(row);
                             selection.row_focus = true;
                         } else {
@@ -636,6 +777,9 @@ impl Explorer {
                 }
                 // 仮想フォルダー内の「貼り付け」等を通常のファイル操作に流さない。
                 "delete" | "f2" => {}
+                "c" if kind == Virtual::Tag && m.control && m.shift && !m.alt && !event.is_held => {
+                    self.copy_tag_paths(cx)
+                }
                 "x" | "v" | "c" | "n" if m.control => {}
                 _ => return false,
             }
@@ -648,10 +792,7 @@ impl Explorer {
     pub(super) fn virtual_item_key(&self, row: usize) -> Option<u64> {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let view = &self.special;
-        if view.prompt.is_some()
-            || view.pending.is_some()
-            || !view.at(self.tab().id, self.tab().path())
-        {
+        if view.prompt.is_some() || !self.current_special() {
             return None;
         }
         let source = view.source.as_ref()?;
@@ -687,6 +828,7 @@ impl Explorer {
     fn special_row(
         &self,
         row: usize,
+        details: bool,
         p: Palette,
         window: &Window,
         cx: &mut Context<Self>,
@@ -713,10 +855,11 @@ impl Explorer {
             .special
             .prompt
             .as_ref()
-            .map_or(self.special.visible.as_slice(), |p| p.targets.as_slice());
+            .map_or(self.special.visible.as_slice(), |p| p.targets.as_ref());
         let Some(&i) = indices.get(row) else {
             return line;
         };
+        let visible = self.special.visible.clone();
         match source {
             Source::Bin(snapshot) => {
                 let Some(item) = snapshot.rows.get(i) else {
@@ -736,6 +879,19 @@ impl Explorer {
                             .truncate()
                             .child(entries::display_time(item.deleted)),
                     )
+                    .when(details, |line| {
+                        line.child(
+                            div()
+                                .w(px(80.))
+                                .truncate()
+                                .child(item.kind().to_string_lossy().into_owned()),
+                        )
+                        .child(
+                            div().w(px(131.)).truncate().child(entries::display_time(
+                                item.modified.unwrap_or(item.deleted),
+                            )),
+                        )
+                    })
                     .child(
                         div().w(px(80.)).truncate().text_right().child(
                             item.size
@@ -757,7 +913,9 @@ impl Explorer {
                     line = line.on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |this, _, window, cx| {
-                            this.visit_special_row(row, true, window, cx);
+                            if this.special.matches_view(&visible) {
+                                this.visit_special_row(row, true, window, cx);
+                            }
                             cx.stop_propagation();
                         }),
                     );
@@ -775,7 +933,9 @@ impl Explorer {
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |this, _, window, cx| {
-                            this.visit_special_row(row, true, window, cx);
+                            if this.special.matches_view(&visible) {
+                                this.visit_special_row(row, true, window, cx);
+                            }
                             cx.stop_propagation();
                         }),
                     );
@@ -799,7 +959,9 @@ impl Explorer {
                 cx,
             );
         }
-        line.when(selected, |d| d.bg(rgb(p.select)))
+        let view = self.special.visible.clone();
+        self.with_special_menu(line, Some(row), cx)
+            .when(selected, |d| d.bg(rgb(p.select)))
             .when(
                 self.special.selection.row_focus && self.special.selection.cursor == Some(row),
                 |d| d.child(super::list_keys::focus_outline(p)),
@@ -807,9 +969,9 @@ impl Explorer {
             .when(!selected, |d| d.hover(move |s| s.bg(rgb(p.hover))))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 cx.stop_propagation();
-                if !this.special.at(this.tab().id, this.tab().path())
+                if !this.special.matches_view(&view)
+                    || !this.current_special()
                     || row >= this.special.visible.len()
-                    || this.special.prompt.is_some()
                 {
                     return;
                 }
@@ -819,6 +981,53 @@ impl Explorer {
                 if event.click_count() == 2 && !m.control && !m.shift {
                     this.visit_special_row(row, false, window, cx);
                 }
+            }))
+    }
+
+    fn bin_header(&self, field: Field, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let title = tr(match field {
+            Field::Name => "名前",
+            Field::Origin => "元の場所",
+            Field::Deleted => "削除日時",
+            Field::Modified => "更新日時",
+            Field::Kind => "種類",
+            Field::Size => "サイズ",
+        });
+        let current = self.special.sort;
+        let label = if field == current.field {
+            format!("{} {}", title, if current.descending { "↓" } else { "↑" })
+        } else {
+            title.to_owned()
+        };
+        let cell = div()
+            .id(("recycle-header", field as usize))
+            .truncate()
+            .when(matches!(field, Field::Name | Field::Origin), |d| {
+                d.flex_1().min_w_0()
+            })
+            .when(matches!(field, Field::Deleted | Field::Modified), |d| {
+                d.w(px(131.))
+            })
+            .when(matches!(field, Field::Kind | Field::Size), |d| d.w(px(80.)))
+            .when(field == Field::Size, |d| d.text_right())
+            .child(label.clone());
+        if self.special.prompt.is_some() {
+            return cell;
+        }
+        let visible = self.special.visible.clone();
+        cell.cursor_pointer()
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .hover(move |d| d.bg(rgb(p.hover)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                if !this.special.matches_view(&visible) || !this.current_special() {
+                    return;
+                }
+                this.focus_list(window, cx);
+                this.special.sort = current.clicked(field);
+                this.special.resort = true;
+                cx.notify();
             }))
     }
 
@@ -852,19 +1061,25 @@ impl Explorer {
                     true,
                 ),
             ] {
-                actions = actions.child(
-                    button(label, p)
-                        .when(accept == prompt.accept, |d| {
-                            d.bg(rgb(p.select)).border_color(rgb(p.accent))
-                        })
-                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            // 直前のボタンをダブルクリックしても、2回目を確認として扱わない。
-                            if event.click_count() == 1 {
-                                this.answer_special(accept, window, cx);
-                            }
-                        })),
-                );
+                let targets = prompt.targets.clone();
+                actions =
+                    actions.child(
+                        button(label, p)
+                            .when(accept == prompt.accept, |d| {
+                                d.bg(rgb(p.select)).border_color(rgb(p.accent))
+                            })
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                // 直前のボタンをダブルクリックしても、2回目を確認として扱わない。
+                                if event.click_count() == 1
+                                    && this.special.prompt.as_ref().is_some_and(|current| {
+                                        Arc::ptr_eq(&targets, &current.targets)
+                                    })
+                                {
+                                    this.answer_special(accept, window, cx);
+                                }
+                            })),
+                    );
             }
         } else {
             let ready = !self.special.selection.rows.is_empty();
@@ -872,10 +1087,15 @@ impl Explorer {
                 ("復元…", Command::Restore),
                 ("完全に削除…", Command::PermanentDelete),
             ] {
+                let view = self.special.visible.clone();
                 actions = actions.child(button(label, p).when(!ready, |d| d.opacity(0.45)).when(
                     ready,
                     |d| {
                         d.on_click(cx.listener(move |this, _, window, cx| {
+                            if !this.special.matches_view(&view) || !this.current_special() {
+                                cx.stop_propagation();
+                                return;
+                            }
                             this.focus_list(window, cx);
                             this.special.ask(command);
                             cx.stop_propagation();
@@ -883,10 +1103,13 @@ impl Explorer {
                     },
                 ));
             }
+            let view = self.special.visible.clone();
             actions = actions.child(button("すべて選択", p).on_click(cx.listener(
-                |this, _, window, cx| {
-                    this.focus_list(window, cx);
-                    this.special.selection.all(this.special.visible.len());
+                move |this, _, window, cx| {
+                    if this.special.matches_view(&view) && this.current_special() {
+                        this.focus_list(window, cx);
+                        this.special.selection.all(this.special.visible.len());
+                    }
                 },
             )));
         }
@@ -935,6 +1158,17 @@ impl Explorer {
         if self.special.source.is_none() {
             return root;
         }
+        let details = bin
+            && f32::from(
+                self.pages[self.active]
+                    .scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .bounds()
+                    .size
+                    .width,
+            ) >= 800.;
         if bin {
             root = root.child(self.bin_actions(p, cx)).child(
                 div()
@@ -945,10 +1179,15 @@ impl Explorer {
                     .px(px(8.))
                     .gap(px(8.))
                     .bg(rgb(p.bar))
-                    .child(flex_text(tr("名前")))
-                    .child(flex_text(tr("元の場所")))
-                    .child(div().w(px(131.)).child(tr("削除日時")))
-                    .child(div().w(px(80.)).text_right().child(tr("サイズ"))),
+                    .when(self.special.prompt.is_none(), |d| d.pr(px(18.)))
+                    .child(self.bin_header(Field::Name, p, cx))
+                    .child(self.bin_header(Field::Origin, p, cx))
+                    .child(self.bin_header(Field::Deleted, p, cx))
+                    .when(details, |d| {
+                        d.child(self.bin_header(Field::Kind, p, cx))
+                            .child(self.bin_header(Field::Modified, p, cx))
+                    })
+                    .child(self.bin_header(Field::Size, p, cx)),
             );
         }
         let confirm = self.special.prompt.as_ref();
@@ -983,7 +1222,7 @@ impl Explorer {
             len,
             cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 range
-                    .map(|row| this.special_row(row, p, window, cx))
+                    .map(|row| this.special_row(row, details, p, window, cx))
                     .collect::<Vec<_>>()
             }),
         )
@@ -992,7 +1231,9 @@ impl Explorer {
         if confirm.is_none() {
             list = list.track_scroll(&self.pages[self.active].scroll);
             body = body.pr(px(10.)).child(list).child(self.scrollbar(p, cx));
-            root.child(self.accessible_list(body.id("virtual-list"), len))
+            let body = self.with_special_menu(body.id("virtual-list"), None, cx);
+            root.child(self.accessible_list(body, len))
+                .children(self.special_menu(p, cx))
         } else {
             // 削除・復元の確認中は対象の表示専用。選択や起動の要求を渡さない。
             root.child(body.child(list))
@@ -1022,6 +1263,85 @@ fn button(label: &'static str, p: Palette) -> Stateful<Div> {
 mod tests {
     use super::*;
     use fast_explorer::navigation::{BIN, NETWORK};
+
+    #[test]
+    fn recycle_headers_preserve_exact_targets_and_anchor_after_filtering() {
+        let mut snapshot = Snapshot::default();
+        for (name, deleted) in [
+            ("資料10.txt", 4),
+            ("資料2.txt", 3),
+            ("別名.txt", 2),
+            ("資料2.txt", 3),
+        ] {
+            let mut row = recycle::Row::default();
+            row.name = name.into();
+            row.deleted = deleted;
+            snapshot.rows.push(row);
+        }
+        let source = Source::Bin(Arc::new(snapshot));
+        let sort = Sort::default().clicked(Field::Name);
+        let mut result = Update::new(source.clone(), "資料", &AtomicBool::new(false));
+        assert_eq!(result.visible.as_slice(), &[0, 1, 3]);
+        result.selection.select(0, false, false);
+        result.selection.select(2, true, false);
+        let old = result.visible.clone();
+        let result = result.sorted(sort, false);
+        assert_eq!(result.visible.as_slice(), &[1, 3, 0]);
+        assert_eq!(result.selection.cursor, Some(1));
+        assert_eq!(result.selection.anchor, Some(1));
+        let mut special = Special {
+            source: Some(source),
+            visible: result.visible,
+            selection: result.selection,
+            ..Default::default()
+        };
+        assert!(!special.matches_view(&old));
+        assert!(special.matches_view(&special.visible));
+        special.ask(Command::Restore);
+        let prompt = special.prompt.as_ref().unwrap();
+        assert!(!prompt.accept);
+        assert_eq!(prompt.targets.as_ref(), &[3, 0]);
+        assert!(!special.matches_view(&special.visible));
+        special.prompt = None;
+        special.selection.select(0, false, true);
+        special.ask(Command::PermanentDelete);
+        let prompt = special.prompt.as_ref().unwrap();
+        assert!(!prompt.accept);
+        assert_eq!(prompt.targets.as_ref(), &[1, 3]);
+    }
+
+    #[test]
+    fn sorting_an_unfiltered_bin_uses_explorer_group_order_and_never_reuses_target_ids() {
+        let mut snapshot = Snapshot::default();
+        for (directory, deleted) in [(false, 2), (true, 5), (false, 4)] {
+            let mut row = recycle::Row::default();
+            row.name = "同名".into();
+            row.directory = directory;
+            row.deleted = deleted;
+            snapshot.rows.push(row);
+        }
+        let source = Source::Bin(Arc::new(snapshot));
+        let mut result =
+            Update::new(source, "", &AtomicBool::new(false)).sorted(Sort::default(), false);
+        assert_eq!(result.visible.as_slice(), &[1, 2, 0]);
+        result.selection.select(0, false, false);
+        let result = result.sorted(Sort::default(), true);
+        assert_eq!(result.visible.as_slice(), &[2, 0, 1]);
+        assert_eq!(result.selection.targets(&result.visible), Some(vec![1]));
+        let mut special = Special {
+            source: Some(result.source),
+            visible: result.visible,
+            selection: result.selection,
+            ..Default::default()
+        };
+        special.ask(Command::Restore);
+        let old = special.prompt.take().unwrap().targets;
+        special.ask(Command::PermanentDelete);
+        assert!(!Arc::ptr_eq(
+            &old,
+            &special.prompt.as_ref().unwrap().targets
+        ));
+    }
 
     #[test]
     fn filtered_selection_maps_to_snapshot_indices_and_rejects_stale_rows() {
@@ -1074,10 +1394,17 @@ mod tests {
         let lang = Language::parse("en-US");
         let stale = Prompt {
             command: Command::Restore,
-            targets: vec![0],
+            targets: Arc::from([0]),
             accept: false,
         };
-        let result = recycle_work(lang, Some((stale, Arc::default())), "", Arc::default());
+        let result = recycle_work(
+            lang,
+            Some((stale, Arc::default())),
+            "",
+            Arc::default(),
+            Sort::default(),
+            false,
+        );
         assert_eq!(
             result.err().as_deref(),
             Some(lang.with_active(|| tr("選択内容を確認してください")))
@@ -1103,7 +1430,7 @@ mod tests {
             location: Some((1, BIN.into())),
             prompt: Some(Prompt {
                 command: Command::PermanentDelete,
-                targets: vec![0],
+                targets: Arc::from([0]),
                 accept: false,
             }),
             ..Special::default()

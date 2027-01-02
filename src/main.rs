@@ -22,6 +22,7 @@ mod overlay;
 mod preferences;
 mod preview;
 mod properties;
+mod recycle_order;
 mod session;
 mod settings;
 mod store_restart;

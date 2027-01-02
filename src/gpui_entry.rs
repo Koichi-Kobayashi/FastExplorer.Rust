@@ -44,6 +44,7 @@ pub mod language;
 pub mod network;
 mod preview_content;
 mod property_info;
+mod recycle_order;
 mod sections;
 #[path = "window_transfer/single_tab.rs"]
 mod single_tab;
