@@ -1,7 +1,12 @@
 //! 通常版と同じく左側でページを切り替え、右側の本文だけをスクロールする。
 //! 設定の下書きはウィンドウで一つ。タグとお気に入りは既存の編集画面を共用する。
 use super::super::{
-    background::Background, columns::Options, general::General, scrollbar::Vertical, split,
+    background::Background,
+    columns::Options,
+    general::General,
+    scrollbar::Vertical,
+    split,
+    view::{mix, palette},
 };
 use super::{Explorer, Language, Palette, Panel, button, glyph, line, tr};
 use crate::{
@@ -102,56 +107,6 @@ impl Dialog {
         // 読み込み済みのタグやお気に入り、保存済みの列幅、タブ自体は消さない。
         self.draft = Draft::default();
         self.languages = false;
-    }
-}
-
-fn mix(base: u32, tint: u32, percent: u32) -> u32 {
-    let channel =
-        |n: u32| (((base >> n) & 255) * (100 - percent) + ((tint >> n) & 255) * percent + 50) / 100;
-    (channel(16) << 16) | (channel(8) << 8) | channel(0)
-}
-
-// 色の変更を背面のファイル一覧に反映するのは、明示的に閉じたときだけ。
-fn palette(dark: bool, scheme: Scheme) -> Palette {
-    if dark {
-        return Palette {
-            dark,
-            text: 0xf4f4f4,
-            sub: 0xbebebe,
-            surface: 0x2e2e2f,
-            rail: 0x1e1e1e,
-            bar: 0x252526,
-            line: 0x3f3f46,
-            hover: 0x333334,
-            select: 0x3b3b3b,
-            accent: 0x6ec1ff,
-        };
-    }
-    let mut bar = scheme.bar.0;
-    if scheme.custom() {
-        bar = mix(bar, 0xffffff, 85);
-    }
-    let source = scheme.main;
-    let min = source.r().min(source.g()).min(source.b());
-    let max = source.r().max(source.g()).max(source.b());
-    // 淡いテーマ色の色相を保ちつつ、白いボタン文字を読める濃さにする。
-    let accent = if scheme == Scheme::default() || min == max {
-        0x0064af
-    } else {
-        let channel = |x: u8| u32::from(x - min) * 123 / u32::from(max - min);
-        (channel(source.r()) << 16) | (channel(source.g()) << 8) | channel(source.b())
-    };
-    Palette {
-        dark,
-        text: 0x1d1d1d,
-        sub: 0x5a5a5a,
-        rail: scheme.main.0,
-        bar,
-        surface: mix(bar, 0xffffff, 50),
-        line: mix(bar, 0, 14),
-        select: mix(bar, accent, 11),
-        hover: mix(bar, 0, 4),
-        accent,
     }
 }
 

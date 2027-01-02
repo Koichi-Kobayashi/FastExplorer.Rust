@@ -4,6 +4,7 @@ use super::{
     toolbar::with_hint,
 };
 use crate::language::{status_size, tr};
+use crate::preferences::colors::Scheme;
 use fast_explorer::{navigation, shell::Place};
 use gpui::{
     Context, Div, ElementId, MouseButton, NavigationDirection, Stateful, Window, WindowAppearance,
@@ -24,35 +25,75 @@ pub struct Palette {
     pub accent: u32,
     pub dark: bool,
 }
+
+pub(super) fn mix(base: u32, tint: u32, percent: u32) -> u32 {
+    let channel =
+        |n: u32| (((base >> n) & 255) * (100 - percent) + ((tint >> n) & 255) * percent + 50) / 100;
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
+// 設定画面は下書き、本体は確定済みの配色を渡す。ホバー色はどちらも同じ下地から作る。
+pub(super) fn palette(dark: bool, scheme: Scheme) -> Palette {
+    if dark {
+        return Palette {
+            dark,
+            text: 0xf4f4f4,
+            sub: 0xbebebe,
+            surface: 0x2e2e2f,
+            rail: 0x1e1e1e,
+            bar: 0x252526,
+            line: 0x3f3f46,
+            hover: 0x333334,
+            select: 0x3b3b3b,
+            accent: 0x6ec1ff,
+        };
+    }
+    let mut bar = scheme.bar.0;
+    if scheme.custom() {
+        bar = mix(bar, 0xffffff, 85);
+    }
+    let source = scheme.main;
+    let min = source.r().min(source.g()).min(source.b());
+    let max = source.r().max(source.g()).max(source.b());
+    // 淡いテーマ色の色相を保ちつつ、白いボタン文字を読める濃さにする。
+    let accent = if scheme == Scheme::default() || min == max {
+        0x0064af
+    } else {
+        let channel = |x: u8| u32::from(x - min) * 123 / u32::from(max - min);
+        (channel(source.r()) << 16) | (channel(source.g()) << 8) | channel(source.b())
+    };
+    Palette {
+        dark,
+        text: 0x1d1d1d,
+        sub: 0x5a5a5a,
+        rail: scheme.main.0,
+        bar,
+        surface: mix(bar, 0xffffff, 50),
+        line: mix(bar, 0, 14),
+        select: mix(bar, accent, 11),
+        hover: mix(bar, 0, 4),
+        accent,
+    }
+}
+
 impl Palette {
-    fn new(dark: bool) -> Self {
+    fn for_main(dark: bool, scheme: Scheme) -> Self {
+        let mut p = palette(dark, scheme);
         if dark {
-            Self {
-                text: 0xeeeeee,
-                sub: 0xb8c2ce,
-                surface: 0x2c2c2c,
-                rail: 0x202020,
-                bar: 0x242424,
-                line: 0x404040,
-                hover: 0x393e43,
-                select: 0x364a60,
-                accent: 0x77bdfa,
-                dark,
-            }
-        } else {
-            Self {
-                text: 0x192532,
-                sub: 0x526476,
-                surface: 0xf8fbfd,
-                rail: 0xcce3f5,
-                bar: 0xeff6fc,
-                line: 0xcddbe7,
-                hover: 0xdceefa,
-                select: 0xbdddf6,
-                accent: 0x0067bd,
-                dark,
-            }
+            return p;
         }
+
+        // 灰色系のわずかな RGB 差を拡大すると、赤や青に偏った強調色になる。
+        let c = scheme.main;
+        if c.r().max(c.g()).max(c.b()) - c.r().min(c.g()).min(c.b()) <= 4 {
+            p.accent = 0x565656;
+            p.select = mix(p.bar, p.accent, 11);
+        }
+        // WPF から取り込んだ独自の選択色はプリセットで置き換えない。
+        if scheme.custom() {
+            p.select = scheme.secondary.0;
+        }
+        p
     }
 }
 
@@ -633,15 +674,11 @@ impl Render for Explorer {
             self.special.reset()
         }
         self.track_window_bounds(window, cx);
-        let mut p = Palette::new(self.dark.unwrap_or(matches!(
+        let dark = self.dark.unwrap_or(matches!(
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
-        )));
-        if !p.dark {
-            p.rail = self.scheme.main.0;
-            p.bar = self.scheme.bar.0;
-            p.select = self.scheme.secondary.0;
-        }
+        ));
+        let p = Palette::for_main(dark, self.scheme);
         let mut main = div()
             .flex()
             .flex_col()
@@ -763,5 +800,59 @@ impl Render for Explorer {
                     )
                 },
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preferences::colors::COLORS;
+    use serde_json::json;
+
+    #[test]
+    fn main_hover_matches_settings_for_every_theme() {
+        for &scheme in COLORS {
+            for dark in [false, true] {
+                let main = Palette::for_main(dark, scheme);
+                let preview = palette(dark, scheme);
+                assert_eq!(main.hover, preview.hover, "{}", scheme.key);
+                assert_ne!(main.hover, main.bar, "{}", scheme.key);
+                assert_ne!(main.hover, main.select, "{}", scheme.key);
+                if dark {
+                    assert_eq!(main.hover, 0x333334);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn switching_the_window_theme_does_not_leave_a_blue_highlight() {
+        let theme =
+            |key: &str| Palette::for_main(false, Explorer::scheme(&json!({"ThemeColorName":key})));
+        let blue = theme("Blue");
+        let red = theme("Red");
+        let green = theme("Green");
+        assert_eq!(blue.hover, 0xe5ecf2);
+        assert_eq!(red.hover, 0xf3e5eb);
+        assert_eq!(green.hover, 0xe6ece6);
+        for other in [green, red, theme("Gray"), theme("Default")] {
+            assert_ne!(other.accent, blue.accent);
+            assert_ne!(other.select, blue.select);
+        }
+        assert_eq!(theme("Gray").hover, 0xececec);
+        assert_eq!(theme("Blue").hover, blue.hover);
+    }
+
+    #[test]
+    fn custom_hover_uses_the_preview_background_and_preserves_the_saved_selection() {
+        let scheme = Explorer::scheme(&json!({
+            "ThemeColorCode":"#E0BDDE",
+            "ThemeSecondaryColorCode":"#FFB052A8",
+            "ThemeThirdColorCode":"#F2DEF6"
+        }));
+        let p = Palette::for_main(false, scheme);
+        assert_eq!(p.hover, palette(false, scheme).hover);
+        assert_ne!(p.hover, Palette::for_main(false, Scheme::default()).hover);
+        assert_eq!(p.select, 0xf2def6);
     }
 }

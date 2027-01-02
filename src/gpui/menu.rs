@@ -191,7 +191,7 @@ impl Explorer {
                         prepared.show_extensions(point, |owner, menu| {
                             theme::update(
                                 scale,
-                                [p.bar, p.select, p.line, p.text, p.sub, p.accent].map(Color32),
+                                [p.bar, p.hover, p.line, p.text, p.sub, p.accent].map(Color32),
                             );
                             // ルート自体が Shell 所有。通常の項目だけを一時的に描画し、独自描画は拡張側に任せる。
                             theme::Skin::apply(owner, menu, Some(menu), None).ok_or_else(|| {
