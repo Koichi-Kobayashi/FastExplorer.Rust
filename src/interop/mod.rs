@@ -32,12 +32,7 @@ pub fn directory() -> io::Result<PathBuf> {
 
 pub use values::{boolean, unsigned};
 
-pub fn ticks() -> i64 {
-    let duration = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    621355968000000000 + (duration.as_nanos() / 100) as i64
-}
+pub use quick_access::ticks;
 
 pub struct Shared {
     pub root: PathBuf,

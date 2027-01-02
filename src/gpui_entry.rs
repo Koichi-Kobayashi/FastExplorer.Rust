@@ -36,6 +36,7 @@ mod icon_worker;
 pub mod journal;
 pub mod interop {
     pub mod file;
+    pub mod quick_access;
     pub mod values;
 }
 pub use interop::file as json_file;
@@ -54,6 +55,8 @@ pub mod preferences {
     pub mod colors;
     pub mod density;
     pub mod menu;
+    mod recent;
+    pub use recent::RecentFolderLimit;
     pub mod toolbar;
     pub use density::Density;
     // 共通パレットを GPUI の rgb に直接渡せるよう、色を 0xRRGGBB で保持する。

@@ -1,5 +1,5 @@
 //! WPF 版の最近のフォルダー。旧版のパス一覧と利用回数を同じ順序で保存する。
-use super::{file, ticks};
+use super::file;
 use crate::preferences::RecentFolderLimit;
 use fast_explorer::navigation::{Virtual, virtual_place};
 use serde_json::{Value, json};
@@ -10,11 +10,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub fn ticks() -> i64 {
+    let duration = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    621355968000000000 + (duration.as_nanos() / 100) as i64
+}
+
 fn integer(value: &Value) -> Option<i64> {
     value.as_i64().or_else(|| value.as_str()?.parse().ok())
 }
 
-pub(super) fn limit(d: &Value) -> Option<RecentFolderLimit> {
+pub(crate) fn limit(d: &Value) -> Option<RecentFolderLimit> {
     integer(&d["QuickAccessRecentFoldersMaxCount"]).map(RecentFolderLimit::new)
 }
 
@@ -121,7 +128,7 @@ fn ranked(history: BTreeMap<PathBuf, Usage>, limit: RecentFolderLimit) -> Vec<(P
     rows
 }
 
-pub(super) fn folders(d: &Value) -> io::Result<Option<Vec<PathBuf>>> {
+pub(crate) fn folders(d: &Value) -> io::Result<Option<Vec<PathBuf>>> {
     if d["QuickAccessFolderUsages"].is_null() && d["QuickAccessRecentFolderPaths"].is_null() {
         return Ok(None); // 共有履歴のない環境では Rust 独自の履歴を引き続き使う。
     }
@@ -141,7 +148,7 @@ pub(super) fn folders(d: &Value) -> io::Result<Option<Vec<PathBuf>>> {
     ))
 }
 
-pub(super) fn record(d: &Value, folder: &Path, fallback: &Value) -> io::Result<Vec<Value>> {
+pub fn record(d: &Value, folder: &Path, fallback: &Value) -> io::Result<Vec<Value>> {
     let limit = limit(d).or_else(|| limit(fallback)).unwrap_or_default();
     let now = ticks();
     let path = normalized(folder.to_str().ok_or_else(file::invalid)?);

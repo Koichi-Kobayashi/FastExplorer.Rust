@@ -28,7 +28,7 @@ impl Default for General {
     }
 }
 impl General {
-    pub const MAX_RECENT_FOLDERS: usize = 10;
+    pub const MAX_RECENT_FOLDERS: usize = crate::preferences::RecentFolderLimit::MAX;
 
     pub fn set_recent_folders(&mut self, count: usize) {
         self.recent_folders = count.clamp(1, Self::MAX_RECENT_FOLDERS);
@@ -43,12 +43,9 @@ impl General {
 
     pub fn load(d: &Value) -> Self {
         // 通常版の QuickAccessRecentFoldersMaxCount は旧版由来の文字列や負数も受け付ける。
-        let limit = &d["QuickAccessRecentFoldersMaxCount"];
-        let recent_folders = limit
-            .as_i64()
-            .or_else(|| limit.as_str()?.parse().ok())
-            .map(|n| n.clamp(1, Self::MAX_RECENT_FOLDERS as i64) as usize)
-            .unwrap_or(Self::MAX_RECENT_FOLDERS);
+        let recent_folders = crate::interop::quick_access::limit(d)
+            .unwrap_or_default()
+            .get();
         Self {
             menu: crate::preferences::menu::Favorites::parse(
                 &d["ContextMenuFavorites"]

@@ -310,6 +310,18 @@ impl Profile {
                     data[key] = value.clone()
                 }
             }
+            // 初回だけ通常版の利用回数・最終訪問順を復元する。専用の履歴を再起動時に
+            // 過去の順位で置き換えないよう、利用回数の原本は共有設定に残す。
+            let usages = &source["QuickAccessFolderUsages"];
+            if !usages.is_null() && !usages.as_array().is_some_and(Vec::is_empty) {
+                match crate::interop::quick_access::folders(&source) {
+                    Ok(Some(paths)) => {
+                        data["QuickAccessRecentFolderPaths"] = serde_json::to_value(paths)?
+                    }
+                    Ok(None) => {}
+                    Err(error) => warning = Some(format!("{error}。設定の保存を停止中です。")),
+                }
+            }
             // WPF の Left / Top は GPUI と同じく論理ピクセル。
             for (field, key) in [("Left", "X"), ("Top", "Y")] {
                 if let Some(n) = source[field]
@@ -1008,8 +1020,47 @@ mod tests {
     }
 
     #[test]
+    fn home_import_uses_shared_ranking_only_on_first_load() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("window_settings.json");
+        let original = json!({
+            "QuickAccessRecentFoldersMaxCount":"2",
+            "QuickAccessRecentFolderPaths":[r"C:\古い一覧"],
+            "QuickAccessFolderUsages":[
+                {"Path":r"C:\資料\", "AccessCount":"3", "LastAccessedUtcTicks":"20"},
+                {"Path":r"c:\資料", "AccessCount":2, "LastAccessedUtcTicks":10},
+                {"Path":r"C:\新着", "AccessCount":4, "LastAccessedUtcTicks":70},
+                {"Path":r"C:\作業", "AccessCount":4, "LastAccessedUtcTicks":50}
+            ]
+        })
+        .to_string();
+        std::fs::write(&source, &original)?;
+        let mut profile = Profile::read(dir.path())?;
+        assert!(profile.warning.is_none());
+        let mut lib = Library::load(&profile.data);
+        assert_eq!(
+            lib.recent,
+            [r"C:\資料", r"C:\新着", r"C:\作業"].map(PathBuf::from)
+        );
+        Library::remember(&mut lib.recent, PathBuf::from(r"C:\今回"));
+        let mut next = profile.data.clone();
+        lib.save(&mut next)?;
+        profile.write(next)?;
+        let saved = Profile::read(dir.path())?;
+        assert_eq!(Library::load(&saved.data).recent, lib.recent);
+        assert!(saved.data.get("QuickAccessFolderUsages").is_none());
+        assert_eq!(std::fs::read_to_string(source)?, original);
+        Ok(())
+    }
+
+    #[test]
     fn damaged_optional_data_cannot_replace_a_partially_restored_session() -> io::Result<()> {
         for (settings, favorites, expected) in [
+            (
+                json!({"TabPaths":["tag:品質"],"QuickAccessFolderUsages":[{"Path":r"C:\A","AccessCount":"?"}]}),
+                "[]",
+                "QuickAccessFolderUsages.AccessCount",
+            ),
             (json!({"TabPaths":["tag:品質"]}), "{", "favorites.json"),
             (
                 json!({"TabPaths":["tag:品質"]}),
