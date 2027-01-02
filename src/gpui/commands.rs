@@ -72,6 +72,25 @@ const COMMANDS: &[(&str, &str)] = &[
     ("help", "コマンド一覧"),
 ];
 
+const HELP: [&str; 5] = [
+    "↑ ↓ で選択、Tab で補完、Enter で実行",
+    "/L または /R でペインを指定　例　/R sort date",
+    "/select *.txt　　/filter 写真　　/view details",
+    "/copy と /move の宛先は既存のフォルダーです",
+    r#"/ren "old name.txt" "new name.txt"　確定は編集欄で Enter"#,
+];
+
+const SORT_HINT: &str = "sort に name / date / type / size / tags を指定してください";
+const VIEW_HINT: &str =
+    "view に details / list / tiles / large / medium / small を指定してください";
+
+impl State {
+    // 構文・ファイル名の検査結果は表示時に翻訳する。入力した名前や補完候補には触れない。
+    fn error_label(&self) -> Option<String> {
+        self.error.as_deref().map(|key| tr(key).to_owned())
+    }
+}
+
 fn choices(input: &str) -> Vec<(String, &'static str)> {
     let text = input
         .trim_start()
@@ -229,18 +248,12 @@ impl Explorer {
         let input = self.panels.search.read(cx).text();
         let selected = self.panels.slash.selected;
         let mut panel = div().flex().flex_col().gap(px(3.)).flex_none();
-        if let Some(error) = &self.panels.slash.error {
-            panel = panel.child(div().text_color(rgb(p.accent)).child(error.clone()));
+        if let Some(error) = self.panels.slash.error_label() {
+            panel = panel.child(div().text_color(rgb(p.accent)).child(error));
         }
         let rows = choices(input);
         if input.trim() == "/" || input.trim().eq_ignore_ascii_case("/help") || rows.is_empty() {
-            for hint in [
-                "↑ ↓ で選択、Tab で補完、Enter で実行",
-                "/L または /R でペインを指定　例　/R sort date",
-                "/select *.txt　　/filter 写真　　/view details",
-                "/copy と /move の宛先は既存のフォルダーです",
-                r#"/ren "old name.txt" "new name.txt"　確定は編集欄で Enter"#,
-            ] {
+            for hint in HELP.map(tr) {
                 panel = panel.child(div().text_color(rgb(p.sub)).child(hint));
             }
         }
@@ -348,7 +361,7 @@ impl Explorer {
         let name = cmd.name.as_str();
         let args = cmd.args.as_slice();
         let value = args.join(" ");
-        let path = || resolve(base, &value).ok_or("パスを確認してください");
+        let path = || resolve(base, &value).ok_or("有効なパスを入力してください");
         match (name, args) {
             ("cd", [_, ..]) => self.go(Action::Visit(path()?), cx),
             ("newtab", []) => self.add(PathBuf::new(), window, cx),
@@ -356,7 +369,7 @@ impl Explorer {
             ("open", [_, ..]) => {
                 let file = path()?;
                 if !file.is_absolute() {
-                    return Err("ファイルを指定してください".into());
+                    return Err("開くファイルを指定してください".into());
                 }
                 self.run_shell(Operation::Open(file), cx);
             }
@@ -385,18 +398,12 @@ impl Explorer {
                     "type" => Column::Kind,
                     "size" => Column::Size,
                     "tags" => Column::Tags,
-                    _ => {
-                        return Err(
-                            "sort に name / date / type / size / tags を指定してください".into(),
-                        );
-                    }
+                    _ => return Err(SORT_HINT.into()),
                 };
                 self.go(Action::Sort(column), cx);
             }
             ("view", _) => {
-                let mode = view_mode(&value).ok_or(
-                    "view に details / list / tiles / large / medium / small を指定してください",
-                )?;
+                let mode = view_mode(&value).ok_or(VIEW_HINT)?;
                 self.display_mode(mode, cx);
             }
             ("select", [] | ["*"]) if base.is_some() => self.pages[self.active].tab.select_all(),
@@ -413,7 +420,7 @@ impl Explorer {
             _ if let Some(program) = program(name) => {
                 // ターミナルには引数を渡さない。既知のアプリに作業フォルダーだけを指定する。
                 let target = if args.is_empty() {
-                    base.ok_or("作業フォルダーを開いてください")?.to_owned()
+                    base.ok_or("フォルダーを開いてください")?.to_owned()
                 } else if matches!(program, Program::Code | Program::Explorer) {
                     path()?
                 } else {
@@ -530,12 +537,15 @@ impl Explorer {
 
     fn open_program(&self, program: Program, path: PathBuf, cx: &mut Context<Self>) {
         let id = self.tab().id;
+        let language = crate::language::current();
         let task = cx.background_spawn(async move { open_with(program, &path) });
         cx.spawn(async move |this, cx| {
             if let Err(error) = task.await {
                 let _ = this.update(cx, |this, cx| {
                     if let Some(page) = this.pages.iter_mut().find(|p| p.tab.id == id) {
-                        page.tab.error = Some(format!("アプリを起動できませんでした（{error}）"));
+                        page.tab.error = Some(
+                            language.setting_error("アプリを起動できませんでした（{0}）", &error),
+                        );
                         cx.notify();
                     }
                 });
@@ -548,6 +558,59 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::language::{Language, is_translation};
+
+    #[test]
+    fn translated_help_keeps_commands_and_quoted_examples_in_all_languages() {
+        for language in Language::all() {
+            language.with_active(|| {
+                for &(name, description) in COMMANDS {
+                    assert!(is_translation(description, tr(description)), "{name}");
+                }
+                let hints = HELP.map(tr);
+                assert!(hints[0].contains("Tab") && hints[0].contains("Enter"));
+                assert!(hints[1].contains("/L") && hints[1].contains("/R sort date"));
+                assert!(hints[2].contains("/select *.txt") && hints[2].contains("/view details"));
+                assert!(hints[3].contains("/copy") && hints[3].contains("/move"));
+                assert!(hints[4].starts_with(r#"/ren "old name.txt" "new name.txt""#));
+                for (key, hint) in HELP.into_iter().zip(hints) {
+                    assert_eq!(key == hint, language == Language::default(), "{hint}");
+                }
+                for (keyword, _) in VIEWS {
+                    assert!(tr(VIEW_HINT).contains(keyword));
+                }
+                assert!(tr(SORT_HINT).contains("tags"));
+                assert_eq!(choices("/R sort ta")[0].0, "/R sort tags");
+                assert_eq!(parse("/filter 写真").unwrap().args, ["写真"]);
+            });
+        }
+    }
+
+    #[test]
+    fn syntax_and_name_errors_use_the_current_display_language() {
+        for error in [
+            parse(r#"/del "missing quote"#).err().unwrap().to_owned(),
+            parse("/R sort date /L").err().unwrap().to_owned(),
+            shell::validate_name("CON").unwrap_err().to_string(),
+            SORT_HINT.to_owned(),
+            VIEW_HINT.to_owned(),
+            "右ペインを開いてください（/split）".to_owned(),
+        ] {
+            let state = State {
+                error: Some(error.clone()),
+                ..State::default()
+            };
+            for language in Language::all() {
+                let message = language.with_active(|| state.error_label().unwrap());
+                assert!(is_translation(&error, &message));
+                assert_eq!(
+                    error == message,
+                    language == Language::default(),
+                    "{message}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn pane_flags_are_not_part_of_quoted_names() {
