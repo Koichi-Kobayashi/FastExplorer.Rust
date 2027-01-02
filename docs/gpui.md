@@ -1,7 +1,9 @@
 # Fast Explorer v0.4.0 ベースの GPUI 開発版
 
+[通常版との機能比較・移植完了率と残件](port-audit/gpui-feature-comparison.md) ・ [操作別の比較表](port-audit/gpui-feature-details.md) ・ [絞り込み用CSV](port-audit/gpui-feature-comparison.csv)
+
 `main` の `d62a309` を基点に、旧試作 `codex/gpui-prototype` の `5777897` から画面を移植しています。Windows 11 x64 用です。通常版の `FastExplorer.exe` と別に `FastExplorerGpui.exe` を生成します。
-GPUI 版は専用の設定とセッションを使用します。通常版とは実行ファイルと保存先を分けた開発ブランチです。実行ファイルのコード署名と配布は行っていません。
+GPUI 版は専用の設定とセッションを使用します。main への統合後も、通常版とは実行ファイルと保存先を分けています。実行ファイルのコード署名と配布は行っていません。
 
 ## ビルドと起動
 
