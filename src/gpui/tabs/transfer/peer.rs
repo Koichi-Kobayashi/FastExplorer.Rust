@@ -1,16 +1,19 @@
 //! 同一プロセスのウィンドウ間では GPUI のハンドルを使う。
 //! メニューの表示番号は再利用されるため、宛先の検索には使わない。
-use super::{Explorer, Page, TabUi, group, index};
+use super::{Explorer, Page, TabUi, drag::client_position, group, index, slot::Slot};
 use crate::{gui::profile::MAX_TABS, language::fill};
 use gpui::{App, Context, EntityId, Window, WindowHandle};
+use windows::Win32::Foundation::{HWND, POINT};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(in crate::gui::tabs) struct Peer {
     window: WindowHandle<Explorer>,
     number: usize,
     // 左右を切り替えたり右ペインを作り直した場合、古いメニューの操作を適用しない。
-    right: Option<EntityId>,
+    pub(super) right: Option<EntityId>,
     active: u64,
+    pub(super) at: Option<POINT>,
+    pub(super) slot: Option<Slot>,
 }
 
 impl Peer {
@@ -27,23 +30,32 @@ impl Peer {
 }
 
 impl Explorer {
-    fn destination(&self, source: &Self, cx: &App) -> Option<Peer> {
+    fn destination(&self, source: &Self, at: Option<POINT>, cx: &App) -> Option<Peer> {
         if self.window == source.window
             || self.workspace.entity_id() != source.workspace.entity_id()
         {
             return None;
         }
-        self.receiver(cx)
+        self.receiver(at, cx)
     }
 
-    pub(super) fn receiver(&self, cx: &App) -> Option<Peer> {
-        if self.any_pane_blocked(cx) {
+    pub(super) fn receiver(&self, at: Option<POINT>, cx: &App) -> Option<Peer> {
+        if self.any_pane_blocked(cx) || self.dialog_open() || self.tab_ui.popup_open() {
             return None;
         }
-        let right = if self.layout.shown && self.layout.right_active {
-            Some(self.layout.right.as_ref()?)
+        let visible = self.layout.right.as_ref().filter(|_| self.layout.shown);
+        // メニューはアクティブ側、ドラッグは実際に離した側のタブ欄に入れる。
+        let (right, slot) = if let Some(at) = at {
+            let pos = client_position(self.remote.hwnd()?, at)?;
+            if let Some(right) = visible
+                && let Some(slot) = right.read(cx).tab_slot(pos)
+            {
+                (Some(right), Some(slot))
+            } else {
+                (None, Some(self.tab_slot(pos)?))
+            }
         } else {
-            None
+            (visible.filter(|_| self.layout.right_active), None)
         };
         let pane = right.map_or(self, |r| r.read(cx));
         if pane.pages.len() >= MAX_TABS
@@ -59,7 +71,22 @@ impl Explorer {
             number: self.identity.number()?,
             right: right.map(|r| r.entity_id()),
             active: pane.tab().id,
+            at,
+            slot,
         })
+    }
+
+    pub(super) fn drop_peer(&self, hwnd: HWND, at: POINT, cx: &App) -> Option<Peer> {
+        cx.windows()
+            .into_iter()
+            .filter(|w| *w != self.window)
+            .find_map(|handle| {
+                let root = handle.downcast::<Self>()?.read(cx).ok()?;
+                if root.remote.hwnd()? != hwnd {
+                    return None;
+                }
+                root.destination(self, Some(at), cx)
+            })
     }
 
     pub(in crate::gui::tabs) fn peers(&self, cx: &App) -> Vec<Peer> {
@@ -72,7 +99,7 @@ impl Explorer {
                     .downcast::<Self>()?
                     .read(cx)
                     .ok()?
-                    .destination(self, cx)
+                    .destination(self, None, cx)
             })
             .collect();
         peers.sort_by_key(|peer| peer.number);
@@ -101,20 +128,22 @@ impl Explorer {
         // 受領先が閉じた場合や状態が変わった場合は元を残す。await を挟まず、
         // 元のページを借りたまま別のウィンドウの更新と受領確認まで行う。
         let accepted = peer.window.update(cx, |root, target, cx| {
-            if root.destination(self, cx) != Some(peer) {
+            if root.destination(self, peer.at, cx) != Some(peer) {
                 return false;
             }
             let accepted = if peer.right.is_some() {
                 root.layout.right.as_ref().is_some_and(|right| {
                     right.update(cx, |pane, cx| {
-                        pane.accept_peer(source, &self.tab_ui, moving, target, cx)
+                        pane.accept_peer(source, &self.tab_ui, moving, peer.slot, target, cx)
                     })
                 })
             } else {
-                root.accept_peer(source, &self.tab_ui, moving, target, cx)
+                root.accept_peer(source, &self.tab_ui, moving, peer.slot, target, cx)
             };
             if accepted {
+                root.layout.right_active = peer.right.is_some();
                 target.activate_window();
+                cx.notify();
             }
             accepted
         });
@@ -128,6 +157,7 @@ impl Explorer {
         source: &Page,
         tabs: &TabUi,
         moving: bool,
+        slot: Option<Slot>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -135,8 +165,15 @@ impl Explorer {
         let Some(next_id) = id.checked_add(1) else {
             return false;
         };
-        let Some(at) = receive_page(&mut self.pages, &mut self.tab_ui, source, tabs, id, moving)
-        else {
+        let Some(at) = receive_page(
+            &mut self.pages,
+            &mut self.tab_ui,
+            source,
+            tabs,
+            id,
+            moving,
+            slot,
+        ) else {
             return false;
         };
         self.next_id = next_id;
@@ -154,10 +191,12 @@ fn receive_page(
     source_tabs: &TabUi,
     id: u64,
     moving: bool,
+    slot: Option<Slot>,
 ) -> Option<usize> {
     if pages.len() >= MAX_TABS
         || index(pages, id).is_some()
         || source.tab.loading
+        || slot.is_some_and(|s| !s.valid(pages, tabs))
         || (moving && !source.can_move())
     {
         return None;
@@ -170,7 +209,10 @@ fn receive_page(
     {
         return None;
     }
-    if source.tab.group.is_some() {
+    if let Some(slot) = slot {
+        // ドロップ先のグループに合わせる。メニュー経由では元のグループを引き継ぐ。
+        copy.tab.group = slot.group;
+    } else if source.tab.group.is_some() {
         let (_, incoming) = group(source, source_tabs)?;
         let group_id = tabs
             .groups
@@ -183,7 +225,7 @@ fn receive_page(
             .or_insert_with(|| incoming.clone());
         copy.tab.group = Some(group_id);
     }
-    pages.push(copy);
+    pages.insert(slot.map_or(pages.len(), |s| s.index), copy);
     let selected = tabs.normalize(pages, id);
     (pages[selected].tab.id == id).then_some(selected)
 }
@@ -212,13 +254,78 @@ mod tests {
     }
 
     #[test]
+    fn drop_uses_target_position_and_membership_instead_of_source_group() {
+        let (source, source_tabs) = grouped();
+        let mut tabs = TabUi::new(1);
+        let mut pages: Vec<_> = (1..=3)
+            .map(|id| Page::new(id, Default::default()))
+            .collect();
+        pages[0].tab.locked = true;
+        pages[1].tab.group = Some(9);
+        tabs.groups.insert(
+            9,
+            Group {
+                expanded: true,
+                ..Group::default()
+            },
+        );
+        let slot = Slot::at_tab(&pages, 1, false).unwrap();
+        let at = receive_page(
+            &mut pages,
+            &mut tabs,
+            &source,
+            &source_tabs,
+            4,
+            true,
+            Some(slot),
+        );
+        assert_eq!(at, Some(1));
+        assert_eq!(pages[1].tab.group, Some(9));
+        assert_eq!(pages[2].tab.id, 2);
+        assert!(pages[1].tab.history == source.tab.history);
+        assert_eq!(source.tab.group, Some(1));
+        assert_eq!(tabs.groups.len(), 1);
+        let end = Slot::at_tab(&pages, 3, true).unwrap();
+        let at = receive_page(
+            &mut pages,
+            &mut tabs,
+            &source,
+            &source_tabs,
+            5,
+            false,
+            Some(end),
+        );
+        assert_eq!(at, Some(4));
+        assert_eq!(pages[4].tab.group, None);
+    }
+
+    #[test]
+    fn rejected_drop_does_not_insert_or_change_a_group() {
+        let (mut source, source_tabs) = grouped();
+        let mut tabs = TabUi::new(1);
+        let mut pages = vec![Page::new(1, Default::default())];
+        let slot = Slot::at_tab(&pages, 0, true);
+        source.tab.locked = true;
+        assert!(
+            receive_page(&mut pages, &mut tabs, &source, &source_tabs, 2, true, slot).is_none()
+        );
+        source.tab.locked = false;
+        pages[0].tab.id = 3;
+        assert!(
+            receive_page(&mut pages, &mut tabs, &source, &source_tabs, 2, false, slot).is_none()
+        );
+        assert_eq!(pages.len(), 1);
+        assert!(tabs.groups.is_empty());
+    }
+
+    #[test]
     fn incoming_group_does_not_replace_an_unrelated_group_with_the_same_id() {
         let (source, source_tabs) = grouped();
         let mut tabs = TabUi::new(1);
         let mut pages = vec![Page::new(1, r"D:\work".into())];
         pages[0].tab.group = Some(1);
         tabs.groups.insert(1, Group::default());
-        let at = receive_page(&mut pages, &mut tabs, &source, &source_tabs, 2, true).unwrap();
+        let at = receive_page(&mut pages, &mut tabs, &source, &source_tabs, 2, true, None).unwrap();
         let received = &pages[at];
         assert_eq!(received.tab.id, 2);
         assert!(received.tab.history == source.tab.history);
@@ -239,9 +346,12 @@ mod tests {
         pages[0].tab.group = Some(9);
         tabs.groups.insert(9, source_tabs.groups[&1].clone());
         source.tab.locked = true;
-        assert!(receive_page(&mut pages, &mut tabs, &source, &source_tabs, 2, true).is_none());
+        assert!(
+            receive_page(&mut pages, &mut tabs, &source, &source_tabs, 2, true, None).is_none()
+        );
         assert_eq!(pages.len(), 1);
-        let at = receive_page(&mut pages, &mut tabs, &source, &source_tabs, 2, false).unwrap();
+        let at =
+            receive_page(&mut pages, &mut tabs, &source, &source_tabs, 2, false, None).unwrap();
         assert_eq!(at, 0);
         assert!(pages[at].tab.locked);
         assert_eq!(pages[at].tab.group, Some(9));
@@ -254,15 +364,23 @@ mod tests {
         let (mut source, mut source_tabs) = grouped();
         let mut tabs = TabUi::new(1);
         let mut pages = vec![Page::new(1, r"D:\work".into())];
-        assert!(receive_page(&mut pages, &mut tabs, &source, &source_tabs, 1, true).is_none());
+        assert!(
+            receive_page(&mut pages, &mut tabs, &source, &source_tabs, 1, true, None).is_none()
+        );
         source.tab.loading = true;
-        assert!(receive_page(&mut pages, &mut tabs, &source, &source_tabs, 2, false).is_none());
+        assert!(
+            receive_page(&mut pages, &mut tabs, &source, &source_tabs, 2, false, None).is_none()
+        );
         source.tab.loading = false;
         source.tab.error = Some("unreadable".into());
-        assert!(receive_page(&mut pages, &mut tabs, &source, &source_tabs, 2, true).is_none());
+        assert!(
+            receive_page(&mut pages, &mut tabs, &source, &source_tabs, 2, true, None).is_none()
+        );
         source.tab.error = None;
         source_tabs.groups.clear();
-        assert!(receive_page(&mut pages, &mut tabs, &source, &source_tabs, 2, true).is_none());
+        assert!(
+            receive_page(&mut pages, &mut tabs, &source, &source_tabs, 2, true, None).is_none()
+        );
         assert!(tabs.groups.is_empty());
         assert_eq!(pages.len(), 1);
         assert_eq!(source.tab.id, 1);

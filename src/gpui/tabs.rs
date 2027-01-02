@@ -73,6 +73,8 @@ pub(super) struct TabUi {
     popup: Option<(Point<Pixels>, Popup)>,
     // メニュー表示中に別のウィンドウが開閉しても、選択肢を入れ替えない。
     remote_peers: Vec<crate::tab_transport::Peer>,
+    // ドラッグ表示の寿命を越えて、前の操作を次のファイルドロップに持ち越さない。
+    tab_drag: Option<gpui::WeakEntity<Drag>>,
     scroll: ScrollHandle,
 }
 
@@ -86,6 +88,7 @@ impl TabUi {
             redirects: HashMap::new(),
             popup: None,
             remote_peers: Vec::new(),
+            tab_drag: None,
             scroll: ScrollHandle::new(),
         }
     }
@@ -730,7 +733,7 @@ impl Explorer {
                         return self.send_to_peer(i, peer, moving, window, cx);
                     }
                     Cmd::RemoteWindow(peer, moving) => {
-                        return self.send_remote(i, peer, moving, cx);
+                        return self.send_remote(i, peer, moving, None, cx);
                     }
                     _ => {}
                 }
@@ -1088,6 +1091,7 @@ impl Explorer {
             label,
             palette: p,
         };
+        let pane = cx.weak_entity();
         let row = div()
             .id(id)
             .flex()
@@ -1108,7 +1112,14 @@ impl Explorer {
                     .rounded(px(2.))
                     .when(active, |d| d.bg(rgb(p.accent))),
             )
-            .on_drag(drag, |item, _, _, cx| cx.new(|_| item.clone()))
+            .on_drag(drag, move |item, _, _, cx| {
+                let view = cx.new(|_| item.clone());
+                let _ = pane.update(cx, |this, _| {
+                    this.tab_ui.tab_drag =
+                        matches!(item.unit, Unit::Tab(_)).then(|| view.downgrade());
+                });
+                view
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1133,6 +1144,7 @@ impl Explorer {
             .p(px(6.))
             .border_color(rgb(p.line))
             .track_scroll(&self.tab_ui.scroll)
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_tab))
             .when(self.vertical, |d| {
                 d.flex_col()
                     .w(px(self.layout.tab_width))

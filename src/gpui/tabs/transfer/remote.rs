@@ -15,7 +15,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 
 struct Receipt {
     tab: u64,
@@ -33,6 +33,10 @@ pub(in crate::gui) struct Remote {
 }
 
 impl Remote {
+    pub(super) fn hwnd(&self) -> Option<HWND> {
+        self.inbox.as_ref().map(inbox::Inbox::hwnd)
+    }
+
     pub(in crate::gui) fn sending(&self) -> bool {
         self.sending
     }
@@ -105,17 +109,23 @@ impl Explorer {
                     continue;
                 }
                 let _ = owner.update(cx, |root, window, cx| {
-                    if root.receiver(cx) != Some(incoming.target) {
+                    let target = incoming.target;
+                    if root.receiver(target.at, cx) != Some(target) {
                         return;
                     }
-                    if root.layout.shown && root.layout.right_active {
-                        if let Some(right) = &root.layout.right {
+                    let accepted = if target.right.is_some() {
+                        root.layout.right.as_ref().is_some_and(|right| {
                             right.update(cx, |pane, cx| {
                                 pane.insert_incoming(incoming, pipe, window, cx)
-                            });
-                        }
+                            })
+                        })
                     } else {
-                        root.insert_incoming(incoming, pipe, window, cx);
+                        root.insert_incoming(incoming, pipe, window, cx)
+                    };
+                    if accepted {
+                        root.layout.right_active = target.right.is_some();
+                        window.activate_window();
+                        cx.notify();
                     }
                 });
             }
@@ -124,8 +134,8 @@ impl Explorer {
     }
 
     fn prepare_incoming(&self, bytes: &[u8], cx: &App) -> Option<(Incoming, Option<Job>)> {
-        let target = self.receiver(cx)?;
-        let (mut page, tabs) = packet::decode(bytes).ok()?;
+        let (mut page, tabs, at) = packet::decode(bytes).ok()?;
+        let target = self.receiver(at, cx)?;
         let job = if page.tab.needs_load() {
             Some(
                 page.tab
@@ -145,19 +155,26 @@ impl Explorer {
         pipe: File,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.remote.receipt.is_some()
-            || !self.accept_peer(&incoming.page, &incoming.tabs, false, window, cx)
+            || !self.accept_peer(
+                &incoming.page,
+                &incoming.tabs,
+                false,
+                incoming.target.slot,
+                window,
+                cx,
+            )
         {
-            return;
+            return false;
         }
         self.remote.receipt = Some(Receipt {
             tab: self.tab().id,
             path: self.tab().path().to_owned(),
             pipe,
         });
-        window.activate_window();
         cx.notify();
+        true
     }
 
     // このペインが実際に描画された次のフレームで、一度だけ応答する。
@@ -202,6 +219,7 @@ impl Explorer {
         i: usize,
         peer: tab_transport::Peer,
         moving: bool,
+        at: Option<POINT>,
         cx: &mut Context<Self>,
     ) {
         if self.any_pane_blocked(cx)
@@ -218,7 +236,7 @@ impl Explorer {
             return;
         }
         self.remote.sequence = self.remote.sequence.wrapping_add(1);
-        let bytes = match packet::encode(source, &self.tab_ui) {
+        let bytes = match packet::encode(source, &self.tab_ui, at) {
             Ok(bytes) => bytes,
             Err(error) => return self.show_tab_notice(Some(error), cx),
         };

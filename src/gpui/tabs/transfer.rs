@@ -1,8 +1,10 @@
 //! 同一プロセスではページを複製する。別プロセスには一つのタブだけを渡し、
 //! どちらの方法でも相手が受け取ったことを確認してから元タブを閉じる。
+mod drag;
 mod packet;
 pub(super) mod peer;
 pub(super) mod remote;
+pub(super) mod slot;
 
 use super::{Explorer, Group, Page, TabUi, index};
 use crate::{

@@ -61,6 +61,10 @@ pub(super) struct Inbox {
 }
 
 impl Inbox {
+    pub(super) fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
     pub(super) fn install(hwnd: HWND, key: usize, task: gpui::Task<()>) -> Option<Self> {
         if !unsafe { SetWindowSubclass(hwnd, Some(callback), key, 0) }.as_bool() {
             return None;

@@ -9,6 +9,7 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
+use windows::Win32::Foundation::POINT;
 
 const LIMIT: usize = 1024 * 1024;
 
@@ -26,7 +27,7 @@ fn location(text: &str) -> io::Result<&str> {
     Ok(text)
 }
 
-pub(super) fn encode(page: &Page, tabs: &TabUi) -> io::Result<Vec<u8>> {
+pub(super) fn encode(page: &Page, tabs: &TabUi, at: Option<POINT>) -> io::Result<Vec<u8>> {
     let tab = &page.tab;
     let (entries, cursor) = tab.history.snapshot();
     let offset = page.offset_y();
@@ -57,6 +58,9 @@ pub(super) fn encode(page: &Page, tabs: &TabUi) -> io::Result<Vec<u8>> {
         },
         "Folded": tab.folded_sections(),
     });
+    if let Some(at) = at {
+        data["DropAt"] = json!([at.x, at.y]);
+    }
     Saved::store(&mut data, "", std::slice::from_ref(page), 0, &groups)?;
     // グループ番号はペイン内でのみ有効。受け渡し中は一組だけなので 1 に固定する。
     if tab.group.is_some() {
@@ -70,7 +74,7 @@ pub(super) fn encode(page: &Page, tabs: &TabUi) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn decode(bytes: &[u8]) -> io::Result<(Page, TabUi)> {
+pub(super) fn decode(bytes: &[u8]) -> io::Result<(Page, TabUi, Option<POINT>)> {
     if bytes.len() > LIMIT {
         return Err(invalid());
     }
@@ -85,6 +89,13 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<(Page, TabUi)> {
     {
         return Err(invalid());
     }
+    // 座標が不完全なドロップを、アクティブ側へのメニュー操作に読み替えない。
+    let at = if let Some(coords) = data.get("DropAt") {
+        let [x, y]: [i32; 2] = serde_json::from_value(coords.clone()).map_err(|_| invalid())?;
+        Some(POINT { x, y })
+    } else {
+        None
+    };
     let mut saved = Saved::load(&data, "").ok_or_else(invalid)?;
     let mut page = saved.pages.pop().ok_or_else(invalid)?;
     let mut tabs = TabUi::new(page.tab.id);
@@ -119,10 +130,10 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<(Page, TabUi)> {
     page.tab.restore_folded_sections(folded);
     // 共有設定の読込は部分復元を許すが、移動の受領確認では一件を完全に再現する。
     // 同じ実行ファイルが生成した形式に限り、既定値への置き換えや余分な項目も拒否する。
-    if encode(&page, &tabs)? != bytes {
+    if encode(&page, &tabs, at)? != bytes {
         return Err(invalid());
     }
-    Ok((page, tabs))
+    Ok((page, tabs, at))
 }
 
 #[cfg(test)]
@@ -167,8 +178,9 @@ mod tests {
         );
         tabs.groups.insert(9, Group::default());
 
-        let bytes = encode(&page, &tabs)?;
-        let (copy, ui) = decode(&bytes)?;
+        let bytes = encode(&page, &tabs, None)?;
+        let (copy, ui, at) = decode(&bytes)?;
+        assert_eq!(at, None);
         assert_eq!(ui.groups.len(), 1);
         assert_eq!(ui.groups.get(&1), tabs.groups.get(&8));
         assert_eq!(copy.tab.group, Some(1));
@@ -185,7 +197,7 @@ mod tests {
         assert_eq!(copy.tab.path(), Path::new(r"C:\資料😀"));
         assert_eq!(copy.tab.history.forward(), Some(Path::new("tag:品質/検査")));
         assert!(copy.tab.needs_load());
-        assert_eq!(encode(&copy, &ui)?, bytes);
+        assert_eq!(encode(&copy, &ui, None)?, bytes);
         Ok(())
     }
 
@@ -204,7 +216,9 @@ mod tests {
             page.list_style =
                 TabStyle::from_json(&json!({"Mode":"Large","Zoom":110}), &Value::Null);
             page.tab.details = false;
-            let (copy, ui) = decode(&encode(&page, &TabUi::new(44))?)?;
+            let drop_at = Some(POINT { x: -1928, y: 208 });
+            let (copy, ui, at) = decode(&encode(&page, &TabUi::new(44), drop_at)?)?;
+            assert_eq!(at, drop_at);
             assert_eq!(copy.tab.path().to_str(), Some(path));
             assert!(ui.groups.is_empty() && copy.tab.group.is_none());
             assert_eq!(copy.tab.scope, Scope::Folders);
@@ -218,10 +232,15 @@ mod tests {
     fn malformed_or_extra_tabs_and_lossy_fallbacks_are_rejected() -> io::Result<()> {
         let mut page = Page::new(5, PathBuf::new());
         page.tab.history.visit("tag:品質/検査".into());
-        let bytes = encode(&page, &TabUi::new(5))?;
+        let bytes = encode(&page, &TabUi::new(5), None)?;
         let original: Value = serde_json::from_slice(&bytes)?;
         for (key, value) in [
             ("Version", json!(2)),
+            ("DropAt", json!(null)),
+            ("DropAt", json!([12])),
+            ("DropAt", json!([1.5, 23])),
+            ("DropAt", json!([0, i64::MAX])),
+            ("DropAt", json!([12, 15, 16])),
             ("TabPaths", json!(["tag:品質/検査", ""])),
             ("SelectedTabIndex", json!(1)),
             ("TabLocks", json!(["false"])),
@@ -249,13 +268,13 @@ mod tests {
         let mut page = Page::new(1, PathBuf::new());
         let tabs = TabUi::new(1);
         page.tab.group = Some(4);
-        assert!(encode(&page, &tabs).is_err());
+        assert!(encode(&page, &tabs, None).is_err());
         page.tab.group = None;
         page.tab.filter = "x".repeat(LIMIT);
-        assert!(encode(&page, &tabs).is_err());
+        assert!(encode(&page, &tabs, None).is_err());
         assert!(decode(&vec![0; LIMIT + 1]).is_err());
         for path in ["tag:", "relative", "shell:Unknown", "C:\\bad\0name"] {
-            assert!(encode(&Page::new(1, path.into()), &tabs).is_err());
+            assert!(encode(&Page::new(1, path.into()), &tabs, None).is_err());
         }
     }
 }
