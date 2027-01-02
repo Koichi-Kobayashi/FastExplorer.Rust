@@ -33,6 +33,22 @@ cargo test --locked --no-default-features --features gpui --bin FastExplorerGpui
 cargo test --locked --no-default-features --features gpui --bin FastExplorerGpui -- folder_menu_pins --ignored --test-threads=1
 ```
 
+## 監査後の再試験　通常フォルダーと書庫
+
+| 初回監査の項目 | 修正後の確認範囲 |
+| --- | --- |
+| 124 名前変更 | 検証窓で2件を選択して F2 を押し、現在行で同名エラーを起こした。入力を残した状態から日本語と絵文字を含む名前に変更できた。再試行までに同じ名前の別ファイルに入れ替わる場合も単体試験で拒否を確認した。 |
+| 122、137、139 右クリック | 検証用の .txt から Windows の関連付け候補26件を取得し、推奨順とメニューを閉じた後の状態を確認。フォルダーでは候補を出さない。スタートメニューへの追加対象は単一ファイル、子フォルダー、余白、複数選択、一覧更新後で照合した。外部アプリの実行やスタートメニューへの書き込みは未試験。 |
+| 133 進捗 | 平均速度と残り時間の計算を開始直後、総量不明、途中、完了、総量超過で試験。分割中は圧縮開始からの経過時間を分割速度の推定に使わない。長時間の実書庫処理は未計測。 |
+| 123 切り取り表示 | 通常版と GPUI 版で同じ6件を実行。別フォルダーの同名項目、隠し属性、再切り取り、部分移動、遅着結果、左右での取得と文字列コピー後の解除を模擬した。実クリップボードでの外部アプリとの往復は未確認。 |
+
+実ウィンドウの試験には前節と同じ隔離設定を使用する。次のフィルターをそれぞれ単独で指定できる。
+
+```powershell
+cargo test --locked --no-default-features --features gpui --bin FastExplorerGpui -- multiselect_rename_retries --ignored --test-threads=1
+cargo test --locked --no-default-features --features gpui --bin FastExplorerGpui -- file_menu_lists_associations --ignored --test-threads=1 --nocapture
+```
+
 ## 初回監査の記録
 
 **判定は採用保留。** 通常版と同じ手順で別ドライブへ貼り付けても、元のファイルが残る保証が変わる。さらに、部分成功後の再貼り付けで同名の別ファイルを対象にする経路がある。正式版への切り替え前に両方を解消したい。
