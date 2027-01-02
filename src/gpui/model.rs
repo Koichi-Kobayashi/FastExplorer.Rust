@@ -114,6 +114,7 @@ impl Selection {
 struct PendingLoad {
     cancelled: Arc<AtomicBool>,
     accepts_paste: bool,
+    select_first: bool,
 }
 
 pub struct Tab {
@@ -395,6 +396,17 @@ impl Tab {
     }
 
     pub fn request(&mut self, action: Action) -> Option<Job> {
+        self.start(action, false)
+    }
+
+    // F5、Ctrl+R、ツールバーなどの手動更新では、読み込み中も一覧を残す。
+    // 貼り付け直後やタブ転送には別の選択ルールがあるので、通常の request と分ける。
+    pub(super) fn request_view(&mut self, action: Action) -> Option<Job> {
+        let keep = matches!(action, Action::Refresh) && self.listing.is_some();
+        self.start(action, keep)
+    }
+
+    fn start(&mut self, action: Action, keep: bool) -> Option<Job> {
         if !matches!(&action, Action::Fold(label) if self.header_focused(label)) {
             self.header = None;
         }
@@ -485,7 +497,7 @@ impl Tab {
         self.cancel();
         let ticket = self.generation.advance();
         self.error = None;
-        let previous = if reload {
+        let previous = if reload && !keep {
             self.clear_selection();
             self.raw_count = 0;
             self.enumerate_ms = 0.;
@@ -501,10 +513,10 @@ impl Tab {
             self.scope = Scope::All;
             return None;
         }
-        let before_filter = previous
+        let before_selection = previous
             .as_ref()
             .filter(|list| {
-                !reload
+                keep || !reload
                     && (list.filter != self.filter || list.scope != self.scope)
                     && (self.cursor.is_some() || self.selection_count() > 0)
             })
@@ -513,6 +525,7 @@ impl Tab {
         self.pending = Some(PendingLoad {
             cancelled: cancelled.clone(),
             accepts_paste,
+            select_first: false,
         });
         Some(Job {
             reveal,
@@ -535,7 +548,7 @@ impl Tab {
             folded: self.folded.clone(),
             filter: self.filter.clone(),
             scope: self.scope,
-            before_filter,
+            before_selection,
         })
     }
 
@@ -544,12 +557,13 @@ impl Tab {
         if outcome.id != self.id || !self.loading || !self.generation.accepts(outcome.ticket) {
             return false;
         }
-        self.pending = None;
+        let select_first = self.pending.take().is_some_and(|p| p.select_first);
         self.loading = false;
         let header = self.header.take();
         match outcome.result {
             Ok(list) => {
                 if let Some(old) = &self.listing
+                    && Arc::ptr_eq(&old.entries, &list.entries)
                     && old.show_hidden == list.show_hidden
                     && old.filter == list.filter
                     && old.scope == list.scope
@@ -582,7 +596,9 @@ impl Tab {
                 self.sort_ms = outcome.sort_ms;
                 self.folded = list.folded.clone();
                 self.listing = Some(list);
-                if let Some(i) = outcome.reveal {
+                if select_first {
+                    self.submit_filter();
+                } else if let Some(i) = outcome.reveal {
                     self.select(i, false, false);
                 } else if let Some(header) = header {
                     self.restore_header(header);
@@ -598,6 +614,32 @@ impl Tab {
             .as_ref()
             .and_then(|list| list.visible.get(row))
             .is_some_and(|&i| self.selection.contains(i))
+    }
+
+    pub(super) fn submit_filter(&mut self) {
+        if let Some(load) = &mut self.pending {
+            load.select_first = true;
+        } else if self.len() > 0 {
+            self.select(0, false, false);
+        }
+    }
+
+    pub(super) fn first_pending(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.select_first)
+    }
+
+    fn cancel_first(&mut self) {
+        if let Some(load) = &mut self.pending {
+            load.select_first = false;
+        }
+    }
+
+    pub(super) fn deselect(&mut self) {
+        self.cancel_first();
+        self.selection = Arc::default();
+        self.anchor = self.cursor;
+        self.header = None;
+        self.row_focus = false;
     }
 
     // Ctrl+矢印では現在行だけが動く。開く・名前変更などは必ず選択中の項目を使う。
@@ -636,6 +678,7 @@ impl Tab {
     }
 
     pub fn clear_selection(&mut self) {
+        self.cancel_first();
         self.row_focus = false;
         self.header = None;
         self.cursor = None;
@@ -644,6 +687,7 @@ impl Tab {
     }
 
     pub fn select_all(&mut self) {
+        self.cancel_first();
         self.row_focus = false;
         self.header = None;
         if self.len() > 0 {
@@ -656,6 +700,7 @@ impl Tab {
     }
 
     pub fn select(&mut self, row: usize, ctrl: bool, shift: bool) {
+        self.cancel_first();
         let Some(list) = &self.listing else { return };
         let Some(&index) = list.visible.get(row) else {
             return;
@@ -717,7 +762,7 @@ pub struct Job {
     show_hidden: bool,
     filter: String,
     scope: Scope,
-    before_filter: Option<watch::Version>,
+    before_selection: Option<watch::Version>,
 }
 
 pub struct Outcome {
@@ -766,8 +811,8 @@ impl Job {
         let mut sort_ms = 0.;
         let cancelled = || self.cancelled.load(Ordering::Relaxed);
         let before = self
-            .before_filter
-            .and_then(|version| Some((version, self.previous.as_ref()?.visible.clone())));
+            .before_selection
+            .and_then(|version| Some((version, self.previous.clone()?)));
         let result = (|| {
             // 移動前の大量の Entry は、可能な限りワーカー側で解放する。
             let previous = self.previous.filter(|_| !self.reload);
@@ -886,13 +931,17 @@ impl Job {
                 .iter()
                 .position(|&i| list.entries[i].name.eq_ignore_ascii_case(&name))
         });
-        let filtered = before.and_then(|(version, visible)| {
+        let restored = before.and_then(|(version, old)| {
             let list = result.as_ref().ok()?;
-            let restored = version.filter(&visible, list, &self.cancelled)?;
+            let restored = if self.reload {
+                watch::Restored::build(&old, &version, list, &self.cancelled)?
+            } else {
+                version.filter(&old.visible, list, &self.cancelled)?
+            };
             Some((version, restored))
         });
         Outcome {
-            restored: filtered,
+            restored,
             scroll_selection: false,
             reveal,
             id: self.id,
@@ -912,6 +961,78 @@ mod tests {
         let result = tab.request(action).unwrap().run();
         assert!(tab.apply(result));
         assert!(tab.error.is_none(), "{:?}", tab.error);
+    }
+
+    #[test]
+    fn manual_refresh_matches_identity_and_respects_later_input() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for name in ["B.txt", "D.txt", "F.txt"] {
+            std::fs::write(dir.path().join(name), b"")?;
+        }
+        let mut tab = Tab::new(1, dir.path().into());
+        run(&mut tab, Action::Refresh);
+        tab.select(0, false, false);
+        tab.select(1, true, false);
+        std::fs::write(dir.path().join("A.txt"), b"")?;
+        let pending = tab.request_view(Action::Refresh).unwrap();
+        assert_eq!((tab.len(), tab.selection_count()), (3, 2));
+        assert!(tab.apply(pending.run()));
+        assert_eq!((tab.cursor, tab.anchor), (Some(2), Some(2)));
+        assert!(tab.selected(1) && tab.selected(2) && !tab.selected(0));
+        tab.select(3, false, true);
+        assert!(tab.selected(2) && tab.selected(3) && !tab.selected(1));
+
+        let pending = tab.request_view(Action::Refresh).unwrap();
+        tab.deselect();
+        let result = pending.run();
+        let reselect = tab.reselect(&result).unwrap();
+        assert!(tab.apply(reselect(result)));
+        assert_eq!(tab.selection_count(), 0);
+        assert_eq!((tab.cursor, tab.anchor), (Some(3), Some(3)));
+
+        let pending = tab.request_view(Action::Refresh).unwrap();
+        std::fs::write(dir.path().join("C.txt"), b"")?;
+        tab.select_all();
+        let result = pending.run();
+        let reselect = tab.reselect(&result).unwrap();
+        assert!(tab.apply(reselect(result)));
+        assert_eq!(tab.selection_count(), 4);
+        assert!(!tab.selected(2));
+        // 作成時刻だけ違う同名ファイルを模擬する。実ファイルには触れない。
+        let list = tab.listing.as_mut().unwrap();
+        let i = list.visible[0];
+        Arc::get_mut(&mut list.entries).unwrap()[i].created ^= 1;
+        let refresh = tab.request_view(Action::Refresh).unwrap();
+        assert!(tab.apply(refresh.run()));
+        assert!(!tab.selected(0) && !tab.selected(2));
+        assert_eq!(tab.selection_count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn filter_enter_selects_only_first_match_before_or_after_completion() {
+        let mut tab = sample();
+        tab.select_all();
+        let job = tab.request_view(Action::Filter("file".into())).unwrap();
+        tab.submit_filter();
+        assert!(tab.first_pending());
+        assert!(tab.apply(job.run()));
+        assert_eq!(
+            (tab.cursor, tab.anchor, tab.selection_count()),
+            (Some(0), Some(0), 1)
+        );
+        tab.select_all();
+        tab.submit_filter();
+        assert_eq!((tab.selected_row(), tab.selection_count()), (Some(0), 1));
+        let job = tab.request_view(Action::Filter("missing".into())).unwrap();
+        tab.submit_filter();
+        assert!(tab.apply(job.run()));
+        assert_eq!((tab.cursor, tab.selection_count()), (None, 0));
+        let job = tab.request_view(Action::ClearFilter).unwrap();
+        tab.submit_filter();
+        tab.deselect();
+        assert!(tab.apply(job.run()));
+        assert_eq!(tab.selection_count(), 0);
     }
 
     #[test]

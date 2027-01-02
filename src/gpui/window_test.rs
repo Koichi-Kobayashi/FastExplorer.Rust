@@ -2,6 +2,115 @@
 use gpui::{Application, AsyncApp};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
+use super::{
+    Explorer,
+    model::Action,
+    profile::{Saved, Workspace},
+    window_options,
+};
+use gpui::{AppContext, WindowHandle};
+
+async fn wait_for_list(win: WindowHandle<Explorer>, cx: &mut AsyncApp) {
+    for _ in 0..100 {
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+        if win.read_with(cx, |app, _| !app.tab().loading).unwrap() {
+            return;
+        }
+    }
+    panic!("一覧の読み込みが終わりません");
+}
+
+async fn folder(path: std::path::PathBuf, cx: &mut AsyncApp) -> WindowHandle<Explorer> {
+    let win = cx
+        .open_window(window_options(), move |w, cx| {
+            let shared = cx.new(|_| Workspace::default());
+            cx.new(|cx| {
+                let mut app = Explorer::new(
+                    Saved::new(path),
+                    std::time::Instant::now(),
+                    false,
+                    shared,
+                    w,
+                    cx,
+                );
+                app.go(Action::Refresh, cx);
+                app
+            })
+        })
+        .await
+        .unwrap();
+    win.update(cx, |_, w, _| w.activate_window()).unwrap();
+    wait_for_list(win, cx).await;
+    win
+}
+
+#[test]
+#[ignore = "GPUI 検証窓を単独で実行"]
+fn keyboard_refresh_preserves_scroll_selection_and_filter_enter() {
+    desktop(async |cx| {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..96 {
+            std::fs::write(dir.path().join(format!("資料{n:02}.txt")), b"").unwrap();
+        }
+        let win = folder(dir.path().into(), cx).await;
+        win.update(cx, |app, _, cx| {
+            let page = &mut app.pages[0];
+            page.tab.select(1, false, false);
+            page.tab.select(3, true, false);
+            page.scroll
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(gpui::point(gpui::px(0.), gpui::px(-400.)));
+            cx.notify();
+        })
+        .unwrap();
+        for name in ["f5", "ctrl-r"] {
+            key(win, name, false, cx);
+            wait_for_list(win, cx).await;
+            win.read_with(cx, |app, _| {
+                let tab = app.tab();
+                assert!(tab.selected(1) && tab.selected(3));
+                assert_eq!(tab.cursor, Some(3));
+                assert_eq!(
+                    app.pages[0].scroll.0.borrow().base_handle.offset().y,
+                    gpui::px(-400.)
+                );
+            })
+            .unwrap();
+        }
+        key(win, "shift-down", false, cx);
+        win.read_with(cx, |app, _| {
+            assert!(app.tab().selected(3) && app.tab().selected(4));
+            assert_eq!(app.tab().selection_count(), 2);
+        })
+        .unwrap();
+        key(win, "ctrl-f", false, cx);
+        cx.background_executor()
+            .timer(Duration::from_millis(70))
+            .await;
+        win.update(cx, |app, _, cx| {
+            app.filter.update(cx, |f, cx| {
+                f.set_text("資料9".into(), cx);
+                cx.emit(super::InputEvent::Changed);
+            })
+        })
+        .unwrap();
+        key(win, "enter", false, cx);
+        wait_for_list(win, cx).await;
+        win.update(cx, |app, w, _| {
+            assert_eq!(app.tab().len(), 6);
+            assert_eq!(app.tab().selected_row(), Some(0));
+            assert_eq!(app.tab().selection_count(), 1);
+            assert!(app.focus.is_focused(w));
+            w.remove_window();
+        })
+        .unwrap();
+    });
+}
+
 pub(super) fn key(
     window: gpui::WindowHandle<super::Explorer>,
     name: &'static str,

@@ -189,7 +189,15 @@ impl Explorer {
                     this.go(Action::ClearFilter, cx);
                     this.focus_list(window, cx);
                 }
-                InputEvent::Submit => this.focus_list(window, cx),
+                InputEvent::Submit => {
+                    let page = &mut this.pages[this.active];
+                    page.tab.submit_filter();
+                    if !page.tab.loading && page.tab.len() > 0 {
+                        page.scroll.scroll_to_item(0, ScrollStrategy::Nearest);
+                        page.restore_y = 0.;
+                    }
+                    this.focus_list(window, cx);
+                }
             },
         )
         .detach();
@@ -318,6 +326,11 @@ impl Explorer {
                 let Some(page) = app.pages.iter_mut().find(|p| p.tab.id == id) else {
                     return;
                 };
+                if let Some(remap) = page.tab.reselect(&outcome) {
+                    Self::receive(cx.background_spawn(async move { remap(outcome) }), cx);
+                    return;
+                }
+                let scroll_selection = scroll_selection || page.tab.first_pending();
                 if !page.tab.apply(outcome) {
                     return;
                 }
@@ -372,7 +385,7 @@ impl Explorer {
         let keep_position = matches!(action, Action::Refresh | Action::Fold(_));
         let home = page.tab.history.is_home();
         let reset_filter = matches!(action, Action::Reveal(_) | Action::ClearFilter);
-        let job = page.tab.request(action);
+        let job = page.tab.request_view(action);
         if reset_filter {
             self.filter
                 .update(cx, |field, cx| field.set_text(page.tab.filter.clone(), cx));
@@ -510,7 +523,7 @@ impl Explorer {
                 }
             }
             "a" if m.control => self.pages[self.active].tab.select_all(),
-            "escape" => self.pages[self.active].tab.clear_selection(),
+            "escape" => self.pages[self.active].tab.deselect(),
             _ if self.list_key(event) => {}
             _ => {
                 if self.prefix_search(event, cx) {

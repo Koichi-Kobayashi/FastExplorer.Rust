@@ -335,7 +335,12 @@ impl Restored {
         tab.row_focus &= tab.cursor.is_some();
     }
 
-    fn build(old: &Listing, before: &Version, new: &Listing, cancel: &AtomicBool) -> Option<Self> {
+    pub(super) fn build(
+        old: &Listing,
+        before: &Version,
+        new: &Listing,
+        cancel: &AtomicBool,
+    ) -> Option<Self> {
         let selected = &before.selected;
         let mut result = Self::default();
         if !selected.all
@@ -361,12 +366,17 @@ impl Restored {
         let cursor = before.cursor.and_then(key);
         let anchor = before.anchor.and_then(key);
         result.selection.all = selected.all;
+        let mut first = None;
         for (row, &i) in new.visible.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
             let id = identity(&new.entries[i]);
-            if wanted.contains(&id) != selected.all {
+            let selected_here = wanted.contains(&id);
+            if selected_here {
+                first.get_or_insert(row);
+            }
+            if selected_here != selected.all {
                 result.selection.exceptions.insert(i);
             }
             if Some(id) == cursor {
@@ -376,11 +386,39 @@ impl Restored {
                 result.anchor = Some(row);
             }
         }
+        result.cursor = result.cursor.or(first);
+        result.anchor = result.anchor.or(result.cursor);
         Some(result)
     }
 }
 
 impl Tab {
+    // 読み込み中の Esc や Ctrl+A で対象が変わったら、新しい選択だけを再照合する。
+    // ディスクへの再アクセスも UI スレッドでの全件走査も行わない。
+    pub(in crate::gui) fn reselect(
+        &self,
+        outcome: &super::Outcome,
+    ) -> Option<impl FnOnce(super::Outcome) -> super::Outcome + use<>> {
+        let (version, _) = outcome.restored.as_ref()?;
+        if !self.generation.accepts(outcome.ticket) || version.matches(self) {
+            return None;
+        }
+        let old = self.listing.clone()?;
+        let current = Version::capture(self);
+        let cancel = self.pending.as_ref()?.cancelled.clone();
+        Some(move |mut result: super::Outcome| {
+            if let Ok(new) = &result.result {
+                let restored = if Arc::ptr_eq(&old.entries, &new.entries) {
+                    current.filter(&old.visible, new, &cancel)
+                } else {
+                    Restored::build(&old, &current, new, &cancel)
+                };
+                result.restored = restored.map(|rows| (current, rows));
+            }
+            result
+        })
+    }
+
     // 貼り付け先では実際に作成された項目を、別タブや操作を続けた一覧では
     // 更新直前に選択していた項目を復元する。名前の照合は列挙と同じワーカーで行う。
     pub(crate) fn transfer_refresh(
@@ -469,7 +507,7 @@ impl Refresh {
             folded: tab.folded.clone(),
             filter: tab.filter.clone(),
             scope: tab.scope,
-            before_filter: None,
+            before_selection: None,
         }
         .with_tags(library);
         Some(Self {
