@@ -48,7 +48,7 @@ impl Launch {
     pub(super) fn open(self, profile: &mut Profile) -> (Saved, bool, Option<POINT>) {
         if let Self::Single(path, position) = self {
             // 新しい窓にも外観設定を使うが、元のセッションは上書きさせない。
-            profile.detach();
+            profile.preferences_only = true;
             return (Saved::new(path), false, position);
         }
         let split = profile::flag(&profile.data["IsSplitPaneEnabled"], false);

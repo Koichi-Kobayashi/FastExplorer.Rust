@@ -21,9 +21,12 @@ use std::{
 mod placement;
 mod tag_import;
 mod tag_writeback;
+#[cfg(test)]
+mod window_test;
 
 pub const FILE: &str = "gpui-session-v1.json";
 pub struct Profile {
+    pub(super) preferences_only: bool,
     path: Option<PathBuf>,
     display: Option<DisplayId>,
     original: Value,
@@ -151,13 +154,15 @@ fn session_warning(data: &Value, filename: &str) -> Option<String> {
 }
 
 impl Profile {
-    // 引数付き起動・子ウィンドウでは保存先がない。既定パスを推測して表示しない。
+    // 同一プロセスの子ウィンドウでは保存先がない。既定パスを推測して表示しない。
     pub(super) fn session_path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
-    pub fn detach(&mut self) {
-        self.path = None;
+    pub(super) fn forget_right_tabs(&mut self) {
+        if !self.preferences_only {
+            self.data["RightPaneTabPaths"] = json!([]);
+        }
     }
     pub fn load() -> Self {
         if std::env::var_os("FAST_EXPLORER_BENCHMARK").is_some() {
@@ -194,6 +199,7 @@ impl Profile {
     }
     pub fn empty() -> Self {
         Self {
+            preferences_only: false,
             path: None,
             display: None,
             original: json!({}),
@@ -328,6 +334,7 @@ impl Profile {
         };
         let warning = session_warning(&data, filename).or(warning);
         Ok(Self {
+            preferences_only: false,
             path: Some(path),
             display: None,
             original,
@@ -750,15 +757,28 @@ impl Explorer {
         d["LanguageCode"] = json!(crate::language::current().code());
         d["IsNavigationPaneOpen"] = json!(self.sidebar);
         d["SidebarWidth"] = json!(self.layout.sidebar_width);
-        d["IsSplitPaneEnabled"] = json!(self.layout.shown);
-        d["Ratio"] = json!(self.layout.ratio);
-        d["RightActive"] = json!(self.layout.right_active);
-        if let Some(state) = self.layout.bounds {
-            self.profile.save_placement(&mut d, state, cx);
-        }
-        self.save_pane(&mut d, if self.layout.shown { "LeftPane" } else { "" })?;
-        if let Some(right) = &self.layout.right {
-            right.read(cx).save_pane(&mut d, "RightPane")?;
+        if self.profile.preferences_only {
+            // 独立起動の一覧設定は、読み込んだ側に戻す。タブや窓の位置は起動前のまま。
+            let key = if flag(&d["IsSplitPaneEnabled"], false) {
+                "LeftPaneGPUIColumns"
+            } else {
+                "GPUIColumns"
+            };
+            d[key] = self.columns.to_json();
+            if let Some(right) = &self.layout.right {
+                d["RightPaneGPUIColumns"] = right.read(cx).columns.to_json();
+            }
+        } else {
+            d["IsSplitPaneEnabled"] = json!(self.layout.shown);
+            d["Ratio"] = json!(self.layout.ratio);
+            d["RightActive"] = json!(self.layout.right_active);
+            if let Some(state) = self.layout.bounds {
+                self.profile.save_placement(&mut d, state, cx);
+            }
+            self.save_pane(&mut d, if self.layout.shown { "LeftPane" } else { "" })?;
+            if let Some(right) = &self.layout.right {
+                right.read(cx).save_pane(&mut d, "RightPane")?;
+            }
         }
         self.profile.data = d;
         let snapshot = std::mem::replace(&mut self.profile, Profile::empty());
@@ -776,12 +796,14 @@ impl Explorer {
             _ => None,
         };
         self.scheme = Self::scheme(d);
-        d["LanguageCode"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(Language::shared)
-            .unwrap_or_else(Language::system)
-            .activate();
+        if !self.layout.secondary {
+            d["LanguageCode"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(Language::shared)
+                .unwrap_or_else(Language::system)
+                .activate();
+        }
         self.layout.sidebar_width = num(&d["SidebarWidth"], 200., 160., 480.);
         self.layout.tab_width = num(
             &d[if self.layout.secondary {
@@ -856,12 +878,18 @@ mod tests {
     }
 
     #[test]
-    fn session_path_reports_only_the_attached_profile() -> io::Result<()> {
+    fn independent_launch_keeps_the_settings_path_but_not_the_tabs() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let mut normal = Profile::read(dir.path())?;
         assert_eq!(normal.session_path(), Some(dir.path().join(FILE).as_path()));
-        normal.detach();
-        assert!(normal.session_path().is_none());
+        for arg in [r"C:\資料", "--new-window", "--single-tab"] {
+            let launch = crate::gui::window::Launch::parse([arg.into()].into_iter())?;
+            let (_, split, _) = launch.open(&mut normal);
+            assert!(!split && normal.preferences_only);
+            normal.forget_right_tabs();
+            assert!(normal.data.get("RightPaneTabPaths").is_none());
+            assert_eq!(normal.session_path(), Some(dir.path().join(FILE).as_path()));
+        }
         assert!(Profile::empty().session_path().is_none());
         Ok(())
     }

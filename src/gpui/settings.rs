@@ -650,7 +650,10 @@ impl Explorer {
                         }),
                 );
             }
-        } else if self.profile.warning.is_none() {
+        }
+        if (self.profile.session_path().is_none() || self.profile.preferences_only)
+            && self.profile.warning.is_none()
+        {
             section = section.child(hint("このウィンドウのセッションは保存されません。", p));
         }
         if let Some(warning) = &self.profile.warning {

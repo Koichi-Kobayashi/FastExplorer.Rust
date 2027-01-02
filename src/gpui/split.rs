@@ -46,7 +46,12 @@ impl Explorer {
             return right.clone();
         }
         let data = &self.profile.data;
-        let saved = Saved::load(data, "RightPane").unwrap_or_else(|| Saved::new(PathBuf::new()));
+        let saved = if self.profile.preferences_only {
+            None
+        } else {
+            Saved::load(data, "RightPane")
+        }
+        .unwrap_or_else(|| Saved::new(PathBuf::new()));
         let right = cx.new(|cx| {
             let mut pane = Self::new(
                 saved,
@@ -90,7 +95,7 @@ impl Explorer {
                     this.layout.right_active = false;
                     if matches!(event, Event::Close) {
                         this.layout.right = None;
-                        this.profile.data["RightPaneTabPaths"] = serde_json::json!([]);
+                        this.profile.forget_right_tabs();
                     }
                     this.focus_list(window, cx);
                 }
@@ -216,7 +221,7 @@ impl Explorer {
                 });
                 self.layout.shown = false;
                 self.layout.right_active = false;
-                self.profile.data["RightPaneTabPaths"] = serde_json::json!([]);
+                self.profile.forget_right_tabs();
                 // 元の Entity 宛ての完了通知は使えないため、実行中の読み込みだけやり直す。
                 for page in &mut self.pages {
                     if page.tab.loading {
