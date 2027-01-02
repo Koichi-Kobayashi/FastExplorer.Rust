@@ -114,6 +114,7 @@ pub struct Tab {
     pub raw_count: usize,
     pub cursor: Option<usize>,
     pub(super) row_focus: bool,
+    pub(super) header: Option<super::grouping::HeaderFocus>,
     anchor: Option<usize>,
     selection: Selection,
     listing: Option<Listing>,
@@ -143,6 +144,7 @@ impl Tab {
             raw_count: 0,
             cursor: None,
             row_focus: false,
+            header: None,
             anchor: None,
             selection: Selection::default(),
             listing: None,
@@ -277,6 +279,7 @@ impl Tab {
         };
         let rows = group.start..group.start + group.count;
         self.row_focus = false;
+        self.header = None;
         self.cursor = Some(rows.start);
         self.anchor = self.cursor;
         self.selection = Selection {
@@ -351,6 +354,9 @@ impl Tab {
     }
 
     pub fn request(&mut self, action: Action) -> Option<Job> {
+        if !matches!(&action, Action::Fold(label) if self.header_focused(label)) {
+            self.header = None;
+        }
         let reload = !matches!(
             action,
             Action::Sort(_)
@@ -465,6 +471,7 @@ impl Tab {
         }
         self.pending = None;
         self.loading = false;
+        let header = self.header.take();
         match outcome.result {
             Ok(list) => {
                 if let Some(old) = &self.listing
@@ -497,6 +504,8 @@ impl Tab {
                 self.listing = Some(list);
                 if let Some(i) = outcome.reveal {
                     self.select(i, false, false);
+                } else if let Some(header) = header {
+                    self.restore_header(header);
                 }
             }
             Err(error) => self.error = Some(error.to_string()),
@@ -548,6 +557,7 @@ impl Tab {
 
     pub fn clear_selection(&mut self) {
         self.row_focus = false;
+        self.header = None;
         self.cursor = None;
         self.anchor = None;
         self.selection = Selection::default();
@@ -555,6 +565,7 @@ impl Tab {
 
     pub fn select_all(&mut self) {
         self.row_focus = false;
+        self.header = None;
         if self.len() > 0 {
             self.selection = Selection {
                 all: true,
@@ -570,6 +581,7 @@ impl Tab {
             return;
         };
         self.row_focus = false;
+        self.header = None;
         if !ctrl {
             self.selection = Selection::default();
         }
@@ -1015,6 +1027,62 @@ mod tests {
         run(&mut tab, Action::Group(By::None));
         assert_eq!((tab.lines(), tab.len()), (5, 5));
         assert!(tab.listing.as_ref().unwrap().positions.is_empty());
+    }
+
+    #[test]
+    fn section_keys_can_select_one_group_even_when_all_groups_are_closed() {
+        let mut tab = sample();
+        run(&mut tab, Action::ToggleHidden);
+        run(&mut tab, Action::Group(By::Name));
+        assert!(tab.move_header("enter").is_none());
+        tab.select(4, false, false);
+        let (row, fold) = tab.move_header("left").unwrap();
+        assert_eq!(row, 5);
+        run(&mut tab, fold.unwrap());
+        assert!(tab.header_focused("H"));
+        assert!(tab.move_header("left").unwrap().1.is_none());
+        assert_eq!(tab.move_header("up").unwrap().0, 0);
+        let fold = tab.move_header("left").unwrap().1.unwrap();
+        run(&mut tab, fold);
+        assert_eq!(tab.len(), 0);
+        assert_eq!(tab.move_header("down").unwrap().0, 1);
+        let open = tab.move_header("enter").unwrap().1.unwrap();
+        run(&mut tab, open);
+        assert_eq!(tab.selection_count(), 1);
+        assert_eq!(
+            tab.entry(tab.selected_row().unwrap()).unwrap().name,
+            "hidden"
+        );
+        assert!(tab.header_focused("H"));
+        tab.move_header("up");
+        let open = tab.move_header("right").unwrap().1.unwrap();
+        run(&mut tab, open);
+        assert_eq!(tab.selection_count(), 0);
+        assert!(tab.move_header("enter").unwrap().1.is_none());
+        assert_eq!(tab.selection_count(), 4);
+        tab.focus_row(1, false);
+        assert!(tab.header.is_none());
+    }
+
+    #[test]
+    fn canceled_open_does_not_select_files_after_filter_or_escape() {
+        let mut tab = sample();
+        run(&mut tab, Action::Group(By::Name));
+        run(&mut tab, Action::Fold("F".into()));
+        tab.move_header("up");
+        let action = tab.move_header("enter").unwrap().1.unwrap();
+        let stale = tab.request(action).unwrap();
+        assert!(tab.move_header("down").is_none());
+        run(&mut tab, Action::Filter("file".into()));
+        assert!(!tab.apply(stale.run()));
+        assert!(tab.header.is_none() && tab.selection_count() == 0);
+        run(&mut tab, Action::Fold("F".into()));
+        tab.move_header("up");
+        let action = tab.move_header("enter").unwrap().1.unwrap();
+        let current = tab.request(action).unwrap();
+        tab.clear_selection();
+        assert!(tab.apply(current.run()));
+        assert!(tab.header.is_none() && tab.selection_count() == 0);
     }
 
     #[test]

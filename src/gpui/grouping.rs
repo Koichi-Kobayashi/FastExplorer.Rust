@@ -7,7 +7,9 @@ use super::{
     view::{Palette, glyph},
 };
 use crate::{language::tr, sections::By};
-use gpui::{Context, Div, MouseButton, Stateful, div, prelude::*, px, rgb};
+use gpui::{
+    Context, Div, KeyDownEvent, MouseButton, ScrollStrategy, Stateful, div, prelude::*, px, rgb,
+};
 use serde_json::Value;
 
 pub(super) const CHOICES: [(By, &str); 4] = [
@@ -16,6 +18,71 @@ pub(super) const CHOICES: [(By, &str); 4] = [
     (By::Kind, "種類"),
     (By::Date, "更新日時"),
 ];
+
+// 見出し行の番号は開閉のたびに変わる。非同期処理後も同じ見出しだけを選択する。
+pub(super) struct HeaderFocus {
+    label: String,
+    select_on_open: bool,
+}
+
+impl Tab {
+    pub(super) fn header_focused(&self, label: &str) -> bool {
+        self.header
+            .as_ref()
+            .is_some_and(|focus| focus.label == label)
+    }
+
+    pub(super) fn restore_header(&mut self, mut focus: HeaderFocus) {
+        let Some(index) = self.sections().iter().position(|s| s.label == focus.label) else {
+            return;
+        };
+        if std::mem::take(&mut focus.select_on_open) {
+            self.select_section(index);
+        }
+        self.header = Some(focus);
+    }
+
+    // 戻り値はスクロール先の見出し行と、必要な場合だけ実行する開閉ジョブ。
+    pub(super) fn move_header(&mut self, key: &str) -> Option<(usize, Option<Action>)> {
+        let groups = self.sections();
+        if self.loading || groups.is_empty() || (key == "enter" && self.header.is_none()) {
+            return None;
+        }
+        let current = if let Some(focus) = &self.header {
+            groups.iter().position(|s| s.label == focus.label)?
+        } else {
+            self.cursor.map_or(0, |row| {
+                groups.partition_point(|s| s.start <= row).saturating_sub(1)
+            })
+        };
+        let index = match key {
+            "up" => current.saturating_sub(1),
+            "down" => (current + 1).min(groups.len() - 1),
+            "left" | "right" | "enter" => current,
+            _ => return None,
+        };
+        let group = &groups[index];
+        let row = group.row;
+        let toggle = match key {
+            "left" => !group.folded,
+            "right" | "enter" => group.folded,
+            _ => false,
+        };
+        let focus = HeaderFocus {
+            label: group.label.clone(),
+            select_on_open: key == "enter",
+        };
+        self.row_focus = false;
+        if toggle {
+            let action = Action::Fold(focus.label.clone());
+            self.header = Some(focus);
+            Some((row, Some(action)))
+        } else {
+            self.restore_header(focus);
+            Some((row, None))
+        }
+    }
+}
 
 // 未指定の場合だけダウンロードを日付でまとめる。「なし」を選んだタブは再起動後もそのまま。
 pub(super) fn read(tab: &mut Tab, value: &Value, style: &TabStyle) {
@@ -40,6 +107,29 @@ pub(super) fn write(by: Option<By>) -> &'static str {
 }
 
 impl Explorer {
+    pub(super) fn section_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let key = event.keystroke.key.as_str();
+        let m = event.keystroke.modifiers;
+        if !m.control
+            || !m.shift
+            || m.alt
+            || m.platform
+            || !matches!(key, "up" | "down" | "left" | "right" | "enter")
+            || self.columns.mode() != Mode::Details
+        {
+            return false;
+        }
+        let page = &mut self.pages[self.active];
+        if let Some((line, action)) = page.tab.move_header(key) {
+            page.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
+            if let Some(action) = action {
+                self.go(action, cx);
+            }
+            cx.notify();
+        }
+        true
+    }
+
     pub(super) fn toggle_icons(&mut self, cx: &mut Context<Self>) {
         self.columns.toggle_icons();
         self.apply_display_mode(cx);
@@ -103,6 +193,9 @@ impl Explorer {
                     .text_color(rgb(p.text)),
             )
             .child(div().flex_1().min_w_0().truncate().child(title))
+            .when(self.tab().header_focused(&label), |d| {
+                d.child(super::list_keys::focus_outline(p))
+            })
             .when(!item.folded, |d| {
                 let label = label.clone();
                 d.child(
@@ -126,6 +219,7 @@ impl Explorer {
                 cx.stop_propagation();
                 if this.current_section(tab_id, index, &label) {
                     this.focus_list(window, cx);
+                    this.pages[this.active].tab.header = None;
                     this.go(Action::Fold(label.clone()), cx);
                 }
             }))

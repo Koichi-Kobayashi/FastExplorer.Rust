@@ -46,6 +46,7 @@ impl Tab {
         } else {
             self.cursor = Some(row);
         }
+        self.header = None;
         self.row_focus = true;
     }
 }

@@ -453,6 +453,13 @@ impl Explorer {
         if !global && !self.focus.is_focused(window) {
             return;
         }
+        if self.section_key(event, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if !matches!(key, "shift" | "control" | "ctrl") {
+            self.pages[self.active].tab.header = None;
+        }
         match key {
             "f6" => self.switch_pane(window, cx),
             "f3" => self.split(window, cx),
