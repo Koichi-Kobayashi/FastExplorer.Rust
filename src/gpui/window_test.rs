@@ -48,6 +48,68 @@ async fn folder(path: std::path::PathBuf, cx: &mut AsyncApp) -> WindowHandle<Exp
 
 #[test]
 #[ignore = "GPUI 検証窓を単独で実行"]
+fn multiselect_rename_retries_conflict_in_place() {
+    use gpui::Focusable;
+    desktop(async |cx| {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("A.txt");
+        let second = dir.path().join("B.txt");
+        let target = dir.path().join("資料😀.txt");
+        std::fs::write(&first, b"keep").unwrap();
+        std::fs::write(&second, b"move").unwrap();
+        let win = folder(dir.path().into(), cx).await;
+        win.update(cx, |app, w, cx| {
+            app.pages[0].tab.select(0, false, false);
+            app.pages[0].tab.select(1, true, false);
+            app.focus_list(w, cx);
+        })
+        .unwrap();
+        key(win, "f2", false, cx);
+        for (name, expected) in [("A.txt", "B.txt"), ("資料😀.txt", "A.txt")] {
+            for _ in 0..120 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                if win
+                    .read_with(cx, |app, _| app.rename_input(1).is_some())
+                    .unwrap()
+                {
+                    break;
+                }
+            }
+            win.update(cx, |app, w, cx| {
+                assert!(app.rename_input(0).is_none());
+                assert_eq!(app.tab().selection_count(), 1);
+                let field = app.rename_input(1).unwrap();
+                assert!(field.read(cx).focus_handle(cx).is_focused(w));
+                assert_eq!(field.read(cx).text(), expected);
+                field.update(cx, |field, cx| field.set_text(name.into(), cx));
+            })
+            .unwrap();
+            key(win, "enter", false, cx);
+        }
+        for _ in 0..120 {
+            cx.background_executor()
+                .timer(Duration::from_millis(30))
+                .await;
+            if win
+                .read_with(cx, |app, _| {
+                    !app.ops.blocks_refresh() && !app.tab().loading && target.exists()
+                })
+                .unwrap()
+            {
+                break;
+            }
+        }
+        assert_eq!(std::fs::read(first).unwrap(), b"keep");
+        assert_eq!(std::fs::read(target).unwrap(), b"move");
+        assert!(!second.exists());
+        win.update(cx, |_, w, _| w.remove_window()).unwrap();
+    });
+}
+
+#[test]
+#[ignore = "GPUI 検証窓を単独で実行"]
 fn keyboard_refresh_preserves_scroll_selection_and_filter_enter() {
     desktop(async |cx| {
         let dir = tempfile::tempdir().unwrap();

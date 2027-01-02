@@ -104,6 +104,7 @@ enum After {
 
 enum Effect {
     Notice(String),
+    RetryRename(Box<journal::rename::Pending>, String, String),
     Ask(Question),
     Changed {
         folders: HashSet<PathBuf>,
@@ -329,7 +330,7 @@ impl Explorer {
             Undo | Redo => self.ops.history.can_replay(command == Redo),
             _ if tab.loading || tab.history.is_home() || !tab.path().is_absolute() => false,
             Paste | NewFolder | NewFile | Properties => true,
-            Rename | SortFile => tab.selection_count() == 1,
+            SortFile => tab.selection_count() == 1,
             _ => tab.selection_count() > 0,
         }
     }
@@ -436,18 +437,24 @@ impl Explorer {
             self.ops.status = Some("この名前はテキストとして編集できません".into());
             return;
         };
+        let edit = Rename {
+            id: tab.id,
+            row,
+            path: tab.path().join(&entry.name),
+            hint: entry.into(),
+        };
+        let line = tab.line(row);
+        let multiple = tab.selection_count() > 1;
         self.ops.editor.update(cx, |input, cx| {
             input.set_text(name.into(), cx);
             input.select_name(entry.directory, cx);
             window.focus(&input.focus_handle(cx), cx);
         });
-        let line = tab.line(row);
-        self.ops.rename = Some(Rename {
-            id: tab.id,
-            row,
-            path: tab.path().join(&entry.name),
-            hint: entry.into(),
-        });
+        // 複数選択時も編集対象は選択中の現在行（なければ先頭の選択行）だけ。
+        if multiple {
+            self.pages[self.active].tab.select(row, false, false);
+        }
+        self.ops.rename = Some(edit);
         self.ops.status = None;
         self.pages[self.active]
             .scroll
@@ -529,11 +536,8 @@ impl Explorer {
         let folder = self.tab().path().to_owned();
         self.ops.paste_wait.clear();
         // Shell が一時的にフォーカスを移すこともある。実際の選択と一覧の世代を比べる。
-        let before_transfer = self
-            .ops
-            .transfer
-            .as_ref()
-            .map(|_| super::model::watch::Version::capture(self.tab()));
+        let before = super::model::watch::Version::capture(self.tab());
+        let transferring = self.ops.transfer.is_some();
         self.ops.busy = true;
         self.ops.sequence = self.ops.sequence.wrapping_add(1);
         self.ops.status = Some(tr("処理中…").into());
@@ -543,7 +547,7 @@ impl Explorer {
         let task = cx.background_spawn(async move { language.with_active(job) });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.ops.busy = false;
                 this.ops.status = None;
                 let cancelled = this.ops.transfer.take().is_some_and(|p| p.cancelled());
@@ -554,6 +558,23 @@ impl Explorer {
                         this.ops.status = Some(tr("転送をキャンセルしました").into());
                     }
                     Err(note) | Ok(Effect::Notice(note)) => this.ops.status = Some(note),
+                    Ok(Effect::RetryRename(plan, attempted, note)) => {
+                        // 確定を待つ間に別の行や入力欄へ移った場合は、フォーカスを奪わない。
+                        if this.tab().id == id
+                            && this.tab().path() == folder
+                            && before.matches(this.tab())
+                            && this.focus.is_focused(window)
+                            && window.is_window_active()
+                            && !this.dialog_open()
+                            && this.can_operate(Command::Rename)
+                        {
+                            this.suggest_rename(attempted, window, cx);
+                            if let Some(edit) = &mut this.ops.rename {
+                                edit.hint.retry = Some(plan);
+                            }
+                        }
+                        this.ops.status = Some(note);
+                    }
                     Ok(Effect::Ask(question)) => {
                         // ネットワーク上での事前確認中に移動した場合、別の一覧で確認を出さない。
                         if !question.matches_selection(this.tab()) {
@@ -591,8 +612,8 @@ impl Explorer {
                             Some(After::Transferred(destination, names)) => {
                                 let target = (this.tab().id == id
                                     && this.tab().path() == destination
-                                    && before_transfer
-                                        .is_some_and(|before| before.matches(this.tab()))
+                                    && transferring
+                                    && before.matches(this.tab())
                                     && !names.is_empty())
                                 .then_some((id, names));
                                 this.refresh_transfer(&folders, target, cx);
@@ -995,8 +1016,18 @@ fn rename(path: PathBuf, name: String, hint: journal::rename::Hint) -> Result {
         .parent()
         .ok_or("親フォルダーが見つかりません")?
         .to_owned();
-    let record = crate::app::watch::during_rename(&path, plan.directory(), || plan.execute())
-        .map_err(|error| shell::rename_error(&path, error))?;
+    let record = match crate::app::watch::during_rename(&path, plan.directory(), || plan.execute())
+    {
+        Ok(record) => record,
+        Err(error) => {
+            let note = shell::rename_error(&path, error);
+            // 同名衝突では同じ実体に対してだけ再試行する。親も含む照合はワーカーで行う。
+            if plan.still_current() {
+                return Ok(Effect::RetryRename(Box::new(plan), name, note));
+            }
+            return Err(note);
+        }
+    };
     Ok(Effect::Changed {
         folders: HashSet::from([folder]),
         record,
@@ -1088,6 +1119,30 @@ fn nested(source: &Path, destination: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_retry_cannot_change_a_replacement_with_the_same_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("資料.txt");
+        let conflict = temp.path().join("既存.txt");
+        std::fs::write(&path, b"abc").unwrap();
+        std::fs::write(&conflict, b"keep").unwrap();
+        let hint = || journal::rename::Hint::from(&Entry::new("資料.txt".into(), 0, 3, 0));
+        let Ok(Effect::RetryRename(plan, attempted, _)) =
+            rename(path.clone(), "既存.txt".into(), hint())
+        else {
+            panic!("同名エラー後の再編集情報がありません");
+        };
+        assert_eq!(attempted, "既存.txt");
+        std::fs::rename(&path, temp.path().join("元.txt")).unwrap();
+        std::fs::write(&path, b"new").unwrap();
+        let mut retry = hint();
+        retry.retry = Some(plan);
+        assert!(rename(path.clone(), "変更.txt".into(), retry).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"new");
+        assert_eq!(std::fs::read(conflict).unwrap(), b"keep");
+        assert!(!temp.path().join("変更.txt").exists());
+    }
 
     #[test]
     fn rename_checks_the_listed_file_and_replays_in_both_directions() {
