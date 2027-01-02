@@ -127,7 +127,12 @@ enum After {
 
 enum Effect {
     Notice(String),
-    RetryRename(Box<journal::rename::Pending>, String, String),
+    RetryRename {
+        plan: Box<journal::rename::Pending>,
+        attempted: String,
+        note: String,
+        tag: Option<Box<super::special::TagSelection>>,
+    },
     Ask(Question),
     Changed {
         folders: HashSet<PathBuf>,
@@ -196,7 +201,10 @@ impl Operations {
                         && edit.path.file_name() != Some(name.as_ref())
                         && this.edit_current(&edit)
                     {
-                        this.run_operation(move || rename(edit.path, name, edit.hint), cx);
+                        this.run_operation(
+                            move || rename(edit.path, name, edit.hint, edit.tag),
+                            cx,
+                        );
                     }
                 }
             }
@@ -676,7 +684,12 @@ impl Explorer {
                         this.ops.status = Some(tr("転送をキャンセルしました").into());
                     }
                     Err(note) | Ok(Effect::Notice(note)) => this.ops.status = Some(note),
-                    Ok(Effect::RetryRename(plan, attempted, note)) => {
+                    Ok(Effect::RetryRename {
+                        plan,
+                        attempted,
+                        note,
+                        tag,
+                    }) => {
                         // 確定を待つ間に別の行や入力欄へ移った場合は、フォーカスを奪わない。
                         if this.tab().id == id
                             && this.tab().path() == folder
@@ -684,11 +697,21 @@ impl Explorer {
                             && this.focus.is_focused(window)
                             && window.is_window_active()
                             && !this.dialog_open()
-                            && this.can_operate(Command::Rename)
+                            && this.ops.rename.is_none()
                         {
-                            this.suggest_rename(attempted, window, cx);
+                            // 仮想一覧の選択は通常タブの選択とは独立。元の行が残る場合だけ戻す。
+                            if let Some(tag) = tag {
+                                if tag.current(this) {
+                                    this.rename_tag_file(window, cx);
+                                }
+                            } else if this.can_operate(Command::Rename) {
+                                this.start_rename(window, cx);
+                            }
                             if let Some(edit) = &mut this.ops.rename {
                                 edit.hint.retry = Some(plan);
+                                this.ops
+                                    .editor
+                                    .update(cx, |field, cx| field.set_text(attempted, cx));
                             }
                         }
                         this.ops.status = Some(note);
@@ -1150,7 +1173,12 @@ fn check_identity(path: &Path, created: u64) -> std::result::Result<(), String> 
     Ok(())
 }
 
-fn rename(path: PathBuf, name: String, hint: journal::rename::Hint) -> Result {
+fn rename(
+    path: PathBuf,
+    name: String,
+    hint: journal::rename::Hint,
+    tag: Option<Box<super::special::TagSelection>>,
+) -> Result {
     let plan = journal::rename::Pending::capture(&path, &name, hint)
         .map_err(|error| shell::rename_error(&path, error))?;
     let target = path.with_file_name(&name);
@@ -1165,7 +1193,12 @@ fn rename(path: PathBuf, name: String, hint: journal::rename::Hint) -> Result {
             let note = shell::rename_error(&path, error);
             // 同名衝突では同じ実体に対してだけ再試行する。親も含む照合はワーカーで行う。
             if plan.still_current() {
-                return Ok(Effect::RetryRename(Box::new(plan), name, note));
+                return Ok(Effect::RetryRename {
+                    plan: Box::new(plan),
+                    attempted: name,
+                    note,
+                    tag,
+                });
             }
             return Err(note);
         }
@@ -1283,8 +1316,9 @@ mod tests {
         std::fs::write(&path, b"abc").unwrap();
         std::fs::write(&conflict, b"keep").unwrap();
         let hint = || journal::rename::Hint::from(&Entry::new("資料.txt".into(), 0, 3, 0));
-        let Ok(Effect::RetryRename(plan, attempted, _)) =
-            rename(path.clone(), "既存.txt".into(), hint())
+        let Ok(Effect::RetryRename {
+            plan, attempted, ..
+        }) = rename(path.clone(), "既存.txt".into(), hint(), None)
         else {
             panic!("同名エラー後の再編集情報がありません");
         };
@@ -1293,7 +1327,7 @@ mod tests {
         std::fs::write(&path, b"new").unwrap();
         let mut retry = hint();
         retry.retry = Some(plan);
-        assert!(rename(path.clone(), "変更.txt".into(), retry).is_err());
+        assert!(rename(path.clone(), "変更.txt".into(), retry, None).is_err());
         assert_eq!(std::fs::read(path).unwrap(), b"new");
         assert_eq!(std::fs::read(conflict).unwrap(), b"keep");
         assert!(!temp.path().join("変更.txt").exists());
@@ -1306,10 +1340,10 @@ mod tests {
         let target = temp.path().join("確認中.txt");
         std::fs::write(&path, b"abc").unwrap();
         let hint = |size| journal::rename::Hint::from(&Entry::new("資料.txt".into(), 0, size, 0));
-        assert!(rename(path.clone(), "確認中.txt".into(), hint(2)).is_err());
+        assert!(rename(path.clone(), "確認中.txt".into(), hint(2), None).is_err());
         assert!(path.exists() && !target.exists());
         let Effect::Changed { record, .. } =
-            rename(path.clone(), "確認中.txt".into(), hint(3)).unwrap()
+            rename(path.clone(), "確認中.txt".into(), hint(3), None).unwrap()
         else {
             panic!("名前変更が記録されませんでした");
         };

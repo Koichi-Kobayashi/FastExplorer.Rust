@@ -53,14 +53,38 @@ fn tagged_rename_uses_leaf_and_replays_tag_assignment() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap().join("target")).unwrap();
         let path = dir.path().join("初期😀.txt");
         let next = dir.path().join("変更🌸.txt");
+        let conflict = dir.path().join("既存.txt");
+        fs::write(&conflict, b"keep").unwrap();
         fs::write(&path, b"original").unwrap();
         let win = tagged(dir.path(), std::slice::from_ref(&path), cx).await;
         for accept in [false, true] {
             key(win, "f2", false, cx);
             wait(win, cx, "行内編集", |app| app.rename_input(0).is_some()).await;
+            if accept {
+                win.update(cx, |app, _, cx| {
+                    app.rename_input(0).unwrap().update(cx, |input, cx| {
+                        input.set_text("既存.txt".into(), cx);
+                    });
+                })
+                .unwrap();
+                key(win, "enter", false, cx);
+                wait(win, cx, "同名衝突後の再編集", |app| {
+                    app.rename_input(0).is_some()
+                })
+                .await;
+                assert_eq!(fs::read(&conflict).unwrap(), b"keep");
+                assert_eq!(fs::read(&path).unwrap(), b"original");
+            }
             win.update(cx, |app, _, cx| {
                 app.rename_input(0).unwrap().update(cx, |input, cx| {
-                    assert_eq!(input.text(), "初期😀.txt");
+                    assert_eq!(
+                        input.text(),
+                        if accept {
+                            "既存.txt"
+                        } else {
+                            "初期😀.txt"
+                        }
+                    );
                     input.set_text("変更🌸.txt".into(), cx);
                 });
             })
