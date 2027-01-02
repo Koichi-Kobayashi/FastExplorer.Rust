@@ -84,8 +84,12 @@ impl Drop for Pending {
     }
 }
 
+enum Request {
+    Bin(Command),
+    Unassign(super::profile::TagTarget),
+}
 struct Prompt {
-    command: Command,
+    command: Request,
     // 確認時に対象を確定する。確認中の再取得・タブ切り替えでこの情報は破棄される。
     targets: Arc<[usize]>,
     accept: bool,
@@ -253,7 +257,7 @@ impl Special {
         };
         if targets.iter().all(|&i| i < snapshot.rows.len()) {
             self.prompt = Some(Prompt {
-                command,
+                command: Request::Bin(command),
                 targets: targets.into(),
                 accept: false,
             });
@@ -376,7 +380,10 @@ fn recycle_work(
                 }
                 // apply が Shell を再列挙して全件の PIDL・削除日時・元の場所を再照合する。
                 // 受付後の処理は画面遷移で中断せず、再表示だけをキャンセルする。
-                error = recycle::apply(prompt.command, &targets).err();
+                let Request::Bin(command) = prompt.command else {
+                    return Err(tr("選択内容を確認してください").into());
+                };
+                error = recycle::apply(command, &targets).err();
             }
             if cancel.load(Ordering::Relaxed) {
                 return Err(String::new());
@@ -432,6 +439,18 @@ fn recycle_work(
 }
 
 impl Explorer {
+    #[cfg(test)]
+    pub(super) fn test_unassign_selection(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.special.selection.all(self.special.visible.len());
+        self.ask_unassign(cx);
+        assert!(self.special.confirming());
+        self.answer_special(false, w, cx);
+        assert_eq!(self.library.borrow().tags["資料"].len(), 2);
+        self.ask_unassign(cx);
+        self.answer_special(true, w, cx);
+        assert!(self.library.borrow().tags["資料"].is_empty());
+    }
+
     fn current_special(&self) -> bool {
         if !self.special.at(self.tab().id, self.tab().path())
             || self.special.filter != self.tab().filter
@@ -579,6 +598,10 @@ impl Explorer {
         {
             return;
         }
+        if let Request::Unassign(target) = prompt.command {
+            self.unassign_tag(target, &prompt.targets, cx);
+            return;
+        }
         let Some(Source::Bin(snapshot)) = self.special.source.take() else {
             return;
         };
@@ -713,6 +736,7 @@ impl Explorer {
                 && matches!(
                     key,
                     "a" | "c"
+                        | "x"
                         | "enter"
                         | "delete"
                         | "space"
@@ -776,10 +800,24 @@ impl Explorer {
                     }
                 }
                 // 仮想フォルダー内の「貼り付け」等を通常のファイル操作に流さない。
-                "delete" | "f2" => {}
-                "c" if kind == Virtual::Tag && m.control && m.shift && !m.alt && !event.is_held => {
-                    self.copy_tag_paths(cx)
+                "x" if kind == Virtual::Tag
+                    && m.control
+                    && !event.is_held
+                    && !m.shift
+                    && !m.alt =>
+                {
+                    self.copy_tag_selection(menu::TagClipboard::Cut, cx)
                 }
+                "delete" | "f2" => {}
+                "c" if kind == Virtual::Tag && m.control && !m.alt && !event.is_held => self
+                    .copy_tag_selection(
+                        if m.shift {
+                            menu::TagClipboard::Paths
+                        } else {
+                            menu::TagClipboard::Copy
+                        },
+                        cx,
+                    ),
                 "x" | "v" | "c" | "n" if m.control => {}
                 _ => return false,
             }
@@ -1031,7 +1069,7 @@ impl Explorer {
             }))
     }
 
-    fn bin_actions(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn special_actions(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let mut actions = div()
             .flex()
             .flex_wrap()
@@ -1041,26 +1079,23 @@ impl Explorer {
             .py(px(6.))
             .px(px(8.));
         if let Some(prompt) = &self.special.prompt {
-            let restore = prompt.command == Command::Restore;
-            let question = if restore {
-                "選択した項目を元の場所に復元しますか？"
-            } else {
-                "選択した項目を完全に削除しますか？ この操作は取り消せません。"
+            let (question, action) = match &prompt.command {
+                Request::Bin(Command::Restore) => {
+                    ("選択した項目を元の場所に復元しますか？", "復元する")
+                }
+                Request::Bin(Command::PermanentDelete) => (
+                    "選択した項目を完全に削除しますか？ この操作は取り消せません。",
+                    "完全に削除する",
+                ),
+                Request::Unassign(_) => (
+                    "選択した項目からこのタグを外しますか？ ファイルは削除されません。",
+                    "タグを外す",
+                ),
             };
             actions = actions
                 .child(div().w_full().child(tr(question)))
                 .child(fill("対象 {0} 件", prompt.targets.len()));
-            for (label, accept) in [
-                ("キャンセル", false),
-                (
-                    if restore {
-                        "復元する"
-                    } else {
-                        "完全に削除する"
-                    },
-                    true,
-                ),
-            ] {
+            for (label, accept) in [("キャンセル", false), (action, true)] {
                 let targets = prompt.targets.clone();
                 actions =
                     actions.child(
@@ -1169,8 +1204,11 @@ impl Explorer {
                     .size
                     .width,
             ) >= 800.;
+        if bin || self.special.prompt.is_some() {
+            root = root.child(self.special_actions(p, cx));
+        }
         if bin {
-            root = root.child(self.bin_actions(p, cx)).child(
+            root = root.child(
                 div()
                     .flex()
                     .flex_none()
@@ -1393,7 +1431,7 @@ mod tests {
         // 空のスナップショットに存在しない行を指定し、Shell には渡さない。
         let lang = Language::parse("en-US");
         let stale = Prompt {
-            command: Command::Restore,
+            command: Request::Bin(Command::Restore),
             targets: Arc::from([0]),
             accept: false,
         };
@@ -1429,7 +1467,7 @@ mod tests {
         let mut view = Special {
             location: Some((1, BIN.into())),
             prompt: Some(Prompt {
-                command: Command::PermanentDelete,
+                command: Request::Bin(Command::PermanentDelete),
                 targets: Arc::from([0]),
                 accept: false,
             }),

@@ -44,6 +44,61 @@ async fn request_close(window: WindowHandle<Explorer>, cx: &mut AsyncApp) {
 }
 
 #[test]
+#[ignore = "隔離した設定でタグの解除と再起動を確認"]
+fn unassigning_multiple_files_refreshes_both_panes_and_survives_restart() {
+    desktop(async |cx| {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["報告書.txt", "図😀.txt"].map(|name| dir.path().join(name));
+        for path in &files {
+            std::fs::write(path, b"keep").unwrap();
+        }
+        let read = || Profile::read(dir.path()).unwrap();
+        read().write(json!({
+            "IsSplitPaneEnabled":true,"LeftPaneTabPaths":["tag:資料"],"RightPaneTabPaths":["tag:資料"],
+            "Tags":{"資料":files}
+        })).unwrap();
+        let mut win = open(read(), Launch::Restore, cx).await;
+        for phase in 0..3 {
+            if phase == 2 {
+                win = open(read(), Launch::Restore, cx).await;
+            }
+            let ready = |root: &Explorer, cx: &gpui::App| {
+                let lib = root.library.borrow();
+                let members = &lib.tags["資料"];
+                members.len() == if phase == 0 { 2 } else { 0 }
+                    && [root, root.layout.right.as_ref().unwrap().read(cx)]
+                        .iter()
+                        .all(|pane| {
+                            pane.special.same_members(Some(members))
+                                && pane.virtual_item_key(0).is_some() == (phase == 0)
+                        })
+            };
+            for _ in 0..100 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(25))
+                    .await;
+                if win.read_with(cx, ready).unwrap() {
+                    break;
+                }
+            }
+            assert!(win.read_with(cx, ready).unwrap());
+            win.update(cx, |root, w, cx| {
+                if phase == 0 {
+                    root.test_unassign_selection(w, cx);
+                } else {
+                    assert!(root.prepare_close(w, cx));
+                    w.remove_window();
+                }
+            })
+            .unwrap();
+        }
+        for path in &files {
+            assert_eq!(std::fs::read(path).unwrap(), b"keep");
+        }
+    });
+}
+
+#[test]
 #[ignore = "対話デスクトップで GPUI の検証窓を開くため、単独で実行"]
 fn last_child_keeps_parent_session_after_os_close() {
     desktop(async |cx| {

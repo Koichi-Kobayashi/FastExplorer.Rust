@@ -1,11 +1,14 @@
 //! 特殊一覧の操作は通常の右クリックメニューに渡さない。
-//! ごみ箱は常に確認へ進み、タグは表示したパス文字列だけをコピーできる。
+//! ごみ箱は常に確認へ進み、タグ解除ではファイルやタグ定義を削除しない。
 use super::*;
 use gpui::{MouseDownEvent, Pixels, Point, anchored, deferred};
 
 #[derive(Clone, Copy)]
 enum Choice {
+    Copy,
+    Cut,
     CopyPaths,
+    Unassign,
     Ask(Command),
     All,
     Refresh,
@@ -14,6 +17,9 @@ enum Choice {
 impl Choice {
     fn label(self) -> &'static str {
         match self {
+            Self::Cut => "切り取り",
+            Self::Copy => "コピー",
+            Self::Unassign => "タグを外す…",
             Self::CopyPaths => "パスをコピー",
             Self::Ask(Command::Restore) => "復元…",
             Self::Ask(Command::PermanentDelete) => "完全に削除…",
@@ -42,7 +48,12 @@ impl Special {
                     Choice::Ask(Command::Restore),
                     Choice::Ask(Command::PermanentDelete),
                 ]),
-                Some(Source::Tag(_)) => actions.push(Choice::CopyPaths),
+                Some(Source::Tag(_)) => actions.extend([
+                    Choice::Copy,
+                    Choice::Cut,
+                    Choice::CopyPaths,
+                    Choice::Unassign,
+                ]),
                 _ => {}
             }
         }
@@ -64,8 +75,78 @@ fn tag_paths(paths: &[PathBuf], targets: &[usize]) -> Option<Vec<PathBuf>> {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum TagClipboard {
+    Copy,
+    Cut,
+    Paths,
+}
+enum Prepared {
+    Files(fast_explorer::shell::Operation),
+    Paths(Vec<PathBuf>),
+}
+
+fn file_operation(
+    paths: Vec<PathBuf>,
+    cut: bool,
+) -> Result<fast_explorer::shell::Operation, String> {
+    if paths.is_empty()
+        || paths.iter().any(|p| {
+            !crate::file_drop::file_path(p)
+                || p.file_name().is_none()
+                || p.symlink_metadata().is_err()
+        })
+    {
+        return Err("選択内容を確認してください".into());
+    }
+    Ok(fast_explorer::shell::Operation::Clipboard(paths, cut))
+}
+
 impl Explorer {
-    pub(super) fn copy_tag_paths(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn ask_unassign(&mut self, cx: &mut Context<Self>) {
+        if !self.current_special() || self.special.prompt.is_some() || self.special.applying {
+            return;
+        }
+        let Some(target) = navigation::tag_key(self.tab().path())
+            .and_then(|key| self.library.borrow().target(key))
+        else {
+            return;
+        };
+        let Some(targets) = self.special.selection.targets(&self.special.visible) else {
+            return;
+        };
+        self.special.prompt = Some(Prompt {
+            command: Request::Unassign(target),
+            targets: targets.into(),
+            accept: false,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn unassign_tag(
+        &mut self,
+        target: crate::gui::profile::TagTarget,
+        targets: &[usize],
+        cx: &mut Context<Self>,
+    ) {
+        if !self.current_special()
+            || navigation::tag_key(self.tab().path()) != Some(target.key.as_str())
+        {
+            return;
+        }
+        // 確認中に別窓で割り当て・色・名前が変わった場合、古い行番号を使わない。
+        let result = target.unassign(&mut self.library.borrow_mut(), targets);
+        match result {
+            Ok(()) => {
+                self.special.selection = Selection::default();
+                self.workspace.update(cx, |_, cx| cx.notify());
+            }
+            Err(reason) => self.special.message = tr(reason).into(),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn copy_tag_selection(&mut self, mode: TagClipboard, cx: &mut Context<Self>) {
         if !self.current_special() || self.special.prompt.is_some() {
             return;
         }
@@ -77,16 +158,40 @@ impl Explorer {
         };
         let paths = paths.clone();
         let view = self.special.visible.clone();
-        // 別ディレクトリにある選択も表示順を維持。CF_HDROP や切り取りマーカーは設定しない。
+        // ネットワーク上の実在確認を待つ間にタブ・選択が変わったら、書き込みを取り止める。
+        let selection = self.special.selection.rows.clone();
         let job = cx.background_spawn(async move {
             let selected = tag_paths(&paths, &targets)
                 .ok_or_else(|| "選択内容を確認してください".to_string())?;
-            fast_explorer::shell::menu::Command::CopyPaths
-                .run(&selected)
-                .map_err(|err| err.to_string())
+            match mode {
+                TagClipboard::Paths => Ok(Prepared::Paths(selected)),
+                _ => {
+                    file_operation(selected, matches!(mode, TagClipboard::Cut)).map(Prepared::Files)
+                }
+            }
         });
         cx.spawn(async move |weak, cx| {
-            let result = job.await;
+            let operation = job.await;
+            if !weak
+                .update(cx, |this, _| {
+                    this.special.matches_view(&view)
+                        && this.special.selection.rows == selection
+                        && this.current_special()
+                })
+                .unwrap_or(false)
+            {
+                return;
+            }
+            let result = cx
+                .background_spawn(async move {
+                    match operation? {
+                        Prepared::Files(files) => files.run(),
+                        Prepared::Paths(paths) => fast_explorer::shell::menu::Command::CopyPaths
+                            .run(&paths)
+                            .map_err(|err| err.to_string()),
+                    }
+                })
+                .await;
             let _ = weak.update(cx, |this, cx| {
                 if this.special.matches_view(&view) && this.current_special() {
                     this.special.message =
@@ -155,7 +260,10 @@ impl Explorer {
                     this.special.menu = None;
                     this.focus_list(w, cx);
                     match action {
-                        Choice::CopyPaths => this.copy_tag_paths(cx),
+                        Choice::Copy => this.copy_tag_selection(TagClipboard::Copy, cx),
+                        Choice::Cut => this.copy_tag_selection(TagClipboard::Cut, cx),
+                        Choice::CopyPaths => this.copy_tag_selection(TagClipboard::Paths, cx),
+                        Choice::Unassign => this.ask_unassign(cx),
                         Choice::All => this.special.selection.all(this.special.visible.len()),
                         Choice::Refresh => this.go(Action::Refresh, cx),
                         Choice::Ask(command) => this.special.ask(command),
@@ -176,6 +284,28 @@ impl Explorer {
 mod tests {
     use super::*;
     #[test]
+    fn file_clipboard_validates_every_member_and_only_cuts_on_request() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let a = root.path().join("a.txt");
+        let b = root.path().join("図😀");
+        std::fs::write(&a, b"a")?;
+        assert!(file_operation(vec![a.clone(), b.clone()], true).is_err());
+        std::fs::create_dir(&b)?;
+        let selected = vec![b, a];
+        let Ok(fast_explorer::shell::Operation::Clipboard(paths, false)) =
+            file_operation(selected.clone(), false)
+        else {
+            panic!()
+        };
+        assert_eq!(paths, selected);
+        assert!(matches!(
+            file_operation(selected, true),
+            Ok(fast_explorer::shell::Operation::Clipboard(_, true))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn tag_context_keeps_selected_rows_and_never_offers_bin_commands() {
         let paths = Arc::new(vec![
             PathBuf::from(r"C:\資料\図😀.txt"),
@@ -192,7 +322,14 @@ mod tests {
         view.open_menu(Some(0), Point::default());
         assert!(matches!(
             view.choices().as_slice(),
-            [Choice::CopyPaths, Choice::All, Choice::Refresh]
+            [
+                Choice::Copy,
+                Choice::Cut,
+                Choice::CopyPaths,
+                Choice::Unassign,
+                Choice::All,
+                Choice::Refresh
+            ]
         ));
         let ids = view.selection.targets(&view.visible).unwrap();
         assert_eq!(

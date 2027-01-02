@@ -114,6 +114,31 @@ impl TagTarget {
         lib.sort_tags();
         Ok(())
     }
+    // 表示順ではなく、確認した一覧の元の添字で一度だけ絞り込む。
+    pub(in crate::gui) fn unassign(
+        &self,
+        lib: &mut Library,
+        indices: &[usize],
+    ) -> Result<(), &'static str> {
+        self.check(lib)?;
+        let paths = lib.tags.get_mut(&self.key).ok_or(STALE)?;
+        let selected: std::collections::HashSet<_> = indices.iter().copied().collect();
+        if selected.is_empty()
+            || selected.len() != indices.len()
+            || selected.iter().any(|&index| index >= paths.len())
+        {
+            return Err(STALE);
+        }
+        *paths = Arc::new(
+            paths
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !selected.contains(i))
+                .map(|(_, p)| p.clone())
+                .collect(),
+        );
+        Ok(())
+    }
     pub(in crate::gui) fn toggle(
         &self,
         lib: &mut Library,
@@ -200,6 +225,23 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unassign_only_confirmed_indices_and_reject_stale_or_invalid_batches() {
+        let mut lib = Library::load(&json!({"Tags":{"資料":[r"C:\a",r"C:\b",r"D:\a"]}}));
+        let t = lib.target("資料").unwrap();
+        for bad in [&[1, 1][..], &[0, 3], &[]] {
+            assert_eq!(t.unassign(&mut lib, bad), Err(STALE));
+        }
+        t.unassign(&mut lib, &[2, 0]).unwrap();
+        assert_eq!(lib.tags["資料"].as_slice(), &[PathBuf::from(r"C:\b")]);
+        assert_eq!(t.unassign(&mut lib, &[0]), Err(STALE));
+        lib.target("資料")
+            .unwrap()
+            .unassign(&mut lib, &[0])
+            .unwrap();
+        assert!(lib.tags["資料"].is_empty());
+    }
 
     #[test]
     fn pending_edit_does_not_follow_reused_keys_or_changed_members() {
