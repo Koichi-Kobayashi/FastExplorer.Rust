@@ -322,7 +322,7 @@ mod tests {
                     "出力前に中止しました。未出力 {0} 件",
                     2
                 )));
-                assert!(job.output_report().is_none());
+                assert!(job.take_report().is_none());
                 assert_eq!(fs::read_dir(dest.path())?.count(), 0);
             }
             archives.reverse();

@@ -1,5 +1,5 @@
 //! WPF版 Models/ThemeColor.cs と同じ名前と色。保存には配列の順番に依存しない英名を使う。
-use eframe::egui::Color32;
+use super::SchemeColor as Color32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scheme {
@@ -56,6 +56,41 @@ pub const COLORS:&[Scheme]=&[
 ];
 
 impl Scheme {
+    /// WPF の明示色を優先し、色が未指定なら既存のテーマを引き継ぐ。
+    pub fn read_shared(d: &serde_json::Value, fallback: Self) -> Self {
+        let color = |key: &str| d[key].as_str().and_then(Scheme::rgb_code);
+        let main = color("ThemeColorCode");
+        let named = COLORS
+            .iter()
+            .find(|s| d["ThemeColorName"] == s.name || d["ThemeColorName"] == s.key);
+        let preset = COLORS
+            .iter()
+            .find(|s| Some(s.main) == main)
+            .or(named)
+            .copied()
+            .unwrap_or(fallback);
+        let primary = main.unwrap_or(preset.main);
+        let secondary = color("ThemeSecondaryColorCode").unwrap_or(preset.bar);
+        let third = color("ThemeThirdColorCode").unwrap_or_else(|| {
+            if primary == preset.main {
+                preset.secondary
+            } else {
+                // WPF の ThemeColor.CalculateLightColor と同じ白70%の補完。
+                let light = |channel: u8| ((u16::from(channel) * 3 + 255 * 7) / 10) as u8;
+                Color32::from_rgb(light(primary.r()), light(primary.g()), light(primary.b()))
+            }
+        });
+        if named.is_some()
+            || main.is_some()
+            || d.get("ThemeSecondaryColorCode").is_some()
+            || d.get("ThemeThirdColorCode").is_some()
+        {
+            Scheme::from_colors(primary, secondary, third)
+        } else {
+            fallback
+        }
+    }
+
     /// WPFで保存した個別色も3色そろってプリセットと一致するときだけ同一扱いにする。
     pub fn from_colors(main: Color32, bar: Color32, secondary: Color32) -> Self {
         COLORS

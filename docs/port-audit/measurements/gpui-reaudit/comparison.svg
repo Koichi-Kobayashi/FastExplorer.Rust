@@ -1,0 +1,144 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="2324" viewBox="0 0 940 2324">
+<rect width="100%" height="100%" fill="#fff"/>
+<g font-family="Segoe UI, Yu Gothic UI, sans-serif" font-size="14" fill="#11253c">
+<text x="18" y="22" font-weight="bold">空フォルダー・本体窓 ms</text>
+<text x="18" y="48">A</text><rect x="40" y="34" width="322" height="17" rx="3" fill="#53687f"/><text x="369" y="48">450.39</text>
+<text x="18" y="75">B</text><rect x="40" y="61" width="204.0085" height="17" rx="3" fill="#468caa"/><text x="251.00849489961874" y="75">285.35</text>
+<text x="18" y="102">C</text><rect x="40" y="88" width="321.3295" height="17" rx="3" fill="#865c9f"/><text x="368.3294584512594" y="102">449.45</text>
+<text x="18" y="129">D</text><rect x="40" y="115" width="215.9036" height="17" rx="3" fill="#077764"/><text x="262.903583111358" y="129">301.99</text>
+<text x="488" y="22" font-weight="bold">ホーム・本体窓 ms</text>
+<text x="488" y="48">A</text><rect x="510" y="34" width="322" height="17" rx="3" fill="#53687f"/><text x="839" y="48">465.24</text>
+<text x="488" y="75">B</text><rect x="510" y="61" width="204.8202" height="17" rx="3" fill="#468caa"/><text x="721.8202239728453" y="75">295.94</text>
+<text x="488" y="102">C</text><rect x="510" y="88" width="314.2558" height="17" rx="3" fill="#865c9f"/><text x="831.2557725098599" y="102">454.05</text>
+<text x="488" y="129">D</text><rect x="510" y="115" width="199.0877" height="17" rx="3" fill="#077764"/><text x="716.0876836859119" y="129">287.65</text>
+<text x="18" y="188" font-weight="bold">20タブ・本体窓 ms</text>
+<text x="18" y="214">A</text><rect x="40" y="200" width="322" height="17" rx="3" fill="#53687f"/><text x="369" y="214">463.32</text>
+<text x="18" y="241">B</text><rect x="40" y="227" width="205.9515" height="17" rx="3" fill="#468caa"/><text x="252.95147488079482" y="241">296.34</text>
+<text x="18" y="268">C</text><rect x="40" y="254" width="320.9046" height="17" rx="3" fill="#865c9f"/><text x="367.9046328359652" y="268">461.74</text>
+<text x="18" y="295">D</text><rect x="40" y="281" width="204.8246" height="17" rx="3" fill="#077764"/><text x="251.82462485873654" y="295">294.72</text>
+<text x="488" y="188" font-weight="bold">20タブ・先頭行 UIA ms</text>
+<text x="488" y="214">A</text><rect x="510" y="200" width="322" height="17" rx="3" fill="#53687f"/><text x="839" y="214">1429.70</text>
+<text x="488" y="241">B</text><rect x="510" y="227" width="205.1544" height="17" rx="3" fill="#468caa"/><text x="722.1543735790758" y="241">910.90</text>
+<text x="488" y="268">C</text><rect x="510" y="254" width="319.5021" height="17" rx="3" fill="#865c9f"/><text x="836.5020900841517" y="268">1418.61</text>
+<text x="488" y="295">D</text><rect x="510" y="281" width="208.9849" height="17" rx="3" fill="#077764"/><text x="725.9848744830396" y="295">927.91</text>
+<text x="18" y="354" font-weight="bold">20タブ・先頭行 UIA 再測定 ms</text>
+<text x="18" y="380">A</text><rect x="40" y="366" width="320.7827" height="17" rx="3" fill="#53687f"/><text x="367.78269625969125" y="380">815.09</text>
+<text x="18" y="407">B</text><rect x="40" y="393" width="218.494" height="17" rx="3" fill="#468caa"/><text x="265.4940376477755" y="407">555.18</text>
+<text x="18" y="434">C</text><rect x="40" y="420" width="322" height="17" rx="3" fill="#865c9f"/><text x="369" y="434">818.18</text>
+<text x="18" y="461">D</text><rect x="40" y="447" width="213.1028" height="17" rx="3" fill="#077764"/><text x="260.10277250661767" y="461">541.48</text>
+<text x="488" y="354" font-weight="bold">100件・行生成 ms</text>
+<text x="488" y="380">A</text><rect x="510" y="366" width="322" height="17" rx="3" fill="#53687f"/><text x="839" y="380">505.91</text>
+<text x="488" y="407">B</text><rect x="510" y="393" width="228.5395" height="17" rx="3" fill="#468caa"/><text x="745.5395351815982" y="407">359.07</text>
+<text x="488" y="434">C</text><rect x="510" y="420" width="309.7381" height="17" rx="3" fill="#865c9f"/><text x="826.7380911953644" y="434">486.64</text>
+<text x="488" y="461">D</text><rect x="510" y="447" width="232.8217" height="17" rx="3" fill="#077764"/><text x="749.8216655653403" y="461">365.79</text>
+<text x="18" y="520" font-weight="bold">千件・行生成 ms</text>
+<text x="18" y="546">A</text><rect x="40" y="532" width="322" height="17" rx="3" fill="#53687f"/><text x="369" y="546">662.20</text>
+<text x="18" y="573">B</text><rect x="40" y="559" width="244.0371" height="17" rx="3" fill="#468caa"/><text x="291.03710500894215" y="573">501.87</text>
+<text x="18" y="600">C</text><rect x="40" y="586" width="311.1351" height="17" rx="3" fill="#865c9f"/><text x="358.13512937221395" y="600">639.86</text>
+<text x="18" y="627">D</text><rect x="40" y="613" width="254.4329" height="17" rx="3" fill="#077764"/><text x="301.43293244339304" y="627">523.25</text>
+<text x="488" y="520" font-weight="bold">1万件・行生成 ms</text>
+<text x="488" y="546">A</text><rect x="510" y="532" width="315.1941" height="17" rx="3" fill="#53687f"/><text x="832.1940832064479" y="546">620.31</text>
+<text x="488" y="573">B</text><rect x="510" y="559" width="253.9781" height="17" rx="3" fill="#468caa"/><text x="770.9781281003036" y="573">499.84</text>
+<text x="488" y="600">C</text><rect x="510" y="586" width="322" height="17" rx="3" fill="#865c9f"/><text x="839" y="600">633.71</text>
+<text x="488" y="627">D</text><rect x="510" y="613" width="257.9774" height="17" rx="3" fill="#077764"/><text x="774.9774419799905" y="627">507.71</text>
+<text x="18" y="686" font-weight="bold">10万件・行生成 ms</text>
+<text x="18" y="712">A</text><rect x="40" y="698" width="322" height="17" rx="3" fill="#53687f"/><text x="369" y="712">658.42</text>
+<text x="18" y="739">B</text><rect x="40" y="725" width="247.3562" height="17" rx="3" fill="#468caa"/><text x="294.35624224369906" y="739">505.79</text>
+<text x="18" y="766">C</text><rect x="40" y="752" width="317.327" height="17" rx="3" fill="#865c9f"/><text x="364.3269586430348" y="766">648.86</text>
+<text x="18" y="793">D</text><rect x="40" y="779" width="252.5531" height="17" rx="3" fill="#077764"/><text x="299.553107509641" y="793">516.41</text>
+<text x="488" y="686" font-weight="bold">10万件・列挙 ms</text>
+<text x="488" y="712">A</text><rect x="510" y="698" width="301.021" height="17" rx="3" fill="#53687f"/><text x="818.0210201880977" y="712">330.31</text>
+<text x="488" y="739">B</text><rect x="510" y="725" width="300.9645" height="17" rx="3" fill="#468caa"/><text x="817.9645172885174" y="739">330.25</text>
+<text x="488" y="766">C</text><rect x="510" y="752" width="322" height="17" rx="3" fill="#865c9f"/><text x="839" y="766">353.33</text>
+<text x="488" y="793">D</text><rect x="510" y="779" width="301.8162" height="17" rx="3" fill="#077764"/><text x="818.8161617991266" y="793">331.18</text>
+<text x="18" y="852" font-weight="bold">10万件・行生成 再測定 ms</text>
+<text x="18" y="878">A</text><rect x="40" y="864" width="322" height="17" rx="3" fill="#53687f"/><text x="369" y="878">480.72</text>
+<text x="18" y="905">B</text><rect x="40" y="891" width="298.7538" height="17" rx="3" fill="#468caa"/><text x="345.7538163750756" y="905">446.02</text>
+<text x="18" y="932">C</text><rect x="40" y="918" width="316.4839" height="17" rx="3" fill="#865c9f"/><text x="363.4839462103554" y="932">472.49</text>
+<text x="18" y="959">D</text><rect x="40" y="945" width="291.2771" height="17" rx="3" fill="#077764"/><text x="338.2771256717725" y="959">434.86</text>
+<text x="488" y="852" font-weight="bold">10万件・ソート区間 ms</text>
+<text x="488" y="878">A</text><rect x="510" y="864" width="308.6891" height="17" rx="3" fill="#53687f"/><text x="825.6891005606919" y="878">51.38</text>
+<text x="488" y="905">B</text><rect x="510" y="891" width="301.0618" height="17" rx="3" fill="#468caa"/><text x="818.0618440325034" y="905">50.11</text>
+<text x="488" y="932">C</text><rect x="510" y="918" width="309.7495" height="17" rx="3" fill="#865c9f"/><text x="826.7495265372379" y="932">51.56</text>
+<text x="488" y="959">D</text><rect x="510" y="945" width="322" height="17" rx="3" fill="#077764"/><text x="839" y="959">53.59</text>
+<text x="18" y="1018" font-weight="bold">10万件・タブ間隔 ms</text>
+<text x="18" y="1044">A</text><rect x="40" y="1030" width="320.6482" height="17" rx="3" fill="#53687f"/><text x="367.6482336525275" y="1044">16.63</text>
+<text x="18" y="1071">B</text><rect x="40" y="1057" width="322" height="17" rx="3" fill="#468caa"/><text x="369" y="1071">16.70</text>
+<text x="18" y="1098">C</text><rect x="40" y="1084" width="318.6254" height="17" rx="3" fill="#865c9f"/><text x="365.6254049813454" y="1098">16.52</text>
+<text x="18" y="1125">D</text><rect x="40" y="1111" width="321.1708" height="17" rx="3" fill="#077764"/><text x="368.1708137954163" y="1125">16.66</text>
+<text x="488" y="1018" font-weight="bold">10万件・スクロール間隔 ms</text>
+<text x="488" y="1044">A</text><rect x="510" y="1030" width="321.751" height="17" rx="3" fill="#53687f"/><text x="838.750960771735" y="1044">16.67</text>
+<text x="488" y="1071">B</text><rect x="510" y="1057" width="322" height="17" rx="3" fill="#468caa"/><text x="839" y="1071">16.68</text>
+<text x="488" y="1098">C</text><rect x="510" y="1084" width="321.8494" height="17" rx="3" fill="#865c9f"/><text x="838.8494181410491" y="1098">16.67</text>
+<text x="488" y="1125">D</text><rect x="510" y="1111" width="321.417" height="17" rx="3" fill="#077764"/><text x="838.4169779307285" y="1125">16.65</text>
+<text x="18" y="1184" font-weight="bold">10万件・タブ UI 処理 ms</text>
+<text x="18" y="1210">A</text><rect x="40" y="1196" width="137.7068" height="17" rx="3" fill="#53687f"/><text x="184.70676995077866" y="1210">1.06</text>
+<text x="18" y="1237">B</text><rect x="40" y="1223" width="322" height="17" rx="3" fill="#468caa"/><text x="369" y="1237">2.48</text>
+<text x="18" y="1264">C</text><rect x="40" y="1250" width="129.938" height="17" rx="3" fill="#865c9f"/><text x="176.93802953280075" y="1264">1.00</text>
+<text x="18" y="1291">D</text><rect x="40" y="1277" width="310.3469" height="17" rx="3" fill="#077764"/><text x="357.34688937303315" y="1291">2.39</text>
+<text x="488" y="1184" font-weight="bold">10万件・スクロール UI 処理 ms</text>
+<text x="488" y="1210">A</text><rect x="510" y="1196" width="177.1609" height="17" rx="3" fill="#53687f"/><text x="694.1608695652174" y="1210">1.16</text>
+<text x="488" y="1237">B</text><rect x="510" y="1223" width="322" height="17" rx="3" fill="#468caa"/><text x="839" y="1237">2.12</text>
+<text x="488" y="1264">C</text><rect x="510" y="1250" width="173.8283" height="17" rx="3" fill="#865c9f"/><text x="690.8282608695652" y="1264">1.14</text>
+<text x="488" y="1291">D</text><rect x="510" y="1277" width="311.15" height="17" rx="3" fill="#077764"/><text x="828.15" y="1291">2.04</text>
+<text x="18" y="1350" font-weight="bold">千件・名前列反転 UIA ms</text>
+<text x="18" y="1376">A</text><rect x="40" y="1362" width="292.2341" height="17" rx="3" fill="#53687f"/><text x="339.234096828584" y="1376">54.15</text>
+<text x="18" y="1403">B</text><rect x="40" y="1389" width="169.4806" height="17" rx="3" fill="#468caa"/><text x="216.4806433338585" y="1403">31.40</text>
+<text x="18" y="1430">C</text><rect x="40" y="1416" width="322" height="17" rx="3" fill="#865c9f"/><text x="369" y="1430">59.66</text>
+<text x="18" y="1457">D</text><rect x="40" y="1443" width="171.158" height="17" rx="3" fill="#077764"/><text x="218.15799088900883" y="1457">31.71</text>
+<text x="488" y="1350" font-weight="bold">千件・サイズ列反転 UIA ms</text>
+<text x="488" y="1376">A</text><rect x="510" y="1362" width="319.9193" height="17" rx="3" fill="#53687f"/><text x="836.919339971134" y="1376">43.44</text>
+<text x="488" y="1403">B</text><rect x="510" y="1389" width="265.4871" height="17" rx="3" fill="#468caa"/><text x="782.4870640655272" y="1403">36.05</text>
+<text x="488" y="1430">C</text><rect x="510" y="1416" width="322" height="17" rx="3" fill="#865c9f"/><text x="839" y="1430">43.72</text>
+<text x="488" y="1457">D</text><rect x="510" y="1443" width="296.5946" height="17" rx="3" fill="#077764"/><text x="813.5945886599281" y="1457">40.27</text>
+<text x="18" y="1516" font-weight="bold">千件・更新日時列反転 UIA ms</text>
+<text x="18" y="1542">A</text><rect x="40" y="1528" width="322" height="17" rx="3" fill="#53687f"/><text x="369" y="1542">55.45</text>
+<text x="18" y="1569">B</text><rect x="40" y="1555" width="181.1078" height="17" rx="3" fill="#468caa"/><text x="228.10783236936882" y="1569">31.19</text>
+<text x="18" y="1596">C</text><rect x="40" y="1582" width="261.1251" height="17" rx="3" fill="#865c9f"/><text x="308.1251061803741" y="1596">44.97</text>
+<text x="18" y="1623">D</text><rect x="40" y="1609" width="227.0668" height="17" rx="3" fill="#077764"/><text x="274.06684990107874" y="1623">39.10</text>
+<text x="488" y="1516" font-weight="bold">10万件・WS MiB</text>
+<text x="488" y="1542">A</text><rect x="510" y="1528" width="321.5782" height="17" rx="3" fill="#53687f"/><text x="838.5781795639789" y="1542">160.78</text>
+<text x="488" y="1569">B</text><rect x="510" y="1555" width="205.1817" height="17" rx="3" fill="#468caa"/><text x="722.181740481837" y="1569">102.59</text>
+<text x="488" y="1596">C</text><rect x="510" y="1582" width="322" height="17" rx="3" fill="#865c9f"/><text x="839" y="1596">160.99</text>
+<text x="488" y="1623">D</text><rect x="510" y="1609" width="211.9907" height="17" rx="3" fill="#077764"/><text x="728.9906703554582" y="1623">105.99</text>
+<text x="18" y="1682" font-weight="bold">10万件・Private MiB</text>
+<text x="18" y="1708">A</text><rect x="40" y="1694" width="321.6388" height="17" rx="3" fill="#53687f"/><text x="368.63882289455603" y="1708">153.08</text>
+<text x="18" y="1735">B</text><rect x="40" y="1721" width="173.4999" height="17" rx="3" fill="#468caa"/><text x="220.49990049192877" y="1735">82.58</text>
+<text x="18" y="1762">C</text><rect x="40" y="1748" width="322" height="17" rx="3" fill="#865c9f"/><text x="369" y="1762">153.25</text>
+<text x="18" y="1789">D</text><rect x="40" y="1775" width="173.5942" height="17" rx="3" fill="#077764"/><text x="220.59423936356598" y="1789">82.62</text>
+<text x="488" y="1682" font-weight="bold">10万件・CPU ms</text>
+<text x="488" y="1708">A</text><rect x="510" y="1694" width="315.7476" height="17" rx="3" fill="#53687f"/><text x="832.747572815534" y="1708">1578.13</text>
+<text x="488" y="1735">B</text><rect x="510" y="1721" width="189.1359" height="17" rx="3" fill="#468caa"/><text x="706.1359223300971" y="1735">945.31</text>
+<text x="488" y="1762">C</text><rect x="510" y="1748" width="322" height="17" rx="3" fill="#865c9f"/><text x="839" y="1762">1609.38</text>
+<text x="488" y="1789">D</text><rect x="510" y="1775" width="204.767" height="17" rx="3" fill="#077764"/><text x="721.7669902912621" y="1789">1023.44</text>
+<text x="18" y="1848" font-weight="bold">20タブ・WS MiB</text>
+<text x="18" y="1874">A</text><rect x="40" y="1860" width="321.6795" height="17" rx="3" fill="#53687f"/><text x="368.679496683476" y="1874">139.21</text>
+<text x="18" y="1901">B</text><rect x="40" y="1887" width="196.3431" height="17" rx="3" fill="#468caa"/><text x="243.34305840713554" y="1901">84.97</text>
+<text x="18" y="1928">C</text><rect x="40" y="1914" width="322" height="17" rx="3" fill="#865c9f"/><text x="369" y="1928">139.35</text>
+<text x="18" y="1955">D</text><rect x="40" y="1941" width="196.8935" height="17" rx="3" fill="#077764"/><text x="243.8934829925431" y="1955">85.21</text>
+<text x="488" y="1848" font-weight="bold">20タブ・Private MiB</text>
+<text x="488" y="1874">A</text><rect x="510" y="1860" width="322" height="17" rx="3" fill="#53687f"/><text x="839" y="1874">128.88</text>
+<text x="488" y="1901">B</text><rect x="510" y="1887" width="156.7158" height="17" rx="3" fill="#468caa"/><text x="673.7157541580412" y="1901">62.73</text>
+<text x="488" y="1928">C</text><rect x="510" y="1914" width="321.8536" height="17" rx="3" fill="#865c9f"/><text x="838.8535941180669" y="1928">128.82</text>
+<text x="488" y="1955">D</text><rect x="510" y="1941" width="156.7352" height="17" rx="3" fill="#077764"/><text x="673.7352416303804" y="1955">62.73</text>
+<text x="18" y="2014" font-weight="bold">20タブ・CPU ms</text>
+<text x="18" y="2040">A</text><rect x="40" y="2026" width="322" height="17" rx="3" fill="#53687f"/><text x="369" y="2040">1359.38</text>
+<text x="18" y="2067">B</text><rect x="40" y="2053" width="214.6667" height="17" rx="3" fill="#468caa"/><text x="261.66666666666663" y="2067">906.25</text>
+<text x="18" y="2094">C</text><rect x="40" y="2080" width="312.7471" height="17" rx="3" fill="#865c9f"/><text x="359.7471264367816" y="2094">1320.31</text>
+<text x="18" y="2121">D</text><rect x="40" y="2107" width="205.4138" height="17" rx="3" fill="#077764"/><text x="252.41379310344828" y="2121">867.19</text>
+<text x="488" y="2014" font-weight="bold">30秒・専用 GPU MiB（各1回）</text>
+<text x="488" y="2040">A</text><rect x="510" y="2026" width="322" height="17" rx="3" fill="#53687f"/><text x="839" y="2040">16.63</text>
+<text x="488" y="2067">B</text><rect x="510" y="2053" width="248.8397" height="17" rx="3" fill="#468caa"/><text x="765.8396631578947" y="2067">12.85</text>
+<text x="488" y="2094">C</text><rect x="510" y="2080" width="322" height="17" rx="3" fill="#865c9f"/><text x="839" y="2094">16.63</text>
+<text x="488" y="2121">D</text><rect x="510" y="2107" width="248.8397" height="17" rx="3" fill="#077764"/><text x="765.8396631578947" y="2121">12.85</text>
+<text x="18" y="2180" font-weight="bold">30秒・共有 GPU MiB（各1回）</text>
+<text x="18" y="2206">A</text><rect x="40" y="2192" width="322" height="17" rx="3" fill="#53687f"/><text x="369" y="2206">15.52</text>
+<text x="18" y="2233">B</text><rect x="40" y="2219" width="275.7928" height="17" rx="3" fill="#468caa"/><text x="322.7927634123076" y="2233">13.29</text>
+<text x="18" y="2260">C</text><rect x="40" y="2246" width="322" height="17" rx="3" fill="#865c9f"/><text x="369" y="2260">15.52</text>
+<text x="18" y="2287">D</text><rect x="40" y="2273" width="275.7928" height="17" rx="3" fill="#077764"/><text x="322.7927634123076" y="2287">13.29</text>
+<text x="488" y="2180" font-weight="bold">実行ファイル MiB</text>
+<text x="488" y="2206">A</text><rect x="510" y="2192" width="254.8788" height="17" rx="3" fill="#53687f"/><text x="771.8787947008399" y="2206">22.32</text>
+<text x="488" y="2233">B</text><rect x="510" y="2219" width="320.9517" height="17" rx="3" fill="#468caa"/><text x="837.9516668109793" y="2233">28.10</text>
+<text x="488" y="2260">C</text><rect x="510" y="2246" width="254.929" height="17" rx="3" fill="#865c9f"/><text x="771.928980864144" y="2260">22.32</text>
+<text x="488" y="2287">D</text><rect x="510" y="2273" width="322" height="17" rx="3" fill="#077764"/><text x="839" y="2287">28.20</text>
+</g></svg>

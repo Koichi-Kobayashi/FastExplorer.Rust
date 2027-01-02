@@ -86,20 +86,7 @@ impl IDataObject_Impl for ReadOnlySender_Impl {
     }
 }
 
-pub(super) struct Apartment;
-
-impl Apartment {
-    pub(super) fn enter() -> Result<Self> {
-        unsafe { OleInitialize(None)? };
-        Ok(Self)
-    }
-}
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        unsafe { OleUninitialize() }
-    }
-}
+pub(super) use super::peer::Apartment;
 
 #[test]
 fn external_drop_rejects_an_unreadable_advertised_effect() -> Result<()> {

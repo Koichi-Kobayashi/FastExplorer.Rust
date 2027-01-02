@@ -100,7 +100,7 @@ fn matches_header(path: &Path) -> Option<bool> {
     )
 }
 
-pub(crate) fn invalid_header(paths: &[PathBuf], cancelled: impl Fn() -> bool) -> bool {
+pub fn invalid_header(paths: &[PathBuf], cancelled: impl Fn() -> bool) -> bool {
     let started = Instant::now();
     let stop = || cancelled() || started.elapsed() >= Duration::from_millis(25);
     if paths.len() > MAX_FILES || stop() {

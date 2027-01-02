@@ -1,39 +1,11 @@
 //! WPF の FavoriteService と同様に、同じパスは最初の登録だけを表示する。
 //! JSON 全体を表示用の一覧で置き換えず、明示的に編集した行だけを書き戻す。
+use super::values::{FavoriteKey as Key, favorite_key as key, normalize};
 use super::{Favorite, Value, boolean, file, invalid, io, json};
-use fast_explorer::navigation::virtual_place;
 use std::{
-    borrow::Cow,
     collections::{HashMap, HashSet, hash_map::Entry},
-    path::{Component, Path, PathBuf},
+    path::Path,
 };
-
-fn normalize(path: &Path) -> Cow<'_, Path> {
-    // 実在確認は不要。通常の Path 比較で吸収できない「..」だけを解決する。
-    if virtual_place(path).is_none()
-        && path.components().any(|c| c == Component::ParentDir)
-        && let Ok(full) = std::path::absolute(path)
-    {
-        return Cow::Owned(full);
-    }
-    Cow::Borrowed(path)
-}
-
-#[derive(Eq, PartialEq, Hash)]
-pub(super) enum Key {
-    Folder(PathBuf),
-    // tag:a/b と tag:a\b は別のタグ。Path にすると同じと判定されてしまう。
-    Virtual(String),
-}
-
-fn key(path: &Path) -> io::Result<Key> {
-    let text = file::upper(path.to_str().ok_or_else(invalid)?);
-    Ok(if virtual_place(path).is_some() {
-        Key::Virtual(text)
-    } else {
-        Key::Folder(text.into())
-    })
-}
 
 pub(super) struct Row {
     index: usize,

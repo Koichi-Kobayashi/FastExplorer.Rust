@@ -176,13 +176,24 @@ pub fn folder_suffix<'a>(path: &'a Path, old: &Path) -> Option<&'a Path> {
     Some(parts.as_path())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct History {
     entries: Vec<PathBuf>,
     cursor: usize,
 }
 
 impl History {
+    /// タブの受け渡し用。現在地の前後を含む順序をそのまま参照する。
+    pub fn snapshot(&self) -> (&[PathBuf], usize) {
+        (&self.entries, self.cursor)
+    }
+
+    /// visit で作り直すと、連続する同じ場所や「進む」側の情報を失う。
+    /// すべての場所を検証した呼び出し元から、現在位置を含む履歴だけ受け取る。
+    pub fn from_snapshot(entries: Vec<PathBuf>, cursor: usize) -> Option<Self> {
+        (cursor < entries.len()).then_some(Self { entries, cursor })
+    }
+
     /// 戻る・進むの順序と現在位置を変えず、現在地も変わったときだけ true を返す。
     pub fn rename_folder(&mut self, old: &Path, new: &Path) -> bool {
         let mut current_changed = false;

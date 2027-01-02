@@ -2839,40 +2839,7 @@ impl ListView<'_> {
     }
 }
 
-// 一覧のKB列は切り上げ表示だが、ステータスバーは元のバイト数を合計してから変換する。
-pub(crate) fn status_size(bytes: u128) -> String {
-    let (size, unit) = scaled_size(bytes as f64);
-    let digits = if size >= 100.0 {
-        0
-    } else if size >= 10.0 {
-        1
-    } else {
-        2
-    };
-    let mut text = format!("{size:.digits$} {unit}");
-    if digits != 0
-        && matches!(
-            crate::language::current().code(),
-            "de-DE" | "fr-FR" | "es-ES"
-        )
-        && let Some(pos) = text.find('.')
-    {
-        text.replace_range(pos..pos + 1, ",");
-    }
-    text
-}
-
-fn scaled_size(mut size: f64) -> (f64, &'static str) {
-    let mut unit = "B";
-    for next in ["KB", "MB", "GB", "TB"] {
-        if size < 1024.0 {
-            break;
-        }
-        size /= 1024.0;
-        unit = next;
-    }
-    (size, unit)
-}
+pub(crate) use crate::language::{scaled_size, status_size};
 
 fn restore_warning(ui: &Ui, app: &mut Explorer, p: Palette, mut area: Rect) -> Rect {
     // 通常のステータスが更新された後も、復元に失敗した項目を確認できるようにする。

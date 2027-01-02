@@ -39,7 +39,7 @@ impl Review {
                 let verb = match self.plan.routing.mode {
                     Mode::Move => tr("移動先"),
                     Mode::Copy => tr("コピー先"),
-                    Mode::Mixed => tr("転送先"),
+                    Mode::Mixed { .. } => tr("転送先"),
                 };
                 ui.horizontal(|ui| {
                     let (_, icon) = ui.allocate_space(vec2(18., 18.));

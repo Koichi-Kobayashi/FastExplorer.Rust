@@ -192,12 +192,29 @@ impl Prepared {
     }
 
     pub fn show(&self, point: POINT) -> Result<bool> {
+        self.popup(point, None::<fn(HWND, HMENU) -> Result<()>>)
+    }
+
+    /// アプリ側から直接開く拡張機能の一覧。描画用のガードはメニューを閉じた時点で破棄する。
+    pub fn show_extensions<S>(
+        &self,
+        point: POINT,
+        decorate: impl FnOnce(HWND, HMENU) -> Result<S>,
+    ) -> Result<bool> {
+        self.popup(point, Some(decorate))
+    }
+
+    fn popup<S>(
+        &self,
+        point: POINT,
+        decorate: Option<impl FnOnce(HWND, HMENU) -> Result<S>>,
+    ) -> Result<bool> {
         let _com = ComApartment::initialize()?;
         let owner = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
         if owner.is_invalid() || owner != unsafe { GetForegroundWindow() } {
             return Ok(false);
         }
-        classic(self, point, owner)
+        popup(self, point, owner, decorate)
     }
 }
 
@@ -414,11 +431,31 @@ fn background_command(
     }
 }
 
-fn classic(prepared: &Prepared, point: POINT, parent: HWND) -> Result<bool> {
+fn popup<S>(
+    prepared: &Prepared,
+    point: POINT,
+    parent: HWND,
+    decorate: Option<impl FnOnce(HWND, HMENU) -> Result<S>>,
+) -> Result<bool> {
     let commands;
     let owner = owner_window(point, parent)?;
     let menu = Menu(unsafe { CreatePopupMenu()? });
-    commands = Commands::load(prepared, parent, menu.0, 1)?;
+    let extensions_only = decorate.is_some();
+    commands = Commands::load(
+        prepared,
+        parent,
+        menu.0,
+        if extensions_only {
+            extensions::FIRST
+        } else {
+            1
+        },
+    )?;
+    if extensions_only && !extensions::filter(menu.0, &commands)? {
+        unsafe {
+            AppendMenuW(menu.0, MF_GRAYED, 0, w!("利用できる拡張機能はありません"))?
+        };
+    }
     unsafe {
         SetWindowSubclass(
             owner.0,
@@ -427,18 +464,26 @@ fn classic(prepared: &Prepared, point: POINT, parent: HWND) -> Result<bool> {
             std::ptr::from_ref(&commands) as usize,
         )
         .ok()?;
-        let chosen = TrackPopupMenuEx(
+    }
+    // Shell に遅延項目を追加させた後でテーマを適用するため、転送処理より後に登録する。
+    let skin = decorate.map(|apply| apply(owner.0, menu.0)).transpose()?;
+    if parent != unsafe { GetForegroundWindow() } {
+        return Ok(false);
+    }
+    let chosen = unsafe {
+        TrackPopupMenuEx(
             menu.0,
             (TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
             point.x,
             point.y,
             owner.0,
             None,
-        );
-        if chosen.0 > 0 {
-            commands.execute(chosen.0 as u32, parent, point)?;
-            return Ok(true);
-        }
+        )
+    };
+    drop(skin);
+    if chosen.0 > 0 {
+        commands.execute(chosen.0 as u32, parent, point)?;
+        return Ok(true);
     }
     Ok(false)
 }

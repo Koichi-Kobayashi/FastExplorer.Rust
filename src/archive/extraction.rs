@@ -1,13 +1,12 @@
 //! 展開中の入力は書庫ごとに受け渡す。全書庫の検証が終わるまでは公開しない。
 use super::*;
 use crate::language::tr;
-use eframe::egui;
 use fast_explorer::shell::picker::{Owner, Target};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Collision {
+pub(crate) enum Collision {
     Number,
     Stop,
     Ask,
@@ -16,14 +15,14 @@ pub(super) enum Collision {
 pub(super) type Output = (usize, PathBuf, OsString, String);
 
 #[derive(Default)]
-pub(super) struct Settings {
+pub(crate) struct Settings {
     pub(super) choose_destination: bool,
-    pub(super) collision: Option<Collision>,
+    pub(crate) collision: Option<Collision>,
     owner: OnceLock<Weak<Job>>,
-    prompt: Mutex<Option<Prompt>>,
+    pub(crate) prompt: Mutex<Option<Prompt>>,
 }
 
-enum Prompt {
+pub(crate) enum Prompt {
     Destination(Destination, mpsc::Sender<Choice>),
     Password(Password),
     Overwrite(overwrite::Question),
@@ -38,14 +37,14 @@ pub(super) fn browse(owner: Owner, parent: &Path) -> Result<Option<PathBuf>, Str
 // WPF の useExisting と同様、参照で選択したパスを編集したら「新規作成」に戻す。
 // 参照したままなら、画面表示用の文字列を経由せず OS のパスをそのまま使う。
 #[derive(Default)]
-struct Destination {
-    text: String,
-    picked: Option<PathBuf>,
-    error: String,
-    focus: bool,
+pub(crate) struct Destination {
+    pub(crate) text: String,
+    pub(crate) picked: Option<PathBuf>,
+    pub(crate) error: String,
+    pub(crate) focus: bool,
 }
 
-enum Choice {
+pub(crate) enum Choice {
     Browse(Destination),
     Submit(Destination),
 }
@@ -69,7 +68,7 @@ impl Destination {
         self.error.clear();
     }
 
-    fn edited(&mut self) {
+    pub(crate) fn edited(&mut self) {
         self.picked = None;
         self.error.clear();
     }
@@ -105,61 +104,13 @@ impl Destination {
         }
         Ok((parent.to_owned(), Some(name.to_owned())))
     }
-
-    fn show(&mut self, ui: &mut egui::Ui, sender: &mpsc::Sender<Choice>, stop: bool) -> bool {
-        ui.label(tr("展開先を選択"));
-        let edit = ui.add(egui::TextEdit::singleline(&mut self.text).desired_width(f32::INFINITY));
-        if std::mem::take(&mut self.focus) {
-            edit.request_focus();
-        }
-        if edit.changed() {
-            self.edited();
-        }
-        ui.weak(tr(if self.picked.is_some() {
-            "選択したフォルダー内に展開します。"
-        } else if stop {
-            "手入力すると新しいフォルダーを作成します。同名の場合は中止します。"
-        } else {
-            "手入力すると新しいフォルダーを作成します。同名の場合は連番を付けます。"
-        }));
-        if !self.error.is_empty() {
-            ui.colored_label(ui.visuals().error_fg_color, &self.error);
-        }
-        let valid = !self.text.trim().is_empty();
-        let enter = valid && edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        ui.horizontal(|ui| {
-            if ui.button(tr("参照…")).clicked() {
-                let _ = sender.send(Choice::Browse(std::mem::take(self)));
-            } else if ui
-                .add_enabled(valid, egui::Button::new(tr("展開")))
-                .clicked()
-                || enter
-            {
-                let _ = sender.send(Choice::Submit(std::mem::take(self)));
-            } else if !ui.button(tr("キャンセル")).clicked() {
-                return false;
-            }
-            true
-        })
-        .inner
-    }
 }
 
-struct Password {
-    archive: String,
-    password: Zeroizing<String>,
-    sender: mpsc::Sender<Zeroizing<String>>,
-    focus: bool,
-}
-
-fn password_id() -> egui::Id {
-    egui::Id::unique("archive-extract-password")
-}
-
-fn clear_input(ui: &egui::Ui) {
-    ui.ctx().data_mut(|data| {
-        data.remove::<egui::text_edit::TextEditState>(password_id());
-    });
+pub(crate) struct Password {
+    pub(crate) archive: String,
+    pub(crate) password: Zeroizing<String>,
+    pub(crate) sender: mpsc::Sender<Zeroizing<String>>,
+    pub(crate) focus: bool,
 }
 
 impl Job {
@@ -254,78 +205,6 @@ impl Job {
             io::ErrorKind::Interrupted,
             "展開を中止しました",
         ))
-    }
-
-    pub fn close_extract_prompt(&self, ui: &egui::Ui) {
-        if self
-            .extraction
-            .prompt
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .is_some()
-        {
-            clear_input(ui);
-        }
-    }
-
-    pub fn show_extract_prompt(&self, ui: &mut egui::Ui) -> bool {
-        let mut pending = self
-            .extraction
-            .prompt
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let prompt = match pending.as_mut() {
-            None => return false,
-            Some(Prompt::Destination(draft, sender)) => {
-                if draft.show(
-                    ui,
-                    sender,
-                    self.extraction.collision == Some(Collision::Stop),
-                ) {
-                    pending.take();
-                }
-                return true;
-            }
-            Some(Prompt::Password(prompt)) => prompt,
-            Some(Prompt::Overwrite(question)) => {
-                if question.show(ui) {
-                    pending.take();
-                }
-                return true;
-            }
-        };
-        ui.label(&prompt.archive);
-        ui.label(tr("この書庫のパスワードを入力してください。"));
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut *prompt.password)
-                .id(password_id())
-                .password(true)
-                .desired_width(f32::INFINITY),
-        );
-        if std::mem::take(&mut prompt.focus) {
-            edit.request_focus();
-        }
-        let enter = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        let valid = !prompt.password.is_empty();
-        let mut submit = valid && enter;
-        let mut cancel = false;
-        ui.horizontal(|ui| {
-            submit |= ui
-                .add_enabled(valid, egui::Button::new(tr("展開を続ける")))
-                .clicked();
-            cancel = ui.button(tr("キャンセル")).clicked();
-        });
-        if cancel || submit {
-            if cancel {
-                self.cancelled.store(true, Relaxed);
-            } else {
-                let _ = prompt.sender.send(std::mem::take(&mut prompt.password));
-            }
-            pending.take();
-            clear_input(ui);
-        }
-        true
     }
 
     pub(super) fn publish_extracted(

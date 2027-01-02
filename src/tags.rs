@@ -141,12 +141,8 @@ impl TagKeys {
     }
 }
 
-pub(crate) fn key(path: &Path) -> PathBuf {
-    match path.to_str() {
-        Some(s) => PathBuf::from(crate::interop::file::upper(s)),
-        None => path.to_owned(),
-    }
-}
+mod paths;
+pub(crate) use paths::key;
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,

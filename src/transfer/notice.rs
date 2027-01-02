@@ -514,7 +514,9 @@ mod tests {
             (Path::new(r"C:\時間切れ\資料.txt"), false, true),
         ] {
             // UNC はドライブ照会前に、時間切れは属性照会前に打ち切る。実際の接続はしない。
-            let mut plan = Plan::new(Vec::new(), r"C:\先".into(), false, None);
+            // 転送先の実体確認を通してから、見積もりの警告だけを検査する。
+            let destination = tempfile::tempdir().unwrap();
+            let mut plan = Plan::new(Vec::new(), destination.path().into(), false, None);
             plan.estimate.include(path, 0, directory);
             plan.estimate.scan_until(&progress, || timeout);
             assert_eq!(plan.estimate.warning(), Some(path));
@@ -685,7 +687,8 @@ mod tests {
         assert!(!estimate.exceeded());
         estimate.add(path, 0);
         assert!(estimate.exceeded());
-        let mut plan = Plan::new(Vec::new(), r"C:\受取".into(), false, None);
+        let destination = tempfile::tempdir().unwrap();
+        let mut plan = Plan::new(Vec::new(), destination.path().into(), false, None);
         plan.estimate.add(path, MAX_BYTES);
         assert!(!plan.has_notice());
         plan.estimate.add(path, 1);

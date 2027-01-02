@@ -1,11 +1,10 @@
 //! WPF はタブごとの情報を平行な配列で持つ。配列どうしを個別にマージしない。
 use super::file::{guid, invalid};
-use crate::{
-    app::groups::Group,
-    session::{SavedTab, Session, Split, Window},
-};
+pub use super::values::color;
+use super::values::{self, flag, warn};
+use crate::session::{SavedTab, Session, Split, Window};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io, path::Path};
+use std::{collections::BTreeMap, io};
 
 fn dpi() -> f64 {
     // WPF の座標は 96 DPI 基準。Rust 側では WINDOWPLACEMENT の物理ピクセルで扱う。
@@ -200,93 +199,6 @@ fn window_rejects_invalid_dimensions_independently_and_retains_maximized() {
     }
 }
 
-pub fn color(text: &str) -> Option<[u8; 3]> {
-    // WPF の FastColorConverter は # なしの RRGGBB / AARRGGBB も受け付ける。
-    let raw = text.strip_prefix('#').unwrap_or(text);
-    if !matches!(raw.len(), 6 | 8) || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let [_, r, g, b] = u32::from_str_radix(raw, 16).ok()?.to_be_bytes();
-    Some([r, g, b])
-}
-
-// 値にファイル名などが含まれるので、最初の問題のプロパティと理由だけを残す。
-fn warn(issue: &mut Option<String>, key: &str, reason: &str) {
-    issue.get_or_insert_with(|| format!("window_settings.json の {key}（{reason}）"));
-}
-
-fn flag(v: &Value, fallback: bool, issue: &mut Option<String>, key: &str) -> bool {
-    if v.is_null() {
-        return fallback;
-    }
-    super::boolean(v).unwrap_or_else(|| {
-        warn(issue, key, "真偽値が必要です");
-        fallback
-    })
-}
-
-fn group_info(
-    rows: &[Value],
-    key: &str,
-    issue: &mut Option<String>,
-) -> (crate::app::groups::Groups, BTreeMap<String, u64>) {
-    let mut groups = BTreeMap::new();
-    let mut ids = BTreeMap::new();
-    for (index, g) in rows.iter().enumerate() {
-        let id = (index + 1) as u64;
-        let Some(name) = g["Id"].as_str().filter(|s| !s.is_empty()) else {
-            warn(issue, &format!("{key}[{index}].Id"), "ID がありません");
-            continue;
-        };
-        if ids.contains_key(name) {
-            warn(issue, &format!("{key}[{index}].Id"), "ID が重複しています");
-            continue;
-        }
-        ids.insert(name.to_owned(), id);
-        let mut group = Group::default();
-        if let Some(header) = g["Header"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
-        {
-            group.name = header.to_owned();
-        } else {
-            warn(
-                issue,
-                &format!("{key}[{index}].Header"),
-                "グループ名が無効です",
-            );
-        }
-        if let Some(rgb) = g["Color"].as_str().and_then(color) {
-            group.color = rgb;
-        } else if g.get("Color").is_some() {
-            warn(
-                issue,
-                &format!("{key}[{index}].Color"),
-                "色を解釈できません",
-            );
-        }
-        group.expanded = flag(
-            &g["IsExpanded"],
-            true,
-            issue,
-            &format!("{key}[{index}].IsExpanded"),
-        );
-        groups.insert(id, group);
-    }
-    (groups, ids)
-}
-
-fn array<'a>(d: &'a Value, key: &str, issue: &mut Option<String>) -> &'a [Value] {
-    match &d[key] {
-        Value::Array(rows) => rows,
-        Value::Null => &[],
-        _ => {
-            warn(issue, key, "配列が必要です");
-            &[]
-        }
-    }
-}
-
 fn pane(
     d: &Value,
     prefix: &str,
@@ -294,80 +206,15 @@ fn pane(
     issue: &mut Option<String>,
     orphans: &mut Vec<(String, usize)>,
 ) -> Option<Session> {
-    let property = |what: &str| format!("{prefix}Tab{what}");
-    let side = if prefix == "RightPane" {
-        "Right"
-    } else {
-        "Left"
-    };
-    let paths = array(d, &property("Paths"), issue);
-    if paths.is_empty() {
-        return None;
-    }
-    let group_key = property("Groups");
-    let (groups, ids) = group_info(array(d, &group_key, issue), &group_key, issue);
-    let locks = array(d, &property("Locks"), issue);
-    let group_ids = array(d, &property("GroupIds"), issue);
-    let selected_key = format!("Selected{prefix}TabIndex");
-    let selected = &d[&selected_key];
-    let selected = super::unsigned(selected).unwrap_or_else(|| {
-        if !selected.is_null() {
-            warn(issue, &selected_key, "選択位置が無効です");
-        }
-        0
-    }) as usize;
-    let mut tabs = Vec::with_capacity(paths.len());
-    let mut active = 0;
-    for (i, p) in paths.iter().enumerate() {
-        // WPF は null と空文字をホームとして扱う。未知の仮想パスは実ファイルとして開かない。
-        let path = match p {
-            Value::Null => Path::new(""),
-            Value::String(s)
-                if !s.contains('\0')
-                    && (s.is_empty()
-                        || Path::new(s).is_absolute()
-                        || fast_explorer::navigation::virtual_place(Path::new(s)).is_some()) =>
-            {
-                Path::new(s)
-            }
-            _ => {
-                warn(issue, &format!("{prefix}TabPaths[{i}]"), "未対応のパスです");
-                continue;
-            }
-        };
-        let group = match group_ids.get(i) {
-            None | Some(Value::Null) => None,
-            Some(v) if v == "" => None,
-            Some(Value::String(id)) => {
-                let found = ids.get(id).copied();
-                if found.is_none() {
-                    orphans.push((property("GroupIds"), i));
-                }
-                found
-            }
-            Some(_) => {
-                warn(
-                    issue,
-                    &format!("{prefix}TabGroupIds[{i}]"),
-                    "グループ ID が無効です",
-                );
-                None
-            }
-        };
-        let locked = locks.get(i).is_some_and(|v| {
-            super::boolean(v).unwrap_or_else(|| {
-                warn(issue, &format!("{prefix}TabLocks[{i}]"), "真偽値が必要です");
-                false
-            })
-        });
-        // 除外したタブがあっても、選択位置・ロック・グループは元配列の添字で照合する。
-        if i <= selected {
-            active = tabs.len();
-        }
+    let values::Pane {
+        tabs,
+        active,
+        groups,
+    } = values::pane(d, prefix, issue, orphans, |i, path, group, locked| {
         let prev = local
             .and_then(|s| s.tabs.get(i))
             .filter(|t| fast_explorer::navigation::same_location(&t.path, path));
-        tabs.push(SavedTab {
+        SavedTab {
             path: path.into(),
             group,
             locked,
@@ -378,11 +225,13 @@ fn pane(
                 .unwrap_or(crate::view::grid::Mode::Details),
             font: prev.map(|t| t.font).unwrap_or(13.),
             filter: prev.map(|t| t.filter.clone()).unwrap_or_default(),
-        });
-    }
-    if tabs.is_empty() {
-        return None;
-    }
+        }
+    })?;
+    let side = if prefix == "RightPane" {
+        "Right"
+    } else {
+        "Left"
+    };
     Some(Session {
         tabs,
         active,

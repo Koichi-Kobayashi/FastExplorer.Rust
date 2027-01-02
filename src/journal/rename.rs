@@ -47,10 +47,7 @@ impl Hint {
 }
 
 fn entry(path: &Path) -> io::Result<Version> {
-    Version::inspect_entry(
-        &handle(&fast_explorer::entries::extended(path), false)?,
-        true,
-    )
+    Version::read_entry(&fast_explorer::entries::extended(path))
 }
 
 #[cfg(test)]

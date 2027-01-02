@@ -2626,7 +2626,22 @@ impl Explorer {
             Message::OpenNetworkDevice(item) => {
                 let tab = self.current();
                 if let Some(network) = &mut tab.network {
-                    network.activate(*item, tab.id, context);
+                    let id = tab.id;
+                    network.activate(*item, |start, target| {
+                        context.ctx().request_repaint_after(crate::network::TIMEOUT);
+                        context.submit_home(
+                            move |task| {
+                                let status =
+                                    fast_explorer::shell::open_network_device(&target, || {
+                                        task.is_cancelled()
+                                            || start.elapsed() >= crate::network::TIMEOUT
+                                    })
+                                    .map_err(|e| e.to_string());
+                                Message::NetworkOpened(id, start, status)
+                            },
+                            Message::NetworkOpened(id, start, Err(String::new())),
+                        )
+                    });
                 }
             }
             Message::NetworkOpened(id, start, result) => {

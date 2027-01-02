@@ -269,6 +269,82 @@ fn shell_copies_and_renames_unicode_files() {
 }
 
 #[test]
+fn shell_transfer_preserves_contents_identity_and_access_under_the_same_parent_acl() {
+    use sha2::{Digest, Sha256};
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Security::{DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, PSECURITY_DESCRIPTOR},
+        Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
+    };
+
+    #[derive(Debug, PartialEq)]
+    struct Snapshot {
+        id: (u32, u32, u32),
+        digest: [u8; 32],
+        modified: std::time::SystemTime,
+        len: u64,
+        security: Vec<u32>,
+    }
+    fn snapshot(path: &Path) -> Snapshot {
+        let file = fs::File::open(path).unwrap();
+        let meta = file.metadata().unwrap();
+        let handle = HANDLE(file.as_raw_handle());
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let mut size = 0;
+        let flags = DACL_SECURITY_INFORMATION.0;
+        // SAFETY: file は照合中有効。要求されたバイト数を DWORD 境界で確保する。
+        let security = unsafe {
+            GetFileInformationByHandle(handle, &mut info).unwrap();
+            let _ = GetKernelObjectSecurity(handle, flags, None, 0, &mut size);
+            assert!((1..=128 * 1024).contains(&size));
+            let mut bytes = vec![0u32; (size as usize).div_ceil(4)];
+            let descriptor = PSECURITY_DESCRIPTOR(bytes.as_mut_ptr().cast());
+            GetKernelObjectSecurity(handle, flags, Some(descriptor), size, &mut size).unwrap();
+            bytes
+        };
+        Snapshot {
+            id: (
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+            ),
+            digest: Sha256::digest(fs::read(path).unwrap()).into(),
+            len: meta.len(),
+            modified: meta.modified().unwrap(),
+            security,
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("受取");
+    fs::create_dir(&dest).unwrap();
+    let sentinel = dest.join("変更禁止.txt");
+    fs::write(&sentinel, b"keep").unwrap();
+    let original = snapshot(&sentinel);
+    for (name, cut) in [("コピー😀.bin", false), ("移動.bin", true)] {
+        let src = root.path().join(name);
+        fs::write(&src, [0, 255, 3, 17].repeat(4097)).unwrap();
+        let before = snapshot(&src);
+        Operation::CopyTo(vec![src.clone()], dest.clone(), cut)
+            .run()
+            .unwrap();
+        let mut after = snapshot(&dest.join(name));
+        if cut {
+            assert!(!src.try_exists().unwrap());
+        } else {
+            assert_eq!(before, snapshot(&src));
+            assert_ne!(before.id, after.id);
+            // コピーには新しい識別子が割り当てられる。残りの属性は一致する。
+            after.id = before.id;
+        }
+        assert_eq!(before, after);
+        assert_eq!(original, snapshot(&sentinel));
+    }
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+}
+
+#[test]
 fn shell_type_icon_is_encoded_as_png() {
     use fast_explorer::icons::{IconKey, load_batch};
     let icons = load_batch(

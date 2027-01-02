@@ -1,9 +1,10 @@
 //! パスワードを設定・履歴やメッセージに残さず、その操作だけに渡す。
+use super::seven::available_memory;
 use super::{Job, Mode, extraction::Collision};
 use crate::language::tr;
+#[cfg(feature = "egui")]
 use eframe::egui;
 use std::time::{Duration, Instant};
-use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use zeroize::Zeroizing;
 
 const SEVEN_LEVELS: [u32; 6] = [0, 1, 3, 5, 7, 9];
@@ -16,14 +17,15 @@ const SEVEN_AUTO_HINT: &str =
     "自動では暗号化時のみ、CPU・空きメモリ・入力サイズに応じて最大4スレッドを使います。";
 
 // 圧縮の設定を表示したときだけ取得する。描画のたびに OS へ問い合わせない。
-struct Resources {
+#[derive(Clone)]
+pub(crate) struct Resources {
     threads: Vec<u32>,
     sampled: Instant,
     available: Option<u64>,
 }
 
 impl Resources {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let cpus = std::thread::available_parallelism().map_or(1, usize::from);
         Self {
             threads: (0..=super::seven::thread_limit(cpus)).collect(),
@@ -32,7 +34,7 @@ impl Resources {
         }
     }
 
-    fn refresh(&mut self) {
+    pub(crate) fn refresh(&mut self) {
         if self.sampled.elapsed() >= Duration::from_secs(1) {
             self.available = available_memory();
             self.sampled = Instant::now();
@@ -54,55 +56,66 @@ impl Resources {
         )
     }
 
-    fn show_memory(&self, ui: &mut egui::Ui, estimate: u64, compressed: bool) {
+    pub(crate) fn thread_values(&self, mode: Mode) -> &[u32] {
+        let count = if matches!(mode, Mode::Zip(_)) {
+            self.threads
+                .len()
+                .min(super::zip_parallel::MAX_THREADS as usize + 1)
+        } else {
+            self.threads.len()
+        };
+        &self.threads[..count]
+    }
+
+    fn memory_notes(&self, estimate: u64, compressed: bool, notes: &mut Vec<(String, bool)>) {
         let available = self
             .available
             .map_or_else(|| "—".into(), |n| format!("{} MiB", n / MIB));
-        ui.label(format!(
-            "{}　{} MiB　　{}　{available}",
-            tr("圧縮用メモリの目安"),
-            estimate.div_ceil(MIB),
-            tr("利用可能"),
+        notes.push((
+            format!(
+                "{}　{} MiB　　{}　{available}",
+                tr("圧縮用メモリの目安"),
+                estimate.div_ceil(MIB),
+                tr("利用可能"),
+            ),
+            false,
         ));
         if compressed {
-            ui.weak(tr(
-                "全スレッドの LZMA2 と入力バッファ分です。出力や暗号化は含みません。",
+            notes.push((
+                tr("全スレッドの LZMA2 と入力バッファ分です。出力や暗号化は含みません。")
+                    .to_owned(),
+                false,
             ));
         }
         if self.available.is_some_and(|bytes| estimate > bytes) {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                tr("空きメモリを超える見込みです。辞書やスレッド数を減らしてください。"),
-            );
+            notes.push((
+                tr("空きメモリを超える見込みです。辞書やスレッド数を減らしてください。").to_owned(),
+                true,
+            ));
         }
     }
 }
 
-pub(super) fn available_memory() -> Option<u64> {
-    let mut status = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: dwLength を設定した書き込み可能な構造体を呼び出し中保持する。
-    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
-    Some(status.ullAvailPhys)
-}
+pub(crate) const LEVELS: [&str; 6] = ["無圧縮", "最速", "低", "標準", "高", "最高"];
+pub(crate) const DICTIONARIES: &[u32] = &[0, 1, 2, 4, 8, 16, 32, 64];
+pub(crate) const WORDS: &[u32] = &[0, 16, 24, 32, 48, 64, 128, 256];
 
+#[derive(Clone)]
 pub struct Options {
-    mode: Mode,
-    single: bool,
-    level: usize,
-    name: String,
+    pub(crate) mode: Mode,
+    pub(crate) single: bool,
+    pub(crate) level: usize,
+    pub(crate) name: String,
     default_name: Option<std::ffi::OsString>,
-    split: u32,
-    zip_threads: u32,
-    seven: super::seven::Settings,
-    resources: Option<Resources>,
-    choose_destination: bool,
-    collision: Collision,
-    password: Zeroizing<String>,
-    repeat: Zeroizing<String>,
-    allow_unicode_zip: bool,
+    pub(crate) split: u32,
+    pub(crate) zip_threads: u32,
+    pub(crate) seven: super::seven::Settings,
+    pub(crate) resources: Option<Resources>,
+    pub(crate) choose_destination: bool,
+    pub(crate) collision: Collision,
+    pub(crate) password: Zeroizing<String>,
+    pub(crate) repeat: Zeroizing<String>,
+    pub(crate) allow_unicode_zip: bool,
 }
 
 impl Options {
@@ -137,7 +150,7 @@ impl Options {
         self
     }
 
-    fn check_name(&self) -> std::io::Result<()> {
+    pub(crate) fn check_name(&self) -> std::io::Result<()> {
         let Some(extension) = self.mode.extension() else {
             return Ok(());
         };
@@ -179,8 +192,6 @@ impl Options {
         }
         let mut job = Job::new(self.effective_mode());
         if self.mode.packing() {
-            job.stem = (!self.name.is_empty()).then(|| self.name.into());
-            job.part_size = u64::from(self.split) * MIB;
             if let Mode::Seven(level) = job.mode {
                 job.seven = self.seven;
                 let settings = self.resources.as_ref().map_or(self.seven, |resources| {
@@ -197,10 +208,62 @@ impl Options {
             job.extraction.choose_destination = !self.single && self.choose_destination;
             job.extraction.collision = Some(self.collision);
         }
-        job.password = self.password;
+        job.configure(
+            self.password,
+            self.split,
+            (!self.name.is_empty()).then(|| self.name.into()),
+        );
         Some(job)
     }
 
+    // 各 UI で同じ設定値から計算する。警告は目安であり空きメモリの保証値ではない。
+    pub(crate) fn notes(&self, encrypted: bool) -> Vec<(String, bool)> {
+        let mut notes = Vec::new();
+        if self.level == 0 {
+            notes.push((
+                tr("無圧縮では辞書と圧縮用スレッドを使用しません。").into(),
+                false,
+            ));
+        }
+        match self.effective_mode() {
+            Mode::Zip(level) if level > 0 => {
+                notes.push((crate::language::fill(ZIP_HINT, level), false))
+            }
+            Mode::Seven(level) => {
+                let Some(resources) = self.resources.as_ref() else {
+                    return notes;
+                };
+                let settings = resources.resolve(self.seven, level, encrypted);
+                if level > 0 {
+                    let (encoder, _) = settings.encoder(level, encrypted);
+                    notes.push((
+                        format!(
+                            "LZMA2 · {} {} MiB · {} {} · {} {}",
+                            tr("辞書"),
+                            u64::from(encoder.dict_size) / MIB,
+                            tr("単語"),
+                            encoder.nice_len,
+                            tr("スレッド"),
+                            settings.threads.max(1)
+                        ),
+                        false,
+                    ));
+                    if self.seven.threads == 0 {
+                        notes.push((tr(SEVEN_AUTO_HINT).into(), false));
+                    }
+                }
+                resources.memory_notes(
+                    settings.estimated_bytes(level, encrypted),
+                    level > 0,
+                    &mut notes,
+                );
+            }
+            _ => {}
+        }
+        notes
+    }
+
+    #[cfg(feature = "egui")]
     fn fields(&mut self, ui: &mut egui::Ui, password_id: egui::Id, repeat_id: egui::Id) {
         let pack = self.mode.packing();
         if pack {
@@ -220,10 +283,7 @@ impl Options {
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr("圧縮レベル"));
-                for (level, label) in ["無圧縮", "最速", "低", "標準", "高", "最高"]
-                    .into_iter()
-                    .enumerate()
-                {
+                for (level, label) in LEVELS.into_iter().enumerate() {
                     ui.selectable_value(&mut self.level, level, tr(label));
                 }
             });
@@ -239,80 +299,53 @@ impl Options {
                     " MiB",
                 );
             });
-            if self.level == 0 {
-                ui.weak(tr("無圧縮では辞書と圧縮用スレッドを使用しません。"));
-                if matches!(self.mode, Mode::Seven(_)) {
-                    let resources = self.resources.get_or_insert_with(Resources::new);
-                    resources.refresh();
-                    resources.show_memory(
-                        ui,
-                        self.seven.estimated_bytes(0, !self.password.is_empty()),
-                        false,
-                    );
-                }
-            } else if let Mode::Zip(level) = self.effective_mode() {
-                let resources = self.resources.get_or_insert_with(Resources::new);
-                let count = resources
-                    .threads
-                    .len()
-                    .min(super::zip_parallel::MAX_THREADS as usize + 1);
-                ui.horizontal_wrapped(|ui| {
-                    choice(
-                        ui,
-                        "スレッド",
-                        &mut self.zip_threads,
-                        &resources.threads[..count],
-                        "自動",
-                        "",
-                    );
-                });
-                ui.weak(crate::language::fill(ZIP_HINT, level));
-            } else {
-                let resources = self.resources.get_or_insert_with(Resources::new);
+            let resources = self.resources.get_or_insert_with(Resources::new);
+            if matches!(self.mode, Mode::Seven(_)) {
                 resources.refresh();
-                let encrypted = !self.password.is_empty();
+            }
+            if self.level > 0 {
+                let thread_values = resources.thread_values(self.mode);
                 ui.horizontal_wrapped(|ui| {
-                    choice(
-                        ui,
-                        "辞書",
-                        &mut self.seven.dictionary,
-                        &[0, 1, 2, 4, 8, 16, 32, 64],
-                        "自動",
-                        " MiB",
-                    );
-                    choice(
-                        ui,
-                        "単語",
-                        &mut self.seven.word,
-                        &[0, 16, 24, 32, 48, 64, 128, 256],
-                        "自動",
-                        "",
-                    );
-                    choice(
-                        ui,
-                        "スレッド",
-                        &mut self.seven.threads,
-                        &resources.threads,
-                        if encrypted { "自動" } else { "自動 (1)" },
-                        "",
-                    );
+                    if matches!(self.mode, Mode::Zip(_)) {
+                        choice(
+                            ui,
+                            "スレッド",
+                            &mut self.zip_threads,
+                            thread_values,
+                            "自動",
+                            "",
+                        );
+                    } else {
+                        choice(
+                            ui,
+                            "辞書",
+                            &mut self.seven.dictionary,
+                            DICTIONARIES,
+                            "自動",
+                            " MiB",
+                        );
+                        choice(ui, "単語", &mut self.seven.word, WORDS, "自動", "");
+                        choice(
+                            ui,
+                            "スレッド",
+                            &mut self.seven.threads,
+                            thread_values,
+                            if self.password.is_empty() {
+                                "自動 (1)"
+                            } else {
+                                "自動"
+                            },
+                            "",
+                        );
+                    }
                 });
-                let level = SEVEN_LEVELS[self.level];
-                let settings = resources.resolve(self.seven, level, encrypted);
-                let (encoder, _) = settings.encoder(level, encrypted);
-                ui.weak(format!(
-                    "LZMA2 · {} {} MiB · {} {} · {} {}",
-                    tr("辞書"),
-                    u64::from(encoder.dict_size) / MIB,
-                    tr("単語"),
-                    encoder.nice_len,
-                    tr("スレッド"),
-                    settings.threads.max(1)
-                ));
-                if self.seven.threads == 0 {
-                    ui.weak(tr(SEVEN_AUTO_HINT));
+            }
+            for (message, warning) in self.notes(!self.password.is_empty()) {
+                if warning {
+                    ui.colored_label(ui.visuals().warn_fg_color, message);
+                } else {
+                    ui.weak(message);
                 }
-                resources.show_memory(ui, settings.estimated_bytes(level, encrypted), true);
             }
             if let Err(error) = self.check_name() {
                 ui.colored_label(ui.visuals().error_fg_color, tr(&error.to_string()));
@@ -381,6 +414,7 @@ impl Options {
         }
     }
 
+    #[cfg(feature = "egui")]
     pub fn show(&mut self, ui: &egui::Ui) -> Option<bool> {
         let mut answer = None;
         let password_id = egui::Id::unique("archive-password");
@@ -429,6 +463,7 @@ impl Options {
     }
 }
 
+#[cfg(feature = "egui")]
 fn choice(
     ui: &mut egui::Ui,
     label: &str,
@@ -459,6 +494,24 @@ fn choice(
 mod tests {
     use super::*;
 
+    #[test]
+    fn memory_warning_uses_resolved_settings_and_clears_on_mode_change() {
+        let mut dialog = Options::new(Mode::Seven(5), true);
+        dialog.resources = Some(Resources {
+            threads: (0..=4).collect(),
+            available: Some(2 * MIB),
+            sampled: Instant::now(),
+        });
+        let warns = |o: &Options| o.notes(true).iter().any(|(_, warning)| *warning);
+        assert!(warns(&dialog));
+        dialog.level = 0;
+        assert!(!warns(&dialog));
+        dialog.level = 3;
+        dialog.mode = Mode::Zip(3);
+        assert!(!warns(&dialog));
+    }
+
+    #[cfg(feature = "egui")]
     #[test]
     fn compression_display_uses_the_writer_level_and_actual_threads() {
         for (index, expected) in [0, 1, 3, 3, 7, 9].into_iter().enumerate() {
@@ -521,6 +574,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "egui")]
     #[test]
     fn compression_dialog_translates_options_and_input_errors() {
         let ctx = egui::Context::default();

@@ -3,11 +3,19 @@
 use crate::language::{fill, tr};
 mod notice;
 pub(crate) use notice::{IssueReport, completion, details, history_note};
-mod merge;
+mod merge {
+    // 通常版の画面と Plan を使うテストは通常版のみに接続する。
+    #[cfg(test)]
+    mod guard_tests;
+    mod safety;
+    include!("transfer/merge.rs");
+}
 mod paste;
 #[cfg(test)]
 mod replacement_tests;
 mod review;
+mod roots;
+mod routing;
 #[cfg(test)]
 pub(crate) mod source_tests;
 use crate::{
@@ -18,8 +26,10 @@ use crate::{
 };
 use eframe::egui::{self, Ui};
 use fast_explorer::shell::TransferProgress;
-use paste::{Mode, Routing};
-pub(crate) use paste::{Source, same_root};
+use paste::Routing;
+pub(crate) use paste::Source;
+pub(crate) use roots::same_root;
+use routing::Mode;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -192,11 +202,11 @@ impl Plan {
         let routing = Routing::new(&mut paths, &destination, moving, source);
         // 低速な転送先の照会やフォルダーの結合探索を始める前に、選択項目を固定する。
         let mut originals = Originals::selected(&paths, &progress);
-        if routing.mode == Mode::Move
+        if routing.mode != Mode::Copy
             && let [path] = paths.as_slice()
             && !progress.cancelled()
         {
-            // 競合がない単独移動でも、転送先の照会中に元が差し替わることがある。
+            // 単独の移動も転送先への問い合わせ中に同名の別物に変わり得る。
             originals.capture(path, &mut ParentCache::default());
         }
         Self::discover(paths, destination, routing, originals, progress)
@@ -221,18 +231,18 @@ impl Plan {
             empty_move: false,
             estimate: notice::Estimate::default(),
         };
-        if plan.routing.mode == Mode::Move && paths.len() == 1 && !plan.layout.progress.cancelled()
-        {
-            plan.drop_location = crate::journal::DropLocation::for_single_move(
-                &plan.destination,
-                &mut ParentCache::default(),
-            );
-            if plan.drop_location.is_none() {
-                plan.layout.blocked =
-                    Some(fill("{0} を確認できません。", plan.destination.display()));
-                return plan;
-            }
+        // キャンセル済みなら、低速な転送先への問い合わせも行わない。
+        if plan.layout.progress.cancelled() {
+            return plan;
         }
+        let Some(destination) = crate::journal::DropLocation::for_transfer(
+            &plan.destination,
+            &mut ParentCache::default(),
+        ) else {
+            plan.layout.blocked = Some(fill("{0} を確認できません。", plan.destination.display()));
+            return plan;
+        };
+        plan.drop_location = Some(destination.clone());
         for source in paths {
             if plan.layout.progress.cancelled() {
                 break;
@@ -243,6 +253,16 @@ impl Plan {
             };
             let target = plan.destination.join(name);
             let moving = plan.routing.mode.moves(&source, &target);
+            if originals
+                .entries
+                .get(&source)
+                .and_then(Option::as_ref)
+                .is_some_and(|item| !destination.accepts(item, plan.routing.by_root && moving))
+            {
+                plan.layout.blocked =
+                    Some(fill("{0} を確認できません。", plan.destination.display()));
+                break;
+            }
             let existing = if crate::file_drop::same_folder(&source, &target) {
                 None
             } else {
@@ -549,7 +569,7 @@ impl Plan {
         );
         Message::DropDone(Arc::new(Outcome {
             sources: self.routing.sources.clone(),
-            mixed: self.routing.mode == Mode::Mixed,
+            mixed: matches!(self.routing.mode, Mode::Mixed { .. }),
             destination: self.destination.clone(),
             result,
             issue_report: IssueReport::new(&completed.issues),
@@ -678,6 +698,31 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_before_prepare_skips_destination_lookup() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("資料");
+        std::fs::write(&source, b"original")?;
+        for moving in [false, true] {
+            let progress = Arc::new(TransferProgress::default());
+            progress.cancel();
+            let plan = Plan::prepare(
+                vec![source.clone()],
+                dir.path().join("未作成の転送先"),
+                moving,
+                Source::Explicit,
+                progress,
+            );
+            assert!(plan.drop_location.is_none() && plan.layout.blocked.is_none());
+            let Message::DropDone(outcome) = plan.start(true) else {
+                panic!("中止した転送は確認画面を開かない");
+            };
+            assert!(outcome.result.is_err() && outcome.history.is_empty());
+        }
+        assert_eq!(std::fs::read(source)?, b"original");
+        Ok(())
+    }
 
     #[test]
     fn cancelling_before_dispatch_preserves_source_and_destination() -> std::io::Result<()> {

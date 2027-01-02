@@ -1,12 +1,10 @@
+#[cfg(test)]
+use crate::preferences::colors::COLORS;
 use crate::{
     background::Design,
     dates::Format,
     language::Language,
-    preferences::{
-        BackgroundRefresh, Density, Preferences,
-        colors::{COLORS, Scheme},
-        menu,
-    },
+    preferences::{BackgroundRefresh, Density, Preferences, colors::Scheme, menu},
 };
 use eframe::egui::{Color32, ThemePreference};
 use serde_json::{Value, json};
@@ -47,44 +45,8 @@ pub fn read(d: &Value, p: &mut Preferences, design: &mut Design) {
             _ => ThemePreference::System,
         }
     }
-    let color = |key: &str| d[key].as_str().and_then(Scheme::rgb_code);
-    let main = color("ThemeColorCode");
-    let named = COLORS
-        .iter()
-        .find(|s| d["ThemeColorName"] == s.name || d["ThemeColorName"] == s.key);
-    let preset = COLORS
-        .iter()
-        .find(|s| Some(s.main) == main)
-        .or(named)
-        .copied()
-        .unwrap_or(p.scheme);
-    let primary = main.unwrap_or(preset.main);
-    let secondary = color("ThemeSecondaryColorCode").unwrap_or(preset.bar);
-    let third = color("ThemeThirdColorCode").unwrap_or_else(|| {
-        if primary == preset.main {
-            preset.secondary
-        } else {
-            // WPF の ThemeColor.CalculateLightColor と同じ白70%の補完。
-            let light = |channel: u8| ((u16::from(channel) * 3 + 255 * 7) / 10) as u8;
-            Color32::from_rgb(light(primary.r()), light(primary.g()), light(primary.b()))
-        }
-    });
-    if named.is_some()
-        || main.is_some()
-        || d.get("ThemeSecondaryColorCode").is_some()
-        || d.get("ThemeThirdColorCode").is_some()
-    {
-        p.scheme = Scheme::from_colors(primary, secondary, third);
-    }
-    let enumeration = |key: &str, names: &[&str]| {
-        super::unsigned(&d[key]).or_else(|| {
-            let name = d[key].as_str()?;
-            names
-                .iter()
-                .position(|n| n.eq_ignore_ascii_case(name))
-                .map(|i| i as u64)
-        })
-    };
+    p.scheme = Scheme::read_shared(d, p.scheme);
+    let enumeration = |key: &str, names: &[&str]| super::values::enumeration(&d[key], names);
     if let Some(v) = enumeration("DisplayDensity", &["Compact", "Standard", "Comfortable"]) {
         p.density = match v {
             0 => Density::Compact,

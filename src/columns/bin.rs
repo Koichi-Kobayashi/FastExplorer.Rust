@@ -4,15 +4,7 @@ use super::{Change, Column, Layout, MIN_WIDTH, Settings, shared};
 use crate::interop::{boolean, unsigned};
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Field {
-    Name,
-    Origin,
-    Deleted,
-    Size,
-    Kind,
-    Modified,
-}
+pub use crate::recycle_order::Field;
 
 impl Field {
     fn regular(self) -> Option<Column> {

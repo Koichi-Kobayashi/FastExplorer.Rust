@@ -2,7 +2,7 @@
 mod bin;
 pub(crate) mod shared;
 mod tag_path;
-use crate::language::tr;
+pub use crate::language::column_title as title;
 use crate::settings::{self, Save, Store};
 pub use bin::Field as BinField;
 use fast_explorer::entries::Column;
@@ -39,18 +39,6 @@ pub type Widths = [f32; COLUMNS.len()]; // 0 は未指定。フォルダー別�
 const LIMIT: usize = 10_000;
 // columns-v1.txt の最上位ビット。未指定の旧設定では状態列を既定で有効にする。
 const CLOUD_CONFIGURED: u8 = 1 << 7;
-
-pub fn title(column: Column) -> &'static str {
-    match column {
-        Column::Name => tr("名前"),
-        Column::Size => tr("サイズ"),
-        Column::Kind => tr("種類"),
-        Column::Modified => tr("更新日時"),
-        Column::Created => tr("作成日時"),
-        Column::Cloud => tr("状態"),
-        Column::Tags => tr("タグ"),
-    }
-}
 
 pub const MIN_WIDTH: f32 = 24.0;
 

@@ -2,52 +2,16 @@
 //! 仕分けやコマンドで明示された操作は変更しない。
 use super::*;
 use std::collections::BTreeSet;
-use std::os::windows::ffi::OsStrExt;
-use std::path::Component;
-use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 
-pub(crate) fn same_root(source: &Path, destination: &Path) -> bool {
-    // ドライブ文字、または UNC のサーバーと共有名までが比較対象。
-    // 判定できないときは元の項目を消さない。実際に共有へ接続する必要はない。
-    let (Some(Component::Prefix(a)), Some(Component::Prefix(b))) =
-        (source.components().next(), destination.components().next())
-    else {
-        return false;
-    };
-    if a == b || a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) {
-        return true;
-    }
-    if a.as_os_str().is_ascii() && b.as_os_str().is_ascii() {
-        return false;
-    }
-    // Unicode の共有名にも Windows の序数比較を使用する。判定失敗はコピー側に倒す。
-    let a: Vec<_> = a.as_os_str().encode_wide().collect();
-    let b: Vec<_> = b.as_os_str().encode_wide().collect();
-    unsafe { CompareStringOrdinal(&a, &b, true) == CSTR_EQUAL }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Mode {
-    Copy,
-    Move,
-    Mixed,
-}
+use super::routing::Request;
 
 impl Mode {
-    pub(super) fn moves(self, source: &Path, target: &Path) -> bool {
-        match self {
-            Self::Move => true,
-            Self::Copy => false,
-            Self::Mixed => same_root(source, target),
-        }
-    }
-
     // 同じ種類だけのときは元の Vec をそのまま渡す。混在時も各パスの所有権を移すだけ。
     pub(super) fn split(self, paths: Vec<PathBuf>, target: &Path) -> [(bool, Vec<PathBuf>); 2] {
         let (copies, moves) = match self {
             Self::Copy => (paths, vec![]),
             Self::Move => (vec![], paths),
-            Self::Mixed => paths.into_iter().partition(|p| !same_root(p, target)),
+            Self::Mixed { .. } => paths.into_iter().partition(|p| !self.moves(p, target)),
         };
         [(false, copies), (true, moves)]
     }
@@ -55,6 +19,7 @@ impl Mode {
 
 pub(super) struct Routing {
     pub mode: Mode,
+    pub by_root: bool,
     pub skipped: usize,
     pub sources: Vec<PathBuf>,
     // 結合で展開した子ではなく、クリップボードに載っていた最上位の移動項目。
@@ -71,40 +36,26 @@ pub(crate) enum Source {
 impl Routing {
     pub fn new(paths: &mut Vec<PathBuf>, destination: &Path, moving: bool, source: Source) -> Self {
         let mut sources = BTreeSet::new();
-        let mut copies = false;
         let mut originals = Vec::new();
         let count = paths.len();
-        if moving {
-            paths.retain(|path| {
-                if let Some(parent) = path.parent() {
-                    if !matches!(source, Source::Explicit) {
-                        if crate::file_drop::same_folder(parent, destination) {
-                            return false;
-                        }
-                        if !same_root(path, destination) {
-                            copies = true;
-                            return true;
-                        }
-                        if matches!(source, Source::Cut(_)) {
-                            originals.push(path.clone());
-                        }
-                    }
-                    if !sources.contains(parent) {
-                        sources.insert(parent.to_owned());
-                    }
-                }
-                true
-            });
-        }
-        let mode = if sources.is_empty() {
-            Mode::Copy
-        } else if copies {
-            Mode::Mixed
+        let request = if !moving {
+            Request::Copy
+        } else if matches!(source, Source::Explicit) {
+            Request::ExplicitMove
         } else {
-            Mode::Move
+            Request::ByRoot
         };
+        let mode = Mode::plan(paths, destination, request, |path, parent| {
+            if matches!(source, Source::Cut(_)) {
+                originals.push(path.to_owned());
+            }
+            if !sources.contains(parent) {
+                sources.insert(parent.to_owned());
+            }
+        });
         Self {
             mode,
+            by_root: request == Request::ByRoot,
             skipped: count - paths.len()
                 + match source {
                     Source::Drop(skipped) => skipped,
@@ -157,7 +108,13 @@ mod tests {
         let route = Routing::new(&mut paths, target, true, Source::Cut(7));
         assert_eq!(route.skipped, 1);
         assert_eq!(route.sources.len(), 2);
-        assert_eq!(route.mode, Mode::Mixed);
+        assert_eq!(
+            route.mode,
+            Mode::Mixed {
+                moves: 2,
+                copies: 1
+            }
+        );
         let [(false, copies), (true, moves)] = route.mode.split(paths, target) else {
             panic!()
         };
@@ -213,7 +170,13 @@ mod tests {
             vec![remote.clone(), local.clone()],
         ] {
             let route = Routing::new(&mut paths, target, true, Source::Drop(0));
-            assert_eq!(route.mode, Mode::Mixed);
+            assert_eq!(
+                route.mode,
+                Mode::Mixed {
+                    moves: 1,
+                    copies: 1
+                }
+            );
             assert_eq!(route.sources, [PathBuf::from(r"C:\元")]);
             assert!(!route.needs_receipts());
             assert!(!route.mode.moves(&remote.join("子"), target));

@@ -6,54 +6,18 @@ use crate::{
 };
 use eframe::egui::{self, Pos2, Ui};
 pub mod ole;
+mod paths;
+pub use paths::{blocked, same_folder};
 mod tab;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 pub(crate) use tab::TabProbe;
 use windows::Win32::{Foundation::HWND, Graphics::Gdi::ScreenToClient};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Effect {
-    Copy,
-    Move,
-}
-
-// 表示用の Effect と、複数のドライブが混在していても守る転送条件を分ける。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DragPolicy {
-    Copy,
-    ByDrive,
-    SameDriveOnly,
-}
+mod policy;
+pub use policy::{DragPolicy, Effect};
 
 impl DragPolicy {
-    pub fn from_keys(ctrl: bool, shift: bool, alt: bool, tab: bool) -> Option<Self> {
-        // WPF 同様、タブではリンク操作や別ドライブへの移動指定を受け付けない。
-        // 一覧での Ctrl+Shift は Ctrl を優先。Shift でも別ドライブの元は残す。
-        // 一覧でもリンク指定を同じドライブへの移動に読み替えない。
-        if (alt && !ctrl) || (tab && (alt || (ctrl && shift))) {
-            None
-        } else if ctrl {
-            Some(Self::Copy)
-        } else if tab && shift {
-            Some(Self::SameDriveOnly)
-        } else {
-            Some(Self::ByDrive)
-        }
-    }
-
-    pub fn effect(self, source: &Path, destination: &Path) -> Option<Effect> {
-        if !source.is_absolute() || !destination.is_absolute() {
-            None
-        } else if self == Self::Copy {
-            Some(Effect::Copy)
-        } else if crate::transfer::same_root(source, destination) {
-            Some(Effect::Move)
-        } else {
-            (self == Self::ByDrive).then_some(Effect::Copy)
-        }
-    }
-
     fn filter(self, paths: &mut Vec<PathBuf>, destination: &Path, tab: bool) -> usize {
         // 一覧では無効な項目だけをスキップ。タブは全件が有効な場合のみ処理する。
         let count = paths.len();
@@ -64,17 +28,6 @@ impl DragPolicy {
         }
         count - paths.len()
     }
-}
-
-pub fn same_folder(a: &Path, b: &Path) -> bool {
-    a == b || a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
-}
-
-pub fn blocked(path: &Path, destination: &Path) -> bool {
-    // 元の場所、自分自身、自分の配下への転送は受け付けない。
-    path.parent()
-        .is_none_or(|parent| same_folder(parent, destination))
-        || destination.ancestors().any(|dir| same_folder(dir, path))
 }
 
 // 準備が終わってWindowsに処理を渡した時点で印を付ける。
@@ -241,12 +194,12 @@ impl Transfer {
             failed.result = Err("転送をキャンセルしました".into());
         } else if paths.is_empty() {
             failed.result = Err("転送するファイルがありません".into());
-        } else if !destination.is_absolute()
+        } else if !paths::file_path(&destination)
             || paths.iter().any(|path| {
                 // コピーなら複製、切り取りならその項目だけスキップする。
                 let same_parent =
                     paste && path.parent().is_some_and(|p| same_folder(p, &destination));
-                !path.is_absolute() || (!same_parent && blocked(path, &destination))
+                !paths::file_path(path) || (!same_parent && blocked(path, &destination))
             })
         {
             failed.result = Err("元の場所や選択したフォルダーの中には移動できません".into());

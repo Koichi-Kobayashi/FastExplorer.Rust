@@ -2,7 +2,9 @@
 use super::*;
 use crate::network::Row as NetworkRow;
 use fast_explorer::navigation::{Virtual, virtual_place};
-use fast_explorer::shell::{NetworkCategory, NetworkItem};
+#[cfg(test)]
+use fast_explorer::shell::NetworkCategory;
+use fast_explorer::shell::NetworkItem;
 
 struct Tile<'a> {
     name: &'a str,
@@ -222,16 +224,7 @@ fn network_open(item: &NetworkItem) -> Message {
     }
 }
 
-fn network_info(kind: NetworkCategory) -> (&'static str, char) {
-    match kind {
-        NetworkCategory::Computer => ("コンピューター", '\u{e7f4}'),
-        NetworkCategory::Scanner => ("スキャナー", '\u{e8fe}'),
-        NetworkCategory::Printer => ("プリンター", '\u{e749}'),
-        NetworkCategory::Other => ("その他のデバイス", '\u{e772}'),
-        NetworkCategory::Multifunction => ("多機能デバイス", '\u{e749}'),
-        NetworkCategory::Share => ("共有フォルダー", '\u{e8b7}'),
-    }
-}
+use crate::network::network_info;
 
 fn network_rows(ui: &mut Ui, rows: &[NetworkRow], out: &mut Vec<Message>) {
     // 先に背景を登録し、行の上では行のメニューだけを開く。

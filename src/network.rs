@@ -61,6 +61,17 @@ pub enum Row {
     Entry(NetworkItem),
 }
 
+pub fn network_info(kind: NetworkCategory) -> (&'static str, char) {
+    match kind {
+        NetworkCategory::Computer => ("コンピューター", '\u{e7f4}'),
+        NetworkCategory::Scanner => ("スキャナー", '\u{e8fe}'),
+        NetworkCategory::Printer => ("プリンター", '\u{e749}'),
+        NetworkCategory::Other => ("その他のデバイス", '\u{e772}'),
+        NetworkCategory::Multifunction => ("多機能デバイス", '\u{e749}'),
+        NetworkCategory::Share => ("共有フォルダー", '\u{e8b7}'),
+    }
+}
+
 impl Row {
     pub fn category(&self) -> NetworkCategory {
         match self {
@@ -501,8 +512,11 @@ impl Browser {
         }
     }
 
-    pub fn activate(&mut self, target: NetworkItem, tab: u64, workers: &crate::worker::Workers) {
-        use crate::app::Message;
+    pub fn activate(
+        &mut self,
+        target: NetworkItem,
+        submit: impl FnOnce(Instant, NetworkItem) -> crate::worker::Task,
+    ) {
         if matches!(self.opening, Opening::Waiting(..))
             || !target.is_device()
             || !self.poll().is_some_and(|(rows, _)| {
@@ -514,21 +528,7 @@ impl Browser {
             return;
         }
         let start = Instant::now();
-        // 専用の低速処理キューを使う。応答待ちの間も通常のファイル操作を止めない。
-        workers.ctx().request_repaint_after(TIMEOUT);
-        self.opening = Opening::Waiting(
-            start,
-            workers.submit_home(
-                move |task| {
-                    let status = shell::open_network_device(&target, || {
-                        task.is_cancelled() || start.elapsed() >= TIMEOUT
-                    })
-                    .map_err(|e| e.to_string());
-                    Message::NetworkOpened(tab, start, status)
-                },
-                Message::NetworkOpened(tab, start, Err(String::new())),
-            ),
-        );
+        self.opening = Opening::Waiting(start, submit(start, target));
     }
 
     pub fn opened(&mut self, start: Instant, result: Result<(), String>) {

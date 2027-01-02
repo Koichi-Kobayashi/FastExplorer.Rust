@@ -3,6 +3,8 @@
 
 mod app;
 mod archive;
+#[path = "archive/egui.rs"]
+mod archive_ui;
 mod background;
 mod cloud;
 mod columns;
@@ -20,6 +22,7 @@ mod overlay;
 mod preferences;
 mod preview;
 mod properties;
+mod recycle_order;
 mod session;
 mod settings;
 mod store_restart;

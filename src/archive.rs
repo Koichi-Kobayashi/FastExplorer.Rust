@@ -1,18 +1,17 @@
 //! ZIP・7zの入出力。作業用の一時フォルダーで全件を処理し、成功した結果だけを公開する。
-mod extraction;
+pub(crate) mod extraction;
 mod input;
-mod options;
-mod outcome;
-mod overwrite;
+pub(crate) mod options;
+pub(crate) mod outcome;
+pub(crate) mod overwrite;
 mod preflight;
 mod seven;
 mod volumes;
 mod zip_parallel;
-use crate::app::SelectedPaths;
 use fast_explorer::shell::{publish_unique, validate_name};
 use input::{Folders, Input};
 pub use options::Options;
-pub(crate) use preflight::invalid_header;
+pub use preflight::invalid_header;
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
@@ -91,7 +90,7 @@ pub struct Job {
     zip_threads: u32,
     active_threads: std::sync::atomic::AtomicU32,
     seven: seven::Settings,
-    extraction: extraction::Settings,
+    pub(crate) extraction: extraction::Settings,
     output: outcome::Published,
     stem: Option<OsString>,
     pub split_total: AtomicU64,
@@ -138,7 +137,21 @@ impl Job {
             current: Default::default(),
         }
     }
-    pub(crate) fn current_item(&self) -> Option<String> {
+    /// 書庫形式と選択項目に依存しない共通の入力。出力名は書き出し前にも検査する。
+    pub fn configure(
+        &mut self,
+        password: zeroize::Zeroizing<String>,
+        part_mib: u32,
+        stem: Option<OsString>,
+    ) {
+        self.password = password;
+        if self.mode.packing() {
+            self.part_size = u64::from(part_mib) * 1024 * 1024;
+            self.stem = stem;
+        }
+    }
+
+    pub fn current_item(&self) -> Option<String> {
         let name = self.current.try_lock().ok()?;
         (!name.is_empty()).then(|| name.clone())
     }
@@ -154,7 +167,7 @@ impl Job {
             current.push_str(&name[name.ceil_char_boundary(name.len() - 1024)..]);
         }
     }
-    pub(crate) fn compression_threads(&self) -> Option<u32> {
+    pub fn compression_threads(&self) -> Option<u32> {
         match self.mode {
             Mode::Zip(1..) | Mode::Seven(1..) => Some(self.active_threads.load(Relaxed)),
             _ => None,
@@ -177,9 +190,10 @@ impl Job {
         Ok(())
     }
 
-    pub fn run(
+    /// 選択した項目を UI 固有のデータ型から切り離してワーカーで処理する。
+    pub fn run_paths(
         self: &std::sync::Arc<Self>,
-        paths: SelectedPaths,
+        paths: Vec<PathBuf>,
         owner: fast_explorer::shell::picker::Owner,
     ) -> Result<Option<OsString>, String> {
         // パスやOSの詳細を含むエラーは、値を埋め込む前に固定文言だけを翻訳する。
@@ -188,10 +202,9 @@ impl Job {
 
     fn execute(
         self: &std::sync::Arc<Self>,
-        paths: SelectedPaths,
+        paths: Vec<PathBuf>,
         owner: fast_explorer::shell::picker::Owner,
     ) -> Result<Option<OsString>, String> {
-        let paths = paths.collect();
         if !self.mode.packing() {
             self.enable_prompts();
         }
