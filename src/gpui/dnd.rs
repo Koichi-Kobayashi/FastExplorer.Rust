@@ -3,16 +3,19 @@
 use super::{Explorer, model::Tab, operations::Command, view::Palette};
 pub(super) mod inbound;
 use crate::language::{item_count, tr};
-use crate::transfer as roots;
+#[path = "../file_drop/policy.rs"]
+mod policy;
 use fast_explorer::shell::menu::Prepared;
 use gpui::{
     Bounds, Context, Div, ExternalPaths, Modifiers, Pixels, Point, Stateful, Window, div,
     prelude::*, px, rgb,
 };
+use policy::{DragPolicy, Effect as Intent};
 use std::{
     cell::{Cell, RefCell},
     os::windows::ffi::OsStrExt,
     path::{Component, Path, PathBuf, Prefix},
+    rc::Rc,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -36,6 +39,7 @@ pub(super) struct FileDrag {
     source: Cell<Option<Source>>,
     paths: RefCell<Arc<Vec<PathBuf>>>,
     hover: RefCell<Hover>,
+    preview: Preview,
     ticket: RefCell<Option<Arc<()>>>,
 }
 
@@ -94,17 +98,52 @@ struct DragLabel {
     count: usize,
     palette: Palette,
     external: bool,
+    preview: Preview,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Intent {
-    Copy,
-    Move,
+// 一覧からの内部ドラッグは同じ親の項目だけなので、表示には先頭のルートだけで足りる。
+// ペインをまたいで古い表示を使わないよう、ポインター位置も一緒に記録する。
+#[derive(Clone, Default)]
+struct Preview(Rc<Cell<Option<HoverEffect>>>);
+
+#[derive(Clone, Copy)]
+struct HoverEffect {
+    point: Point<Pixels>,
+    tab: bool,
+    same_root: bool,
 }
 
-// Alt を押して開始した外向きの操作はここに来ない。開始後の Alt や Ctrl+Shift は
-// リンクを意味するため、タブでも一覧でも勝手にコピーや移動へ変更しない。
-fn internal_intent(m: Modifiers) -> Option<Intent> {
+impl FileDrag {
+    fn preview(&self, point: Point<Pixels>, folder: &Path, tab: bool) {
+        self.preview
+            .0
+            .set(self.paths.borrow().first().map(|source| HoverEffect {
+                point,
+                tab,
+                same_root: crate::transfer::same_root(source, folder),
+            }));
+    }
+}
+
+impl HoverEffect {
+    fn action(self, m: Modifiers) -> Option<Intent> {
+        DragPolicy::from_keys(m.control, m.shift, m.alt, self.tab)?.for_root(self.same_root)
+    }
+}
+
+// Move は移動する項目を一つ以上含む。実行時にも項目ごとにルートを再判定する。
+fn batch_intent(paths: &[PathBuf], folder: &Path, policy: DragPolicy) -> Option<Intent> {
+    let mut intent = Intent::Copy;
+    for path in paths {
+        if policy.effect(path, folder)? == Intent::Move {
+            intent = Intent::Move;
+        }
+    }
+    (!paths.is_empty()).then_some(intent)
+}
+
+// 他アプリへの送信は宛先パスが分からないため、明示したときだけ移動を許可する。
+fn export_intent(m: Modifiers) -> Option<Intent> {
     match (m.alt, m.control, m.shift) {
         (true, _, _) | (_, true, true) => None,
         (_, _, true) => Some(Intent::Move),
@@ -144,7 +183,12 @@ enum Payload<'a> {
 }
 
 impl Payload<'_> {
-    fn accept(self, folder: &Path, modifiers: Modifiers) -> Option<(Vec<PathBuf>, Intent)> {
+    fn accept(
+        self,
+        folder: &Path,
+        modifiers: Modifiers,
+        tab: bool,
+    ) -> Option<(Vec<PathBuf>, Intent)> {
         if SENDING.get() {
             return None;
         }
@@ -153,8 +197,10 @@ impl Payload<'_> {
                 if drag.source.get().is_some_and(|s| s.external_only) {
                     return None;
                 }
-                let action = internal_intent(modifiers)?;
+                let policy =
+                    DragPolicy::from_keys(modifiers.control, modifiers.shift, modifiers.alt, tab)?;
                 let paths = Arc::unwrap_or_clone(drag.paths.take());
+                let action = batch_intent(&paths, folder, policy)?;
                 allowed(&paths, folder).then_some((paths, action))
             }
             // GPUI の修飾キーでは移動を判定しない。OLE が検証した要求だけを後で採用する。
@@ -169,12 +215,20 @@ impl Render for DragLabel {
         let modifiers = window.modifiers();
         let action = if self.external {
             tr("外部へコピー")
-        } else {
-            match internal_intent(modifiers) {
+        } else if let Some(target) = self
+            .preview
+            .0
+            .get()
+            .filter(|h| h.point == window.mouse_position())
+        {
+            match target.action(modifiers) {
                 Some(Intent::Move) => tr("移動"),
                 Some(Intent::Copy) => tr("コピー"),
                 None => tr("ドロップ不可"),
             }
+        } else {
+            // ドロップ先を離れたら直前の操作名を残さない。
+            ""
         };
         let p = self.palette;
         div()
@@ -191,6 +245,8 @@ impl Render for DragLabel {
                     .bg(rgb(p.select))
                     .child(if self.count == 0 {
                         tr("選択済みの項目からドラッグしてください").to_owned()
+                    } else if action.is_empty() {
+                        item_count(self.count)
                     } else {
                         format!("{}  ·  {action}", item_count(self.count))
                     }),
@@ -317,7 +373,7 @@ impl Source {
         if self.external_only {
             Some(Intent::Copy)
         } else {
-            internal_intent(modifiers)
+            export_intent(modifiers)
         }
     }
 }
@@ -471,6 +527,7 @@ impl Explorer {
                 count,
                 palette: p,
                 external,
+                preview: drag.preview.clone(),
             })
         })
     }
@@ -554,6 +611,11 @@ impl Explorer {
             && self.tab_accepts_drop();
         let timer = match payload {
             Payload::Internal(drag) => {
+                if bounds.contains(&event.event.position)
+                    && self.tab_strip().contains(&event.event.position)
+                {
+                    drag.preview(event.event.position, folder, true);
+                }
                 let eligible = inside
                     && !drag.paths.borrow().is_empty()
                     && !drag.source.get().is_some_and(|s| s.external_only);
@@ -666,6 +728,20 @@ impl Explorer {
         } else {
             rgb(p.hover)
         };
+        // フォルダー行も一覧と同じルート。行ごとのハンドラーは追加しない。
+        let element = if row.is_none() {
+            element.on_drag_move(cx.listener(
+                |this, event: &gpui::DragMoveEvent<FileDrag>, _, _| {
+                    if event.bounds.contains(&event.event.position)
+                        && let Some(drag) = event.dragged_item().downcast_ref::<FileDrag>()
+                    {
+                        drag.preview(event.event.position, this.tab().path(), false);
+                    }
+                },
+            ))
+        } else {
+            element
+        };
         element
             .drag_over::<FileDrag>(move |style, _, _, _| style.bg(highlight))
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(highlight))
@@ -710,7 +786,7 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         let external = matches!(payload, Payload::External(_));
-        let Some((paths, action)) = payload.accept(&folder, window.modifiers()) else {
+        let Some((paths, action)) = payload.accept(&folder, window.modifiers(), tab) else {
             return;
         };
         if external {
@@ -762,31 +838,46 @@ mod tests {
     }
 
     #[test]
-    fn internal_tab_and_list_agree_on_copy_move_and_unsupported_links() {
-        let folder = Path::new(r"C:\先");
-        let paths = [PathBuf::from(r"C:\元\資料.txt")];
-        for bits in 0..8 {
-            let m = Modifiers {
-                control: bits & 1 != 0,
-                shift: bits & 2 != 0,
-                alt: bits & 4 != 0,
-                ..Default::default()
-            };
-            let drag = FileDrag::default();
-            drag.paths.replace(Arc::new(paths.to_vec()));
-            let expected = match bits {
-                0 | 1 => Some(Intent::Copy),
-                2 => Some(Intent::Move),
-                _ => None,
-            };
-            assert_eq!(
-                Payload::Internal(&drag).accept(folder, m).map(|(_, a)| a),
-                expected
-            );
-            assert_eq!(
-                Payload::External(&paths).accept(folder, m).unwrap().1,
-                Intent::Copy
-            );
+    fn internal_list_and_tab_match_native_policy_and_preview_across_roots() {
+        for tab in [false, true] {
+            for (destination, same_root) in [
+                (r"C:\先", true),
+                (r"D:\先", false),
+                (r"\\server\共有\先", false),
+            ] {
+                let folder = Path::new(destination);
+                for bits in 0..8 {
+                    let m = Modifiers {
+                        control: bits & 1 != 0,
+                        shift: bits & 2 != 0,
+                        alt: bits & 4 != 0,
+                        ..Default::default()
+                    };
+                    let drag = FileDrag::default();
+                    let paths = vec![PathBuf::from(r"C:\元\資料.txt")];
+                    drag.paths.replace(Arc::new(paths.clone()));
+                    drag.preview(Point::default(), folder, tab);
+                    let expected = match bits {
+                        1 => Some(Intent::Copy),
+                        3 | 5 | 7 if !tab => Some(Intent::Copy),
+                        2 if tab && !same_root => None,
+                        0 | 2 if same_root => Some(Intent::Move),
+                        0 | 2 => Some(Intent::Copy),
+                        _ => None,
+                    };
+                    assert_eq!(drag.preview.0.get().unwrap().action(m), expected);
+                    assert_eq!(
+                        Payload::Internal(&drag)
+                            .accept(folder, m, tab)
+                            .map(|(_, a)| a),
+                        expected
+                    );
+                    assert_eq!(
+                        Payload::External(&paths).accept(folder, m, tab).unwrap().1,
+                        Intent::Copy
+                    );
+                }
+            }
         }
     }
 
@@ -806,7 +897,7 @@ mod tests {
         assert!(!fits_hdrop(&[], MAX_HDROP));
         assert!(
             Payload::External(&paths)
-                .accept(Path::new(r"D:\先"), Modifiers::default())
+                .accept(Path::new(r"D:\先"), Modifiers::default(), false)
                 .is_some()
         );
     }
@@ -815,8 +906,9 @@ mod tests {
     fn external_drop_rejects_self_export_and_invalid_batches() {
         let folder = Path::new(r"D:\先");
         let good = PathBuf::from(r"\\?\C:\資料\受領済み.pdf");
-        let accept =
-            |paths: &[PathBuf]| Payload::External(paths).accept(folder, Modifiers::default());
+        let accept = |paths: &[PathBuf]| {
+            Payload::External(paths).accept(folder, Modifiers::default(), false)
+        };
         SENDING.set(true);
         let result = accept(std::slice::from_ref(&good));
         SENDING.set(false);
@@ -870,7 +962,7 @@ mod tests {
             .replace(Arc::new(vec![PathBuf::from(r"C:\元\資料.txt")]));
         assert!(
             Payload::Internal(&drag)
-                .accept(Path::new(r"D:\先"), shift)
+                .accept(Path::new(r"D:\先"), shift, true)
                 .is_none()
         );
         let normal = Source {

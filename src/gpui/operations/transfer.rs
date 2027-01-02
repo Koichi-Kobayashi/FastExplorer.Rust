@@ -91,12 +91,12 @@ enum Mode {
 }
 
 impl Mode {
-    // 切り取りは項目単位で判定する。仕分けで明示した移動には適用しない。
+    // 切り取りとドロップは項目単位で判定する。仕分けで明示した移動には適用しない。
     fn route(paths: &mut Vec<PathBuf>, folder: &Path, cut: bool, origin: Origin) -> Self {
         if !cut {
             return Self::Copy;
         }
-        if !matches!(origin, Origin::Clipboard(_)) {
+        if origin == Origin::ConfirmedSort {
             return Self::Move;
         }
         let mut moves = 0;
@@ -1015,6 +1015,11 @@ mod tests {
     #[test]
     #[ignore = "FAST_EXPLORER_TEST_SECOND_VOLUME に別ドライブの検証先を指定"]
     fn mixed_cut_preserves_remote_source_and_replays_both_operations() -> io::Result<()> {
+        check_mixed_transfer(Origin::Clipboard(0))?;
+        check_mixed_transfer(Origin::Drop)
+    }
+
+    fn check_mixed_transfer(origin: Origin) -> io::Result<()> {
         let here = tempfile::tempdir()?;
         let other =
             tempfile::tempdir_in(std::env::var_os("FAST_EXPLORER_TEST_SECOND_VOLUME").unwrap())?;
@@ -1027,13 +1032,42 @@ mod tests {
         std::fs::write(&local, b"move")?;
         std::fs::write(&remote, b"copy")?;
         std::fs::write(&kept, b"stay")?;
-        let paths = vec![kept.clone(), remote.clone(), local.clone()];
+        let paths = vec![remote.clone(), local.clone()];
+        let effect = if origin == Origin::Drop {
+            let mut parents = ParentCache::default();
+            let expected: Vec<_> = paths
+                .iter()
+                .map(|p| TransferSource::capture(p, &mut parents).unwrap())
+                .collect();
+            let Ok(Effect::Ask(Question::Transfer(mut plan))) =
+                Paste::prepare_external_move(paths, dest.clone(), &expected, Arc::default())
+            else {
+                panic!("外部からの移動は確認が必要")
+            };
+            assert_eq!(
+                plan.mode,
+                Mode::Mixed {
+                    moves: 1,
+                    copies: 1
+                }
+            );
+            let (_, summary, verb) = plan.question();
+            assert_eq!(verb, "続行");
+            assert!(summary.contains(tr("移動")) && summary.contains(tr("コピー")));
+            assert!(local.exists() && remote.exists());
+            assert!(plan.advance());
+            plan.execute().unwrap()
+        } else {
+            let mut paths = paths;
+            paths.push(kept.clone());
+            Paste::prepare(paths, dest.clone(), true, origin).unwrap()
+        };
         let Effect::Changed {
             record,
             folders,
             note,
             ..
-        } = Paste::prepare(paths, dest.clone(), true, Origin::Clipboard(0)).unwrap()
+        } = effect
         else {
             panic!("混在する項目を転送")
         };

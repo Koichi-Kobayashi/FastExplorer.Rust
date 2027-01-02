@@ -145,17 +145,14 @@ struct Submission {
 }
 impl gpui::Global for Submission {}
 
-// 通常版と同様、別ドライブの元ファイルは削除しない。GPUI 版の確認画面は
-// 一括で一種類の操作を確認するため、混在時は全件をコピーとして提示する。
+// Shift で一覧に受け入れた場合は送信元ごとに判定する。混在時も移動前の照合を省かない。
 fn move_intent(paths: &[PathBuf], folder: &Path, tab: bool, can_copy: bool) -> Option<Intent> {
-    if paths
-        .iter()
-        .all(|path| super::roots::same_root(path, folder))
-    {
-        Some(Intent::Move)
+    let policy = if tab || !can_copy {
+        super::DragPolicy::SameDriveOnly
     } else {
-        (!tab && can_copy).then_some(Intent::Copy)
-    }
+        super::DragPolicy::ByDrive
+    };
+    super::batch_intent(paths, folder, policy)
 }
 
 impl Submission {

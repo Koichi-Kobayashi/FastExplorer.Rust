@@ -14,48 +14,10 @@ use std::sync::Arc;
 pub(crate) use tab::TabProbe;
 use windows::Win32::{Foundation::HWND, Graphics::Gdi::ScreenToClient};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Effect {
-    Copy,
-    Move,
-}
-
-// 表示用の Effect と、複数のドライブが混在していても守る転送条件を分ける。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DragPolicy {
-    Copy,
-    ByDrive,
-    SameDriveOnly,
-}
+mod policy;
+pub use policy::{DragPolicy, Effect};
 
 impl DragPolicy {
-    pub fn from_keys(ctrl: bool, shift: bool, alt: bool, tab: bool) -> Option<Self> {
-        // WPF 同様、タブではリンク操作や別ドライブへの移動指定を受け付けない。
-        // 一覧での Ctrl+Shift は Ctrl を優先。Shift でも別ドライブの元は残す。
-        // 一覧でもリンク指定を同じドライブへの移動に読み替えない。
-        if (alt && !ctrl) || (tab && (alt || (ctrl && shift))) {
-            None
-        } else if ctrl {
-            Some(Self::Copy)
-        } else if tab && shift {
-            Some(Self::SameDriveOnly)
-        } else {
-            Some(Self::ByDrive)
-        }
-    }
-
-    pub fn effect(self, source: &Path, destination: &Path) -> Option<Effect> {
-        if !source.is_absolute() || !destination.is_absolute() {
-            None
-        } else if self == Self::Copy {
-            Some(Effect::Copy)
-        } else if crate::transfer::same_root(source, destination) {
-            Some(Effect::Move)
-        } else {
-            (self == Self::ByDrive).then_some(Effect::Copy)
-        }
-    }
-
     fn filter(self, paths: &mut Vec<PathBuf>, destination: &Path, tab: bool) -> usize {
         // 一覧では無効な項目だけをスキップ。タブは全件が有効な場合のみ処理する。
         let count = paths.len();

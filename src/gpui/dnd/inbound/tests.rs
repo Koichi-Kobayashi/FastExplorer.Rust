@@ -14,8 +14,14 @@ fn shift_never_removes_a_source_on_a_different_drive_or_share() {
         move_intent(&mixed[..1], folder, true, false),
         Some(Intent::Move)
     );
+    assert_eq!(
+        move_intent(&mixed[1..], folder, false, true),
+        Some(Intent::Copy)
+    );
+    for paths in [mixed.clone(), [mixed[1].clone(), mixed[0].clone()]] {
+        assert_eq!(move_intent(&paths, folder, false, true), Some(Intent::Move));
+    }
     for paths in [&mixed[..], &mixed[1..]] {
-        assert_eq!(move_intent(paths, folder, false, true), Some(Intent::Copy));
         assert_eq!(move_intent(paths, folder, true, true), None);
         assert_eq!(move_intent(paths, folder, false, false), None);
     }
