@@ -13,6 +13,13 @@ pub(super) struct Plan {
 const UNSAFE: &str = "結合する項目を確認できないため中止しました。";
 const LIMIT: &str = "結合の確認上限を超えました。小分けに転送してください。";
 
+#[derive(Default)]
+struct Batch {
+    fresh: Vec<PathBuf>,
+    both: Vec<PathBuf>,
+    replace: Vec<Replacement>,
+}
+
 impl Plan {
     pub(super) fn inspect(
         paths: &[PathBuf],
@@ -69,18 +76,35 @@ impl Plan {
             .iter()
             .filter(|row| row.choice == Choice::Skip)
             .count();
-        let verb = if paste.mode == Mode::Move {
-            "移動"
-        } else {
-            "コピー"
+        let (verb, summary) = match paste.mode {
+            Mode::Mixed { copies, moves } => (
+                "続行",
+                format!(
+                    "{} {} / {} {}",
+                    tr("コピー"),
+                    crate::language::item_count(copies),
+                    tr("移動"),
+                    crate::language::item_count(moves)
+                ),
+            ),
+            mode => {
+                let verb = if mode == Mode::Move {
+                    "移動"
+                } else {
+                    "コピー"
+                };
+                (
+                    verb,
+                    format!(
+                        "{} {}",
+                        tr(verb),
+                        crate::language::item_count(paste.paths.len() - skipped)
+                    ),
+                )
+            }
         };
-        let mut description = format!(
-            "{} {}　{}",
-            tr(verb),
-            crate::language::item_count(paste.paths.len() - skipped),
-            fill("スキップ {0} 件", skipped)
-        );
-        if paste.mode == Mode::Move {
+        let mut description = format!("{}　{}", summary, fill("スキップ {0} 件", skipped));
+        if paste.mode != Mode::Copy {
             description.push('\n');
             description.push_str(tr("結合後に空になった移動元のフォルダーだけを整理します。"));
         }
@@ -207,7 +231,7 @@ impl Paste {
                     return Err(UNSAFE.into());
                 }
                 let row = Conflict::inspect(self.paths.len(), &source, &target, true, &mut parents);
-                if (self.mode == Mode::Move && row.parents.is_none())
+                if (self.mode.moves(&source, &target) && row.parents.is_none())
                     || !existing.insert(row.to.ok_or(UNSAFE)?)
                 {
                     return Err(UNSAFE.into());
@@ -215,6 +239,18 @@ impl Paste {
                 self.conflicts.push(row);
             }
             self.paths.push(source);
+        }
+        // 最初の件数は親の数。結合後の選択・スキップは子の件数で数え直す。
+        if matches!(self.mode, Mode::Mixed { .. }) {
+            let moves = self
+                .paths
+                .iter()
+                .filter(|p| self.mode.moves(p, &self.folder))
+                .count();
+            self.mode = Mode::Mixed {
+                moves,
+                copies: self.paths.len() - moves,
+            };
         }
         plan.layout.validate(self.mode)?;
         plan.active = true;
@@ -233,7 +269,7 @@ impl Paste {
         }
         let plan = self.merge.filter(|m| m.active).ok_or(UNSAFE)?;
         let mode = self.mode;
-        let moving = mode == Mode::Move;
+        let moving = mode != Mode::Copy;
         plan.layout.validate(mode)?;
         let sources = self.sources;
         let check: shell::SourceCheck = Arc::new(move |path| {
@@ -256,17 +292,21 @@ impl Paste {
         let mut folders = HashSet::from([self.folder.clone()]);
         for (source, target) in &plan.roots {
             folders.insert(target.clone());
-            if moving {
+            if mode.moves(source, target) {
                 folders.insert(source.clone());
                 folders.insert(source.parent().ok_or(UNSAFE)?.to_owned());
             }
         }
         let empty_tree = moving && self.paths.is_empty();
-        let (mut fresh, mut both, mut replace) = (Vec::new(), Vec::new(), Vec::new());
+        let mut copies = Batch::default();
+        let mut moves = Batch::default();
+        let total = self.paths.len();
         let mut skipped = 0;
         for (index, path) in self.paths.into_iter().enumerate() {
             check_cancel(&self.progress)?;
             let target = plan.destination(&path)?;
+            let moving = mode.moves(&path, &target);
+            let batch = if moving { &mut moves } else { &mut copies };
             folders.insert(target.parent().ok_or(UNSAFE)?.to_owned());
             if moving {
                 folders.insert(path.parent().ok_or(UNSAFE)?.to_owned());
@@ -279,10 +319,10 @@ impl Paste {
                 match row.choice {
                     Choice::Pending => return Err(UNSAFE.into()),
                     Choice::Skip => skipped += 1,
-                    Choice::Both => both.push(path),
+                    Choice::Both => batch.both.push(path),
                     Choice::Replace => {
                         let proof = row.proof.ok_or(UNSAFE)?;
-                        replace.push(
+                        batch.replace.push(
                             proof
                                 .lock(&path, &target, moving)
                                 .map_err(|e| format!("{UNSAFE} {e}"))?,
@@ -293,15 +333,16 @@ impl Paste {
                 if !matches!(target.symlink_metadata(),Err(e) if e.kind()==ErrorKind::NotFound) {
                     return Err(UNSAFE.into());
                 }
-                fresh.push(path);
+                batch.fresh.push(path);
             }
         }
-        if rows.next().is_some() || replace.len() != self.replacements {
+        if rows.next().is_some() || moves.replace.len() + copies.replace.len() != self.replacements
+        {
             return Err(UNSAFE.into());
         }
         // 競合照合用の親ハンドルを解放する。送出と整理の直前に共通処理が再度固定する。
         drop(guards);
-        if !empty_tree && fresh.is_empty() && both.is_empty() && replace.is_empty() {
+        if !empty_tree && skipped == total {
             return Ok(Effect::Notice(fill("{0} 件をスキップしました", skipped)));
         }
         // 置換対象を全件ロックし終えてから書き出し、途中失敗でも公開済みの履歴だけ残す。
@@ -310,15 +351,23 @@ impl Paste {
             track_moves: moving,
             ..Default::default()
         };
+        // 別ドライブへのコピーを先に行う。コピーで失敗した場合は移動に入らない。
+        // 途中まで完了した分も操作別に報告し、履歴は全体を一回で戻せるようにする。
+        let mut moved_from = None;
         let outcome = (|| {
-            for item in replace {
-                check_cancel(&self.progress)?;
-                done.replace(item, &self.folder, &plan.layout.progress)?;
+            for (moving, batch) in [(false, copies), (true, moves)] {
+                if moving {
+                    moved_from = Some((done.confirmed, done.history.len()));
+                }
+                for item in batch.replace {
+                    check_cancel(&self.progress)?;
+                    done.replace(item, &self.folder, &plan.layout.progress)?;
+                }
+                plan.layout
+                    .transfer(&batch.fresh, &self.folder, moving, false, &mut done)?;
+                plan.layout
+                    .transfer(&batch.both, &self.folder, moving, true, &mut done)?;
             }
-            plan.layout
-                .transfer(&fresh, &self.folder, moving, false, &mut done)?;
-            plan.layout
-                .transfer(&both, &self.folder, moving, true, &mut done)?;
             // 元の空フォルダーを子から親の順に整理する。移動中の追加やスキップで
             // 中身が残った階層は維持し、復元できるものだけを履歴へ追加する。
             if moving {
@@ -338,29 +387,45 @@ impl Paste {
                 }
             }
         }
-        let remaining = moving && completed_roots.len() < plan.roots.len();
+        let remaining = moving
+            && completed_roots.len()
+                < plan
+                    .roots
+                    .iter()
+                    .filter(|(from, to)| mode.moves(from, to))
+                    .count();
         if let Some(sequence) = self.sequence
             && !completed_roots.is_empty()
         {
             crate::cut::COMPLETED.mark(sequence, completed_roots, clipboard::clipboard_sequence);
-            if !remaining
+            if mode == Mode::Move
+                && !remaining
                 && outcome.is_ok()
                 && self.excluded == 0
                 && skipped == 0
-                && done.confirmed == fresh.len() + both.len() + self.replacements
+                && done.confirmed == total
             {
                 clipboard::complete_cut(sequence);
             }
         }
         // 途中まで成功した場合も履歴を確定する。空の親はファイルの件数に含めない。
         let removed = done.removed.len();
+        let (copied, copy_steps) = moved_from.unwrap_or((done.confirmed, done.history.len()));
         done.finish_history();
-        let mut note = transfer_note(
-            moving,
-            done.confirmed,
-            done.confirmed
-                .saturating_sub(done.history.len().saturating_sub(removed)),
-        );
+        let moved = done.confirmed - copied;
+        let move_steps = done.history.len().saturating_sub(removed + copy_steps);
+        let mut parts = Vec::new();
+        if copied > 0 || mode == Mode::Copy {
+            parts.push(transfer_note(
+                false,
+                copied,
+                copied.saturating_sub(copy_steps),
+            ));
+        }
+        if moved > 0 || parts.is_empty() {
+            parts.push(transfer_note(true, moved, moved.saturating_sub(move_steps)));
+        }
+        let mut note = parts.join(" / ");
         if removed > 0 {
             note.push_str(" / ");
             note.push_str(&fill("空の移動元フォルダーを {0} 件整理しました", removed));
@@ -437,6 +502,74 @@ mod tests {
             )?;
         }
         Ok((root, [a, b], dest))
+    }
+
+    #[test]
+    #[ignore = "別の固定ドライブに新しい試験専用ディレクトリを作成"]
+    fn mixed_folder_merge_preserves_copy_source_and_replays_both_drives() -> io::Result<()> {
+        let (_root, local, to) = move_pair()?;
+        let dest = to.parent().unwrap();
+        let other =
+            tempfile::tempdir_in(std::env::var_os("FAST_EXPLORER_TEST_SECOND_VOLUME").unwrap())?;
+        assert!(!crate::transfer::same_root(dest, other.path()));
+        let remote = other.path().join("画像");
+        let out = dest.join("画像");
+        for folder in [&remote, &out] {
+            fs::create_dir(folder)?;
+        }
+        fs::write(local.join("月別/移動.txt"), b"move")?;
+        fs::write(remote.join("複製.txt"), b"copy")?;
+        fs::write(remote.join("同名.txt"), b"new")?;
+        fs::write(out.join("同名.txt"), b"old")?;
+        let mut plan = batch(&[remote.clone(), local.clone()], dest, true);
+        assert_eq!(
+            plan.mode,
+            Mode::Mixed {
+                moves: 1,
+                copies: 2
+            }
+        );
+        plan.choose(None, Choice::Skip);
+        assert_eq!(
+            plan.mode,
+            Mode::Mixed {
+                moves: 1,
+                copies: 1
+            }
+        );
+        assert!(!plan.advance());
+        assert!(plan.advance());
+        let Effect::Changed {
+            record,
+            extra_moves,
+            note,
+            ..
+        } = plan.execute().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(record.len(), 4, "{note}");
+        assert!(!local.exists(), "{note}");
+        assert_eq!(fs::read(out.join("複製.txt"))?, b"copy");
+        assert!(
+            extra_moves
+                .iter()
+                .all(|(from, _)| !from.starts_with(&remote))
+        );
+        let mut history = crate::journal::History::default();
+        history.record(record);
+        for redo in [false, true] {
+            let report = history.job(redo).unwrap()();
+            assert_eq!(report.done.len(), 4, "{}", report.note());
+            history.finish(redo, &report);
+            assert_eq!(to.join("月別/移動.txt").exists(), redo);
+            assert_eq!(local.join("月別/移動.txt").exists(), !redo);
+            assert_eq!(out.join("複製.txt").exists(), redo);
+            assert_eq!(fs::read(remote.join("複製.txt"))?, b"copy");
+            assert_eq!(fs::read(remote.join("同名.txt"))?, b"new");
+            assert_eq!(fs::read(out.join("同名.txt"))?, b"old");
+        }
+        Ok(())
     }
 
     #[test]

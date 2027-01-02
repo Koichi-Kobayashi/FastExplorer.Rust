@@ -541,7 +541,7 @@ impl Paste {
         } else {
             None
         };
-        let merge = if paths.len() == pending && !matches!(mode, Mode::Mixed { .. }) {
+        let merge = if paths.len() == pending {
             folder_merge::Plan::inspect(&paths, &folder, &conflicts, progress.clone()).map(Box::new)
         } else {
             None

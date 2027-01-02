@@ -633,7 +633,7 @@ impl Paste {
                 for (label, path) in [
                     ("転送元", source),
                     (
-                        if self.mode == Mode::Move {
+                        if self.mode.moves(source, target) {
                             "移動先"
                         } else {
                             "コピー先"
