@@ -45,6 +45,7 @@ impl Run {
             Self::File(Properties) => Item::Properties,
             Self::PasteShortcut => Item::PasteShortcut,
             Self::Pin => Item::PinToSidebar,
+            Self::PinToStart => Item::PinToStart,
             Self::Refresh => Item::Refresh,
             Self::Archive(Mode::Zip(_) | Mode::Seven(_)) => Item::Compress,
             Self::Archive(_) => Item::Extract,
@@ -72,12 +73,7 @@ impl Explorer {
         for (i, item) in favorite
             .iter()
             .copied()
-            .chain(
-                Item::ALL
-                    .iter()
-                    .copied()
-                    .filter(|v| !favorite.contains(v) && *v != Item::PinToStart),
-            )
+            .chain(Item::ALL.iter().copied().filter(|v| !favorite.contains(v)))
             .enumerate()
         {
             let enabled = i < favorite.len();

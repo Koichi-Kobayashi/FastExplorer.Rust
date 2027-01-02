@@ -22,7 +22,7 @@ async fn wait_for_list(win: WindowHandle<Explorer>, cx: &mut AsyncApp) {
     panic!("一覧の読み込みが終わりません");
 }
 
-async fn folder(path: std::path::PathBuf, cx: &mut AsyncApp) -> WindowHandle<Explorer> {
+pub(super) async fn folder(path: std::path::PathBuf, cx: &mut AsyncApp) -> WindowHandle<Explorer> {
     let win = cx
         .open_window(window_options(), move |w, cx| {
             let shared = cx.new(|_| Workspace::default());

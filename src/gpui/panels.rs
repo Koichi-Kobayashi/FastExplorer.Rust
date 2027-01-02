@@ -19,6 +19,7 @@ use crate::{
     archive::Mode,
     language::{Language, tr},
 };
+use fast_explorer::shell::menu::associations;
 use fast_explorer::{
     navigation,
     shell::{self, Operation},
@@ -28,6 +29,11 @@ use gpui::{
     Stateful, Window, anchored, deferred, div, prelude::*, px, rgb, rgba,
 };
 use std::path::{Path, PathBuf};
+
+struct Programs {
+    _loading: gpui::Task<()>,
+    choices: Option<Vec<associations::Choice>>,
+}
 
 // メニューを開いたときの行を記録する。並べ替えや再読み込みで位置が変わっても、
 // 別の項目や表示中の親フォルダーへ操作を振り替えない。
@@ -53,7 +59,7 @@ impl MenuRow {
         })
     }
 
-    fn directory(self, tab: &Tab) -> Option<&std::ffi::OsStr> {
+    fn entry(self, tab: &Tab) -> Option<&fast_explorer::entries::Entry> {
         if tab.selection_count() != 1
             || !tab.selected(self.row)
             || Self::capture(tab, self.row) != Some(self)
@@ -61,6 +67,14 @@ impl MenuRow {
             return None;
         }
         tab.entry(self.row)
+    }
+
+    fn path(self, tab: &Tab) -> Option<PathBuf> {
+        Some(tab.history.current()?.join(&self.entry(tab)?.name))
+    }
+
+    fn directory(self, tab: &Tab) -> Option<&std::ffi::OsStr> {
+        self.entry(tab)
             .filter(|entry| entry.directory)
             .map(|entry| entry.name.as_os_str())
     }
@@ -101,6 +115,7 @@ pub struct Panels {
     remove_tag: Option<TagTarget>,
     slash: commands::State,
     current: Option<Panel>,
+    programs: Option<Programs>,
     search: Entity<TextInput>,
     note: Option<String>,
     tag: Option<String>,
@@ -213,6 +228,7 @@ impl Panels {
             remove_tag: None,
             slash: Default::default(),
             current: None,
+            programs: None,
             search,
             note: None,
             tag: None,
@@ -224,6 +240,7 @@ impl Panels {
         self.note = None;
         self.prefix.reset();
         self.current = None;
+        self.programs = None;
     }
 }
 
@@ -235,6 +252,7 @@ enum Run {
     Open,
     OpenTab,
     OpenWith,
+    PinToStart,
     Terminal,
     Favorite,
     Pin,
@@ -439,6 +457,7 @@ impl Explorer {
     }
     fn show_panel(&mut self, panel: Panel, w: &mut Window, cx: &mut Context<Self>) {
         self.focus_list(w, cx);
+        self.panels.programs = None;
         self.panels.current = Some(panel);
         self.panels.chapter = None;
         self.panels.rename_tag = None;
@@ -458,6 +477,7 @@ impl Explorer {
     fn close_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.panels.settings = None;
         self.panels.current = None;
+        self.panels.programs = None;
         self.focus_list(w, cx)
     }
     pub fn file_menu(
@@ -555,7 +575,11 @@ impl Explorer {
             ("ホーム", Home),
             ("設定", Settings),
         ]);
+        if Self::start_target(self.panels.current, self.tab()).is_some() {
+            a.push(("スタートメニューにショートカットを作る", PinToStart));
+        }
         a.retain(|(_, cmd)| match cmd {
+            OpenWith => selected.is_some_and(|e| !e.directory),
             File(c) => self.can_operate(*c),
             OpenTab => selected.is_some_and(|e| e.directory),
             Window => folder_action,
@@ -581,8 +605,77 @@ impl Explorer {
         }
         a.into_iter().map(|(name, cmd)| (tr(name), cmd)).collect()
     }
+    fn start_target(panel: Option<Panel>, tab: &Tab) -> Option<PathBuf> {
+        match panel? {
+            Panel::Menu(_, Some(row)) => row.path(tab),
+            Panel::Menu(_, None) => tab.history.current().map(Path::to_owned),
+            _ => None,
+        }
+    }
+
+    fn show_programs(&mut self, extension: std::ffi::OsString, cx: &mut Context<Self>) {
+        let job = cx.background_spawn(async move { associations::choices(extension) });
+        // 閉じると更新タスクと起動用チャネルを破棄。開き直したメニューには結果を渡さない。
+        let loading = cx.spawn(async move |weak, cx| {
+            let choices = job.await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(menu) = &mut this.panels.programs {
+                    menu.choices = Some(choices);
+                    cx.notify();
+                }
+            });
+        });
+        self.panels.programs = Some(Programs {
+            _loading: loading,
+            choices: None,
+        });
+        cx.notify();
+    }
+
+    fn launch_program(
+        &mut self,
+        row: MenuRow,
+        selection: Option<associations::Selection>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_panel(w, cx);
+        let Some(path) = row.path(self.tab()) else {
+            return;
+        };
+        let job = cx.background_spawn(async move {
+            match selection {
+                Some(key) => associations::open(path, key),
+                None => shell::menu::Command::OpenWith.run(&[path]),
+            }
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Err(error) = job.await {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(page) = this.pages.iter_mut().find(|p| p.tab.id == row.tab) {
+                        page.tab.error = Some(error.to_string());
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn execute(&mut self, cmd: Run, w: &mut Window, cx: &mut Context<Self>) {
         let menu = self.panels.current;
+        if let (Run::OpenWith, Some(Panel::Menu(_, Some(row)))) = (cmd, menu) {
+            let Some(entry) = row.entry(self.tab()).filter(|e| !e.directory) else {
+                self.close_panel(w, cx);
+                return;
+            };
+            if let Some(ext) = Path::new(&entry.name).extension().filter(|s| !s.is_empty()) {
+                self.show_programs(ext.to_owned(), cx);
+            } else {
+                self.launch_program(row, None, w, cx);
+            }
+            return;
+        }
         self.close_panel(w, cx);
         if let Some(Panel::Menu(_, Some(row))) = menu
             && matches!(cmd, Run::Terminal | Run::Window | Run::Favorite | Run::Pin)
@@ -616,8 +709,15 @@ impl Explorer {
             Run::Split => self.split(w, cx),
             Run::Refresh => self.go(Action::Refresh, cx),
             Run::Window => self.open_window(self.active, cx),
-            Run::OpenWith | Run::NewShortcut | Run::PasteShortcut => {
-                let paths = self.selected_paths();
+            Run::OpenWith | Run::NewShortcut | Run::PasteShortcut | Run::PinToStart => {
+                let paths = if matches!(cmd, Run::PinToStart) {
+                    let Some(path) = Self::start_target(menu, self.tab()) else {
+                        return;
+                    };
+                    vec![path]
+                } else {
+                    self.selected_paths()
+                };
                 let dir = self.tab().path().to_owned();
                 let owner = shell::picker::Owner::current();
                 let job = cx.background_spawn(async move {
@@ -625,6 +725,9 @@ impl Explorer {
                         Run::OpenWith => shell::menu::Command::OpenWith
                             .run(&paths)
                             .map_err(|e| e.to_string()),
+                        Run::PinToStart => {
+                            shell::shortcut::start_menu(&paths[0]).map_err(|e| e.to_string())
+                        }
                         Run::NewShortcut => shell::shortcut::choose_target(owner, &dir).map(|_| ()),
                         _ => shell::shortcut::paste(&dir)
                             .map(|_| ())
@@ -636,7 +739,7 @@ impl Explorer {
                     let _ = weak.update(cx, |this, cx| {
                         if let Err(e) = result {
                             this.pages[this.active].tab.error = Some(e)
-                        } else if !matches!(cmd, Run::OpenWith) {
+                        } else if !matches!(cmd, Run::OpenWith | Run::PinToStart) {
                             this.go(Action::Refresh, cx)
                         }
                         cx.notify()
@@ -967,6 +1070,35 @@ impl Explorer {
             {
                 content = content.child(self.slash_options(p, cx))
             }
+            Panel::Menu(_, Some(row)) if self.panels.programs.is_some() => {
+                let choices = self
+                    .panels
+                    .programs
+                    .as_ref()
+                    .and_then(|m| m.choices.as_ref());
+                content = content.child(line(0, tr("別のアプリを選択…"), p).on_click(
+                    cx.listener(move |this, _, w, cx| this.launch_program(row, None, w, cx)),
+                ));
+                if let Some(choices) = choices {
+                    let mut others = false;
+                    for (i, app) in choices.iter().enumerate() {
+                        if !app.recommended && !others {
+                            others = true;
+                            content = content.child(
+                                div().text_color(rgb(p.sub)).child(tr("その他のプログラム")),
+                            );
+                        }
+                        let key = app.selection.clone();
+                        content = content.child(line(i + 1, app.title.clone(), p).on_click(
+                            cx.listener(move |this, _, w, cx| {
+                                this.launch_program(row, Some(key.clone()), w, cx)
+                            }),
+                        ));
+                    }
+                } else {
+                    content = content.child(tr("読み込み中…"));
+                }
+            }
             Panel::Commands | Panel::Menu(..) => {
                 let query = self.panels.search.read(cx).text().to_lowercase();
                 for (i, (label, cmd)) in self
@@ -1049,8 +1181,11 @@ mod tests {
         let file = 1 - dir;
         let row = MenuRow::capture(&tab, dir).unwrap();
         tab.select(dir, false, false);
+        let menu = Some(Panel::Menu(Point::default(), Some(row)));
+        assert_eq!(Explorer::start_target(menu, &tab), Some(folder.clone()));
         assert_eq!(row.folder_path(&tab), Some(folder));
         tab.select(file, true, false);
+        assert_eq!(Explorer::start_target(menu, &tab), None);
         assert_eq!(row.folder_path(&tab), None);
         tab.select(file, false, false);
         assert_eq!(
@@ -1061,7 +1196,80 @@ mod tests {
         assert!(tab.apply(load));
         tab.select(dir, false, false);
         assert_eq!(row.folder_path(&tab), None);
+        assert_eq!(Explorer::start_target(menu, &tab), None);
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "対話デスクトップで GPUI の検証窓を開くため、単独で実行"]
+    fn file_menu_lists_associations_and_releases_them_without_launching() {
+        use crate::gui::window_test;
+        window_test::desktop(async |cx| {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("資料.txt");
+            std::fs::write(&path, []).unwrap();
+            let win = window_test::folder(temp.path().to_owned(), cx).await;
+            win.update(cx, |root, w, cx| {
+                root.file_menu(Some(0), Point::default(), w, cx);
+                assert_eq!(
+                    Explorer::start_target(root.panels.current, root.tab()),
+                    Some(path)
+                );
+                let actions = root.actions(false, None);
+                assert!(
+                    actions
+                        .iter()
+                        .any(|(_, cmd)| matches!(cmd, Run::PinToStart))
+                );
+                assert!(actions.iter().any(|(_, cmd)| matches!(cmd, Run::OpenWith)));
+                root.execute(Run::OpenWith, w, cx);
+            })
+            .unwrap();
+            for _ in 0..100 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(50))
+                    .await;
+                if win
+                    .read_with(cx, |root, _| {
+                        root.panels.programs.as_ref().unwrap().choices.is_some()
+                    })
+                    .unwrap()
+                {
+                    break;
+                }
+            }
+            win.update(cx, |root, w, cx| {
+                let apps = root
+                    .panels
+                    .programs
+                    .as_ref()
+                    .unwrap()
+                    .choices
+                    .as_ref()
+                    .unwrap();
+                eprintln!("関連付けの候補数 {}", apps.len());
+                assert!(apps.iter().all(|a| !a.title.is_empty()));
+                assert!(
+                    apps.windows(2)
+                        .all(|p| p[0].recommended || !p[1].recommended)
+                );
+                root.close_panel(w, cx);
+                assert!(root.panels.programs.is_none());
+                root.file_menu(None, Point::default(), w, cx);
+                assert_eq!(
+                    Explorer::start_target(root.panels.current, root.tab()).as_deref(),
+                    Some(temp.path())
+                );
+                assert!(
+                    !root
+                        .actions(true, None)
+                        .iter()
+                        .any(|(_, cmd)| matches!(cmd, Run::OpenWith))
+                );
+                w.remove_window();
+            })
+            .unwrap();
+        });
     }
 
     #[test]
@@ -1184,6 +1392,12 @@ mod tests {
                         let actions = root.actions(row.is_none(), None);
                         assert!(actions.iter().any(|(_, cmd)| matches!(cmd, Run::Terminal)));
                         assert!(actions.iter().any(|(_, cmd)| matches!(cmd, Run::Pin)));
+                        assert!(
+                            actions
+                                .iter()
+                                .any(|(_, cmd)| matches!(cmd, Run::PinToStart))
+                        );
+                        assert!(!actions.iter().any(|(_, cmd)| matches!(cmd, Run::OpenWith)));
                         root.execute(Run::Pin, w, cx);
                     }
                     let pinned: Vec<_> = root

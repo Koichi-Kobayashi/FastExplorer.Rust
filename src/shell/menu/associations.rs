@@ -224,6 +224,7 @@ fn serve(
     extension: &OsStr,
     send: mpsc::Sender<Vec<Program>>,
     requests: mpsc::Receiver<Invocation>,
+    icons: bool,
 ) -> Result<()> {
     let _com = ComApartment::initialize()?;
     let apps = handlers(extension)?;
@@ -233,7 +234,7 @@ fn serve(
         .map(|(i, (app, title, recommended))| Program {
             recommended: *recommended,
             title: title.clone(),
-            image: (i < ICON_LIMIT).then(|| icon(app)).flatten(),
+            image: (icons && i < ICON_LIMIT).then(|| icon(app)).flatten(),
         })
         .collect();
     distinguish(&mut candidates, |i| {
@@ -252,6 +253,32 @@ fn serve(
     Ok(())
 }
 
+/// 独自メニューの表示データ。COM オブジェクトは列挙した STA から移動しない。
+pub struct Choice {
+    pub title: String,
+    pub recommended: bool,
+    pub selection: Selection,
+}
+
+/// バックグラウンドでのみ呼ぶ。関連付けの取得が遅いときも OS の選択画面を利用できる。
+pub fn choices(extension: OsString) -> Vec<Choice> {
+    let list = List::start((Vec::new(), extension, ""), false);
+    list.pending
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(index, app)| Choice {
+            title: app.title.replace("&&", "&"),
+            recommended: app.recommended,
+            selection: Selection {
+                index,
+                invoke: list.invoke.clone(),
+            },
+        })
+        .collect()
+}
+
 pub(super) struct List {
     pub menus: Vec<HMENU>,
     others: &'static str,
@@ -260,13 +287,17 @@ pub(super) struct List {
     loaded: OnceCell<Vec<Program>>,
 }
 impl List {
-    pub fn prepare((menus, extension, others): Source) -> Self {
+    pub fn prepare(source: Source) -> Self {
+        Self::start(source, true)
+    }
+
+    fn start((menus, extension, others): Source, icons: bool) -> Self {
         let (tx, pending) = mpsc::channel();
         let (invoke, requests) = mpsc::channel();
         let _ = std::thread::Builder::new()
             .name("open-with".into())
             .spawn(move || {
-                let _ = serve(&extension, tx, requests);
+                let _ = serve(&extension, tx, requests, icons);
             });
         Self {
             menus,
@@ -420,7 +451,8 @@ mod tests {
             unsafe { AppendMenuW(menu.0, MF_STRING, 1, w!("別のアプリを選択…"))? };
             let (tx, pending) = mpsc::channel();
             let (invoke, requests) = mpsc::channel();
-            let worker = std::thread::spawn(move || serve(OsStr::new(extension), tx, requests));
+            let worker =
+                std::thread::spawn(move || serve(OsStr::new(extension), tx, requests, true));
             let list = List {
                 menus: vec![menu.0],
                 others: "その他のプログラム",
