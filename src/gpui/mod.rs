@@ -306,6 +306,7 @@ impl Explorer {
             let outcome = task.await;
             let id = outcome.id;
             let reveal = outcome.reveal;
+            let scroll_selection = outcome.scroll_selection;
             let _ = this.update(cx, |app, cx| {
                 let Some(page) = app.pages.iter_mut().find(|p| p.tab.id == id) else {
                     return;
@@ -316,7 +317,7 @@ impl Explorer {
                 if page.tab.error.is_some() {
                     app.ops.paste_wait.discard(id);
                 } else {
-                    if let Some(row) = reveal {
+                    if let Some(row) = reveal.or(page.tab.cursor.filter(|_| scroll_selection)) {
                         page.scroll.scroll_to_item(
                             page.tab.line(row) / app.columns.items_per_row(),
                             ScrollStrategy::Nearest,

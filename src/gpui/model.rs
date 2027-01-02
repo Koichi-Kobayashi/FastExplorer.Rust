@@ -555,7 +555,7 @@ impl Tab {
                     };
                     self.cursor = self.cursor.and_then(remap);
                     self.anchor = self.anchor.and_then(remap);
-                } else if let Some((before, restored)) = outcome.filtered
+                } else if let Some((before, restored)) = outcome.restored
                     && before.matches(self)
                 {
                     restored.apply(self);
@@ -706,7 +706,8 @@ pub struct Job {
 }
 
 pub struct Outcome {
-    filtered: Option<(watch::Version, watch::Restored)>,
+    restored: Option<(watch::Version, watch::Restored)>,
+    pub scroll_selection: bool,
     pub reveal: Option<usize>,
     pub id: u64,
     ticket: u64,
@@ -734,7 +735,8 @@ impl Job {
 
     pub fn failure(&self) -> Outcome {
         Outcome {
-            filtered: None,
+            restored: None,
+            scroll_selection: false,
             reveal: None,
             id: self.id,
             ticket: self.ticket,
@@ -875,7 +877,8 @@ impl Job {
             Some((version, restored))
         });
         Outcome {
-            filtered,
+            restored: filtered,
+            scroll_selection: false,
             reveal,
             id: self.id,
             ticket: self.ticket,

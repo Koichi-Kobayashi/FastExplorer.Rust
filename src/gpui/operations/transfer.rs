@@ -1,6 +1,6 @@
 //! 貼り付けとドロップで同じ選択・確認・再照合を使う。
 //! 置換では通常版と同じく、比較したファイルを再照合・保護してから確定する。
-use super::{Effect, Question, Result, completed, nested, prepare_move};
+use super::{After, Effect, Question, Result, completed, nested, prepare_move};
 use crate::{
     journal::{
         DropLocation, Guards, ParentCache, Step, TransferSource, Version, copies,
@@ -764,14 +764,7 @@ impl Paste {
             note.push_str(&error);
         }
         append_skipped(&mut note, skipped);
-        let select = if changed.len() == 1 {
-            changed
-                .into_iter()
-                .next()
-                .map(|name| (folder.join(name), false))
-        } else {
-            None
-        };
+        let select = Some(After::Transferred(folder, changed));
         Ok(Effect::Changed {
             folders,
             record: Arc::new(steps),

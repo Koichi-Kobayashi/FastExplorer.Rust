@@ -332,7 +332,15 @@ impl Paste {
             record: Arc::new(done.history),
             extra_moves: done.tag_paths,
             note,
-            select: (done.confirmed > 0 || removed > 0).then_some((plan.target, false)),
+            select: Some(After::Transferred(
+                self.folder,
+                plan.target
+                    .file_name()
+                    .filter(|_| done.confirmed > 0 || removed > 0)
+                    .map(ToOwned::to_owned)
+                    .into_iter()
+                    .collect(),
+            )),
         })
     }
 }
@@ -341,6 +349,14 @@ impl Paste {
 mod tests {
     use super::*;
     use std::fs;
+
+    fn assert_selected_folder(select: Option<After>, to: &Path) {
+        let Some(After::Transferred(parent, names)) = select else {
+            panic!("結合したフォルダーを選択する")
+        };
+        assert_eq!(names.len(), 1);
+        assert_eq!(parent.join(names.iter().next().unwrap()), to);
+    }
 
     // Windows が継承した権限を検証し、Undo 時に同じ権限の親を作り直せる場所を使う。
     fn move_pair() -> io::Result<(tempfile::TempDir, PathBuf, PathBuf)> {
@@ -388,7 +404,7 @@ mod tests {
             assert!(!from.try_exists()?, "{note}");
             assert_eq!(record.len(), if empty { 2 } else { 3 }, "{note}");
             assert!(extra_moves.contains(&(from.clone(), to.clone())));
-            assert_eq!(select, Some((to.clone(), false)));
+            assert_selected_folder(select, &to);
             assert!(
                 folders.contains(from.parent().unwrap()) && folders.contains(to.parent().unwrap())
             );
@@ -602,7 +618,7 @@ mod tests {
         else {
             panic!("コピー完了")
         };
-        assert_eq!(select, Some((to.clone(), false)));
+        assert_selected_folder(select, &to);
         assert!(extra_moves.is_empty());
         assert_eq!(record.len(), 1);
         assert!(record.iter().all(|step| !step.moves_tags()));

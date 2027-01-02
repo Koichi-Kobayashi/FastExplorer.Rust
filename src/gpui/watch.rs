@@ -11,7 +11,7 @@ pub(crate) use handles::during_rename;
 use std::io;
 use std::{
     collections::HashSet,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     future::poll_fn,
     path::{Component, Path, PathBuf, Prefix},
     sync::{
@@ -242,7 +242,7 @@ impl Watch {
     }
 }
 
-pub(super) struct Version {
+pub(crate) struct Version {
     generation: Generation,
     selected: Arc<Selection>,
     cursor: Option<usize>,
@@ -250,7 +250,7 @@ pub(super) struct Version {
 }
 
 impl Version {
-    pub(super) fn capture(tab: &Tab) -> Self {
+    pub(crate) fn capture(tab: &Tab) -> Self {
         Self {
             generation: tab.generation,
             selected: tab.selection.clone(),
@@ -259,7 +259,7 @@ impl Version {
         }
     }
 
-    pub(super) fn matches(&self, tab: &Tab) -> bool {
+    pub(crate) fn matches(&self, tab: &Tab) -> bool {
         self.generation == tab.generation
             && self.cursor == tab.cursor
             && self.anchor == tab.anchor
@@ -377,6 +377,55 @@ impl Restored {
             }
         }
         Some(result)
+    }
+}
+
+impl Tab {
+    // 貼り付け先では実際に作成された項目を、別タブや操作を続けた一覧では
+    // 更新直前に選択していた項目を復元する。名前の照合は列挙と同じワーカーで行う。
+    pub(crate) fn transfer_refresh(
+        &mut self,
+        names: Option<HashSet<OsString>>,
+        explorer_order: bool,
+        library: &crate::gui::profile::Library,
+    ) -> Option<impl FnOnce() -> super::Outcome + use<>> {
+        let before = Version::capture(self);
+        let mut job = self
+            .request(super::Action::Refresh)?
+            .with_folder_order(explorer_order)
+            .with_tags(library);
+        let current = Version::capture(self);
+        let cancelled = job.cancelled.clone();
+        let previous = job.previous.take();
+        Some(move || {
+            let mut outcome = job.run();
+            if let Ok(list) = &outcome.result {
+                let restored = if let Some(names) = names {
+                    let mut selected = Restored::default();
+                    for (row, &index) in list.visible.iter().enumerate() {
+                        if cancelled.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if names.contains(&list.entries[index].name) {
+                            selected.selection.exceptions.insert(index);
+                            selected.cursor.get_or_insert(row);
+                            if selected.selection.exceptions.len() == names.len() {
+                                break;
+                            }
+                        }
+                    }
+                    selected.anchor = selected.cursor;
+                    outcome.scroll_selection = selected.cursor.is_some();
+                    Some(selected)
+                } else {
+                    previous
+                        .as_ref()
+                        .and_then(|old| Restored::build(old, &before, list, &cancelled))
+                };
+                outcome.restored = restored.map(|rows| (current, rows));
+            }
+            outcome
+        })
     }
 }
 
@@ -595,6 +644,71 @@ mod tests {
             visible: Arc::new(order.to_vec()),
             ..Listing::default()
         }
+    }
+
+    #[test]
+    fn paste_selects_only_visible_published_names_in_display_order() -> io::Result<()> {
+        use super::super::{Action, By};
+        let root = tempfile::tempdir()?;
+        let mut tab = Tab::new(1, root.path().to_owned());
+        tab.filter = "*.txt".into();
+        tab.by = Some(By::Kind);
+        for name in ["A.txt", "B (2).txt", "Z.txt", "非表示.png", "B.txt"] {
+            std::fs::write(root.path().join(name), b"test")?;
+        }
+        let names = ["Z.txt", "B (2).txt", "非表示.png", "未完了.txt"]
+            .map(OsString::from)
+            .into_iter()
+            .collect();
+        let load = tab
+            .transfer_refresh(Some(names), false, &Default::default())
+            .unwrap();
+        let outcome = load();
+        assert!(outcome.scroll_selection);
+        assert!(tab.apply(outcome));
+        assert_eq!(tab.selection_count(), 2);
+        let rows: Vec<_> = (0..tab.len()).filter(|&i| tab.selected(i)).collect();
+        assert_eq!(tab.cursor, rows.first().copied());
+        assert_eq!(tab.anchor, tab.cursor);
+        for i in rows {
+            let name = &tab.entry(i).unwrap().name;
+            assert!(name == "B (2).txt" || name == "Z.txt");
+        }
+        let stale = tab
+            .transfer_refresh(
+                Some(HashSet::from(["A.txt".into()])),
+                false,
+                &Default::default(),
+            )
+            .unwrap();
+        let newer = tab.request(Action::Refresh).unwrap();
+        assert!(!tab.apply(stale()));
+        assert!(tab.apply(newer.run()));
+        assert_eq!(tab.selection_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn continued_input_preserves_the_newer_selection_after_copy() -> io::Result<()> {
+        use super::super::Action;
+        let root = tempfile::tempdir()?;
+        let mut tab = Tab::new(1, root.path().to_owned());
+        std::fs::write(root.path().join("B.txt"), b"before")?;
+        let first = tab.request(Action::Refresh).unwrap();
+        assert!(tab.apply(first.run()));
+        tab.select_all();
+        std::fs::write(root.path().join("A.txt"), b"after")?;
+        let load = tab
+            .transfer_refresh(None, false, &Default::default())
+            .unwrap();
+        let outcome = load();
+        assert!(!outcome.scroll_selection);
+        assert!(tab.apply(outcome));
+        assert_eq!(tab.selection_count(), 1);
+        assert!(tab.selected(1));
+        assert_eq!(tab.cursor, Some(1));
+        assert_eq!(tab.entry(1).unwrap().name, "B.txt");
+        Ok(())
     }
 
     #[test]

@@ -21,6 +21,7 @@ use gpui::{
 };
 use std::{
     collections::HashSet,
+    ffi::OsString,
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -95,6 +96,12 @@ enum Question {
     Transfer(Box<Paste>),
 }
 
+enum After {
+    Item(PathBuf, bool),
+    // Shell の採番後の名前をそのまま渡す。全項目に親パスを複製しない。
+    Transferred(PathBuf, HashSet<OsString>),
+}
+
 enum Effect {
     Notice(String),
     Ask(Question),
@@ -104,7 +111,7 @@ enum Effect {
         // 置換や結合後の親など、通常の移動履歴に残らない項目もタグを追随させる。
         extra_moves: Vec<(PathBuf, PathBuf)>,
         note: String,
-        select: Option<(PathBuf, bool)>,
+        select: Option<After>,
     },
     Replayed(bool, journal::Report),
 }
@@ -230,7 +237,7 @@ impl Explorer {
                     record: Step::created(&path, file),
                     extra_moves: Vec::new(),
                     note: format!("「{name}」を作成しました"),
-                    select: Some((path, false)),
+                    select: Some(After::Item(path, false)),
                 })
             },
             cx,
@@ -365,7 +372,7 @@ impl Explorer {
                         record: Step::created(&path, file),
                         extra_moves: Vec::new(),
                         note: format!("「{}」を作成しました", name.to_string_lossy()),
-                        select: Some((path, true)),
+                        select: Some(After::Item(path, true)),
                     })
                 },
                 cx,
@@ -521,6 +528,12 @@ impl Explorer {
         let id = self.tab().id;
         let folder = self.tab().path().to_owned();
         self.ops.paste_wait.clear();
+        // Shell が一時的にフォーカスを移すこともある。実際の選択と一覧の世代を比べる。
+        let before_transfer = self
+            .ops
+            .transfer
+            .as_ref()
+            .map(|_| super::model::watch::Version::capture(self.tab()));
         self.ops.busy = true;
         self.ops.sequence = self.ops.sequence.wrapping_add(1);
         self.ops.status = Some(tr("処理中…").into());
@@ -573,8 +586,24 @@ impl Explorer {
                             this.ops.history.invalidate_redo();
                         }
                         this.ops.status = (!note.is_empty()).then_some(note);
-                        this.ops.select = select.map(|(path, rename)| (id, path, rename));
-                        this.reload_folders(&folders, cx);
+                        this.ops.select = None;
+                        match select {
+                            Some(After::Transferred(destination, names)) => {
+                                let target = (this.tab().id == id
+                                    && this.tab().path() == destination
+                                    && before_transfer
+                                        .is_some_and(|before| before.matches(this.tab()))
+                                    && !names.is_empty())
+                                .then_some((id, names));
+                                this.refresh_transfer(&folders, target, cx);
+                            }
+                            other => {
+                                if let Some(After::Item(path, rename)) = other {
+                                    this.ops.select = Some((id, path, rename));
+                                }
+                                this.reload_folders(&folders, cx);
+                            }
+                        }
                     }
                     Ok(Effect::Replayed(redo, report)) => {
                         // 部分成功では完了した項目だけが対象。別ファイルに差し替わった項目には触れない。
@@ -608,6 +637,29 @@ impl Explorer {
             });
         })
         .detach();
+    }
+
+    fn refresh_transfer(
+        &mut self,
+        folders: &HashSet<PathBuf>,
+        mut target: Option<(u64, HashSet<OsString>)>,
+        cx: &mut Context<Self>,
+    ) {
+        for page in &mut self.pages {
+            if !folders.contains(page.tab.path()) {
+                continue;
+            }
+            let names = target
+                .take_if(|(id, _)| page.tab.id == *id)
+                .map(|(_, names)| names);
+            if let Some(run) = page.tab.transfer_refresh(
+                names,
+                self.general.explorer_order,
+                &self.library.borrow(),
+            ) {
+                Self::receive(cx.background_spawn(async move { run() }), cx);
+            }
+        }
     }
 
     pub(super) fn reload_folders(&mut self, folders: &HashSet<PathBuf>, cx: &mut Context<Self>) {
@@ -646,8 +698,10 @@ impl Explorer {
         };
         let page = &mut self.pages[self.active];
         page.tab.select(row, false, false);
-        page.scroll
-            .scroll_to_item(row / self.columns.items_per_row(), ScrollStrategy::Nearest);
+        page.scroll.scroll_to_item(
+            page.tab.line(row) / self.columns.items_per_row(),
+            ScrollStrategy::Nearest,
+        );
         if edit && self.focus.is_focused(window) && self.can_operate(Command::Rename) {
             self.start_rename(window, cx);
         }
@@ -948,7 +1002,7 @@ fn rename(path: PathBuf, name: String, hint: journal::rename::Hint) -> Result {
         record,
         extra_moves: Vec::new(),
         note: format!("「{name}」に名前を変更しました"),
-        select: Some((target, false)),
+        select: Some(After::Item(target, false)),
     })
 }
 

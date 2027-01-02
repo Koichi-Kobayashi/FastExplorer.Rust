@@ -125,7 +125,7 @@ impl Dialog {
             record: Default::default(),
             extra_moves: Vec::new(),
             note: note.into(),
-            select: Some((self.path, false)),
+            select: Some(super::After::Item(self.path, false)),
         }
     }
 
