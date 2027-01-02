@@ -1,8 +1,11 @@
 //! Windows は、窓の外でボタンを離してもドラッグ元にマウスイベントを送る。
 //! GPUI の画面上の距離 (DIP) は窓ごとに異なるので、窓の間では物理座標を使う。
 use super::{Explorer, index};
-use crate::{gui::tabs::Unit, tab_transport};
-use gpui::{Context, MouseUpEvent, Pixels, Point, Window, point, px};
+use crate::{
+    gui::{tabs::Unit, window::drop_bounds, window_options},
+    tab_transport,
+};
+use gpui::{Bounds, Context, MouseUpEvent, Pixels, Point, Window, point, px};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::{HWND, POINT},
@@ -69,7 +72,17 @@ impl Explorer {
         let Some(i) = index(&self.pages, id) else {
             return;
         };
-        if !self.pages[i].can_move() || self.tab_ui.popup.is_some() {
+        if !self.pages[i].can_move()
+            || self.tab_ui.popup.is_some()
+            || self.editing
+            || self.dialog_open()
+            || self.any_pane_blocked(cx)
+            || self.special.applying()
+        {
+            return;
+        }
+        if Bounds::new(Point::default(), window.viewport_size()).contains(&event.position) {
+            self.drop_in_window(i, event.position, window, cx);
             return;
         }
         let Ok(RawWindowHandle::Win32(handle)) =
@@ -83,18 +96,34 @@ impl Explorer {
         if !unsafe { ClientToScreen(source, &mut at) }.as_bool() {
             return;
         }
-        let Some(target) = top_window(at).filter(|h| *h != source) else {
-            // 同じ窓の並べ替えは従来の on_drop に任せる。
-            return;
-        };
-        if let Some(peer) = self.drop_peer(target, at, cx) {
-            self.send_to_peer(i, peer, true, window, cx);
-        } else if let Some(peer) = tab_transport::targets()
-            .into_iter()
-            .find(|peer| peer.hwnd == target.0 as isize)
-        {
-            self.send_remote(i, peer, true, Some(at), cx);
+        if let Some(target) = top_window(at) {
+            if target == source {
+                return;
+            }
+            if let Some(peer) = self.drop_peer(target, at, cx) {
+                return self.send_to_peer(i, peer, true, window, cx);
+            }
+            if let Some(peer) = tab_transport::targets()
+                .into_iter()
+                .find(|peer| peer.hwnd == target.0 as isize)
+            {
+                return self.send_remote(i, peer, true, Some(at), cx);
+            }
+            // 別の窓が受け取りを拒否した場合に、予期しない新規窓を開かない。
+            if crate::window_identity::windows()
+                .iter()
+                .any(|(h, _)| *h == target)
+            {
+                return;
+            }
         }
+        // デスクトップなどへ切り離す。移動先の倍率と作業領域に合わせて配置する。
+        let mut options = window_options();
+        if let Some((bounds, display)) = drop_bounds(at, window.viewport_size(), cx) {
+            options.window_bounds = Some(bounds);
+            options.display_id = display;
+        }
+        self.open_transferred_tab(i, true, options, cx);
     }
 }
 

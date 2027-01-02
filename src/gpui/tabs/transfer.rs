@@ -2,6 +2,7 @@
 //! どちらの方法でも相手が受け取ったことを確認してから元タブを閉じる。
 mod drag;
 mod packet;
+mod pane;
 pub(super) mod peer;
 pub(super) mod remote;
 pub(super) mod slot;
@@ -11,7 +12,7 @@ use crate::{
     gui::{columns::Columns, model::Action, profile::Saved, startup_error, window_options},
     language::{current, fill},
 };
-use gpui::{Context, Window, prelude::*};
+use gpui::{Context, Window, WindowOptions, prelude::*};
 use std::{path::PathBuf, time::Instant};
 
 impl Page {
@@ -84,11 +85,23 @@ impl Explorer {
     }
 
     pub(super) fn transfer_window(&mut self, i: usize, moving: bool, cx: &mut Context<Self>) {
+        self.open_transferred_tab(i, moving, window_options(), cx);
+    }
+
+    fn open_transferred_tab(
+        &mut self,
+        i: usize,
+        moving: bool,
+        placement: WindowOptions,
+        cx: &mut Context<Self>,
+    ) {
         let Some(source) = self.pages.get(i) else {
             return;
         };
         if self.any_pane_blocked(cx)
             || self.editing
+            || self.dialog_open()
+            || self.special.applying()
             || source.tab.loading
             || (moving && !source.can_move())
         {
@@ -112,7 +125,7 @@ impl Explorer {
         let ratio = self.layout.ratio;
         let columns = self.columns.to_json();
         let options = self.columns.options;
-        let opening = cx.open_window(window_options(), move |window, cx| {
+        let opening = cx.open_window(placement, move |window, cx| {
             cx.new(|cx| {
                 let mut child = Self::new(pane, Instant::now(), false, workspace, window, cx);
                 child.background = background;
@@ -152,6 +165,8 @@ impl Explorer {
                         };
                         if app.any_pane_blocked(cx)
                             || app.editing
+                            || app.dialog_open()
+                            || app.special.applying()
                             || app.tab_ui.popup.is_some()
                             || app.tab().id != selected
                         {

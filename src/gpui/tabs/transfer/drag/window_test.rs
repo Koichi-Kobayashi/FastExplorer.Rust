@@ -78,10 +78,21 @@ fn destination(target: WindowHandle<Explorer>, right: bool, cx: &mut AsyncApp) -
         .unwrap()
 }
 
-fn gesture(source: WindowHandle<Explorer>, mut at: POINT, cancel: bool, cx: &mut AsyncApp) {
+fn gesture(
+    source: WindowHandle<Explorer>,
+    right: bool,
+    mut at: POINT,
+    cancel: bool,
+    cx: &mut AsyncApp,
+) {
     let (start, hwnd) = source
-        .read_with(cx, |pane, _| {
-            (tab_center(pane), pane.remote.hwnd().unwrap())
+        .read_with(cx, |root, cx| {
+            let pane = if right {
+                root.layout.right.as_ref().unwrap().read(cx)
+            } else {
+                root
+            };
+            (tab_center(pane), root.remote.hwnd().unwrap())
         })
         .unwrap();
     assert!(unsafe { ScreenToClient(hwnd, &mut at) }.as_bool());
@@ -138,7 +149,7 @@ fn gesture(source: WindowHandle<Explorer>, mut at: POINT, cancel: bool, cx: &mut
 }
 
 async fn send(source: WindowHandle<Explorer>, at: POINT, cx: &mut AsyncApp) {
-    gesture(source, at, true, cx);
+    gesture(source, false, at, true, cx);
     cx.background_executor()
         .timer(Duration::from_millis(120))
         .await;
@@ -148,7 +159,7 @@ async fn send(source: WindowHandle<Explorer>, at: POINT, cx: &mut AsyncApp) {
             assert!(!pane.remote.sending());
         })
         .unwrap();
-    gesture(source, at, false, cx);
+    gesture(source, false, at, false, cx);
     for _ in 0..100 {
         if !source
             .read_with(cx, |root, _| root.remote.sending())
@@ -173,6 +184,85 @@ async fn send(source: WindowHandle<Explorer>, at: POINT, cx: &mut AsyncApp) {
         })
         .unwrap();
     source.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+async fn move_between_panes(target: WindowHandle<Explorer>, cx: &mut AsyncApp) {
+    target
+        .update(cx, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.background_executor()
+        .timer(Duration::from_millis(150))
+        .await;
+    // 同じ番号のタブが左右にある状態から往復する。
+    for from_right in [false, true] {
+        let at = destination(target, !from_right, cx);
+        gesture(target, from_right, at, false, cx);
+        cx.background_executor()
+            .timer(Duration::from_millis(150))
+            .await;
+        target
+            .read_with(cx, |root, cx| {
+                let right = root.layout.right.as_ref().unwrap().read(cx);
+                assert_eq!(root.layout.right_active, !from_right);
+                let counts = (root.pages.len(), right.pages.len());
+                assert_eq!(counts, if from_right { (2, 2) } else { (1, 3) });
+                let dest = if from_right { root } else { right };
+                assert_eq!(dest.active, 0);
+                assert!(dest.tab().show_hidden);
+            })
+            .unwrap();
+    }
+}
+
+async fn detach(target: WindowHandle<Explorer>, cx: &mut AsyncApp) {
+    let at = target
+        .update(cx, |root, w, _| {
+            let mut at = physical(
+                point(w.viewport_size().width + px(45.), px(70.)),
+                w.scale_factor(),
+            );
+            assert!(unsafe { ClientToScreen(root.remote.hwnd().unwrap(), &mut at) }.as_bool());
+            at
+        })
+        .unwrap();
+    gesture(target, false, at, true, cx);
+    cx.background_executor()
+        .timer(Duration::from_millis(150))
+        .await;
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    gesture(target, false, at, false, cx);
+    for _ in 0..60 {
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
+            .await;
+        if target
+            .read_with(cx, |root, _| root.pages.len() == 1)
+            .unwrap()
+        {
+            break;
+        }
+    }
+    let child = cx.update(|cx| {
+        let windows = cx.windows();
+        assert_eq!(windows.len(), 2);
+        windows
+            .into_iter()
+            .find(|w| *w != target.into())
+            .unwrap()
+            .downcast::<Explorer>()
+            .unwrap()
+    });
+    target
+        .read_with(cx, |root, cx| {
+            assert_eq!(root.pages.len(), 1);
+            assert!(!root.tab().show_hidden);
+            let detached = child.read(cx).unwrap();
+            assert_eq!(detached.pages.len(), 1);
+            assert!(detached.tab().show_hidden);
+            assert_eq!(detached.workspace.entity_id(), root.workspace.entity_id());
+        })
+        .unwrap();
+    child.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
 
 async fn run(cx: &mut AsyncApp) {
@@ -226,6 +316,8 @@ async fn run(cx: &mut AsyncApp) {
             })
             .unwrap();
     }
+    move_between_panes(target, cx).await;
+    detach(target, cx).await;
     target.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
 
