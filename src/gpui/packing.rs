@@ -135,6 +135,18 @@ const UNICODE_ZIP: &str =
 const SAMPLES: usize = 60;
 const MIB: f32 = 1024. * 1024.;
 
+// 単位はバイト/秒。サイズ不明・計測開始直後・処理済みの場合は残り時間を出さない。
+fn estimate(bytes: u64, total: u64, elapsed: Duration) -> (f64, Option<f64>) {
+    if elapsed.is_zero() || bytes == 0 {
+        return (0., None);
+    }
+    let average = bytes as f64 / elapsed.as_secs_f64();
+    (
+        average,
+        (total > bytes).then(|| (total - bytes) as f64 / average),
+    )
+}
+
 impl Progress {
     fn sample(&mut self) {
         let now = Instant::now();
@@ -181,13 +193,53 @@ impl Progress {
             job.mode.title()
         };
         let speeds = self.speeds.clone();
-        let rate = speeds.back().copied().unwrap_or(0.);
-        let seconds = job.start.elapsed().as_secs();
+        let elapsed = job.start.elapsed();
+        let (average, remaining) = estimate(done, size, elapsed);
         let size_info = format!(
-            "{count} / {total} 項目     {:.2} / {:.2} MiB",
+            "{count} / {}     {:.2} / {:.2} MiB",
+            crate::language::item_count(total as usize),
             done as f32 / MIB,
             size as f32 / MIB
         );
+        let mut details = div().flex().flex_col().gap(px(6.)).text_color(rgb(p.sub));
+        let mut times = div().flex().justify_between().child(fill(
+            "経過 {0} 秒",
+            format_args!("{:.0}", elapsed.as_secs_f64()),
+        ));
+        // 分割は別の処理。圧縮開始からの経過時間と分割済みバイトを混ぜて予測しない。
+        if (job.ready.load(Relaxed) || split > 0)
+            && !job.cancelled.load(Relaxed)
+            && !job.finishing.load(Relaxed)
+            && !job.confirm.load(Relaxed)
+        {
+            let second = tr("秒");
+            let current = if speeds.len() > 1 {
+                format!(
+                    "{:.2} MiB/{second}",
+                    speeds.back().copied().unwrap_or_default()
+                )
+            } else {
+                "—".to_string()
+            };
+            details = details.child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(format!("{} {current}", tr("現在")))
+                    .when(split == 0, |d| {
+                        d.child(format!(
+                            "{} {:.2} MiB/{second}",
+                            tr("平均"),
+                            average / f64::from(MIB)
+                        ))
+                    }),
+            );
+            if split == 0
+                && let Some(seconds) = remaining
+            {
+                times = times.child(fill("残り約 {0} 秒", format_args!("{seconds:.0}")));
+            }
+        }
         div()
             .flex()
             .flex_col()
@@ -252,11 +304,7 @@ impl Progress {
                 .h(px(74.)),
             )
             .child(size_info)
-            .child(
-                div()
-                    .text_color(rgb(p.sub))
-                    .child(format!("現在 {rate:.2} MiB/秒     経過 {seconds} 秒")),
-            )
+            .child(details.child(times))
     }
 }
 
@@ -719,6 +767,17 @@ mod tests {
         assert!(split_size("-1").is_err());
         assert!(split_size("4294967296").is_err());
         assert!(split_size("1.5").is_err());
+    }
+
+    #[test]
+    fn progress_average_and_eta_handle_unknown_size_and_completion() {
+        let elapsed = Duration::from_secs(2);
+        assert_eq!(estimate(100, 350, elapsed), (50., Some(5.)));
+        assert_eq!(estimate(0, 350, elapsed), (0., None));
+        assert_eq!(estimate(100, 350, Duration::ZERO), (0., None));
+        for total in [0, 99, 100] {
+            assert_eq!(estimate(100, total, elapsed), (50., None));
+        }
     }
 
     #[test]
