@@ -133,7 +133,6 @@ mod tests {
             };
             let prefs = win
                 .update(cx, |root, w, cx| {
-                    root.install_window(w, cx);
                     SYSTEM.set(Some(Some(fake)));
                     root.settings(w, cx);
                     (root.scheme, root.dark)

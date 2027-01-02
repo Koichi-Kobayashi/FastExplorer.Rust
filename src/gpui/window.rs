@@ -136,6 +136,7 @@ impl Explorer {
             && let RawWindowHandle::Win32(handle) = handle.as_raw()
         {
             let hwnd = HWND(handle.hwnd.get() as *mut _);
+            super::accessibility::track_window(hwnd);
             // GPUI の UIA 初期化より前にアクティブになると、再アクティブ化まで
             // Windows から現在行を取得できない。前面化の可否は OS に任せる。
             // SAFETY: 作成中のこのウィンドウから得た HWND を UI スレッドでのみ使用する。

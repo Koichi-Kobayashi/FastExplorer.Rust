@@ -9,6 +9,41 @@ use gpui::{
     accesskit, prelude::*,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    UI::{
+        Accessibility::UiaReturnRawElementProvider,
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::WM_DESTROY,
+    },
+};
+
+// UIA は最後に渡した行を窓が閉じるまで保持し得る。HWND が失効した後の
+// 座標問い合わせを減らすため、WM_DESTROY でこの窓のプロバイダーを切り離す。
+// タブ受信用のフックは窓より早く解除されるので、ここでは窓自体の寿命に従う。
+pub(super) fn track_window(hwnd: HWND) {
+    unsafe extern "system" fn on_message(
+        hwnd: HWND,
+        msg: u32,
+        w: WPARAM,
+        l: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        // SAFETY: Windows がこの窓のスレッドで呼ぶ。参照やヒープ所有権は保持しない。
+        unsafe {
+            if msg == WM_DESTROY {
+                let _ = RemoveWindowSubclass(hwnd, Some(on_message), id);
+                let _ = UiaReturnRawElementProvider(hwnd, WPARAM(0), LPARAM(0), None);
+            }
+            DefSubclassProc(hwnd, msg, w, l)
+        }
+    }
+    // SAFETY: 作成中の自分の窓に UI スレッドから一度だけ登録する。
+    unsafe {
+        let _ = SetWindowSubclass(hwnd, Some(on_message), 1, 0);
+    }
+}
 
 /// Div の公開属性にない複数選択フラグとソート方向だけを補う。
 /// 描画、レイアウトと入力は元の Div に任せる。

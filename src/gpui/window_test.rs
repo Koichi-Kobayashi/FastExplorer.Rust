@@ -35,6 +35,8 @@ pub(super) async fn folder(path: std::path::PathBuf, cx: &mut AsyncApp) -> Windo
                     w,
                     cx,
                 );
+                // 実行版と同じく、窓の破棄時に UI Automation の接続を解除する。
+                app.install_window(w, cx);
                 app.go(Action::Refresh, cx);
                 app
             })
