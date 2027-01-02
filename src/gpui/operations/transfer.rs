@@ -83,49 +83,21 @@ fn append_skipped(note: &mut String, skipped: usize) {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
-    Copy,
-    Move,
-    Mixed { moves: usize, copies: usize },
-}
+#[path = "../../transfer/routing.rs"]
+mod routing;
+use routing::{Mode, Request};
 
 impl Mode {
     // 切り取りとドロップは項目単位で判定する。仕分けで明示した移動には適用しない。
     fn route(paths: &mut Vec<PathBuf>, folder: &Path, cut: bool, origin: Origin) -> Self {
-        if !cut {
-            return Self::Copy;
-        }
-        if origin == Origin::ConfirmedSort {
-            return Self::Move;
-        }
-        let mut moves = 0;
-        paths.retain(|path| {
-            if path
-                .parent()
-                .is_some_and(|p| crate::file_drop::same_folder(p, folder))
-            {
-                return false;
-            }
-            moves += usize::from(crate::transfer::same_root(path, folder));
-            true
-        });
-        match moves {
-            0 => Self::Copy,
-            n if n == paths.len() => Self::Move,
-            _ => Self::Mixed {
-                moves,
-                copies: paths.len() - moves,
-            },
-        }
-    }
-
-    fn moves(self, source: &Path, target: &Path) -> bool {
-        match self {
-            Self::Copy => false,
-            Self::Move => true,
-            Self::Mixed { .. } => crate::transfer::same_root(source, target),
-        }
+        let request = if !cut {
+            Request::Copy
+        } else if origin == Origin::ConfirmedSort {
+            Request::ExplicitMove
+        } else {
+            Request::ByRoot
+        };
+        Self::plan(paths, folder, request, |_, _| {})
     }
 }
 
@@ -403,8 +375,11 @@ impl Paste {
         if paths.is_empty() {
             return Err(tr("転送できる項目がありません").into());
         }
-        if !folder.is_absolute() || !folder.is_dir() {
+        if !crate::file_drop::file_path(&folder) || !folder.is_dir() {
             return Err(tr("転送先のフォルダーが見つかりません").into());
+        }
+        if paths.iter().any(|path| !crate::file_drop::file_path(path) || path.file_name().is_none()) {
+            return Err(tr("転送元のパスを確認できません").into());
         }
         let count = paths.len();
         let mode = Mode::route(&mut paths, &folder, cut, origin);
@@ -427,7 +402,6 @@ impl Paste {
             check_cancel(&progress)?;
             let name = path
                 .file_name()
-                .filter(|n| path.is_absolute() && !n.as_encoded_bytes().contains(&b':'))
                 .ok_or_else(|| tr("転送元のパスを確認できません"))?;
             let key = name.to_ascii_lowercase();
             if !names.insert(key.clone()) {

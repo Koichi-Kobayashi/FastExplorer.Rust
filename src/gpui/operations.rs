@@ -1110,11 +1110,7 @@ fn completed(message: &str, count: usize, unrecorded: usize) -> String {
 
 // 元フォルダーの子に作業用フォルダーを作ってからコピーを始めると、
 // その中にコピー元が再帰的に含まれる。ジャンクションも解決した上で事前に断る。
-fn nested(source: &Path, destination: &Path) -> bool {
-    destination
-        .ancestors()
-        .any(|p| p.as_os_str().eq_ignore_ascii_case(source.as_os_str()))
-}
+use crate::file_drop::nested;
 
 #[cfg(test)]
 mod tests {

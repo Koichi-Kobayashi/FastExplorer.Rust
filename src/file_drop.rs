@@ -194,12 +194,12 @@ impl Transfer {
             failed.result = Err("転送をキャンセルしました".into());
         } else if paths.is_empty() {
             failed.result = Err("転送するファイルがありません".into());
-        } else if !destination.is_absolute()
+        } else if !paths::file_path(&destination)
             || paths.iter().any(|path| {
                 // コピーなら複製、切り取りならその項目だけスキップする。
                 let same_parent =
                     paste && path.parent().is_some_and(|p| same_folder(p, &destination));
-                !path.is_absolute() || (!same_parent && blocked(path, &destination))
+                !paths::file_path(path) || (!same_parent && blocked(path, &destination))
             })
         {
             failed.result = Err("元の場所や選択したフォルダーの中には移動できません".into());

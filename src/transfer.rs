@@ -15,6 +15,7 @@ mod paste;
 mod replacement_tests;
 mod review;
 mod roots;
+mod routing;
 #[cfg(test)]
 pub(crate) mod source_tests;
 use crate::{
@@ -26,7 +27,8 @@ use crate::{
 use eframe::egui::{self, Ui};
 use fast_explorer::shell::TransferProgress;
 pub(crate) use paste::Source;
-use paste::{Mode, Routing};
+use paste::Routing;
+use routing::Mode;
 pub(crate) use roots::same_root;
 use std::{
     collections::HashMap,
@@ -538,7 +540,7 @@ impl Plan {
         );
         Message::DropDone(Arc::new(Outcome {
             sources: self.routing.sources.clone(),
-            mixed: self.routing.mode == Mode::Mixed,
+            mixed: matches!(self.routing.mode, Mode::Mixed { .. }),
             destination: self.destination.clone(),
             result,
             issue_report: IssueReport::new(&completed.issues),

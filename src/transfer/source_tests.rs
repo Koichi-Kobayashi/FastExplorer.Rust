@@ -33,7 +33,7 @@ fn mixed_volume_cancel_keeps_only_the_published_copy_and_first_move() -> io::Res
         true,
         0,
     );
-    assert_eq!(plan.routing.mode, Mode::Mixed);
+    assert_eq!(plan.routing.mode, Mode::Mixed { moves: 2, copies: 1 });
     plan.track_moves = true;
     let mut receipts = plan.receipts(false);
     let check = receipts.check_source.take().unwrap();

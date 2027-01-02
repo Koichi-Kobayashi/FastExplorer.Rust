@@ -3,6 +3,7 @@
 use super::{Explorer, model::Tab, operations::Command, view::Palette};
 pub(super) mod inbound;
 use crate::language::{item_count, tr};
+use crate::file_drop::{blocked, file_path};
 #[path = "../file_drop/policy.rs"]
 mod policy;
 use fast_explorer::shell::menu::Prepared;
@@ -14,7 +15,7 @@ use policy::{DragPolicy, Effect as Intent};
 use std::{
     cell::{Cell, RefCell},
     os::windows::ffi::OsStrExt,
-    path::{Component, Path, PathBuf, Prefix},
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Weak},
     time::Duration,
@@ -270,42 +271,11 @@ fn snapshot(tab: &Tab, row: usize) -> Vec<PathBuf> {
 
 // CF_HDROP で扱うのはドライブや UNC の実ファイルのみ。デバイス名空間や代替データストリーム、
 // 相対パスは受け付けない。シンボリックリンク等の実体確認はワーカー側で行う。
-fn file_path(path: &Path) -> bool {
-    if !path.is_absolute() {
-        return false;
-    }
-    let mut parts = path.components();
-    let Some(Component::Prefix(prefix)) = parts.next() else {
-        return false;
-    };
-    if prefix.as_os_str().as_encoded_bytes().contains(&0)
-        || !matches!(
-            prefix.kind(),
-            Prefix::Disk(_)
-                | Prefix::VerbatimDisk(_)
-                | Prefix::UNC(_, _)
-                | Prefix::VerbatimUNC(_, _)
-        )
-    {
-        return false;
-    }
-    parts.all(|part| match part {
-        Component::RootDir => true,
-        Component::Normal(name) => !name.as_encoded_bytes().iter().any(|&b| b == 0 || b == b':'),
-        _ => false,
-    })
-}
-
 fn allowed(paths: &[PathBuf], folder: &Path) -> bool {
     !paths.is_empty()
         && file_path(folder)
         && paths.iter().all(|path| {
-            let same =
-                |a: &Path, b: &Path| a == b || a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
-            path.file_name().is_some()
-                && file_path(path)
-                && path.parent().is_some_and(|parent| !same(parent, folder))
-                && !folder.ancestors().any(|parent| same(parent, path))
+            path.file_name().is_some() && file_path(path) && !blocked(path, folder)
         })
 }
 
