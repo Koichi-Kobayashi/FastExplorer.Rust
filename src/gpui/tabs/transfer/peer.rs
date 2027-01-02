@@ -10,6 +10,7 @@ pub(in crate::gui::tabs) struct Peer {
     number: usize,
     // 左右を切り替えたり右ペインを作り直した場合、古いメニューの操作を適用しない。
     right: Option<EntityId>,
+    active: u64,
 }
 
 impl Peer {
@@ -29,8 +30,14 @@ impl Explorer {
     fn destination(&self, source: &Self, cx: &App) -> Option<Peer> {
         if self.window == source.window
             || self.workspace.entity_id() != source.workspace.entity_id()
-            || self.any_pane_blocked(cx)
         {
+            return None;
+        }
+        self.receiver(cx)
+    }
+
+    pub(super) fn receiver(&self, cx: &App) -> Option<Peer> {
+        if self.any_pane_blocked(cx) {
             return None;
         }
         let right = if self.layout.shown && self.layout.right_active {
@@ -51,6 +58,7 @@ impl Explorer {
             window: self.window.downcast()?,
             number: self.identity.number()?,
             right: right.map(|r| r.entity_id()),
+            active: pane.tab().id,
         })
     }
 
@@ -115,7 +123,7 @@ impl Explorer {
         }
     }
 
-    fn accept_peer(
+    pub(super) fn accept_peer(
         &mut self,
         source: &Page,
         tabs: &TabUi,

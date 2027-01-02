@@ -669,7 +669,7 @@ impl Saved {
 
     // パスと対応するロック・グループ・選択位置を同じ順番で書く。
     // 仮想パスも正規化せず、WPF から受け取ったキーの表記をそのまま残す。
-    fn store(
+    pub(super) fn store(
         data: &mut Value,
         prefix: &str,
         pages: &[Page],

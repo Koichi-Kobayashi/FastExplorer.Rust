@@ -71,6 +71,7 @@ struct Explorer {
     folded_home: [bool; 5],
 
     identity: crate::window_identity::Identity,
+    remote: tabs::Remote,
     background: background::Background,
     general: general::General,
     gesture: general::Gesture,
@@ -217,6 +218,7 @@ impl Explorer {
             folded_home: [false; 5],
 
             identity: Default::default(),
+            remote: Default::default(),
             background: Default::default(),
             general: Default::default(),
             gesture: Default::default(),

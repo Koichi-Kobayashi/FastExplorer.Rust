@@ -173,6 +173,14 @@ impl Tab {
         }
     }
 
+    pub(super) fn folded_sections(&self) -> &BTreeSet<String> {
+        &self.folded
+    }
+
+    pub(super) fn restore_folded_sections(&mut self, folded: BTreeSet<String>) {
+        self.folded = Arc::new(folded);
+    }
+
     // 新しいタブの履歴・選択は独立させ、確定済みの一覧だけ Arc で共有する。
     // 実行中のワーカーは元の Entity に結果を返すので、転送先では新しく読み込む。
     pub(super) fn duplicate(&self, id: u64) -> Self {

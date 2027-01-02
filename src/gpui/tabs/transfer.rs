@@ -1,6 +1,8 @@
-//! GPUI では同一 App に独立したウィンドウを開けるため、フォルダー名を
-//! コマンドラインで渡したり、通常版のセッションファイルを経由したりしない。
+//! 同一プロセスではページを複製する。別プロセスには一つのタブだけを渡し、
+//! どちらの方法でも相手が受け取ったことを確認してから元タブを閉じる。
+mod packet;
 pub(super) mod peer;
+pub(super) mod remote;
 
 use super::{Explorer, Group, Page, TabUi, index};
 use crate::{

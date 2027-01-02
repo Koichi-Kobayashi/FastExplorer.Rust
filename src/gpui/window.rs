@@ -101,7 +101,8 @@ fn fit_drop(
 
 impl Explorer {
     fn close_blocked(&self) -> bool {
-        self.ops.blocks_refresh()
+        self.remote.sending()
+            || self.ops.blocks_refresh()
             || self.packing.modal()
             || self.panels.blocks_refresh()
             || self.special.applying()
@@ -129,6 +130,12 @@ impl Explorer {
 
     pub(super) fn install_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_identity(window, true);
+        if self.probe.is_none()
+            && let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(handle) = handle.as_raw()
+        {
+            self.listen_for_tabs(HWND(handle.hwnd.get() as *mut _), cx);
+        }
         if let Err(e) = super::dnd::inbound::install(window, cx) {
             self.pages[self.active].tab.error = Some(format!(
                 "{} ({e})",

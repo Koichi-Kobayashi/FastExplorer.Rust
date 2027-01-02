@@ -2,6 +2,7 @@
 #[path = "../tab_history.rs"]
 mod history;
 mod transfer;
+pub(super) use transfer::remote::Remote;
 
 use super::{
     Explorer, Page,
@@ -70,6 +71,8 @@ pub(super) struct TabUi {
     closed: Vec<Closed>,
     redirects: HashMap<u64, Page>,
     popup: Option<(Point<Pixels>, Popup)>,
+    // メニュー表示中に別のウィンドウが開閉しても、選択肢を入れ替えない。
+    remote_peers: Vec<crate::tab_transport::Peer>,
     scroll: ScrollHandle,
 }
 
@@ -82,6 +85,7 @@ impl TabUi {
             closed: Vec::new(),
             redirects: HashMap::new(),
             popup: None,
+            remote_peers: Vec::new(),
             scroll: ScrollHandle::new(),
         }
     }
@@ -515,6 +519,7 @@ enum Cmd {
     NewWindow,
     MoveWindow,
     Existing(transfer::peer::Peer, bool),
+    RemoteWindow(crate::tab_transport::Peer, bool),
     Layout,
     Restore(u64),
     Clear,
@@ -551,6 +556,18 @@ impl Explorer {
                         items.push((peer.label(false), Existing(peer, false)));
                         if self.pages[i].can_move() {
                             items.push((peer.label(true), Existing(peer, true)));
+                        }
+                    }
+                    for &peer in &self.tab_ui.remote_peers {
+                        items.push((
+                            fill("ウィンドウ #{0} に複製", peer.number),
+                            RemoteWindow(peer, false),
+                        ));
+                        if self.pages[i].can_move() {
+                            items.push((
+                                fill("ウィンドウ #{0} に移動", peer.number),
+                                RemoteWindow(peer, true),
+                            ));
                         }
                     }
                 }
@@ -711,6 +728,9 @@ impl Explorer {
                     Cmd::MoveWindow => return self.transfer_window(i, true, cx),
                     Cmd::Existing(peer, moving) => {
                         return self.send_to_peer(i, peer, moving, window, cx);
+                    }
+                    Cmd::RemoteWindow(peer, moving) => {
+                        return self.send_remote(i, peer, moving, cx);
                     }
                     _ => {}
                 }
@@ -1092,6 +1112,9 @@ impl Explorer {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    if matches!(unit, Unit::Tab(_)) {
+                        this.tab_ui.remote_peers = crate::tab_transport::targets();
+                    }
                     this.tab_ui.popup = Some((event.position, Popup::Menu(unit)));
                     this.focus_list(window, cx);
                     cx.stop_propagation();

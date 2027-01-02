@@ -548,6 +548,8 @@ impl Explorer {
         let count = tab.selection_count();
         let status = if let Some(err) = &self.profile.warning {
             err.clone()
+        } else if let Some(s) = self.remote.status() {
+            s.to_owned()
         } else if tab.history.special().is_some() {
             self.special.status()
         } else if let Some(s) = self.ops.status() {
@@ -725,6 +727,7 @@ impl Render for Explorer {
             right.child(self.with_preview(list, p, cx))
         };
         body = body.child(right.child(self.status(p, cx)));
+        self.confirm_tab_frame(window, cx);
         let main = self.with_right(main.child(body), p, cx);
         div()
             .track_focus(&self.focus)

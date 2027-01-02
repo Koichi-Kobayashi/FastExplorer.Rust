@@ -42,6 +42,8 @@ mod property_info;
 mod sections;
 #[path = "window_transfer/single_tab.rs"]
 mod single_tab;
+#[path = "window_transfer/transport.rs"]
+mod tab_transport;
 mod window_identity;
 
 pub mod preferences {
