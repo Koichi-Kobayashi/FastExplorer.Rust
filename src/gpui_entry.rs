@@ -5,7 +5,7 @@ pub mod archive;
 mod background_design;
 pub mod cloud;
 mod completion;
-#[path = "app/cut/completed.rs"]
+#[path = "app/cut/monitor.rs"]
 mod cut;
 #[cfg_attr(
     not(test),

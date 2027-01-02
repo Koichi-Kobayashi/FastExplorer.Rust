@@ -166,7 +166,8 @@ impl Explorer {
         cx.observe_window_activation(window, |this, window, cx| {
             let old = this.identity.visible_number();
             this.refresh_identity(window, true);
-            if this.identity.visible_number() != old {
+            // 他アプリでのコピー・切り取りも復帰時に一覧へ反映する。
+            if window.is_window_active() || this.identity.visible_number() != old {
                 cx.notify();
             }
         })

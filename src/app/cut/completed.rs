@@ -22,15 +22,15 @@ pub(super) fn key(path: &Path) -> PathBuf {
 // 同じ切り取りから複数回貼り付ける場合、移動に成功した元パスだけを除外する。
 // OS のクリップボードは消さず、コピーやスキップした項目を再利用できるようにする。
 #[derive(Default)]
-pub(super) struct Completed {
+pub(crate) struct Completed {
     moved: Mutex<Option<(u32, Paths)>>,
     pub(super) revision: AtomicU64,
 }
 
-pub(super) static COMPLETED: LazyLock<Completed> = LazyLock::new(Completed::default);
+pub(crate) static COMPLETED: LazyLock<Completed> = LazyLock::new(Completed::default);
 
 impl Completed {
-    pub(super) fn mark(&self, sequence: u32, paths: Vec<PathBuf>, current: impl FnOnce() -> u32) {
+    pub(crate) fn mark(&self, sequence: u32, paths: Vec<PathBuf>, current: impl FnOnce() -> u32) {
         if paths.is_empty() {
             return;
         }
@@ -62,7 +62,7 @@ impl Completed {
             .map(|(_, done)| done.clone())
     }
 
-    pub(super) fn retain_pending(&self, sequence: u32, paths: &mut Vec<PathBuf>) {
+    pub(crate) fn retain_pending(&self, sequence: u32, paths: &mut Vec<PathBuf>) {
         if let Some(done) = self.paths(sequence) {
             paths.retain(|path| !done.contains(&key(path)));
         }

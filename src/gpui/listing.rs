@@ -319,7 +319,7 @@ impl Explorer {
         .detach();
     }
 
-    fn picture(&self, entry: &Entry, p: Palette) -> AnyElement {
+    fn picture(&self, entry: &Entry, p: Palette, opacity: f32) -> AnyElement {
         let size = px(self.columns.icon_size());
         if let Some(icon) = self
             .icons
@@ -328,12 +328,14 @@ impl Explorer {
             .and_then(|item| item.icon.as_ref())
         {
             return img(icon.clone())
+                .opacity(opacity)
                 .size(size)
                 .flex_shrink_0()
                 .into_any_element();
         }
         match self.icons.cache.get(&IconKey::for_entry(entry)) {
             Some(Some(image)) => img(image.clone())
+                .opacity(opacity)
                 .size(size)
                 .flex_shrink_0()
                 .into_any_element(),
@@ -342,6 +344,7 @@ impl Explorer {
             } else {
                 "\u{e7c3}"
             })
+            .opacity(opacity)
             .text_color(rgb(p.sub))
             .size(size)
             .text_size(size)
@@ -580,6 +583,7 @@ impl Explorer {
                 cx,
             );
         }
+        let (icon_alpha, name_alpha) = self.cut.opacity(tab.history.current(), entry);
         let label = if let Some(input) = edit {
             div()
                 .flex_1()
@@ -592,9 +596,13 @@ impl Explorer {
                 .on_mouse_down_out(cx.listener(Self::dismiss_rename))
                 .child(input)
         } else {
-            div().truncate().when(tile, |d| d.max_w_full()).child(name)
+            div()
+                .opacity(name_alpha)
+                .truncate()
+                .when(tile, |d| d.max_w_full())
+                .child(name)
         };
-        let picture = self.picture(entry, p);
+        let picture = self.picture(entry, p, icon_alpha);
         if tile {
             row = row.child(picture);
             if mode == Mode::Tiles && !editing {
@@ -683,48 +691,47 @@ impl Explorer {
         if tile && entry.directory {
             row = self.drop_target(row, Some(i), p, cx);
         }
-        row.when(entry.hidden, |d| d.opacity(0.68))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    let row = (this.row_hit(e.position) == RowHit::Item).then_some(i);
-                    this.file_menu(row, e.position, window, cx);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                    if this.row_hit(e.position) == RowHit::Item
-                        && this.tab().entry(i).is_some_and(|e| e.directory)
-                    {
-                        this.open(i, true, window, cx);
-                    }
-                }),
-            )
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if cx.has_active_drag() {
-                    return;
-                }
+        row.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                this.focus_list(window, cx);
-                let mods = event.modifiers();
-                let hit = this.row_hit(event.position());
-                let double = event.click_count() == 2 && !mods.control && !mods.shift;
-                if hit == RowHit::Background {
-                    this.pages[this.active].tab.clear_selection();
-                } else {
-                    this.pages[this.active]
-                        .tab
-                        .select(i, mods.control, mods.shift);
+                let row = (this.row_hit(e.position) == RowHit::Item).then_some(i);
+                this.file_menu(row, e.position, window, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                if this.row_hit(e.position) == RowHit::Item
+                    && this.tab().entry(i).is_some_and(|e| e.directory)
+                {
+                    this.open(i, true, window, cx);
                 }
-                if double {
-                    match hit {
-                        RowHit::Item => this.open(i, false, window, cx),
-                        RowHit::SelectOnly | RowHit::Background => this.go(Action::Up, cx),
-                    }
+            }),
+        )
+        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            if cx.has_active_drag() {
+                return;
+            }
+            cx.stop_propagation();
+            this.focus_list(window, cx);
+            let mods = event.modifiers();
+            let hit = this.row_hit(event.position());
+            let double = event.click_count() == 2 && !mods.control && !mods.shift;
+            if hit == RowHit::Background {
+                this.pages[this.active].tab.clear_selection();
+            } else {
+                this.pages[this.active]
+                    .tab
+                    .select(i, mods.control, mods.shift);
+            }
+            if double {
+                match hit {
+                    RowHit::Item => this.open(i, false, window, cx),
+                    RowHit::SelectOnly | RowHit::Background => this.go(Action::Up, cx),
                 }
-            }))
+            }
+        }))
     }
 
     fn rows(
@@ -1045,6 +1052,10 @@ impl Explorer {
     }
 
     pub fn listing(&mut self, p: Palette, cx: &mut Context<Self>) -> Div {
+        self.cut = self.workspace.update(cx, |workspace, cx| {
+            workspace.poll_cut(cx);
+            workspace.cut.snapshot.clone()
+        });
         // 設定やタグが変わった場合だけ並べ替える。非表示タブは次回の表示まで処理しない。
         if self
             .tab()
@@ -1284,6 +1295,43 @@ impl Marquee {
 
 fn fitted_width(header: f32, visible: Range<usize>, measure: impl FnMut(usize) -> f32) -> f32 {
     visible.map(measure).fold(header, f32::max).ceil()
+}
+
+impl super::profile::Workspace {
+    fn poll_cut(&mut self, cx: &mut Context<Self>) {
+        use crate::cut::{self, Poll};
+        // 検証窓は実際のクリップボードからパスを取得しない。
+        if cfg!(test) {
+            return;
+        }
+        let (request, changed) = self.cut.check(self.cut_pending);
+        if changed {
+            // テキストのコピーや一部移動済みなど、読み取り不要の変更も別ペインへ通知。
+            cx.notify();
+        }
+        if matches!(request, Poll::Idle) {
+            return;
+        }
+        self.cut_pending = true;
+        cx.spawn(async move |weak, cx| {
+            let result = match request {
+                Poll::Read => Some(cx.background_spawn(async { cut::read() }).await),
+                Poll::Retry(delay) => {
+                    cx.background_executor().timer(delay).await;
+                    None
+                }
+                Poll::Idle => return,
+            };
+            let _ = weak.update(cx, |this, cx| {
+                this.cut_pending = false;
+                if let Some(reading) = result {
+                    this.cut.finish(reading);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 #[cfg(test)]

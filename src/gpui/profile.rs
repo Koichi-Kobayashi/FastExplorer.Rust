@@ -42,10 +42,12 @@ pub struct Profile {
     pub warning: Option<String>,
 }
 
-// 窓を分けても共有するのはライブラリと元の窓の保存情報だけ。
+// ライブラリと元の窓の保存情報に加え、切り取り元の取得結果も全窓で共有する。
 // Explorer 本体、一覧や監視ジョブは、各ウィンドウと共に解放する。
 #[derive(Default)]
 pub(super) struct Workspace {
+    pub(super) cut: crate::cut::Monitor,
+    pub(super) cut_pending: bool,
     pub(super) library: Rc<RefCell<Library>>,
     session: Option<Profile>,
     windows: Vec<gpui::AnyWindowHandle>,

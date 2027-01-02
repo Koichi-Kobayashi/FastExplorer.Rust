@@ -109,6 +109,7 @@ struct Explorer {
     places: Vec<Place>,
     drives: Vec<Place>,
     icons: listing::Icons,
+    cut: crate::cut::Snapshot,
     logo: Arc<gpui::Image>,
     probe: Option<probe::Probe>,
 }
@@ -269,6 +270,7 @@ impl Explorer {
             places: vec![],
             drives: vec![],
             icons: Default::default(),
+            cut: Default::default(),
             logo: Arc::new(gpui::Image::from_bytes(
                 gpui::ImageFormat::Png,
                 include_bytes!("../../assets/icon-64.png").to_vec(),
