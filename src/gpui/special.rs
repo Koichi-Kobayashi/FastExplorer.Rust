@@ -645,9 +645,59 @@ impl Explorer {
         true
     }
 
-    fn special_row(&self, row: usize, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn virtual_item_key(&self, row: usize) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let view = &self.special;
+        if view.prompt.is_some()
+            || view.pending.is_some()
+            || !view.at(self.tab().id, self.tab().path())
+        {
+            return None;
+        }
+        let source = view.source.as_ref()?;
+        let &index = view.visible.get(row)?;
+        if index >= source.len() {
+            return None;
+        }
+        // ごみ箱には同じ表示名でも別の項目がある。取得した一覧と元の添字も照合する。
+        let mut hash = DefaultHasher::new();
+        (
+            self.tab().id,
+            self.tab().path().as_os_str(),
+            Arc::as_ptr(&view.visible),
+            index,
+            source.name(index),
+        )
+            .hash(&mut hash);
+        Some(hash.finish())
+    }
+
+    pub(super) fn virtual_item_action(&mut self, row: usize, action: gpui::AccessibleAction) {
+        let selection = &mut self.special.selection;
+        match action {
+            gpui::AccessibleAction::Click => selection.select(row, true, false),
+            gpui::AccessibleAction::Focus => {
+                selection.cursor = Some(row);
+                selection.row_focus = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn special_row(
+        &self,
+        row: usize,
+        p: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let key = if window.is_a11y_active() {
+            self.virtual_item_key(row)
+        } else {
+            None
+        };
         let mut line = div()
-            .id(("special-item", row))
+            .id(("special-item", key.unwrap_or(row as u64)))
             .w_full()
             .h(px(HEIGHT))
             .flex()
@@ -735,6 +785,20 @@ impl Explorer {
             return line;
         }
         let selected = self.special.selection.rows.contains(&row);
+        if let Some(key) = key {
+            line = self.accessible_row(
+                line,
+                source.name(i).to_string_lossy().into_owned().into(),
+                super::accessibility::Row {
+                    position: row,
+                    key,
+                    selected,
+                    current: self.special.selection.cursor == Some(row),
+                },
+                window,
+                cx,
+            );
+        }
         line.when(selected, |d| d.bg(rgb(p.select)))
             .when(
                 self.special.selection.row_focus && self.special.selection.cursor == Some(row),
@@ -901,7 +965,12 @@ impl Explorer {
             } else {
                 "利用できるネットワーク項目がありません。"
             };
-            return root.child(div().p(px(16.)).text_color(rgb(p.sub)).child(tr(empty)));
+            let body = div()
+                .id("virtual-list")
+                .p(px(16.))
+                .text_color(rgb(p.sub))
+                .child(tr(empty));
+            return root.child(self.accessible_list(body, 0));
         }
         // 確認時は対象だけを表示し、元一覧のスクロール位置は動かさない。
         let id = if confirm.is_some() {
@@ -912,9 +981,9 @@ impl Explorer {
         let mut list = uniform_list(
             (id, self.tab().id),
             len,
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 range
-                    .map(|row| this.special_row(row, p, cx))
+                    .map(|row| this.special_row(row, p, window, cx))
                     .collect::<Vec<_>>()
             }),
         )
@@ -923,10 +992,11 @@ impl Explorer {
         if confirm.is_none() {
             list = list.track_scroll(&self.pages[self.active].scroll);
             body = body.pr(px(10.)).child(list).child(self.scrollbar(p, cx));
+            root.child(self.accessible_list(body.id("virtual-list"), len))
         } else {
-            body = body.child(list);
+            // 削除・復元の確認中は対象の表示専用。選択や起動の要求を渡さない。
+            root.child(body.child(list))
         }
-        root.child(body)
     }
 }
 

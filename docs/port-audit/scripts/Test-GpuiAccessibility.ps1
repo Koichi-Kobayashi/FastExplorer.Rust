@@ -1,6 +1,6 @@
 #requires -Version 7.0
 # 実際の UI Automation からテスト用の分割窓だけを操作する。キー送信は行わない。
-param([Parameter(Mandatory)][string]$GpuiExe)
+param([Parameter(Mandatory)][string]$GpuiExe, [switch]$TagPane)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -39,11 +39,15 @@ try {
         [IO.File]::WriteAllText((Join-Path $left ('sample{0:D6}.txt' -f $i)), '')
     }
     $null = New-Item -ItemType Directory -Path "$right/資料😀"
+    $target = Join-Path $right '資料😀'
+    $location = if ($TagPane) { 'tag:品質' } else { $right }
+    $expected = if ($TagPane) { $target } else { '資料😀' }
     @{
         LanguageCode = 'ja-JP'
         IsSplitPaneEnabled = $true
         LeftPaneTabPaths = @($left)
-        RightPaneTabPaths = @($right)
+        RightPaneTabPaths = @($location)
+        Tags = @{ '品質' = @($target) }
         Width = 1280
         Height = 720
     } | ConvertTo-Json | Set-Content -LiteralPath "$cfg/gpui-session-v1.json" -Encoding utf8NoBOM
@@ -68,7 +72,7 @@ try {
     Wait-ForResult { @(Get-ListItems $a).Count -ge 3 -and @(Get-ListItems $b).Count -eq 1 } '行を取得できません'
     $rows = @(Get-ListItems $a)
     $other = @(Get-ListItems $b)[0]
-    if ($rows.Count -ge 160 -or $rows[0].Current.Name -ne 'sample000001.txt' -or $other.Current.Name -ne '資料😀') {
+    if ($rows.Count -ge 160 -or $rows[0].Current.Name -ne 'sample000001.txt' -or $other.Current.Name -ne $expected) {
         throw "仮想化または名前が不正です $($rows.Count) $($rows[0].Current.Name) $($other.Current.Name)"
     }
     if ($a.Current.ControlType -ne [Windows.Automation.ControlType]::List -or !(Get-Selection $a).Current.CanSelectMultiple) {

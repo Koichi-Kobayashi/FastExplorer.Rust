@@ -173,6 +173,9 @@ impl Explorer {
         let left = (-scroll.offset().x).clamp(px(0.), max);
         div()
             .id(("section", index))
+            .role(gpui::Role::Button)
+            .aria_label(title.clone())
+            .aria_expanded(!item.folded)
             .flex()
             .items_center()
             .h(px(self.columns.row_height()))
@@ -201,6 +204,8 @@ impl Explorer {
                 d.child(
                     div()
                         .id(("select-section", index))
+                        .role(gpui::Role::Button)
+                        .aria_label(tr("すべて選択"))
                         .flex_shrink_0()
                         .text_size(px(12.))
                         .hover(|s| s.underline())

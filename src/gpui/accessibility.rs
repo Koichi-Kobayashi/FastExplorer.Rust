@@ -93,6 +93,13 @@ fn blocked(window: &Window, cx: &App) -> bool {
     root.read(cx).any_pane_blocked(cx) || cx.has_active_drag()
 }
 
+pub(super) struct Row {
+    pub position: usize,
+    pub key: u64,
+    pub selected: bool,
+    pub current: bool,
+}
+
 impl Explorer {
     pub(super) fn accessible_column(
         &self,
@@ -159,21 +166,24 @@ impl Explorer {
         &self,
         item: Stateful<Div>,
         name: SharedString,
-        (row, key): (usize, u64),
-        selected: bool,
+        Row {
+            position: row,
+            key,
+            selected,
+            current,
+        }: Row,
         window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let tab = self.tab();
+        let virtual_list = self.tab().history.special().is_some();
         let mut item = item
             .role(Role::ListBoxOption)
             .aria_label(name)
             .aria_position_in_set(row)
             .aria_selected(selected)
-            .when(
-                self.focus.is_focused(window) && tab.header.is_none() && tab.cursor == Some(row),
-                |d| d.aria_active_descendant(),
-            );
+            .when(self.focus.is_focused(window) && current, |d| {
+                d.aria_active_descendant()
+            });
         for action in [
             AccessibleAction::Focus,
             AccessibleAction::Click,
@@ -185,29 +195,38 @@ impl Explorer {
                     return;
                 }
                 let _ = pane.update(cx, |app, cx| {
-                    if app.tab().loading
-                        || app.dialog_open()
-                        || app.editing
-                        || file_key(app.tab(), row) != Some(key)
-                    {
+                    if app.tab().loading || app.dialog_open() || app.editing {
                         return;
                     }
-                    let stride = app.columns.items_per_row();
-                    let page = &mut app.pages[app.active];
-                    page.scroll
-                        .scroll_to_item(page.tab.line(row) / stride, ScrollStrategy::Nearest);
-                    match action {
-                        // AccessKit は選択・解除で状態が変わる場合だけ Click を送る。
-                        AccessibleAction::Click => page.tab.select(row, true, false),
-                        AccessibleAction::Focus => {
-                            page.tab.cursor = Some(row);
-                            page.tab.header = None;
-                            page.tab.row_focus = true;
-                        }
-                        _ => {
-                            cx.notify();
+                    let line = if virtual_list {
+                        if app.virtual_item_key(row) != Some(key) {
                             return;
                         }
+                        app.virtual_item_action(row, action);
+                        row
+                    } else {
+                        let tab = &mut app.pages[app.active].tab;
+                        if file_key(tab, row) != Some(key) {
+                            return;
+                        }
+                        match action {
+                            // AccessKit は選択・解除で状態が変わる場合だけ Click を送る。
+                            AccessibleAction::Click => tab.select(row, true, false),
+                            AccessibleAction::Focus => {
+                                tab.cursor = Some(row);
+                                tab.header = None;
+                                tab.row_focus = true;
+                            }
+                            _ => {}
+                        }
+                        tab.line(row) / app.columns.items_per_row()
+                    };
+                    app.pages[app.active]
+                        .scroll
+                        .scroll_to_item(line, ScrollStrategy::Nearest);
+                    if action == AccessibleAction::ScrollIntoView {
+                        cx.notify();
+                        return;
                     }
                     app.focus_list(window, cx);
                 });

@@ -567,7 +567,18 @@ impl Explorer {
         let editing = edit.is_some();
         let name = gpui::SharedString::from(entry.name.to_string_lossy().into_owned());
         if let Some(key) = key {
-            row = self.accessible_row(row, name.clone(), (i, key), selected, window, cx);
+            row = self.accessible_row(
+                row,
+                name.clone(),
+                super::accessibility::Row {
+                    position: i,
+                    key,
+                    selected,
+                    current: tab.header.is_none() && tab.cursor == Some(i),
+                },
+                window,
+                cx,
+            );
         }
         let label = if let Some(input) = edit {
             div()
@@ -749,7 +760,13 @@ impl Explorer {
             range
                 .map(|line| {
                     if let Some(index) = sections::section(self.tab().sections(), line) {
-                        self.section_header(index, p, cx)
+                        self.section_header(index, p, cx).when(
+                            self.focus.is_focused(window)
+                                && self
+                                    .tab()
+                                    .header_focused(&self.tab().sections()[index].label),
+                            |d| d.aria_active_descendant(),
+                        )
                     } else {
                         let item = self
                             .build_row(row, p, &mut dates, window, cx)
