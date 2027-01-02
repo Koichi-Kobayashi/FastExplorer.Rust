@@ -40,6 +40,8 @@ pub mod network;
 mod preview_content;
 mod property_info;
 mod sections;
+#[path = "window_transfer/single_tab.rs"]
+mod single_tab;
 mod window_identity;
 
 pub mod preferences {

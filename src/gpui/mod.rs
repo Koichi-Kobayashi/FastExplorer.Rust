@@ -551,31 +551,11 @@ fn window_options() -> WindowOptions {
 
 pub(super) fn run() {
     let start = Instant::now();
-    let mut args = std::env::args_os().skip(1);
-    let arg = args.next();
-    let child = arg.as_deref() == Some(std::ffi::OsStr::new("--new-window"));
-    // 別ウィンドウでも仮想パスを作業フォルダー配下の実パスに変換しない。
-    let initial = if child { args.next() } else { arg }.and_then(|path| {
-        let path = PathBuf::from(path);
-        if fast_explorer::navigation::virtual_place(&path).is_some() {
-            Some(path)
-        } else {
-            std::path::absolute(path).ok()
-        }
-    });
-    let mut profile = profile::Profile::load();
-    let restore = initial.is_none() && !child;
-    let split = restore && profile::flag(&profile.data["IsSplitPaneEnabled"], false);
-    let mut saved = if restore {
-        profile::Saved::load(&profile.data, if split { "LeftPane" } else { "" })
-            .or_else(|| profile::Saved::load(&profile.data, ""))
-            .unwrap_or_else(|| profile::Saved::new(PathBuf::new()))
-    } else {
-        profile::Saved::new(initial.unwrap_or_default())
+    let Ok(launch) = window::Launch::parse(std::env::args_os().skip(1)) else {
+        std::process::exit(2);
     };
-    if !restore {
-        profile.detach();
-    }
+    let mut profile = profile::Profile::load();
+    let (mut saved, split, position) = launch.open(&mut profile);
     // 描画環境の初期化と最初のアクティブタブの列挙を重ねる。
     let tags = (saved.pages[saved.active].tab.sort.column == fast_explorer::entries::Column::Tags)
         .then(|| profile::Library::load(&profile.data));
@@ -610,7 +590,10 @@ pub(super) fn run() {
             }
         })
         .detach();
-        let (bounds, display_id) = profile.bounds(cx);
+        let placement = profile.bounds(cx);
+        let (bounds, display_id) = position
+            .and_then(|point| window::drop_bounds(point, placement.0.get_bounds().size, cx))
+            .unwrap_or(placement);
         let options = WindowOptions {
             display_id,
             window_bounds: Some(bounds),
