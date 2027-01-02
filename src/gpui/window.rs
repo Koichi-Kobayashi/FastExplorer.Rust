@@ -101,7 +101,8 @@ fn fit_drop(
 
 impl Explorer {
     fn close_blocked(&self) -> bool {
-        self.remote.sending()
+        self.save_failure.is_some()
+            || self.remote.sending()
             || self.ops.blocks_refresh()
             || self.packing.modal()
             || self.panels.blocks_refresh()
@@ -129,6 +130,7 @@ impl Explorer {
     }
 
     pub(super) fn install_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.register_profile(cx);
         self.refresh_identity(window, true);
         if self.probe.is_none()
             && let Ok(handle) = HasWindowHandle::window_handle(window)
@@ -149,7 +151,7 @@ impl Explorer {
                 if this.accept_settings(window, cx) {
                     return false;
                 }
-                !this.any_pane_blocked(cx)
+                this.prepare_close(window, cx)
             })
             .unwrap_or(true)
         });

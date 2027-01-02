@@ -18,18 +18,24 @@ use std::{
     sync::Arc,
 };
 
+mod close;
+mod merge;
 mod placement;
+pub(super) use close::SaveFailure;
 mod tag_import;
 mod tag_writeback;
 #[cfg(test)]
 mod window_test;
 
 pub const FILE: &str = "gpui-session-v1.json";
+#[derive(Clone)]
 pub struct Profile {
+    // 保存時に補われる既定値を編集と区別する。起動時の JSON 自体は排他確認用に残す。
+    starting_ui: Option<Value>,
     pub(super) preferences_only: bool,
     path: Option<PathBuf>,
     display: Option<DisplayId>,
-    original: Value,
+    original: Arc<Value>,
     pub data: Value,
     pub warning: Option<String>,
 }
@@ -40,21 +46,14 @@ pub struct Profile {
 pub(super) struct Workspace {
     pub(super) library: Rc<RefCell<Library>>,
     session: Option<Profile>,
+    windows: Vec<gpui::AnyWindowHandle>,
 }
 
 impl Workspace {
-    pub(super) fn new(library: Library, cx: &mut gpui::Context<Self>) -> Self {
-        cx.on_release(|shared, _| {
-            if let Err(e) = shared.flush() {
-                super::startup_error(format!(
-                    "GPUI 版の設定を保存できませんでした。既存ファイルはそのままです。\n{e}"
-                ));
-            }
-        })
-        .detach();
+    pub(super) fn new(library: Library) -> Self {
         Self {
             library: Rc::new(RefCell::new(library)),
-            session: None,
+            ..Self::default()
         }
     }
 
@@ -69,14 +68,16 @@ impl Workspace {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let Some(mut profile) = self.session.take() else {
+        let Some(profile) = self.session.as_mut() else {
             return Ok(());
         };
         let library = self.library.try_borrow().map_err(io::Error::other)?;
-        let mut data = std::mem::take(&mut profile.data);
+        let mut data = profile.data.clone();
         library.save(&mut data)?;
         // 起動時の original を保持し、JSON の排他取得後に外部更新を再確認する。
-        profile.save_with_tags(data, &library)
+        profile.save_with_tags(data, &library)?;
+        self.session = None;
+        Ok(())
     }
 }
 
@@ -199,10 +200,11 @@ impl Profile {
     }
     pub fn empty() -> Self {
         Self {
+            starting_ui: None,
             preferences_only: false,
             path: None,
             display: None,
-            original: json!({}),
+            original: Arc::new(json!({})),
             data: json!({}),
             warning: None,
         }
@@ -334,10 +336,11 @@ impl Profile {
         };
         let warning = session_warning(&data, filename).or(warning);
         Ok(Self {
+            starting_ui: None,
             preferences_only: false,
             path: Some(path),
             display: None,
-            original,
+            original: Arc::new(original),
             data,
             warning,
         })
@@ -358,14 +361,19 @@ impl Profile {
         }
         // 別ウィンドウで更新済みなら古いスナップショットで置き換えない。
         let result = json_file::update(path, json!({}), |current| {
-            if current != &self.original {
-                return Err(io::Error::other("別のウィンドウで設定が更新されています。"));
+            if current != self.original.as_ref() {
+                // SQLite 検証用や基準を取れない直接書き込みは従来どおり厳格に扱う。
+                let Some(initial) = self.starting_ui.as_ref().filter(|_| !self.testing_tags())
+                else {
+                    return Err(io::Error::other("別のウィンドウで設定が更新されています。"));
+                };
+                next = merge::changes(&self.original, initial, &next, current)?;
             }
             before()?;
             std::mem::swap(current, &mut next);
             Ok(())
         })?;
-        self.original = result;
+        self.original = Arc::new(result);
         Ok(())
     }
 }
@@ -733,11 +741,7 @@ impl Explorer {
         }] = json!(self.layout.tab_width);
         Ok(())
     }
-    pub fn capture_session(&mut self, cx: &mut App) -> io::Result<()> {
-        if self.layout.secondary || self.profile.path.is_none() {
-            return Ok(());
-        }
-        let mut d = std::mem::take(&mut self.profile.data);
+    fn save_ui(&self, mut d: Value, cx: &App) -> io::Result<Value> {
         self.background.write_shared(&mut d);
         self.general.save(&mut d);
         d["TabDisplayMode"] = json!(u8::from(self.vertical));
@@ -759,7 +763,7 @@ impl Explorer {
         d["SidebarWidth"] = json!(self.layout.sidebar_width);
         if self.profile.preferences_only {
             // 独立起動の一覧設定は、読み込んだ側に戻す。タブや窓の位置は起動前のまま。
-            let key = if flag(&d["IsSplitPaneEnabled"], false) {
+            let key = if flag(&self.profile.data["IsSplitPaneEnabled"], false) {
                 "LeftPaneGPUIColumns"
             } else {
                 "GPUIColumns"
@@ -780,10 +784,7 @@ impl Explorer {
                 right.read(cx).save_pane(&mut d, "RightPane")?;
             }
         }
-        self.profile.data = d;
-        let snapshot = std::mem::replace(&mut self.profile, Profile::empty());
-        self.workspace
-            .update(cx, |shared, _| shared.capture(snapshot))
+        Ok(d)
     }
     pub fn setup_appearance(&mut self, d: &Value) {
         self.general = super::general::General::load(d);
@@ -872,7 +873,8 @@ mod tests {
         assert!(shared.capture(Profile::empty()).is_err());
         Profile::read(dir.path())?.write(json!({"Theme":"Dark"}))?;
         assert!(shared.flush().is_err());
-        shared.flush()?;
+        assert!(shared.session.is_some());
+        assert!(shared.flush().is_err());
         assert_eq!(Profile::read(dir.path())?.data, json!({"Theme":"Dark"}));
         Ok(())
     }

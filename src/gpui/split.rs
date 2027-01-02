@@ -233,7 +233,7 @@ impl Explorer {
                 self.reset_tabs();
                 self.activate(self.active, window, cx);
             }
-        } else {
+        } else if self.prepare_close(window, cx) {
             window.remove_window()
         }
     }

@@ -86,6 +86,7 @@ struct Explorer {
     layout: split::Layout,
     columns: columns::Columns,
     profile: profile::Profile,
+    save_failure: Option<profile::SaveFailure>,
     library: Rc<std::cell::RefCell<profile::Library>>,
     workspace: Entity<profile::Workspace>,
     _workspace_subscription: gpui::Subscription,
@@ -231,6 +232,7 @@ impl Explorer {
             scheme: Default::default(),
             panels: panels::Panels::new(window, cx),
             profile: profile::Profile::empty(),
+            save_failure: None,
             layout: split::Layout {
                 secondary,
                 ..Default::default()
@@ -278,7 +280,8 @@ impl Explorer {
         &self.pages[self.active].tab
     }
     fn dialog_open(&self) -> bool {
-        self.ops.modal()
+        self.save_failure.is_some()
+            || self.ops.modal()
             || self.packing.modal()
             || self.panels.blocks_refresh()
             || self.special.confirming()
@@ -622,26 +625,18 @@ pub(super) fn run() {
         let opening = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 let library = tags.unwrap_or_else(|| profile::Library::load(&profile.data));
-                let workspace = cx.new(|cx| profile::Workspace::new(library, cx));
+                let workspace = cx.new(|_| profile::Workspace::new(library));
                 let mut app = Explorer::new(saved, start, false, workspace, window, cx);
                 app.setup_appearance(&profile.data);
                 app.profile = profile;
                 app.import_shared_tags(cx);
-                app.install_window(window, cx);
                 if split {
                     app.split(window, cx);
                     if profile::flag(&app.profile.data["RightActive"], false) {
                         app.switch_pane(window, cx);
                     }
                 }
-                cx.on_release(|this, cx| {
-                    if let Err(e) = this.capture_session(cx) {
-                        startup_error(format!(
-                            "GPUI 版の設定を保存できませんでした。既存ファイルはそのままです。\n{e}"
-                        ));
-                    }
-                })
-                .detach();
+                app.install_window(window, cx);
                 if let Some((worker, failure)) = first {
                     Explorer::receive(
                         cx.background_spawn(async move { worker.join().unwrap_or(failure) }),

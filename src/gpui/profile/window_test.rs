@@ -4,18 +4,188 @@ use crate::gui::{window::Launch, window_options, window_test::desktop};
 use gpui::{AppContext, AsyncApp, WindowHandle};
 use std::time::Instant;
 
+async fn request_close(window: WindowHandle<Explorer>, cx: &mut AsyncApp) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE},
+    };
+    window
+        .update(cx, |_, w, _| {
+            let RawWindowHandle::Win32(handle) =
+                HasWindowHandle::window_handle(w).unwrap().as_raw()
+            else {
+                panic!("Windows 専用の検証です")
+            };
+            // このテスト自身が作った窓に限り、OS の閉じる要求を送る。
+            unsafe {
+                PostMessageW(
+                    Some(HWND(handle.hwnd.get() as *mut _)),
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            }
+            .unwrap();
+        })
+        .unwrap();
+    for _ in 0..100 {
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(20))
+            .await;
+        if window
+            .read_with(cx, |root, _| root.save_failure.is_some())
+            .unwrap_or(true)
+        {
+            return;
+        }
+    }
+    panic!("閉じる要求に応答しませんでした");
+}
+
+#[test]
+#[ignore = "対話デスクトップで GPUI の検証窓を開くため、単独で実行"]
+fn last_child_keeps_parent_session_after_os_close() {
+    desktop(async |cx| {
+        let dir = tempfile::tempdir().unwrap();
+        let read = || Profile::read(dir.path()).unwrap();
+        read().write(json!({"TabPaths":["tag:親"]})).unwrap();
+        let parent = open(read(), Launch::Restore, cx).await;
+        let workspace = parent
+            .update(cx, |root, _, _| {
+                root.dark = Some(true);
+                root.workspace.clone()
+            })
+            .unwrap();
+        let child = cx
+            .open_window(window_options(), move |w, cx| {
+                cx.new(|cx| {
+                    let mut app = Explorer::new(
+                        Saved::new("tag:子".into()),
+                        Instant::now(),
+                        false,
+                        workspace,
+                        w,
+                        cx,
+                    );
+                    app.install_window(w, cx);
+                    app
+                })
+            })
+            .await
+            .unwrap();
+        request_close(parent, cx).await;
+        assert!(read().data.get("Theme").is_none());
+        child
+            .update(cx, |app, w, cx| {
+                app.library
+                    .borrow_mut()
+                    .favorites
+                    .push(("tag:子".into(), "追加".into(), true));
+                app.close_pane(w, cx);
+                assert!(app.save_failure.is_none());
+            })
+            .unwrap();
+        let result = read().data;
+        assert_eq!(result["Theme"], "Dark");
+        assert_eq!(result["TabPaths"], json!(["tag:親"]));
+        assert_eq!(result["Favorites"][0]["Name"], "追加");
+    });
+}
+
+#[test]
+#[ignore = "対話デスクトップで GPUI の検証窓を開くため、単独で実行"]
+fn competing_windows_merge_or_stay_open_for_recovery_and_retry() {
+    desktop(async |cx| {
+        let dir = tempfile::tempdir().unwrap();
+        let read = || Profile::read(dir.path()).unwrap();
+        read().write(json!({"TabPaths":["tag:元"]})).unwrap();
+        // 別プロセスと同じくディスク以外の保存状態を共有しない。
+        let a = open(read(), Launch::Restore, cx).await;
+        let b = open(read(), Launch::Restore, cx).await;
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(130))
+            .await;
+        a.update(cx, |root, w, cx| {
+            root.pages.push(Page::new(20, "tag:資料".into()));
+            root.pages[1].tab.locked = true;
+            root.active = 1;
+            root.library
+                .borrow_mut()
+                .favorites
+                .push(("tag:資料".into(), "資料".into(), true));
+            assert!(root.prepare_close(w, cx));
+            w.remove_window();
+        })
+        .unwrap();
+        b.update(cx, |root, w, cx| {
+            root.library
+                .borrow_mut()
+                .favorites
+                .push(("tag:品質".into(), "品質".into(), false));
+            assert!(root.prepare_close(w, cx));
+            w.remove_window();
+        })
+        .unwrap();
+        let doc = read();
+        assert_eq!(doc.data["TabPaths"], json!(["tag:元", "tag:資料"]));
+        assert_eq!(doc.data["TabLocks"], json!([false, true]));
+        assert_eq!(doc.data["SelectedTabIndex"], 1);
+        assert_eq!(doc.data["Favorites"][1]["Name"], "品質");
+        let window = open(doc, Launch::Restore, cx).await;
+        let mut changed = read().data;
+        changed["Theme"] = json!("Light");
+        read().write(changed.clone()).unwrap();
+        window
+            .update(cx, |root, _, _| {
+                assert_eq!(root.tab().path(), Path::new("tag:資料"));
+                root.dark = Some(true);
+            })
+            .unwrap();
+        request_close(window, cx).await;
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(100))
+            .await;
+        window
+            .update(cx, |root, w, cx| {
+                let Some(SaveFailure::Pending(reason)) = &root.save_failure else {
+                    panic!("警告がありません")
+                };
+                assert!(reason.contains("Theme"));
+                assert!(!root.prepare_close(w, cx));
+                root.retry_close(w, cx);
+                assert!(matches!(root.save_failure, Some(SaveFailure::Pending(_))));
+                root.recover_settings(cx);
+                let Some(SaveFailure::Recovered(path)) = &root.save_failure else {
+                    panic!("退避失敗")
+                };
+                assert_eq!(path.parent(), Some(dir.path()));
+                assert_eq!(json_file::read(path, json!({})).unwrap()["Theme"], "Dark");
+                assert_eq!(read().data, changed);
+                root.save_failure = None;
+                root.dark = Some(false);
+                root.sidebar = !root.sidebar;
+                root.retry_close(w, cx);
+                assert!(root.save_failure.is_none());
+                assert_eq!(read().data["IsNavigationPaneOpen"], root.sidebar);
+            })
+            .unwrap();
+        assert_eq!(read().data["Theme"], "Light");
+    });
+}
+
 async fn open(mut profile: Profile, launch: Launch, cx: &mut AsyncApp) -> WindowHandle<Explorer> {
     let (saved, split, _) = launch.open(&mut profile);
     cx.open_window(window_options(), move |w, cx| {
         cx.new(|cx| {
-            let workspace = cx.new(|cx| Workspace::new(Library::load(&profile.data), cx));
+            let workspace = cx.new(|_| Workspace::new(Library::load(&profile.data)));
             let mut root = Explorer::new(saved, Instant::now(), false, workspace, w, cx);
             root.setup_appearance(&profile.data);
             root.profile = profile;
-            root.install_window(w, cx);
             if split {
                 root.split(w, cx);
             }
+            root.install_window(w, cx);
             root
         })
     })
@@ -52,7 +222,7 @@ fn independent_window_saves_preferences_and_restores_previous_split() {
                     lib.tags
                         .insert("品質".into(), Arc::new(vec![dir.path().into()]));
                 }
-                root.capture_session(cx).unwrap();
+                assert!(root.prepare_close(w, cx));
                 w.remove_window();
             })
             .unwrap();

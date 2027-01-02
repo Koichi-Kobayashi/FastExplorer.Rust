@@ -205,6 +205,93 @@ fn field_button(id: &'static str, label: &'static str, p: Palette, primary: bool
 }
 
 impl Explorer {
+    pub(in crate::gui) fn save_failure_view(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        use crate::gui::profile::SaveFailure;
+        use crate::language::fill;
+        let (message, recovered) = match &self.save_failure {
+            Some(SaveFailure::Pending(error)) => {
+                (fill("設定を保存できません（{0}）", error), false)
+            }
+            Some(SaveFailure::Recovered(path)) => {
+                (fill("別名で保存しました。{0}", path.display()), true)
+            }
+            None => return div(),
+        };
+        let mut actions = div().flex().flex_wrap().gap(px(8.)).justify_end();
+        if !recovered {
+            actions = actions
+                .child(
+                    field_button("retry-save", "再試行", p, true)
+                        .px(px(14.))
+                        .on_click(cx.listener(|this, _, w, cx| this.retry_close(w, cx))),
+                )
+                .child(
+                    field_button("recover-settings", "設定のコピーを保存", p, false)
+                        .px(px(14.))
+                        .on_click(cx.listener(|this, _, _, cx| this.recover_settings(cx))),
+                );
+        }
+        actions = actions
+            .child(
+                field_button(
+                    "discard-settings",
+                    if recovered {
+                        "閉じる"
+                    } else {
+                        "保存せずに閉じる"
+                    },
+                    p,
+                    false,
+                )
+                .px(px(14.))
+                .on_click(|_, w, _| w.remove_window()),
+            )
+            .child(
+                field_button("cancel-close", "キャンセル", p, false)
+                    .px(px(14.))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.save_failure = None;
+                        this.focus_list(w, cx);
+                    })),
+            );
+        div()
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family("Yu Gothic UI")
+            .text_size(px(14.))
+            .text_color(rgb(p.text))
+            .bg(rgb(p.bar))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
+                cx.stop_propagation();
+                if event.keystroke.key == "escape" {
+                    this.save_failure = None;
+                    this.focus_list(w, cx);
+                }
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(660.))
+                    .p(px(22.))
+                    .rounded(px(10.))
+                    .bg(rgb(p.surface))
+                    .flex()
+                    .flex_col()
+                    .gap(px(20.))
+                    .child(
+                        div()
+                            .id("settings-save-message")
+                            .max_h(px(150.))
+                            .overflow_y_scroll()
+                            .child(message),
+                    )
+                    .child(actions),
+            )
+    }
+
     pub fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // 分割表示中もダイアログは親に一つだけ表示し、左右とも入力を遮断する。
         if self.layout.secondary {

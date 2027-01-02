@@ -694,6 +694,9 @@ impl Render for Explorer {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         ));
         let p = Palette::for_main(dark, self.scheme);
+        if self.save_failure.is_some() {
+            return self.save_failure_view(p, cx);
+        }
         let mut main = div()
             .flex()
             .flex_col()

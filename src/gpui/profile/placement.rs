@@ -21,6 +21,14 @@ impl Explorer {
         // スクロール時は GetWindowPlacement や UUID の生成も行わない。
         self.layout.bounds = Some(window.window_bounds());
         self.profile.display = window.display(cx).map(|d| d.id());
+        // OS が補正した初期位置と、利用者が後から移動した位置を区別する。
+        if !self.profile.preferences_only
+            && let Some(mut initial) = self.profile.starting_ui.take()
+        {
+            self.profile
+                .save_placement(&mut initial, window.window_bounds(), cx);
+            self.profile.starting_ui = Some(initial);
+        }
         cx.observe_window_bounds(window, |this, window, _| {
             this.layout.bounds = Some(window.window_bounds());
         })
