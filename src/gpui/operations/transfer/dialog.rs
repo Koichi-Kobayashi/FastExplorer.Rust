@@ -1,5 +1,5 @@
 //! 比較時のハンドルは保持しない。選択肢の可否はワーカーが取得した情報だけで判断する。
-use super::{Access, Choice, Conflict, Paste, Question};
+use super::{Access, Choice, Conflict, Mode, Paste, Question};
 use crate::{
     dates::{Clock, Format},
     gui::{
@@ -378,6 +378,16 @@ impl Paste {
             .unwrap_or(&target)
             .to_string_lossy()
             .into_owned();
+        let name = if matches!(self.mode, Mode::Mixed { .. }) {
+            let action = if self.mode.moves(source, &self.folder) {
+                "移動"
+            } else {
+                "コピー"
+            };
+            format!("{}　{name}", tr(action))
+        } else {
+            name
+        };
         let multiple = self.conflicts.len() > 1;
         let expanded = self.expanded == Some(i);
         let title = div()
@@ -622,7 +632,7 @@ impl Paste {
             for (label, path) in [
                 ("転送元", &plan.source),
                 (
-                    if self.cut {
+                    if self.mode == Mode::Move {
                         "移動先"
                     } else {
                         "コピー先"
@@ -655,10 +665,10 @@ impl Paste {
         let single = n == 1;
         let width = content_width(viewport.width.into(), single);
         let menu = menu_width(width);
-        let destination = tr(if self.cut {
-            "移動先"
-        } else {
-            "コピー先"
+        let destination = tr(match self.mode {
+            Mode::Move => "移動先",
+            Mode::Copy => "コピー先",
+            Mode::Mixed { .. } => "転送先",
         });
         div()
             .w(outer_width(viewport.width.into(), single))

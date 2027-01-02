@@ -2,9 +2,8 @@
 //! Windows Shell に引き渡す。どちらもクリップボードには触れない。
 use super::{Explorer, model::Tab, operations::Command, view::Palette};
 pub(super) mod inbound;
-#[path = "../transfer/roots.rs"]
-mod roots;
 use crate::language::{item_count, tr};
+use crate::transfer as roots;
 use fast_explorer::shell::menu::Prepared;
 use gpui::{
     Bounds, Context, Div, ExternalPaths, Modifiers, Pixels, Point, Stateful, Window, div,

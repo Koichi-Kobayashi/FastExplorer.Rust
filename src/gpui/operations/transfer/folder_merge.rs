@@ -54,14 +54,18 @@ impl Plan {
             .iter()
             .filter(|row| row.choice == Choice::Skip)
             .count();
-        let verb = if paste.cut { "移動" } else { "コピー" };
+        let verb = if paste.mode == Mode::Move {
+            "移動"
+        } else {
+            "コピー"
+        };
         let mut description = format!(
             "{} {}　{}",
             tr(verb),
             crate::language::item_count(paste.paths.len() - skipped),
             fill("スキップ {0} 件", skipped)
         );
-        if paste.cut {
+        if paste.mode == Mode::Move {
             description.push('\n');
             description.push_str(tr("結合後に空になった移動元のフォルダーだけを整理します。"));
         }
@@ -150,7 +154,7 @@ impl Paste {
         if plan.layout.delegated().len() != 0 {
             return Err(LIMIT.into());
         }
-        if files.is_empty() && !self.cut {
+        if files.is_empty() && self.mode == Mode::Copy {
             return Ok(Effect::Notice("コピーする項目はありません".into()));
         }
         let mut parents = ParentCache::default();
@@ -179,14 +183,16 @@ impl Paste {
                     return Err(UNSAFE.into());
                 }
                 let row = Conflict::inspect(self.paths.len(), &source, &target, true, &mut parents);
-                if (self.cut && row.parents.is_none()) || !existing.insert(row.to.ok_or(UNSAFE)?) {
+                if (self.mode == Mode::Move && row.parents.is_none())
+                    || !existing.insert(row.to.ok_or(UNSAFE)?)
+                {
                     return Err(UNSAFE.into());
                 }
                 self.conflicts.push(row);
             }
             self.paths.push(source);
         }
-        plan.layout.validate(Mode::for_cut(self.cut))?;
+        plan.layout.validate(self.mode)?;
         plan.active = true;
         self.pending = self.conflicts.len();
         self.phase = if self.pending == 0 {
@@ -202,7 +208,8 @@ impl Paste {
             return Err(UNSAFE.into());
         }
         let plan = self.merge.filter(|m| m.active).ok_or(UNSAFE)?;
-        let mode = Mode::for_cut(self.cut);
+        let mode = self.mode;
+        let moving = mode == Mode::Move;
         plan.layout.validate(mode)?;
         let sources = self.sources;
         let check: shell::SourceCheck = Arc::new(move |path| {
@@ -223,18 +230,18 @@ impl Paste {
         let mut guards = Guards::default();
         let mut rows = self.conflicts.into_iter().peekable();
         let mut folders = HashSet::from([self.folder.clone(), plan.target.clone()]);
-        if self.cut {
+        if moving {
             folders.insert(plan.source.clone());
             folders.insert(plan.source.parent().ok_or(UNSAFE)?.to_owned());
         }
-        let empty_tree = self.cut && self.paths.is_empty();
+        let empty_tree = moving && self.paths.is_empty();
         let (mut fresh, mut both, mut replace) = (Vec::new(), Vec::new(), Vec::new());
         let mut skipped = 0;
         for (index, path) in self.paths.into_iter().enumerate() {
             check_cancel(&self.progress)?;
             let target = plan.destination(&path)?;
             folders.insert(target.parent().ok_or(UNSAFE)?.to_owned());
-            if self.cut {
+            if moving {
                 folders.insert(path.parent().ok_or(UNSAFE)?.to_owned());
             }
             if !check(&path) {
@@ -250,7 +257,7 @@ impl Paste {
                         let proof = row.proof.ok_or(UNSAFE)?;
                         replace.push(
                             proof
-                                .lock(&path, &target, self.cut)
+                                .lock(&path, &target, moving)
                                 .map_err(|e| format!("{UNSAFE} {e}"))?,
                         );
                     }
@@ -273,7 +280,7 @@ impl Paste {
         // 置換対象を全件ロックし終えてから書き出し、途中失敗でも公開済みの履歴だけ残す。
         let mut done = merge::Completed {
             check_source: Some(check),
-            track_moves: self.cut,
+            track_moves: moving,
             ..Default::default()
         };
         let outcome = (|| {
@@ -282,14 +289,15 @@ impl Paste {
                 done.replace(item, &self.folder, &plan.layout.progress)?;
             }
             plan.layout
-                .transfer(&fresh, &self.folder, self.cut, false, &mut done)?;
+                .transfer(&fresh, &self.folder, moving, false, &mut done)?;
             plan.layout
-                .transfer(&both, &self.folder, self.cut, true, &mut done)?;
+                .transfer(&both, &self.folder, moving, true, &mut done)?;
             // 元の空フォルダーを子から親の順に整理する。移動中の追加やスキップで
             // 中身が残った階層は維持し、復元できるものだけを履歴へ追加する。
-            if self.cut {
+            if moving {
                 plan.layout.finish_move(mode, &mut done)?;
-                if skipped == 0
+                if self.excluded == 0
+                    && skipped == 0
                     && done.confirmed == fresh.len() + both.len() + self.replacements
                     && let Some(sequence) = self.sequence
                     && done.removed.iter().any(|step| step.from == plan.source)
@@ -304,7 +312,7 @@ impl Paste {
         let removed = done.removed.len();
         done.finish_history();
         let mut note = transfer_note(
-            self.cut,
+            moving,
             done.confirmed,
             done.confirmed
                 .saturating_sub(done.history.len().saturating_sub(removed)),
@@ -313,13 +321,13 @@ impl Paste {
             note.push_str(" / ");
             note.push_str(&fill("空の移動元フォルダーを {0} 件整理しました", removed));
         }
-        if self.cut
+        if moving
             && !matches!(plan.source.symlink_metadata(),Err(e) if e.kind()==ErrorKind::NotFound)
         {
             note.push_str(" / ");
             note.push_str(tr("移動元のフォルダーが残っています"));
         }
-        append_skipped(&mut note, skipped);
+        append_skipped(&mut note, skipped + self.excluded);
         if let Err(error) = outcome {
             let error = transfer_error(&self.progress, &error);
             if done.confirmed == 0 && removed == 0 && self.progress.cancelled() {

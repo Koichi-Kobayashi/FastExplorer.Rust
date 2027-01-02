@@ -57,17 +57,49 @@ fn append_skipped(note: &mut String, skipped: usize) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Copy,
     Move,
+    Mixed { moves: usize, copies: usize },
 }
+
 impl Mode {
-    fn for_cut(cut: bool) -> Self {
-        if cut { Self::Move } else { Self::Copy }
+    // 切り取りは項目単位で判定する。仕分けで明示した移動には適用しない。
+    fn route(paths: &mut Vec<PathBuf>, folder: &Path, cut: bool, origin: Origin) -> Self {
+        if !cut {
+            return Self::Copy;
+        }
+        if !matches!(origin, Origin::Clipboard(_)) {
+            return Self::Move;
+        }
+        let mut moves = 0;
+        paths.retain(|path| {
+            if path
+                .parent()
+                .is_some_and(|p| crate::file_drop::same_folder(p, folder))
+            {
+                return false;
+            }
+            moves += usize::from(crate::transfer::same_root(path, folder));
+            true
+        });
+        match moves {
+            0 => Self::Copy,
+            n if n == paths.len() => Self::Move,
+            _ => Self::Mixed {
+                moves,
+                copies: paths.len() - moves,
+            },
+        }
     }
-    fn moves(self, _source: &Path, _target: &Path) -> bool {
-        matches!(self, Self::Move)
+
+    fn moves(self, source: &Path, target: &Path) -> bool {
+        match self {
+            Self::Copy => false,
+            Self::Move => true,
+            Self::Mixed { .. } => crate::transfer::same_root(source, target),
+        }
     }
 }
 
@@ -209,6 +241,7 @@ impl MoveReview {
     fn capture(
         paths: &[PathBuf],
         folder: &Path,
+        mode: Mode,
         conflicts: &[Conflict],
         cache: &mut ParentCache,
         progress: &shell::TransferProgress,
@@ -220,6 +253,9 @@ impl MoveReview {
             check_cancel(progress)?;
             if rows.next_if(|row| row.index == index).is_some() {
                 continue; // 競合は既に Conflict に記録済み。
+            }
+            if !mode.moves(path, folder) {
+                continue;
             }
             // 通常移動はリンク先を開かず、OneDrive 等も項目自体の ID で判定する。
             let version = Version::read_entry(path)
@@ -271,7 +307,8 @@ pub(super) struct Paste {
     merge: Option<Box<folder_merge::Plan>>,
     paths: Vec<PathBuf>,
     folder: PathBuf,
-    cut: bool,
+    mode: Mode,
+    excluded: usize,
     // ドロップには番号がない。クリップボードを読んだり空にしたりしない。
     sequence: Option<u32>,
     conflicts: Vec<Conflict>,
@@ -326,7 +363,7 @@ impl Paste {
     }
 
     pub(super) fn prepare_with_progress(
-        paths: Vec<PathBuf>,
+        mut paths: Vec<PathBuf>,
         folder: PathBuf,
         cut: bool,
         origin: Origin,
@@ -338,6 +375,12 @@ impl Paste {
         }
         if !folder.is_absolute() || !folder.is_dir() {
             return Err(tr("転送先のフォルダーが見つかりません").into());
+        }
+        let count = paths.len();
+        let mode = Mode::route(&mut paths, &folder, cut, origin);
+        let excluded = count - paths.len();
+        if paths.is_empty() {
+            return Ok(Effect::Notice(fill("{0} 件をスキップしました", excluded)));
         }
         let location = if origin == Origin::Drop {
             Some(
@@ -388,7 +431,8 @@ impl Paste {
             {
                 return Err(tr("元のフォルダーやその配下には転送できません").into());
             }
-            if cut
+            let moving = mode.moves(path, &folder);
+            if moving
                 && let Some(parent) = path.parent()
                 && checked.insert(parent)
                 && parent
@@ -412,7 +456,7 @@ impl Paste {
             };
             if exists || duplicates.contains(&name.to_ascii_lowercase()) {
                 let mut row = Conflict::inspect(index, path, &target, exists, &mut parents);
-                if cut && row.parents.is_none() {
+                if moving && row.parents.is_none() {
                     row.access = Access::SkipOnly;
                 }
                 // 大文字小文字・短いファイル名等の別名でも、実体が同じなら置換させない。
@@ -437,10 +481,11 @@ impl Paste {
         } else {
             Phase::Ready
         };
-        let review = if cut && phase != Phase::Ready {
+        let review = if mode != Mode::Copy && phase != Phase::Ready {
             Some(MoveReview::capture(
                 &paths,
                 &folder,
+                mode,
                 &conflicts,
                 &mut parents,
                 &progress,
@@ -459,7 +504,8 @@ impl Paste {
             merge,
             paths,
             folder,
-            cut,
+            mode,
+            excluded,
             sequence: match origin {
                 Origin::Clipboard(n) => Some(n),
                 Origin::Drop | Origin::ConfirmedSort => None,
@@ -494,6 +540,16 @@ impl Paste {
             if !row.access.allows(choice) {
                 continue;
             }
+            if let Mode::Mixed { moves, copies } = &mut self.mode {
+                // 確認画面の描画ごとに全パスを数え直さず、変更した行だけ反映する。
+                let count = if crate::transfer::same_root(&self.paths[row.index], &self.folder) {
+                    moves
+                } else {
+                    copies
+                };
+                *count += usize::from(row.choice == Choice::Skip);
+                *count -= usize::from(choice == Choice::Skip);
+            }
             self.pending -= usize::from(row.choice == Choice::Pending);
             self.replacements -= usize::from(row.choice == Choice::Replace);
             row.choice = choice;
@@ -522,13 +578,39 @@ impl Paste {
         if let Some(plan) = self.merge.as_ref().filter(|plan| plan.active) {
             return plan.question(self);
         }
-        let verb = if self.cut { "移動" } else { "コピー" };
+        let (verb, summary) = match self.mode {
+            Mode::Copy => (
+                "コピー",
+                fill(
+                    "次の場所に {0} 件の項目をコピーしますか？",
+                    self.paths.len(),
+                ),
+            ),
+            Mode::Move => (
+                "移動",
+                fill("次の場所に {0} 件の項目を移動しますか？", self.paths.len()),
+            ),
+            Mode::Mixed { moves, copies } => (
+                "続行",
+                format!(
+                    "{} {} / {} {}",
+                    tr("コピー"),
+                    crate::language::item_count(copies),
+                    tr("移動"),
+                    crate::language::item_count(moves)
+                ),
+            ),
+        };
         if self.replacements != 0 {
             (
                 "ファイルの上書き確認",
                 format!(
                     "{}\n{}\n{}",
-                    self.folder.display(),
+                    if matches!(self.mode, Mode::Mixed { .. }) {
+                        format!("{}\n{summary}", self.folder.display())
+                    } else {
+                        self.folder.display().to_string()
+                    },
                     fill(
                         "同じ名前のファイルが {0} 件あります。上書きしますか？",
                         self.replacements
@@ -540,18 +622,7 @@ impl Paste {
         } else {
             (
                 "ドロップの確認",
-                format!(
-                    "{}\n{}",
-                    fill(
-                        if self.cut {
-                            "次の場所に {0} 件の項目を移動しますか？"
-                        } else {
-                            "次の場所に {0} 件の項目をコピーしますか？"
-                        },
-                        self.paths.len(),
-                    ),
-                    self.folder.display()
-                ),
+                format!("{summary}\n{}", self.folder.display()),
                 verb,
             )
         }
@@ -582,9 +653,10 @@ impl Paste {
         }
         let progress = self.progress;
         let mut normal = Vec::new();
+        let mut copying = Vec::new();
         let mut replace = Vec::new();
         let mut replacements = Vec::new();
-        let mut skipped = 0;
+        let mut skipped = self.excluded;
         let reviewed = self.review.is_some();
         let MoveReview {
             ordinary,
@@ -595,6 +667,7 @@ impl Paste {
         let mut rows = self.conflicts.into_iter().peekable();
         for (index, path) in self.paths.into_iter().enumerate() {
             check_cancel(&progress)?;
+            let moving = self.mode.moves(&path, &self.folder);
             if let Some(row) = rows.next_if(|row| row.index == index) {
                 if row.choice == Choice::Replace {
                     // 履歴の準備後にすべての置換先を再確認する。
@@ -611,29 +684,36 @@ impl Paste {
                         skipped += 1;
                         continue;
                     }
-                    Choice::Both if reviewed => {
+                    Choice::Both if reviewed && moving => {
                         versions.push(row.from.ok_or("移動元の項目を確認できません")?);
                         parents.push(row.parents.ok_or("移動先のフォルダーを確認できません")?);
                     }
                     _ => {}
                 }
-            } else if reviewed {
+            } else if reviewed && moving {
                 versions.push(ordinary.next().ok_or("移動元の項目を確認できません")?);
             }
-            normal.push(path);
+            if moving {
+                normal.push(path);
+            } else {
+                copying.push(path);
+            }
         }
-        if normal.is_empty() && replace.is_empty() {
+        if normal.is_empty() && copying.is_empty() && replace.is_empty() {
             return Ok(Effect::Notice(fill("{0} 件をスキップしました", skipped)));
         }
         let folder = self.folder;
         let mut folders = HashSet::from([folder.clone()]);
-        let all = || normal.iter().chain(&replace);
-        if self.cut {
-            folders.extend(all().filter_map(|p| p.parent().map(Path::to_owned)));
-        }
+        let all = || normal.iter().chain(&replace).chain(&copying);
+        folders.extend(
+            normal
+                .iter()
+                .chain(replace.iter().filter(|p| self.mode.moves(p, &folder)))
+                .filter_map(|p| p.parent().map(Path::to_owned)),
+        );
         // 履歴の準備中にも項目が変わり得るので、最終照合はこの後で行う。
         let mut pending = Vec::new();
-        if self.cut {
+        if !normal.is_empty() {
             let mut cache = ParentCache::default();
             for from in &normal {
                 check_cancel(&progress)?;
@@ -679,17 +759,20 @@ impl Paste {
             check_cancel(&progress)?;
             let target = folder.join(path.file_name().ok_or("転送先を確認できません")?);
             let proof = row.proof.ok_or("置換できません")?;
-            let replacement = proof.lock(path, &target, self.cut).map_err(|e| {
+            let moving = self.mode.moves(path, &folder);
+            let replacement = proof.lock(path, &target, moving).map_err(|e| {
                 format!(
                     "転送元または置換先を再確認できません。{}（{e}）",
                     target.display()
                 )
             })?;
-            locked.push((replacement, row.parents));
+            locked.push((replacement, row.parents.filter(|_| moving)));
         }
         let mut changed = HashSet::new();
         let mut steps = Vec::new();
         let mut extra_moves = Vec::new();
+        let mut copied = 0;
+        let mut copy_steps = 0;
         check_cancel(&progress)?;
         let mut receipt = shell::Receipt {
             progress: Some(progress.clone()),
@@ -707,54 +790,68 @@ impl Paste {
                     .to_owned();
                 let backup = replacement.publish(&progress).map_err(|e| e.to_string())?;
                 changed.insert(name);
-                if self.cut
-                    && let Some(step) = movement
-                {
+                if let Some(step) = movement {
                     extra_moves.push((step.from, step.to));
+                } else {
+                    copied += 1;
                 }
                 backup.discard().map_err(|e| e.to_string())?;
             }
-            if !normal.is_empty() {
+            if !copying.is_empty() {
                 check_cancel(&progress)?;
-            }
-            if self.cut {
-                if !replace.is_empty() {
-                    // 置換処理が長引いたときも、後続の通常移動を再照合する。
-                    verify(&mut guards)?;
-                }
-                if !normal.is_empty() {
-                    let result =
-                        shell::transfer_recorded(&normal, &folder, true, true, &mut receipt);
-                    steps = Step::renamed_moves(pending, &folder, &receipt.names);
-                    changed.extend(receipt.names);
-                    result?;
-                }
-                if skipped == 0 && let Some(sequence) = self.sequence
-                    && changed.len() == normal.len() + replace.len()
-                    && all().all(|p| matches!(p.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound))
-                {
-                    shell::complete_cut(sequence);
-                }
-            } else {
-                // 新規コピーも確定時には上書き禁止。確認後に作成された同名項目を守る。
+                // 先にコピーを確定する。失敗した場合は残りの通常移動に進まない。
                 let result = copies::copy_new(
-                    &normal,
+                    &copying,
                     &folder,
                     None,
                     &mut copies::Budget::default(),
                     &mut steps,
                     &mut receipt,
                 );
+                copied += receipt.names.len();
+                copy_steps = steps.len();
+                changed.extend(receipt.names.drain());
+                result?;
+            }
+            if !normal.is_empty() {
+                check_cancel(&progress)?;
+                if !replace.is_empty() || !copying.is_empty() {
+                    verify(&mut guards)?;
+                }
+                let result = shell::transfer_recorded(&normal, &folder, true, true, &mut receipt);
+                steps.extend(Step::renamed_moves(pending, &folder, &receipt.names));
                 changed.extend(receipt.names);
                 result?;
             }
+            if self.mode == Mode::Move
+                && skipped == 0
+                && let Some(sequence) = self.sequence
+                && changed.len() == normal.len() + replace.len()
+                && all().all(
+                    |p| matches!(p.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound),
+                )
+            {
+                shell::complete_cut(sequence);
+            }
             Ok::<(), String>(())
         })();
-        let mut note = transfer_note(
-            self.cut,
-            changed.len(),
-            changed.len().saturating_sub(steps.len()),
-        );
+        let moved = changed.len().saturating_sub(copied);
+        let mut note = Vec::new();
+        if copied != 0 || self.mode == Mode::Copy {
+            note.push(transfer_note(
+                false,
+                copied,
+                copied.saturating_sub(copy_steps),
+            ));
+        }
+        if moved != 0 || note.is_empty() {
+            note.push(transfer_note(
+                true,
+                moved,
+                moved.saturating_sub(steps.len() - copy_steps),
+            ));
+        }
+        let mut note = note.join(" / ");
         if let Err(error) = result {
             let error = transfer_error(&progress, &error);
             if changed.is_empty() && progress.cancelled() {
@@ -778,6 +875,95 @@ impl Paste {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_routes_each_drive_and_share_without_changing_explicit_moves() {
+        let mut paths = [r"C:\OUT\keep", r"c:\src\A", r"D:\src\B"]
+            .map(PathBuf::from)
+            .to_vec();
+        let dest = Path::new(r"C:\out");
+        let mode = Mode::route(&mut paths, dest, true, Origin::Clipboard(42));
+        assert_eq!(
+            mode,
+            Mode::Mixed {
+                moves: 1,
+                copies: 1
+            }
+        );
+        assert_eq!(paths.len(), 2);
+        assert!(mode.moves(&paths[0], dest));
+        assert!(!mode.moves(&paths[1], dest));
+        let dest = Path::new(r"\\server\Share\out");
+        let mut paths = vec![PathBuf::from(r"\\SERVER\other\A")];
+        assert_eq!(
+            Mode::route(&mut paths, dest, true, Origin::Clipboard(42)),
+            Mode::Copy
+        );
+        assert_eq!(
+            Mode::route(&mut paths, dest, true, Origin::ConfirmedSort),
+            Mode::Move
+        );
+        paths.push(PathBuf::from(r"\\SERVER\share\src\B"));
+        assert_eq!(
+            Mode::route(&mut paths, dest, true, Origin::Clipboard(42)),
+            Mode::Mixed {
+                moves: 1,
+                copies: 1
+            }
+        );
+        assert_eq!(
+            Mode::route(&mut paths, dest, false, Origin::Clipboard(42)),
+            Mode::Copy
+        );
+    }
+
+    // 実際に別ボリュームを使うときだけ、専用の一時ディレクトリの親を指定する。
+    #[test]
+    #[ignore = "FAST_EXPLORER_TEST_SECOND_VOLUME に別ドライブの検証先を指定"]
+    fn mixed_cut_preserves_remote_source_and_replays_both_operations() -> io::Result<()> {
+        let here = tempfile::tempdir()?;
+        let other =
+            tempfile::tempdir_in(std::env::var_os("FAST_EXPLORER_TEST_SECOND_VOLUME").unwrap())?;
+        assert!(!crate::transfer::same_root(here.path(), other.path()));
+        let dest = here.path().join("出力");
+        std::fs::create_dir(&dest)?;
+        let local = here.path().join("A.txt");
+        let remote = other.path().join("B.txt");
+        let kept = dest.join("C.txt");
+        std::fs::write(&local, b"move")?;
+        std::fs::write(&remote, b"copy")?;
+        std::fs::write(&kept, b"stay")?;
+        let paths = vec![kept.clone(), remote.clone(), local.clone()];
+        let Effect::Changed {
+            record,
+            folders,
+            note,
+            ..
+        } = Paste::prepare(paths, dest.clone(), true, Origin::Clipboard(0)).unwrap()
+        else {
+            panic!("混在する項目を転送")
+        };
+        assert_eq!(record.len(), 2, "{note}");
+        assert!(folders.contains(here.path()) && !folders.contains(other.path()));
+        assert_eq!(record.iter().filter(|s| s.moves_tags()).count(), 1);
+        assert!(!local.exists());
+        assert_eq!(std::fs::read(dest.join("A.txt"))?, b"move");
+        assert_eq!(std::fs::read(dest.join("B.txt"))?, b"copy");
+        assert_eq!(std::fs::read(&remote)?, b"copy");
+        let mut history = crate::journal::History::default();
+        history.record(record);
+        for redo in [false, true] {
+            let report = history.job(redo).unwrap()();
+            assert_eq!(report.done.len(), 2, "{}", report.note());
+            history.finish(redo, &report);
+            assert_eq!(local.exists(), !redo);
+            assert_eq!(dest.join("A.txt").exists(), redo);
+            assert_eq!(dest.join("B.txt").exists(), redo);
+            assert_eq!(std::fs::read(&remote)?, b"copy");
+            assert_eq!(std::fs::read(&kept)?, b"stay");
+        }
+        Ok(())
+    }
 
     #[test]
     fn confirmed_moves_require_every_original_and_destination() {
@@ -833,7 +1019,8 @@ mod tests {
                 .map(|i| PathBuf::from(format!("{i}.txt")))
                 .collect(),
             folder: PathBuf::new(),
-            cut: false,
+            mode: Mode::Copy,
+            excluded: 0,
             sequence: None,
             conflicts,
             review: None,
@@ -962,7 +1149,7 @@ mod tests {
         let Ok(Effect::Ask(Question::Transfer(plan))) = request() else {
             panic!("確認が必要")
         };
-        assert!(plan.cut && plan.sequence.is_none() && plan.phase == Phase::Confirm);
+        assert!(plan.mode == Mode::Move && plan.sequence.is_none() && plan.phase == Phase::Confirm);
         drop(plan);
         assert_eq!(std::fs::read(&path)?, b"old");
         std::fs::rename(&path, root.path().join("退避.txt"))?;

@@ -14,6 +14,8 @@ pub mod dates;
 pub mod file_drop;
 #[path = "gpui/mod.rs"]
 mod gui;
+#[path = "transfer/roots.rs"]
+mod transfer;
 #[path = "worker/task.rs"]
 pub mod worker;
 pub mod tags {
