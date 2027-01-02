@@ -933,6 +933,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interrupted_writer_preserves_previous_session_and_allows_retry() -> io::Result<()> {
+        use std::{env, fs, process};
+        const CHILD: &str = "FAST_EXPLORER_TEST_INTERRUPTED_WRITER";
+        let previous = json!({"TabPaths":["tag:確認"],"Theme":"Dark","Future":{"value":3}});
+        let mut next = previous.clone();
+        next["Theme"] = json!("Light");
+        if let Some(folder) = env::var_os(CHILD) {
+            // この試験の子プロセスだけ。排他を取得し原本を読んだ直後に、
+            // デストラクターや通常の終了処理を経由せずに終了する。
+            let folder = PathBuf::from(folder);
+            assert_eq!(folder, env::current_dir()?);
+            let mut session = Profile::read(&folder)?;
+            assert_eq!(session.original.as_ref(), &previous);
+            session.write_checked(next, || process::exit(77))?;
+            panic!("保存処理に到達できませんでした");
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(FILE);
+        let mut session = Profile::read(dir.path())?;
+        session.write(previous)?;
+        let bytes = fs::read(&path)?;
+        let status = process::Command::new(env::current_exe()?)
+            .args(["--exact", "gui::profile::tests::interrupted_writer_preserves_previous_session_and_allows_retry"])
+            .current_dir(dir.path())
+            .env(CHILD, dir.path())
+            .env("FAST_EXPLORER_SETTINGS_DIR", dir.path())
+            .env("FAST_EXPLORER_GPUI_TEST_TAG_WRITES", "0")
+            .status()?;
+        assert_eq!(status.code(), Some(77));
+        assert_eq!(fs::read(&path)?, bytes);
+        session.write(next.clone())?;
+        assert_eq!(Profile::read(dir.path())?.original.as_ref(), &next);
+        Ok(())
+    }
+
+    #[test]
+    fn denied_session_replacement_preserves_bytes_and_retry_base() -> io::Result<()> {
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(FILE);
+        let mut session = Profile::read(dir.path())?;
+        let previous = json!({"TabPaths":["tag:資料"],"Theme":"Dark"});
+        session.write(previous.clone())?;
+        let bytes = fs::read(&path)?;
+        let mut next = previous.clone();
+        next["Theme"] = json!("Light");
+        // 読み取りは許可し、一時ファイルを原本に置き換える段階だけ失敗させる。
+        let lock = fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&path)?;
+        let error = session.write(next.clone()).unwrap_err();
+        assert!(matches!(error.raw_os_error(), Some(5 | 32 | 33)), "{error}");
+        assert_eq!(session.original.as_ref(), &previous);
+        assert_eq!(fs::read(&path)?, bytes);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        drop(lock);
+        session.write(next.clone())?;
+        assert_eq!(Profile::read(dir.path())?.original.as_ref(), &next);
+        Ok(())
+    }
+
+    #[test]
     fn last_detached_window_saves_shared_changes_with_the_original_panes() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let mut root = Profile::read(dir.path())?;

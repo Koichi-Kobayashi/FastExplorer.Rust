@@ -39,14 +39,25 @@
 | 検証専用 DB の更新 | GPUI 日常利用では対応不要 | 明示的に有効化した `gpui-test-data.db` と検証用セッション専用。古い JSON、DB の変更、非公開所有者、ハードリンク、ロールバックを検査する。SQLite 確定後に JSON 置換だけに失敗した場合の二ファイル同時復旧は未対応 |
 | 強制終了・電源断 | 実環境確認待ち | `interop/file.rs` で一時ファイルを同期後に置換。前回保存後の未確定の編集までは永続化しない。強制終了、電源断、容量不足、書込制限、異なる権限での再開を一律に合格扱いしない |
 
+## 2027-01-03 の追加検証
+
+[GPUI の保存試験](../../src/gpui/profile.rs)で次の2件に合格した。どちらも専用の一時フォルダーを使用した。
+
+- `interrupted_writer_preserves_previous_session_and_allows_retry` は別プロセスで保存の排他を取り、原本の再読込後、一時ファイルを作る前に通常の終了処理を通さず終了する。親プロセスで前回の保存内容がバイト単位で一致し、タグタブと未知のプロパティを残して再保存できた。
+- `denied_session_replacement_preserves_bytes_and_retry_base` は Windows の共有モードで原本の読み取りを許可し、置換を拒否する。エラーを呼び出し元に返し、一時ファイルを残さず、原本とメモリ上の比較基準を保持した。制限解除後は同じセッションから再保存できた。
+
+一時ファイル書き込み中や置換中の強制終了、電源断、容量不足、権限の異なるアカウントでの再開は未検証。
+
 ## 検証手順
 
 通常の検証はテストごとに一時ディレクトリを作り、`FAST_EXPLORER_GPUI_TEST_TAG_WRITES` は無効にする。DB 検証コードはその場で作ったフィクスチャーだけを扱う。検証窓の試験ではアプリ内の操作とテスト窓への終了要求を使用する。
+
+以下の保存試験では実ファイルの操作を伴う `tag_actions` を除外する。別途実行する場合は、テストが作成した一時ファイルの完全削除や実際のごみ箱への移動・復元を含む点に注意する。
 
 ```powershell
 $env:FAST_EXPLORER_SETTINGS_DIR = (New-Item -ItemType Directory -Path ("target/test-storage-" + [guid]::NewGuid())).FullName
 $env:FAST_EXPLORER_GPUI_TEST_TAG_WRITES = '0'
 $env:RUST_MIN_STACK = '12582912'
 cargo test --locked --no-default-features --features gpui --bin FastExplorerGpui -- gui::profile:: --test-threads=1
-cargo test --locked --no-default-features --features gpui --bin FastExplorerGpui -- gui::profile::window_test:: --ignored --test-threads=1
+cargo test --locked --no-default-features --features gpui --bin FastExplorerGpui -- gui::profile::window_test:: --ignored --skip tag_actions --test-threads=1
 ```
