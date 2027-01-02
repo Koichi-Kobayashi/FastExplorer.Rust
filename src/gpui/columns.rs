@@ -239,17 +239,32 @@ impl Columns {
             })
     }
 
-    fn name_at(&self, x: Pixels) -> bool {
-        // 名前列の幅 0 は残り幅に伸びる指定。ヘッダーと行は同じセル配置なので、
-        // 横スクロールや分割後も、描画済みの名前セルと同じウィンドウ座標で判定する。
-        self.bounds
-            .borrow()
-            .first()
-            .is_some_and(|name| x >= name.left() && x < name.right())
+    // 行全体を選べるときだけ、スクロールする列の外側にドラッグ開始用の空欄を確保する。
+    pub(super) fn selection_gutter(&self, name_only: bool) -> Option<Pixels> {
+        (self.mode() == Mode::Details && !name_only).then_some(px(32.))
+    }
+
+    // 行全体の選択色は最後の実列まで。名前列が可変幅なら一覧の幅に任せる。
+    pub(super) fn fixed_row_width(&self) -> Option<Pixels> {
+        if self.mode() != Mode::Details {
+            return None;
+        }
+        self.columns()
+            .try_fold(px(0.), |sum, (_, w)| (w > 0.).then_some(sum + px(w)))
     }
 
     pub(super) fn row_hit(&self, x: Pixels, name_only: bool) -> RowHit {
-        if self.mode() != Mode::Details || self.name_at(x) {
+        if self.mode() != Mode::Details {
+            return RowHit::Item;
+        }
+        // 自動幅・横スクロール・分割を反映した実際のヘッダーの両端で区切る。
+        let bounds = self.bounds.borrow();
+        let (Some(name), Some(last)) = (bounds.first(), bounds.last()) else {
+            return RowHit::Background;
+        };
+        if x < name.left() || x >= last.right() {
+            RowHit::Background
+        } else if x < name.right() {
             RowHit::Item
         } else if name_only {
             RowHit::Background
@@ -258,15 +273,17 @@ impl Columns {
         }
     }
 
-    // 通常版の item_at と同じ境界。最終行より下の余白は両方の設定で選択を開始できる。
+    // 狭いペインでは実列の右端が画面外にあっても、固定した空欄を優先する。
     pub(super) fn can_start_marquee(
         &self,
         x: Pixels,
         content_y: Pixels,
         lines: usize,
         name_only: bool,
+        gutter: bool,
     ) -> bool {
-        self.mode() != Mode::Details
+        gutter
+            || self.mode() != Mode::Details
             || content_y >= px(lines as f32 * self.row_height())
             || self.row_hit(x, name_only) == RowHit::Background
     }
@@ -695,11 +712,12 @@ mod tests {
         let mut c = Columns::from_json(&json!({}));
         assert_eq!(c.columns().next(), Some((Column::Name, 0.)));
         for (left, width) in [(375., 298.), (-82., 240.), (923., 182.5)] {
-            *c.bounds.borrow_mut() = vec![Bounds::new(
-                gpui::point(px(left), px(88.)),
-                gpui::size(px(width), px(HEADER)),
-            )];
             let edge = left + width;
+            *c.bounds.borrow_mut() = [(left, width), (edge, 100.)]
+                .map(|(x, w)| {
+                    Bounds::new(gpui::point(px(x), px(88.)), gpui::size(px(w), px(HEADER)))
+                })
+                .to_vec();
             for name_only in [false, true] {
                 assert_eq!(c.row_hit(px(left), name_only), RowHit::Item);
                 assert_eq!(c.row_hit(px(edge - 0.5), name_only), RowHit::Item);
@@ -710,6 +728,8 @@ mod tests {
                 };
                 assert_eq!(c.row_hit(px(edge), name_only), other);
                 assert_eq!(c.row_hit(px(edge + 90.), name_only), other);
+                assert_eq!(c.row_hit(px(edge + 100.), name_only), RowHit::Background);
+                assert_eq!(c.row_hit(px(left - 1.), name_only), RowHit::Background);
             }
         }
         c.toggle_icons();
@@ -719,24 +739,68 @@ mod tests {
     #[test]
     fn default_allows_marquee_from_details_and_full_row_preserves_blank_marquee() {
         let mut c = Columns::from_json(&json!({}));
-        c.bounds.borrow_mut().push(Bounds::new(
-            gpui::point(px(375.), px(88.)),
-            gpui::size(px(298.), px(HEADER)),
-        ));
+        *c.bounds.borrow_mut() = [(375., 298.), (673., 128.), (801., 400.)]
+            .map(|(x, w)| Bounds::new(gpui::point(px(x), px(88.)), gpui::size(px(w), px(HEADER))))
+            .to_vec();
         let y = px(c.row_height() * 1.5);
         let first = crate::gui::general::General::default().name_only;
         for x in [px(673.), px(800.), px(1200.)] {
             assert_eq!(c.row_hit(x, false), RowHit::SelectOnly);
             assert_eq!(c.row_hit(x, first), RowHit::Background);
-            assert!(c.can_start_marquee(x, y, 3, first));
-            assert!(!c.can_start_marquee(x, y, 3, false));
+            assert!(c.can_start_marquee(x, y, 3, first, false));
+            assert!(!c.can_start_marquee(x, y, 3, false, false));
         }
         for name_only in [true, false] {
-            assert!(!c.can_start_marquee(px(672.), y, 3, name_only));
-            assert!(c.can_start_marquee(px(672.), px(c.row_height() * 3.), 3, name_only));
+            for x in [px(1201.), px(1233.), px(1500.)] {
+                assert!(c.can_start_marquee(x, y, 3, name_only, false));
+            }
+            assert!(!c.can_start_marquee(px(672.), y, 3, name_only, false));
+            assert!(c.can_start_marquee(px(672.), px(c.row_height() * 3.), 3, name_only, false));
         }
         c.toggle_icons();
-        assert!(c.can_start_marquee(px(672.), y, 3, first));
+        assert!(c.can_start_marquee(px(672.), y, 3, first, false));
+    }
+
+    #[test]
+    fn fixed_gutter_starts_selection_even_if_the_columns_extend_past_the_pane() {
+        let mut c = Columns::from_json(&json!({}));
+        let saved = c.to_json();
+        assert_eq!(c.selection_gutter(true), None);
+        assert_eq!(c.selection_gutter(false), Some(px(32.)));
+        // 横スクロール済みの左ペインと、右ペインの両方で名前列の続きが隠れている。
+        for (left, x) in [(-240., 380.), (760., 1100.)] {
+            *c.bounds.borrow_mut() = vec![Bounds::new(
+                gpui::point(px(left), px(88.)),
+                gpui::size(px(780.), px(HEADER)),
+            )];
+            let y = px(c.row_height() * 2.);
+            assert!(!c.can_start_marquee(px(x), y, 100, false, false));
+            assert!(c.can_start_marquee(px(x), y, 100, false, true));
+        }
+        assert_eq!(c.to_json(), saved);
+        c.toggle_icons();
+        assert_eq!(c.selection_gutter(false), None);
+    }
+
+    #[test]
+    fn full_row_ends_at_the_last_visible_column_even_with_only_name_shown() {
+        let mut c = Columns::from_json(&json!({}));
+        assert_eq!(c.fixed_row_width(), None);
+        c.set_width(Column::Name, 240.);
+        c.visible.fill(false);
+        c.visible[Column::Name as usize] = true;
+        c.bounds.borrow_mut().push(Bounds::new(
+            gpui::point(px(55.), px(80.)),
+            gpui::size(px(240.), px(HEADER)),
+        ));
+        assert_eq!(c.fixed_row_width(), Some(px(240.)));
+        assert_eq!(c.row_hit(px(294.), false), RowHit::Item);
+        assert!(c.can_start_marquee(px(295.), px(10.), 100, false, false));
+        c.visible[Column::Cloud as usize] = true;
+        assert_eq!(c.fixed_row_width(), Some(px(240.)));
+        c.cloud = true;
+        c.set_width(Column::Cloud, 100.);
+        assert_eq!(c.fixed_row_width(), Some(px(340.)));
     }
 
     #[test]

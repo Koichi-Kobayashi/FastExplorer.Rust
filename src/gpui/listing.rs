@@ -34,6 +34,7 @@ use std::{
 };
 
 const MAX_ICONS: usize = 256;
+const SCROLLBAR_WIDTH: f32 = 10.;
 
 #[derive(Default)]
 struct Picture {
@@ -700,6 +701,7 @@ impl Explorer {
             clock: Clock::new(self.columns.options.dates),
             next: None,
         };
+        let fixed = self.columns.fixed_row_width();
         let rows = if grouped {
             // 見出しにはアイコンを要求しない。非表示のグループを含む場合も
             // 項目番号は連続するので、ファイル行を 1 件描くごとにだけ進める。
@@ -709,7 +711,9 @@ impl Explorer {
                     if let Some(index) = sections::section(self.tab().sections(), line) {
                         self.section_header(index, p, cx)
                     } else {
-                        let item = self.build_row(row, p, &mut dates, cx);
+                        let item = self
+                            .build_row(row, p, &mut dates, cx)
+                            .when_some(fixed, |d, width| d.w(width));
                         row += 1;
                         item
                     }
@@ -733,7 +737,10 @@ impl Explorer {
         } else {
             entries
                 .clone()
-                .map(|i| self.build_row(i, p, &mut dates, cx))
+                .map(|i| {
+                    self.build_row(i, p, &mut dates, cx)
+                        .when_some(fixed, |d, width| d.w(width))
+                })
                 .collect()
         };
         if !measured {
@@ -787,7 +794,7 @@ impl Explorer {
         self.columns.row_hit(position.x, self.general.name_only)
     }
 
-    fn start_selection(&mut self, e: &MouseDownEvent) {
+    fn start_selection(&mut self, e: &MouseDownEvent, gutter: bool) {
         self.icons.file_drag = false;
         self.icons.marquee = None;
         if self.tab().len() == 0 || self.tab().loading {
@@ -800,6 +807,7 @@ impl Explorer {
             start.y,
             self.tab().lines(),
             self.general.name_only,
+            gutter,
         ) {
             return;
         }
@@ -876,29 +884,103 @@ impl Explorer {
         cx.notify();
     }
 
-    fn decorate_selection(&self, body: Stateful<Div>, p: Palette) -> Stateful<Div> {
+    fn decorate_selection(&self, list: Div, p: Palette) -> Div {
         let Some(selection) = self.icons.marquee.filter(|m| m.active) else {
-            return body;
+            return list;
         };
-        let offset = self.pages[self.active]
+        // 矩形はスクロールする実列と、その外側に固定した余白の両方にまたがる。
+        let mut offset = self.pages[self.active]
             .scroll
             .0
             .borrow()
             .base_handle
             .offset();
+        offset.x += self.columns.horizontal.offset().x;
         let a = selection.start + offset;
         let b = selection.end + offset;
-        body.child(
+        list.child(
             div()
                 .absolute()
-                .top(a.y.min(b.y))
-                .left(a.x.min(b.x))
-                .w((a.x - b.x).abs().max(px(1.)))
-                .h((a.y - b.y).abs().max(px(1.)))
-                .border_1()
-                .border_color(rgb(p.accent))
-                .bg(rgb(p.accent).opacity(0.14)),
+                .top(px(HEADER))
+                .bottom_0()
+                .left_0()
+                .right(px(SCROLLBAR_WIDTH))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top(a.y.min(b.y))
+                        .left(a.x.min(b.x))
+                        .w((a.x - b.x).abs().max(px(1.)))
+                        .h((a.y - b.y).abs().max(px(1.)))
+                        .border_1()
+                        .border_color(rgb(p.accent))
+                        .bg(rgb(p.accent).opacity(0.14)),
+                ),
         )
+    }
+
+    // 実列下の空白と、右端の空欄ではクリック・ドロップ・矩形選択を共用する。
+    fn list_background(&self, gutter: bool, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let body = div()
+            .id(if gutter { "selection-gutter" } else { "body" })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    this.focus_list(window, cx);
+                    this.start_selection(e, gutter);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.file_menu(None, e.position, window, cx);
+                }),
+            )
+            .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
+                if cx.has_active_drag() {
+                    return;
+                }
+                this.focus_list(window, cx);
+                this.pages[this.active].tab.clear_selection();
+                if e.click_count() == 2 {
+                    this.go(Action::Up, cx);
+                }
+            }));
+        self.drop_target(body, None, p, cx)
+    }
+
+    fn list_wheel(&mut self, e: &ScrollEvent, gutter: bool, cx: &mut Context<Self>) {
+        if self.swipe_history(e, cx) {
+            return;
+        }
+        let delta = e.delta.pixel_delta(px(24.));
+        if e.modifiers.control && delta.y != px(0.) {
+            self.columns.zoom(if delta.y > px(0.) { 10 } else { -10 });
+            cx.stop_propagation();
+            cx.notify();
+        } else if e.modifiers.shift {
+            let handle = &self.columns.horizontal;
+            let x = handle.offset().x + delta.y + delta.x;
+            handle.set_offset(gpui::point(
+                x.clamp(-handle.max_offset().x.max(px(0.)), px(0.)),
+                px(0.),
+            ));
+            cx.stop_propagation();
+            cx.notify();
+        } else if gutter {
+            // 余白の下には uniform_list がないので、同じ縦スクロール位置を動かす。
+            let offset = self.pages[self.active]
+                .scroll
+                .0
+                .borrow()
+                .base_handle
+                .offset()
+                .y;
+            self.scroll_to(-f32::from(offset + delta.y), cx);
+            cx.stop_propagation();
+        }
     }
 
     pub fn listing(&mut self, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -942,37 +1024,12 @@ impl Explorer {
             .size_full()
             .min_w(px(self.columns.minimum_width()))
             .child(self.list_header(p, cx));
-        let body = div()
-            .id("body")
+        let body = self
+            .list_background(false, p, cx)
             .relative()
             .flex_1()
             .min_h_0()
-            .overflow_hidden()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, e: &MouseDownEvent, window, cx| {
-                    this.focus_list(window, cx);
-                    this.start_selection(e);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, e: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.file_menu(None, e.position, window, cx);
-                }),
-            )
-            .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
-                if cx.has_active_drag() {
-                    return;
-                }
-                this.focus_list(window, cx);
-                this.pages[this.active].tab.clear_selection();
-                if e.click_count() == 2 {
-                    this.go(Action::Up, cx);
-                }
-            }));
-        let body = self.drop_target(body, None, p, cx);
+            .overflow_hidden();
         // 全グループを閉じた状態でも、見出しから再び開けるようにする。
         let empty = tab.lines() == 0;
         if empty {
@@ -1004,32 +1061,10 @@ impl Explorer {
             .track_scroll(&page.scroll)
             .size_full();
             // uniform_list 本体のホイール処理より先に、修飾キー付きの入力だけを受け取る。
-            let wheel = div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
-                    if this.swipe_history(e, cx) {
-                        return;
-                    }
-                    let delta = e.delta.pixel_delta(px(24.));
-                    if e.modifiers.control && delta.y != px(0.) {
-                        this.columns.zoom(if delta.y > px(0.) { 10 } else { -10 });
-                        cx.stop_propagation();
-                        cx.notify();
-                    } else if e.modifiers.shift {
-                        let handle = &this.columns.horizontal;
-                        let x = handle.offset().x + delta.y + delta.x;
-                        handle.set_offset(gpui::point(
-                            x.clamp(-handle.max_offset().x.max(px(0.)), px(0.)),
-                            px(0.),
-                        ));
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }));
-            content = content.child(self.decorate_selection(body.child(scroller).child(wheel), p));
+            let wheel = div().absolute().top_0().left_0().size_full().on_scroll(
+                cx.listener(|this, e: &ScrollEvent, _, cx| this.list_wheel(e, false, cx)),
+            );
+            content = content.child(body.child(scroller).child(wheel));
         }
         // 幅はレイアウト確定後に読み、タイルの列数が変わった時だけ再描画する。
         let scrolled = div()
@@ -1048,12 +1083,14 @@ impl Explorer {
             .restrict_scroll_to_axis()
             .track_scroll(&self.columns.horizontal)
             .child(content);
+        // 実列がペインより広い時にも空欄を見せる。保存する列や並べ替えの対象には含めない。
+        let gutter = self.columns.selection_gutter(self.general.name_only);
         let mut list = div()
             .relative()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .pr(px(10.))
+            .pr(px(SCROLLBAR_WIDTH) + gutter.unwrap_or_default())
             .overflow_hidden()
             .on_mouse_move(
                 cx.listener(|this, e: &MouseMoveEvent, _, cx| this.move_selection(e, cx)),
@@ -1068,14 +1105,43 @@ impl Explorer {
                 cx.listener(|this, _, _, cx| this.end_selection(false, cx)),
             )
             .child(scrolled);
+        if let Some(width) = gutter {
+            let blank = self
+                .list_background(true, p, cx)
+                .flex_1()
+                .min_h_0()
+                .on_scroll(
+                    cx.listener(|this, e: &ScrollEvent, _, cx| this.list_wheel(e, true, cx)),
+                );
+            list = list.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right(px(SCROLLBAR_WIDTH))
+                    .w(width)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(HEADER))
+                            .flex_shrink_0()
+                            .bg(rgb(p.bar))
+                            .border_b_1()
+                            .border_color(rgb(p.line)),
+                    )
+                    .child(blank),
+            );
+        }
         if !empty {
+            list = self.decorate_selection(list, p);
             list = list.child(
                 div()
                     .absolute()
                     .top(px(HEADER))
                     .bottom_0()
                     .right_0()
-                    .w(px(10.))
+                    .w(px(SCROLLBAR_WIDTH))
                     .child(self.scrollbar(p, cx)),
             );
         }
