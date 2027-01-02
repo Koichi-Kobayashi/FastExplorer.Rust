@@ -1398,6 +1398,45 @@ mod tests {
     }
 
     #[test]
+    fn two_folder_conflicts_never_fall_through_to_shell_overwrite() -> io::Result<()> {
+        use std::fs;
+        let temp = tempfile::tempdir()?;
+        let dest = temp.path().join("受取");
+        let names = ["甲", "乙"];
+        let mut sources = Vec::new();
+        for name in names {
+            let src = temp.path().join(name);
+            let dst = dest.join(name);
+            fs::create_dir(&src)?;
+            fs::create_dir_all(&dst)?;
+            fs::write(src.join("同名.txt"), b"new")?;
+            fs::write(dst.join("同名.txt"), b"old")?;
+            sources.push(src);
+        }
+        for cut in [false, true] {
+            let Ok(Effect::Ask(Question::Transfer(mut plan))) =
+                Paste::prepare(sources.clone(), dest.clone(), cut, Origin::Drop)
+            else {
+                panic!("複数の同名フォルダーの確認が必要です");
+            };
+            // 1対用の結合やファイル用の一括置換には委譲できない。
+            assert!(plan.merge.is_none());
+            plan.choose(None, Choice::Replace);
+            assert_eq!((plan.pending, plan.replacements), (2, 0));
+            assert!(!plan.advance());
+            plan.choose(None, Choice::Skip);
+            assert!(plan.advance());
+            assert!(matches!(plan.execute(), Ok(Effect::Notice(_))));
+            for name in names {
+                assert_eq!(fs::read(temp.path().join(name).join("同名.txt"))?, b"new");
+                assert_eq!(fs::read(dest.join(name).join("同名.txt"))?, b"old");
+            }
+            assert_eq!(fs::read_dir(&dest)?.count(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn confirmed_replace_and_skip_move_only_the_chosen_file() {
         use std::fs;
         let temp = tempfile::tempdir().unwrap();
