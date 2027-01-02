@@ -41,7 +41,10 @@ impl Profile {
         }
         let Some(snapshot) = lib.tag_copy.as_ref() else {
             if lib.tag_import_pending && lib.tags.is_empty() {
-                return Ok(());
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "検証用の共有タグを読み込んでいます。読み込み後に再試行してください",
+                ));
             }
             return Err(io::Error::other("検証用の共有タグが読み込まれていません"));
         };
@@ -284,6 +287,32 @@ mod tests {
         let mut d = json!({"TabPaths":["tag:work"]});
         lib.save(&mut d)?;
         p.save_with_tags(d, lib)
+    }
+
+    #[test]
+    fn pending_copy_cannot_report_a_successful_save_before_the_snapshot_arrives() -> io::Result<()>
+    {
+        let dir = tempdir()?;
+        let path = dir.path().join(DB);
+        fixture(&path)?;
+        let before = fs::read(&path)?;
+        let mut profile = Profile::read_profile(dir.path(), SESSION)?;
+        let pending = Library {
+            tag_import_pending: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            submit(&mut profile, &pending).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(!dir.path().join(SESSION).exists());
+        assert_eq!(fs::read(&path)?, before);
+        submit(&mut profile, &load(&path)?)?;
+        assert_eq!(
+            Profile::read_profile(dir.path(), SESSION)?.data["TabPaths"],
+            json!(["tag:work"])
+        );
+        Ok(())
     }
 
     #[test]

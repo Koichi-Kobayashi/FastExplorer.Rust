@@ -13,8 +13,12 @@ use rusqlite::{Connection, OpenFlags};
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
 };
 
 impl Profile {
@@ -117,10 +121,20 @@ fn immutable_uri(path: &Path) -> io::Result<String> {
 }
 
 pub(super) fn read(path: &Path) -> io::Result<Library> {
-    if !path.try_exists()? {
-        return Ok(Library::default());
-    }
-    if !fs::symlink_metadata(path)?.is_file() {
+    // immutable 接続は SQLite のロック機構に頼れない。副ファイルを調べる前から
+    // 読み終わるまで原本の書き込み・置換を許さず、既に書き手がいる場合も中止する。
+    let guard = match fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Library::default()),
+        Err(e) => return Err(e),
+    };
+    let metadata = guard.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
         return Err(invalid());
     }
     for suffix in ["wal", "journal"] {
@@ -230,6 +244,22 @@ mod tests {
               ('C:\個人用.txt',103,''),
               ('C:\個人用2.txt',104,'');"#,
         ).map_err(db)?;
+        Ok(())
+    }
+
+    #[test]
+    fn writable_copy_is_rejected_even_before_a_journal_is_created() -> io::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("data.db");
+        fixture(&path)?;
+        let original = fs::read(&path)?;
+        let writer = fs::File::options().write(true).open(&path)?;
+        assert!(!dir.path().join("data.db-wal").exists());
+        assert!(!dir.path().join("data.db-journal").exists());
+        assert!(read(&path).is_err());
+        drop(writer);
+        assert!(read(&path)?.tags.contains_key("品質/重要"));
+        assert_eq!(fs::read(path)?, original);
         Ok(())
     }
 
