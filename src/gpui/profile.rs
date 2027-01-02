@@ -75,6 +75,11 @@ impl Workspace {
         let Some(profile) = self.session.as_mut() else {
             return Ok(());
         };
+        // 読み込み時から原本を保護している場合も、終了時の編集を成功扱いで捨てない。
+        // 親を先に閉じた場合は最後の子窓からもコピーを退避できる。
+        if let Some(reason) = &profile.warning {
+            return Err(io::Error::other(reason.clone()));
+        }
         let library = self.library.try_borrow().map_err(io::Error::other)?;
         let mut data = profile.data.clone();
         library.save(&mut data)?;
@@ -191,25 +196,33 @@ impl Profile {
             == Some(std::ffi::OsStr::new("1"))
         {
             // 検証モードに通常の保存先を流用しない。明示した隔離先がない場合は読み書きともに行わない。
-            Some(
-                std::env::var_os("FAST_EXPLORER_SETTINGS_DIR")
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_absolute())
-                    .ok_or_else(json_file::invalid)
-                    .and_then(|root| Self::read_profile(&root, tag_writeback::SESSION)),
-            )
+            std::env::var_os("FAST_EXPLORER_SETTINGS_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .ok_or_else(json_file::invalid)
+                .and_then(|root| Self::read_profile(&root, tag_writeback::SESSION))
         } else {
-            root().as_deref().map(Self::read)
+            return Self::open_normal(root().as_deref());
         };
-        match loaded {
-            Some(Ok(doc)) => doc,
-            Some(Err(e)) => Self {
-                warning: Some(format!(
-                    "設定の読み込みに失敗しました。保存を停止中です（{e}）"
-                )),
-                ..Self::empty()
-            },
-            None => Self::empty(),
+        // 安全性が確認できなかった検証用ディレクトリには退避ファイルも書かない。
+        loaded.unwrap_or_else(|error| Self::protected(error, None))
+    }
+
+    fn open_normal(root: Option<&Path>) -> Self {
+        let Some(root) = root else {
+            return Self::protected(json_file::invalid(), None);
+        };
+        Self::read(root).unwrap_or_else(|error| Self::protected(error, Some(root.join(FILE))))
+    }
+
+    fn protected(error: io::Error, path: Option<PathBuf>) -> Self {
+        // 壊れた JSON 自体は更新しない。退避先を決めるために通常の保存先だけは残す。
+        Self {
+            path,
+            warning: Some(format!(
+                "設定の読み込みに失敗しました。保存を停止中です（{error}）"
+            )),
+            ..Self::empty()
         }
     }
     pub fn empty() -> Self {
@@ -654,12 +667,37 @@ impl Library {
         lib
     }
     fn save(&self, v: &mut Value) -> io::Result<()> {
+        // 将来の版が付けた項目も、並べ替え・改名後に同じお気に入りへ戻す。
+        // 配列の添字では別のパスへ誤って移すため、取り込み時と同じキーを使う。
+        let mut extended = HashMap::new();
+        for row in rows(&v["Favorites"]) {
+            if row.as_object().is_some_and(|fields| {
+                fields
+                    .keys()
+                    .any(|k| !matches!(k.as_str(), "Path" | "Name" | "IsPinned"))
+            }) && let Some(path) = favorite(&row["Path"])
+            {
+                extended
+                    .entry(values::favorite_key(&values::normalize(path))?)
+                    .or_insert(row);
+            }
+        }
         v["Favorites"] = Value::Array(
             self.favorites
                 .iter()
                 .map(|(path, name, pin)| {
-                    let path = path.to_str().ok_or_else(json_file::invalid)?;
-                    Ok(json!({"Path":path,"Name":name,"IsPinned":pin}))
+                    let mut row = if extended.is_empty() {
+                        Value::Null
+                    } else {
+                        extended
+                            .remove(&values::favorite_key(&values::normalize(path))?)
+                            .cloned()
+                            .unwrap_or_default()
+                    };
+                    row["Path"] = json!(path.to_str().ok_or_else(json_file::invalid)?);
+                    row["Name"] = json!(name);
+                    row["IsPinned"] = json!(pin);
+                    Ok(row)
                 })
                 .collect::<io::Result<Vec<_>>>()?,
         );
@@ -1016,6 +1054,38 @@ mod tests {
             std::fs::read_to_string(favorites)?,
             format!("\u{feff}{items}")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn future_favorite_fields_follow_their_path_across_reorder_and_another_save() -> io::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let mut profile = Profile::read(dir.path())?;
+        profile.write(json!({
+            "KeepRunningInBackground": true,
+            "Future": {"Display": "custom"},
+            "Favorites": [
+                {"Path": r"C:\資料", "Name":"仕事", "IsPinned":false, "Extension":{"Code":7}},
+                {"Path": "tag:検査/品質", "Name":"タグ", "IsPinned":true, "Extra":1},
+                {"Path": r"tag:検査\品質", "Name":"タグ2", "IsPinned":true, "Extra":2}
+            ]
+        }))?;
+        let mut profile = Profile::read(dir.path())?;
+        let mut library = Library::load(&profile.data);
+        library.favorites.reverse();
+        library.favorites[2] = (r"c:\資料".into(), "変更".into(), true);
+        let mut next = profile.data.clone();
+        library.save(&mut next)?;
+        profile.write(next)?;
+        let saved = Profile::read(dir.path())?.data;
+        assert_eq!(saved["KeepRunningInBackground"], true);
+        assert_eq!(saved["Future"]["Display"], "custom");
+        assert_eq!(saved["Favorites"][0]["Extra"], 2);
+        assert_eq!(saved["Favorites"][1]["Extra"], 1);
+        assert_eq!(saved["Favorites"][2]["Extension"]["Code"], 7);
+        assert_eq!(saved["Favorites"][2]["Name"], "変更");
+        assert_eq!(saved["Favorites"][2]["IsPinned"], true);
         Ok(())
     }
 

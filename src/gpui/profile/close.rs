@@ -41,7 +41,8 @@ impl Explorer {
     }
 
     fn try_close(&mut self, cx: &mut Context<Self>) -> io::Result<()> {
-        let snapshot = if self.profile.path.is_some() && self.profile.warning.is_none() {
+        let owns_profile = self.profile.path.is_some() || self.profile.warning.is_some();
+        let snapshot = if owns_profile {
             let mut profile = self.profile.clone();
             profile.data = self.save_ui(profile.data, cx)?;
             Some(profile)
@@ -60,7 +61,7 @@ impl Explorer {
                 .all(|w| *w == self.window || !open.contains(w));
             if last && let Err(error) = shared.flush() {
                 // 親がまだ開いている場合、再試行では現在の編集状態から作り直す。
-                if self.profile.path.is_some() {
+                if owns_profile {
                     shared.session = None;
                 }
                 return Err(error);

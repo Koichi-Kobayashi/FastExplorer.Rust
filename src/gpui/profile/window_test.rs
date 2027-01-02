@@ -95,6 +95,58 @@ fn last_child_keeps_parent_session_after_os_close() {
 
 #[test]
 #[ignore = "対話デスクトップで GPUI の検証窓を開くため、単独で実行"]
+fn protected_session_requires_explicit_discard_or_recovery_after_edits() {
+    desktop(async |cx| {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        for original in [
+            "{".to_owned(),
+            json!({"TabPaths":["tag:品質","future:unsupported"],"KeepRunningInBackground":true})
+                .to_string(),
+        ] {
+            std::fs::write(&file, &original).unwrap();
+            let profile = Profile::open_normal(Some(dir.path()));
+            assert!(profile.warning.is_some());
+            let window = open(profile, Launch::Restore, cx).await;
+            window
+                .update(cx, |root, _, _| {
+                    root.dark = Some(true);
+                    root.library.borrow_mut().favorites.push((
+                        "tag:品質".into(),
+                        "品質".into(),
+                        true,
+                    ));
+                })
+                .unwrap();
+            request_close(window, cx).await;
+            window
+                .update(cx, |root, w, cx| {
+                    assert!(matches!(root.save_failure, Some(SaveFailure::Pending(_))));
+                    root.retry_close(w, cx);
+                    assert!(matches!(root.save_failure, Some(SaveFailure::Pending(_))));
+                    root.recover_settings(cx);
+                    let Some(SaveFailure::Recovered(copy)) = &root.save_failure else {
+                        panic!("設定の退避に失敗しました");
+                    };
+                    assert_eq!(copy.parent(), Some(dir.path()));
+                    assert_ne!(copy, &file);
+                    let saved = json_file::read(copy, json!({})).unwrap();
+                    assert_eq!(saved["Theme"], "Dark");
+                    assert_eq!(saved["Favorites"][0]["Path"], "tag:品質");
+                    if original != "{" {
+                        assert_eq!(saved["TabPaths"], json!(["tag:品質"]));
+                        assert_eq!(saved["KeepRunningInBackground"], true);
+                    }
+                    w.remove_window();
+                })
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        }
+    });
+}
+
+#[test]
+#[ignore = "対話デスクトップで GPUI の検証窓を開くため、単独で実行"]
 fn competing_windows_merge_or_stay_open_for_recovery_and_retry() {
     desktop(async |cx| {
         let dir = tempfile::tempdir().unwrap();
